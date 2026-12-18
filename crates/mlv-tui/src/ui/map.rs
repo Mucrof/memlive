@@ -35,7 +35,7 @@ pub(super) fn gutter_and_cells(app: &App, width: u16) -> (u16, u64) {
         let gutter = digits as u16 + 1;
         (gutter, cells_per_row_for((width.saturating_sub(gutter) / cell_w) as u64))
     };
-    let (own, all) = address_digits(app);
+    let (own, all) = address_digits(app.view());
     if with(own).1 > with(all).1 { with(own) } else { with(all) }
 }
 

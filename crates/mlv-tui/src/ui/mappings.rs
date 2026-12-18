@@ -4,13 +4,13 @@ use mlv_core::units::format_size_short;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 
 use crate::app::App;
 use crate::heapview::call_site_name;
 use crate::palette::{kind_rgb, to_color};
 use crate::ui::table::{Column, ListRow, Listing, draw_listing, shows_all};
-use crate::ui::{addr_text, address_digits, clip};
+use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, addr_text, address_digits, clip, mapping_name};
 
 /// The columns, with addresses of `digits`, and with who made each mapping
 /// if `made`.
@@ -41,7 +41,7 @@ pub(super) fn draw_mappings(f: &mut Frame, area: Rect, app: &mut App) {
     // beside the names.
     let made = area.width >= MADE_BY_FROM && app.view().origins_in(0, u64::MAX).next().is_some();
     // Short addresses, before any column is left out.
-    let (own, all) = address_digits(app);
+    let (own, all) = address_digits(app.view());
     let digits = if shows_all(&columns(all, made), area.width.saturating_sub(2)) { all } else { own };
     let rows: Vec<ListRow> = app
         .sorted_mappings()
@@ -56,7 +56,7 @@ pub(super) fn draw_mappings(f: &mut Frame, area: Rect, app: &mut App) {
                 Line::from(addr_text(v.end, digits)),
                 Line::from(format_size_short(v.len())),
                 Line::from(v.perms.to_string()),
-                Line::styled(v.kind.label(), Style::new().fg(color)),
+                Line::from(Span::styled(v.kind.label(), Style::new().fg(color))),
                 Line::from(num(|u| u.rss)),
                 Line::from(num(|u| u.pss)),
                 Line::from(num(|u| u.swap)),
@@ -64,13 +64,14 @@ pub(super) fn draw_mappings(f: &mut Frame, area: Rect, app: &mut App) {
             if made {
                 cells.push(Line::from(made_by(app, v.start)));
             }
-            cells.push(Line::from(v.display_name().to_string()));
+            cells.push(Line::from(mapping_name(v, area.width < MIN_WIDTH_FOR_INSPECTOR).to_string()));
             ListRow { cells, style: Style::new() }
         })
         .collect();
     let title =
         format!(" mappings · {total} · sorted by {} (s) · Enter shows it on the map ", app.mappings.sort.label());
-    draw_listing(f, area, Listing { title, columns: columns(digits, made), rows, selected: app.mappings.selected });
+    let selected = Some(app.mappings.selected);
+    draw_listing(f, area, Listing { title, columns: columns(digits, made), rows, selected });
 }
 
 /// Width of the Mappings tab's "made by" column, and the narrowest tab

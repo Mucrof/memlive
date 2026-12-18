@@ -10,8 +10,8 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Row, Table, TableState};
 
-use crate::ui::fit::{drop_until, joined};
-use crate::ui::{dim, table_block};
+use crate::ui::fit::{drop_until, joined, numbers_whole};
+use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, dim, table_block};
 
 /// A column of a table.
 pub(super) struct Column {
@@ -34,6 +34,11 @@ impl Column {
         Self { rank, title, width: Constraint::Length(width), needs, wants }
     }
 
+    /// A column that takes what the others leave, at least `least`.
+    pub(super) fn rest(rank: u8, title: &'static str, least: u16) -> Self {
+        Self { width: Constraint::Min(least), ..Self::new(rank, title, least, least) }
+    }
+
     /// The column of names, which takes what the others leave, at least
     /// `least`, and reads well from `wants` on.
     pub(super) fn names(title: &'static str, least: u16, wants: u16) -> Self {
@@ -47,13 +52,13 @@ pub(super) struct ListRow {
     pub style: Style,
 }
 
-/// A table one row of which is selected.
+/// A table of a tab.
 pub(super) struct Listing {
     pub title: String,
     pub columns: Vec<Column>,
     pub rows: Vec<ListRow>,
-    /// The selected row; past the end, the last one.
-    pub selected: usize,
+    /// The selected row, in a table that has one; past the end, the last one.
+    pub selected: Option<usize>,
 }
 
 /// The rank of a column without a value in any row, which tells nothing.
@@ -89,6 +94,21 @@ fn shown(columns: &[Column], width: u16) -> Vec<(usize, u16)> {
     kept.into_iter().map(|(_, i)| i).zip(widths).collect()
 }
 
+/// How many `rows` there is no room for, and the columns that are not
+/// `shown`, for the border under a table in which no row is selected, in
+/// `width` columns: "not shown: 3 rows · blocks · free".
+fn not_shown(rows: usize, columns: &[Column], shown: &[(usize, u16)], width: usize) -> Option<Line<'static>> {
+    let is_shown = |i: usize| shown.iter().any(|&(s, _)| s == i);
+    let titles = columns.iter().enumerate().filter(|&(i, c)| !is_shown(i) && c.rank != EMPTY);
+    let titles = titles.map(|(_, c)| (c.rank, vec![Span::styled(c.title, dim())]));
+    let rows = match rows {
+        0 => None,
+        1 => Some((1, vec![Span::raw("1 row")])),
+        n => Some((1, vec![Span::raw(format!("{n} rows"))])),
+    };
+    joined(" not shown: ", rows.into_iter().chain(titles).collect(), width)
+}
+
 /// What `row` says in the columns that are not `shown`, for the border under
 /// the table, in `width` columns: "selected: frees 47233 · seen for 29.7s".
 fn left_out(columns: &[Column], shown: &[(usize, u16)], row: &ListRow, width: usize) -> Option<Line<'static>> {
@@ -113,13 +133,25 @@ pub(super) fn draw_listing(f: &mut Frame, area: Rect, listing: Listing) {
         }
     }
     let shown = shown(&columns, width);
-    let selected = selected.min(rows.len().saturating_sub(1));
-    let mut block = table_block(title);
-    if let Some(line) = rows.get(selected).and_then(|r| left_out(&columns, &shown, r, width as usize)) {
+    let selected = selected.map(|selected| selected.min(rows.len().saturating_sub(1)));
+    // The rows between the header and the bottom border.
+    let visible = area.height.saturating_sub(3) as usize;
+    let mut block = table_block(title, area.width);
+    let under = match selected {
+        Some(selected) => rows.get(selected).and_then(|r| left_out(&columns, &shown, r, width as usize)),
+        // A wide terminal's table says it only once columns are left out.
+        None if f.area().width < MIN_WIDTH_FOR_INSPECTOR || shown.len() < columns.len() => {
+            not_shown(rows.len().saturating_sub(visible), &columns, &shown, width as usize)
+        }
+        None => None,
+    };
+    if let Some(line) = under {
         block = block.title_bottom(line);
     }
+    // A name may be cut, but not the number in one.
     let cells = |row: &mut ListRow| -> Vec<Cell<'static>> {
-        shown.iter().map(|&(i, _)| Cell::from(std::mem::take(&mut row.cells[i]))).collect()
+        let cell = |&(i, width): &(usize, u16)| numbers_whole(std::mem::take(&mut row.cells[i]), width as usize);
+        shown.iter().map(cell).map(Cell::from).collect()
     };
     let table = Table::new(
         rows.iter_mut().map(|row| Row::new(cells(row)).style(row.style)).collect::<Vec<_>>(),
@@ -128,12 +160,10 @@ pub(super) fn draw_listing(f: &mut Frame, area: Rect, listing: Listing) {
     .header(Row::new(shown.iter().map(|&(i, _)| columns[i].title)).style(dim().bold()))
     .block(block)
     .row_highlight_style(Style::new().bg(Color::Indexed(237)).bold());
-    // The rows between the header and the bottom border, the selected one the
-    // last of them at most.
-    let visible = area.height.saturating_sub(3) as usize;
+    // The selected row is the last one visible at most.
     let mut state = TableState::default()
-        .with_offset(selected.saturating_sub(visible.saturating_sub(1)))
-        .with_selected(Some(selected));
+        .with_offset(selected.unwrap_or(0).saturating_sub(visible.saturating_sub(1)))
+        .with_selected(selected);
     f.render_stateful_widget(table, area, &mut state);
 }
 
@@ -144,8 +174,13 @@ mod tests {
 
     use super::*;
 
-    /// The header and the bottom border of a table `width` columns wide.
+    /// The header and the bottom border of a table `width` columns wide, with
+    /// its second row selected.
     fn drawn(width: u16) -> (String, String) {
+        drawn_with(Some(1), width, 6)
+    }
+
+    fn drawn_with(selected: Option<usize>, width: u16, height: u16) -> (String, String) {
         let columns = vec![
             Column::new(0, "name", 10, 8),
             Column::new(1, "never set", 9, 7),
@@ -157,11 +192,12 @@ mod tests {
             style: Style::new(),
         };
         let rows = vec![row("first", ""), row("second", "8K"), row("third", "")];
-        let mut term = Terminal::new(TestBackend::new(width, 6)).unwrap();
-        term.draw(|f| draw_listing(f, f.area(), Listing { title: String::new(), columns, rows, selected: 1 })).unwrap();
+        let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let listing = Listing { title: String::new(), columns, rows, selected };
+        term.draw(|f| draw_listing(f, f.area(), listing)).unwrap();
         let buf = term.backend().buffer();
         let line = |y| (0..width).map(|x| buf[(x, y)].symbol()).collect::<String>();
-        (line(1).trim_matches(['│', ' ']).to_string(), line(5).trim_matches(['└', '─', '┘', ' ']).to_string())
+        (line(1).trim_matches(['│', ' ']).to_string(), line(height - 1).trim_matches(['└', '─', '┘', ' ']).to_string())
     }
 
     #[test]
@@ -171,5 +207,8 @@ mod tests {
         assert_eq!(drawn(28), ("name       least   more".into(), "".into()), "no row has a value there");
         assert_eq!(drawn(22), ("name       more".into(), "selected: least 8K".into()));
         assert_eq!(drawn(12), ("name".into(), "".into()), "no room to say it");
+        assert_eq!(drawn_with(None, 22, 6), ("name       more".into(), "not shown: least".into()));
+        assert_eq!(drawn_with(None, 30, 5), ("name       least   more".into(), "not shown: 1 row".into()));
+        assert_eq!(drawn_with(None, 29, 4), ("name       least   more".into(), "not shown: 2 rows".into()));
     }
 }

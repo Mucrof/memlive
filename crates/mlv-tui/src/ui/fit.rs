@@ -25,6 +25,66 @@ pub(super) fn drop_until<T>(parts: &mut Vec<(u8, T)>, mut fits: impl FnMut(&[(u8
     }
 }
 
+/// The first parts of `title`, which " · " separates, as many as fit in
+/// `width` columns; the first one always.
+pub(super) fn first_parts(title: &str, width: usize) -> &str {
+    if Span::raw(title).width() <= width {
+        return title;
+    }
+    // Up to each separator, with the space before it.
+    let ends = title.match_indices(" · ").map(|(at, _)| at + 1);
+    let fitting = ends.clone().take_while(|&end| Span::raw(&title[..end]).width() <= width).last();
+    fitting.or_else(|| ends.clone().next()).map_or(title, |end| &title[..end])
+}
+
+/// Whether `text` cut to `width` columns would end inside a number, which
+/// then reads as another one: in 639.2K, 26%, 0x7f00, demo.c:57, crc32 or
+/// libm.so.6.0.3.
+pub(super) fn cuts_a_number(text: &str, width: usize) -> bool {
+    let Some((end, _)) = text.char_indices().nth(width) else { return false };
+    let (shown, rest) = text.split_at(end);
+    let digit = |c: char| c.is_ascii_digit();
+    let in_word = |c: char| c.is_ascii_alphanumeric() || c == '.';
+    let word = shown.rsplit(|c| !in_word(c)).next().unwrap_or_default();
+    // A number goes on up to its unit, and one at the end of a name only
+    // with more digits.
+    word.starts_with(digit) && rest.starts_with(|c| in_word(c) || c == '%')
+        || shown.ends_with(digit) && rest.strip_prefix('.').unwrap_or(rest).starts_with(digit)
+}
+
+/// `line` as it stands in `width` columns: with an ellipsis at its end if it
+/// is cut inside a number.
+pub(super) fn numbers_whole(mut line: Line<'static>, width: usize) -> Line<'static> {
+    if line.width() <= width || !cuts_a_number(&line.to_string(), width) {
+        return line;
+    }
+    let mut left = width.saturating_sub(1);
+    line.spans.retain_mut(|span| {
+        let chars = span.content.chars().count();
+        if chars > left {
+            span.content = span.content.chars().take(left).chain(['…']).collect::<String>().into();
+        }
+        let kept = left > 0 || chars == 0;
+        left = left.saturating_sub(chars);
+        kept
+    });
+    line
+}
+
+/// [`first_parts`] of a line of spans.
+pub(super) fn first_parts_of(mut line: Line<'static>, width: usize) -> Line<'static> {
+    let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+    let mut left = first_parts(&text, width).len();
+    for span in &mut line.spans {
+        let kept = span.content.len().min(left);
+        left -= kept;
+        if kept < span.content.len() {
+            span.content = span.content[..kept].to_string().into();
+        }
+    }
+    line
+}
+
 /// A part of a line: its rank, as in [`drop_until`], and its text.
 pub(super) type Part = (u8, Vec<Span<'static>>);
 
@@ -99,6 +159,49 @@ pub(super) fn wrapped(mut line: Line<'static>, width: usize) -> Vec<Line<'static
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_title_loses_its_last_parts() {
+        let title = " sites · 12 · by live bytes (s) ";
+        assert_eq!(first_parts(title, 32), title);
+        assert_eq!(first_parts(title, 31), " sites · 12 ");
+        assert_eq!(first_parts(title, 12), " sites · 12 ");
+        assert_eq!(first_parts(title, 11), " sites ");
+        assert_eq!(first_parts(title, 0), " sites ", "the first part stays");
+        assert_eq!(first_parts(" one part only ", 5), " one part only ");
+        let line = || Line::from(vec![Span::raw(" ▁▂ "), Span::raw("1s · 2 "), Span::raw("freed · 3%")]);
+        let text = |line: Line| line.spans.iter().map(|s| s.content.as_ref()).collect::<String>();
+        assert_eq!(text(first_parts_of(line(), 24)), " ▁▂ 1s · 2 freed · 3%");
+        assert_eq!(text(first_parts_of(line(), 20)), " ▁▂ 1s · 2 freed ");
+        assert_eq!(text(first_parts_of(line(), 10)), " ▁▂ 1s ");
+    }
+
+    #[test]
+    fn a_cut_inside_a_number_is_told() {
+        let cuts = |text: &str| -> Vec<String> {
+            let widths = (0..=text.len()).filter(|&width| cuts_a_number(text, width));
+            widths.map(|width| text[..width].to_string()).collect()
+        };
+        assert_eq!(cuts(" 1.6M in 21 blocks"), [" 1", " 1.", " 1.6", " 1.6M in 2"]);
+        assert_eq!(cuts("26% freed"), ["2", "26"]);
+        assert_eq!(cuts("arena 0x7f"), ["arena 0", "arena 0x", "arena 0x7"]);
+        assert_eq!(cuts("demo.c:57"), ["demo.c:5"]);
+        assert_eq!(cuts("crc32"), ["crc3"]);
+        assert_eq!(cuts("libm.so.6.0"), ["libm.so.6"]);
+        assert_eq!(cuts("utf8_text(int)"), [""; 0], "a name is cut without a number's end");
+    }
+
+    #[test]
+    fn a_number_cut_short_is_marked() {
+        let line = || Line::from(vec![Span::raw("free "), Span::raw("a.c:57"), Span::raw("2 b")]);
+        let text = |width| numbers_whole(line(), width).to_string();
+        assert_eq!(text(14), "free a.c:572 b");
+        assert_eq!(text(12), "free a.c:572 b", "cut after a number: nothing to mark");
+        assert_eq!(text(11), "free a.c:5…");
+        assert_eq!(text(10), "free a.c:…");
+        assert_eq!(text(9), "free a.c:572 b", "before one");
+        assert_eq!(text(0), "free a.c:572 b");
+    }
 
     #[test]
     fn text_wraps_under_itself() {

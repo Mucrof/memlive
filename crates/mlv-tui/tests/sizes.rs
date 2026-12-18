@@ -5,6 +5,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use mlv_core::heap::NO_STACK;
+use mlv_core::leaks::image::MemoryImage;
+use mlv_core::leaks::{ExitScan, Held, Leaks, Outcome};
 use mlv_core::pages::{PageFlags, PageRun};
 use mlv_core::vma::classify;
 use mlv_core::{Body, Collector, Event, Message, Perms, Source, Vma, VmaUsage};
@@ -279,6 +281,114 @@ fn a_low_map_keeps_its_rows() {
         let strip = rows.iter().filter(|r| r.starts_with(" 0x7f0000001000") || r.starts_with(" looks ")).count();
         assert_eq!(strip, lines, "at 80×{h}: {rows:#?}");
         assert_eq!(app.grid_hits.map(|hits| hits.rows.len()), Some(cells), "rows of cells at 80×{h}");
+    }
+}
+
+/// The header of a narrow terminal names the program, without the directories
+/// it is in where it has no room for them.
+#[test]
+fn a_narrow_header_names_the_program() {
+    let mut app = with_blocks();
+    let first = |app: &mut App, w: u16| rows(app, w, 24)[0].clone();
+    for (cmdline, narrow) in [
+        ("/home/someone/work/target/release/demo /tmp/input", "run · demo /tmp/input"),
+        ("./demo --level 3", "run · ./demo --level 3"),
+        ("demo /home/someone/a-file", "run · demo /home/someone/a-fi"),
+        ("a-directory-without-a-name/ input", "run · a-directory-without-a-n"),
+    ] {
+        app.target.cmdline = cmdline.into();
+        app.target.launched = true;
+        assert!(first(&mut app, 80).contains(narrow), "{}", first(&mut app, 80));
+        assert!(first(&mut app, 120).contains(&format!("run · {cmdline}")), "{}", first(&mut app, 120));
+    }
+}
+
+/// What the leak scan at the program's exit found: `bytes` of `make_buffer`'s.
+fn scan_at_exit(bytes: u64) -> ExitScan {
+    let held = Held { bytes, blocks: 1 };
+    let mut scan = ExitScan::copied(MemoryImage::with_room([(ARENA, ARENA + 0x1000)]), 0);
+    scan.outcome = Outcome::Found(Leaks { leaked: held, live: held, stacks: vec![(1, held)], ..Leaks::default() });
+    scan
+}
+
+/// The Sites and Stats tabs leave out whole columns too, and each of their
+/// values stays whole.
+#[test]
+fn sites_and_stats_cut_no_value_short() {
+    let words = |row: &str| -> BTreeSet<String> {
+        // The name of a site, after its mark, may be cut.
+        let row = row.split('▸').next().unwrap_or_default();
+        row.split([' ', '│']).filter(|w| !w.is_empty()).map(String::from).collect()
+    };
+    let mut app = with_blocks();
+    let by = |ts_ns, body| Event { ts_ns, tid: 4242, src: Source::Agent, body };
+    app.handle_key(KeyEvent::from(KeyCode::Char('d')));
+    app.ingest(Message::Events(vec![
+        by(4 * S, Body::Alloc { addr: ARENA + 0x10_0000, size: LONG_SIZE, stack: 1 }),
+        by(5 * S, Body::Free { addr: ARENA + 0x1100, size: None, stack: NO_STACK }),
+        by(6 * S, Body::ExitScan(Arc::new(scan_at_exit(LONG_SIZE)))),
+    ]));
+    let cases = [(Tab::Sites, "make_buffer", "+1023.8K"), (Tab::Stats, "arena at 0x7f0000000000", "1.0M")];
+    for (tab, key, value) in cases {
+        app.tab = tab;
+        let row = |app: &mut App, w| -> String {
+            let rows = rows(app, w, 24);
+            rows.iter().find(|r| r.contains(key)).unwrap_or_else(|| panic!("no {key} at {w}: {rows:#?}")).clone()
+        };
+        let whole = words(&row(&mut app, 300));
+        assert!(whole.contains(value), "{value} is not among {whole:?}");
+        for w in 60..=200 {
+            let shown = words(&row(&mut app, w));
+            assert!(shown.is_subset(&whole), "{tab:?} cut at {w}: {:?}", shown.difference(&whole).collect::<Vec<_>>());
+            assert!(shown.contains(value), "{tab:?} at {w} columns: {shown:?}");
+        }
+    }
+    // What has no column is said of the selected site, and named in a table
+    // without a selection. The title says what growth and leaks are measured
+    // from.
+    app.tab = Tab::Sites;
+    let sites = rows(&mut app, 80, 24).join("\n");
+    let title = "┌ sites · 2 · by live bytes (s) · growth since +2.0s · leaked: at the exit ";
+    assert!(sites.contains(title) && sites.contains(" 1023.9K   ▸ make_buffer "), "{sites}");
+    assert!(sites.contains("selected: trend ") && sites.contains(" · allocs 2 "), "{sites}");
+    app.tab = Tab::Stats;
+    let stats = rows(&mut app, 80, 24).join("\n");
+    assert!(stats.contains(" not shown: usable · blocks · free · largest free "), "{stats}");
+}
+
+/// A title too long for a narrow terminal loses whole parts, and a list of
+/// files shows the names that tell them apart.
+#[test]
+fn narrow_tabs_lose_whole_parts_of_a_title_and_keep_file_names() {
+    let mut app = with_blocks();
+    let mut title = |tab, w| {
+        app.tab = tab;
+        let rows = rows(&mut app, w, 24);
+        let top = rows.iter().find(|r| r.starts_with('┌')).expect("the tab's border");
+        top.trim_matches(['┌', '─', '┐']).to_string()
+    };
+    for tab in [Tab::Mappings, Tab::Sites, Tab::Threads, Tab::Events, Tab::Stats] {
+        let whole = title(tab, 300);
+        let parts: Vec<&str> = whole.trim().split(" · ").collect();
+        for w in 60..90 {
+            let shown = title(tab, w);
+            let shown: Vec<&str> = shown.trim().split(" · ").collect();
+            assert!(
+                shown[0] == parts[0] && shown.iter().all(|p| parts.contains(p)),
+                "{tab:?} at {w} columns: {shown:?}"
+            );
+        }
+    }
+    app.ingest(Message::Events(vec![map(
+        EXE + 0x10_0000,
+        EXE + 0x10_5000,
+        "r--p",
+        Some("/usr/lib/a/long/path/of/lib.so"),
+    )]));
+    for tab in [Tab::Mappings, Tab::Events] {
+        app.tab = tab;
+        let screen = rows(&mut app, 80, 24).join("\n");
+        assert!(screen.contains(" lib.so ") && !screen.contains("/usr"), "{tab:?}: {screen}");
     }
 }
 

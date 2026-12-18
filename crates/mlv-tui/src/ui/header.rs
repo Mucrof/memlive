@@ -12,7 +12,7 @@ use ratatui::widgets::Paragraph;
 use crate::app::{App, stop_name};
 use crate::history::Mode;
 use crate::ui::fit::drop_to_fit;
-use crate::ui::{dim, format_count, time_state};
+use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, dim, format_count, time_state};
 
 pub(super) fn exit_text(app: &App) -> Option<String> {
     Some(app.view().exited()?.describe())
@@ -70,6 +70,15 @@ pub(super) fn draw_header(f: &mut Frame, area: Rect, app: &App) {
     let right_width = (right.width() as u16).min(line1.width);
     let [left_area, right_area] =
         Layout::horizontal([Constraint::Min(0), Constraint::Length(right_width)]).areas(line1);
+    if area.width < MIN_WIDTH_FOR_INSPECTOR && left.width() > left_area.width as usize {
+        // The directories of the program could take all the columns there are
+        // for it.
+        let command = &mut left.spans[2].content;
+        let program = command.split(' ').next().unwrap_or_default();
+        if let Some(slash) = program.rfind('/').filter(|slash| slash + 1 < program.len()) {
+            *command = command[slash + 1..].to_string().into();
+        }
+    }
     f.render_widget(Paragraph::new(left), left_area);
     f.render_widget(Paragraph::new(right).alignment(Alignment::Right), right_area);
 

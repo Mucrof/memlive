@@ -8,13 +8,12 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
 
 use crate::app::{App, BiographyState, FindingsKind, FindingsState, Found};
 use crate::heapview::{short_name, site_name};
-use crate::ui::events::{event_line, filter_label, rel_secs};
+use crate::ui::events::{Places, event_line, filter_label, rel_secs};
 use crate::ui::inspector::free_chunk_place;
-use crate::ui::{dim, table_block, thread_label};
+use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, addr_text, address_digits, dim, draw_lines, thread_label};
 
 /// The result of a pointer scan: who points into a range, or the blocks a leak
 /// scan found unreachable.
@@ -22,7 +21,8 @@ pub(super) fn draw_findings(f: &mut Frame, area: Rect, app: &App) {
     let Some(view) = &app.findings else { return };
     let height = area.height.saturating_sub(2) as usize;
     let heap = app.live().heap();
-    let aw = addr_width(app.live().vmas().next_back().map(|v| v.end - 1).unwrap_or(0));
+    let (own, all) = address_digits(app.live());
+    let aw = if area.width < MIN_WIDTH_FOR_INSPECTOR { own } else { all };
     let keys = "j k select, Enter: go there, Esc: the log";
     let not_known = app.core.as_ref().map_or(0, |core| core.pointers_not_known());
     let what = match view.what {
@@ -54,7 +54,7 @@ pub(super) fn draw_findings(f: &mut Frame, area: Rect, app: &App) {
                             }
                         };
                         Line::from(vec![
-                            Span::styled(format!("{at:0aw$x} "), Style::new().fg(Color::White)),
+                            Span::styled(format!("{} ", addr_text(at, aw)), Style::new().fg(Color::White)),
                             Span::raw(format!("holds {:#x}  ", h.value)),
                             Span::styled(place, dim()),
                         ])
@@ -128,7 +128,7 @@ pub(super) fn draw_findings(f: &mut Frame, area: Rect, app: &App) {
         .take(height)
         .map(|(i, l)| if i == view.selected && !view.is_empty() { l.style(Style::new().reversed()) } else { l })
         .collect();
-    f.render_widget(Paragraph::new(lines).block(table_block(title)), area);
+    draw_lines(f, area, title, lines);
 }
 
 /// The biography of an address range, read from the recording: every event that
@@ -136,7 +136,8 @@ pub(super) fn draw_findings(f: &mut Frame, area: Rect, app: &App) {
 pub(super) fn draw_biography(f: &mut Frame, area: Rect, app: &App) {
     let Some(view) = &app.biography else { return };
     let height = area.height.saturating_sub(2) as usize;
-    let aw = addr_width(view.end.saturating_sub(1));
+    let places =
+        Places { digits: addr_width(view.end.saturating_sub(1)), narrow: area.width < MIN_WIDTH_FOR_INSPECTOR };
     let range = format!("[{:#x}, {:#x})", view.start, view.end);
     let (title, lines): (String, Vec<Line>) = match &view.state {
         BiographyState::Reading { progress, .. } => (
@@ -174,7 +175,7 @@ pub(super) fn draw_biography(f: &mut Frame, area: Rect, app: &App) {
                 .iter()
                 .enumerate()
                 .map(|(i, &k)| {
-                    let line = biography_line(app, &b.events[k].1, view.start, view.end, aw);
+                    let line = biography_line(app, &b.events[k].1, view.start, view.end, places);
                     if first + i == selected { line.style(Style::new().reversed()) } else { line }
                 })
                 .collect();
@@ -184,12 +185,13 @@ pub(super) fn draw_biography(f: &mut Frame, area: Rect, app: &App) {
             (title, lines)
         }
     };
-    f.render_widget(Paragraph::new(lines).block(table_block(title)), area);
+    draw_lines(f, area, title, lines);
 }
 
 /// One event of a biography: what `event_line` says, and for allocator
 /// events and walks, which it does not show, what they did here.
-fn biography_line(app: &App, e: &Event, start: u64, end: u64, aw: usize) -> Line<'static> {
+fn biography_line(app: &App, e: &Event, start: u64, end: u64, places: Places) -> Line<'static> {
+    let aw = places.digits;
     // Names arrive after their stacks, so the present knows the most; a
     // replay has no present, and the moment it shows knows them.
     let site = |stack| {
@@ -234,7 +236,7 @@ fn biography_line(app: &App, e: &Event, start: u64, end: u64, aw: usize) -> Line
             };
             ("walk  ", Color::Cyan, text)
         }
-        _ => return event_line(app, e, aw),
+        _ => return event_line(app, e, places),
     };
     Line::from(vec![
         Span::styled(format!("{:>9.3}s ", rel_secs(app, e.ts_ns)), dim()),

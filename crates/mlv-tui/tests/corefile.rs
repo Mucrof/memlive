@@ -265,8 +265,9 @@ fn nothing_claims_what_a_core_file_does_not_say() {
     ];
     // Where "in RAM" is said not to be known, or a column without values is
     // explained.
-    const IN_RAM: [&str; 5] = [
+    const IN_RAM: [&str; 6] = [
         "in RAM: not in a core file",
+        "not shown: in RAM · free · bloat · trim",
         "which pages were in RAM",
         "in RAM, bloat",
         "usable in RAM",
@@ -389,6 +390,40 @@ fn contents_not_known_are_shown_as_such() {
     press(&mut app, KeyCode::Char('x'));
     let s = render(&mut app, 120, 44);
     assert!(s.contains("page    zeros: a hole in the core") && s.contains("never touched, or a guard page"), "{s}");
+}
+
+/// The hex view is too narrow for all of its title, at 80 columns and beside
+/// the inspector at 120: it loses whole parts.
+#[test]
+fn the_hex_views_title_loses_whole_parts() {
+    let mut app = session();
+    press(&mut app, KeyCode::Char('x'));
+    for (w, end) in [(80, "Backspace back ─"), (120, "Backspace back ─"), (150, "· g address ─")] {
+        let s = render(&mut app, w, 44);
+        let title = s.lines().nth(3).unwrap();
+        assert!(title.contains("memory in the core file · hjkl move") && title.contains(end), "{title}");
+    }
+}
+
+/// On a narrow terminal, the Stats tab leaves out the columns that no core file
+/// fills, and says what the file lacks to the last word.
+#[test]
+fn a_narrow_stats_tab_keeps_what_the_file_tells() {
+    let mut app = session();
+    app.tab = Tab::Stats;
+    let s = render(&mut app, 80, 24);
+    assert!(s.contains("the Help tab says│\n│why."), "before the walk:\n{s}");
+    app.ingest(walk());
+    let s = render(&mut app, 80, 24);
+    let header = s.lines().find(|l| l.contains("arena  ")).unwrap_or_else(|| panic!("{s}"));
+    let columns: Vec<&str> = header.trim_matches('│').split("  ").map(str::trim).filter(|c| !c.is_empty()).collect();
+    assert_eq!(columns, ["arena", "usable", "live", "blocks", "largest free", "frag"], "{s}");
+    assert!(s.contains("not shown: in RAM · free · bloat · trim"), "{s}");
+    assert!(s.contains("of the 72 MiB its headers name") && s.contains("allocated a│\n│block and when "), "{s}");
+    // What this file lacks comes before what all of them do.
+    app.core.as_mut().unwrap().missing.push("1.5 MiB of libc.so.6 are not known".into());
+    let s = render(&mut app, 80, 24);
+    assert!(s.contains("1.5 MiB of libc.so.6") && !s.contains("in no core file: which pages"), "{s}");
 }
 
 /// Where a file that can leave mappings out lists none, the map does not say

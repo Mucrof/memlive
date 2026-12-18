@@ -14,12 +14,12 @@
 //! mlv-tui --test frames` writes the new snapshots; review them with `git
 //! diff` before committing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use mlv_core::pages::{PageFlags, PageRun, Sharers};
 use mlv_core::vma::classify;
-use mlv_core::{Body, Counters, Event, Message, Perms, Source, Vma};
+use mlv_core::{Body, Collector, Counters, Event, Message, Perms, Source, Vma};
 use mlv_tui::palette::ColorMode;
 use mlv_tui::{App, TargetSummary, ui};
 use ratatui::Terminal;
@@ -813,7 +813,9 @@ fn the_hex_view_shows_its_text_beside_the_inspector_and_no_value_cut_short() {
 /// A heap walk that read glibc's records: the main arena with a free chunk in
 /// the unsorted bin, small and large bins and what malloc_trim(0) would give
 /// back, a thread arena, a thread's cache, and malloc's parameters.
-fn with_malloc_report(app: &mut App) {
+/// Of the memory in the bins of the thread's arena, `large` bytes are in one
+/// for large chunks.
+fn with_malloc_report(app: &mut App, large: u64) {
     use mlv_core::walk::{BinTally, HeapWalk, MallocParams, TrimRange, WalkedArena, WalkedCache};
     let tally = |index, count, bytes, min, max| BinTally { index, count, bytes, min, max };
     let main = WalkedArena {
@@ -835,7 +837,7 @@ fn with_malloc_report(app: &mut App) {
         top_size: 0x1000,
         system_mem: 0x21000,
         max_system_mem: 0x21000,
-        bins: vec![tally(2, 3, 96, 32, 32)],
+        bins: if large > 0 { vec![tally(126, 1, large, large, large)] } else { vec![tally(2, 3, 96, 32, 32)] },
         trim_known: true,
         ..WalkedArena::new(ARENA + 0x30, false)
     };
@@ -878,13 +880,78 @@ fn the_malloc_tab_shows_what_glibcs_records_said() {
     let mut app = process();
     app.handle_key(KeyEvent::from(KeyCode::Char('7')));
     insta::assert_snapshot!("malloc_tab_without_a_walk", snapshot_rows(&mut app, 3..12));
-    with_malloc_report(&mut app);
+    with_malloc_report(&mut app, 0);
     insta::assert_snapshot!("malloc_tab", snapshot(&mut app));
     // The second arena's bins.
     app.handle_key(KeyEvent::from(KeyCode::Char('j')));
     let Drawn { rows, .. } = draw(&mut app, true);
     assert!(rows.iter().any(|r| r.contains("bins of the arena at 0x7f0000000000")), "{rows:#?}");
+    // On a narrower terminal, with fewer columns, no value is cut.
+    let values = |app: &mut App, w: u16| -> std::collections::BTreeSet<String> {
+        let rows = draw_on(app, true, (w, 60)).rows;
+        let tables = rows.iter().filter(|r| !r.contains('┌') && !r.contains('└'));
+        let tables = tables.filter(|r| r.contains("arena at 0x") || r.contains("small ") || r.contains("B×"));
+        tables.flat_map(|r| r.split([' ', '│', '█', '…']).map(String::from).collect::<Vec<_>>()).collect()
+    };
+    let whole = values(&mut app, 300);
+    for w in 60..=200 {
+        let shown = values(&mut app, w);
+        assert!(shown.is_subset(&whole), "cut at {w}: {:?}", shown.difference(&whole).collect::<Vec<_>>());
+    }
     // The Stats tab: what malloc_trim(0) would give back, next to bloat.
     app.handle_key(KeyEvent::from(KeyCode::Char('6')));
     insta::assert_snapshot!("stats_trim", snapshot_rows(&mut app, 3..8));
+}
+
+/// The lines around the tables have numbers too, and none is cut short at any
+/// width: the titles, malloc's parameters, what the walk found, the line
+/// under the Sites tab. A name cut inside a number ends with an ellipsis.
+#[test]
+fn no_number_around_the_tables_is_cut_short() {
+    let mut app = process();
+    with_malloc_report(&mut app, 654_541);
+    let alloc = |ts, addr, size, stack| by(ts, 101, Body::Alloc { addr, size, stack });
+    let free = |ts, addr| by(ts, 101, Body::Free { addr, size: None, stack: mlv_core::heap::NO_STACK });
+    // Of one site, a block that stays, one that lives for half a microsecond,
+    // one for 16 s, and a hundred between; then frees that nobody saw.
+    let (from, base) = (32 * S, ARENA + 0x1_0000);
+    let mut events = vec![alloc(from, base, 1 << 20, 2), alloc(from, base + (2 << 20), 64, 2)];
+    for (i, lives) in std::iter::once(500).chain([600_000; 100]).enumerate() {
+        let ts = from + (i as u64 + 1) * 1_000_000;
+        events.extend([alloc(ts, base + (3 << 20), 64, 2), free(ts + lives, base + (3 << 20))]);
+    }
+    events.extend((0..1234).map(|i| alloc(from + S + i, base + (4 << 20), 64, 1)));
+    events.push(free(from + 16 * S, base + (2 << 20)));
+    app.ingest(Message::Events(events));
+
+    let numbers = |rows: &[String]| -> BTreeSet<String> {
+        let words = rows[3..53].iter().flat_map(|r| r.split([' ', '│', '┐', '(', ')', ',', ':', ';']));
+        let number = |word: &&str| word.contains(|c: char| c.is_ascii_digit()) && !word.ends_with('…');
+        words.filter(number).map(String::from).collect()
+    };
+    // Each has a number at the edge of a terminal of 90 columns, or beyond:
+    // the bins have half of one.
+    for (keys, after, edge) in [("3", "% temporary", 90), ("6", " inferred frees", 90), ("7j", "K free in them", 44)] {
+        keys.chars().for_each(|key| app.handle_key(KeyEvent::from(KeyCode::Char(key))));
+        let rows = draw_on(&mut app, true, (300, 60)).rows;
+        let at = rows.iter().find_map(|r| Some(r[..r.find(after)?].chars().count()));
+        assert!(at.is_some_and(|at| at >= edge), "{after:?} at {at:?}: {rows:#?}");
+        let whole = numbers(&rows);
+        for w in 60..=200 {
+            let rows = draw_on(&mut app, true, (w, 60)).rows;
+            let shown = numbers(&rows);
+            assert!(shown.is_subset(&whole), "{:?} at {w}: {rows:#?}", shown.difference(&whole).collect::<Vec<_>>());
+        }
+    }
+    // In Events, a message with numbers all along.
+    let text = "lost 1234567 of 98765432 events between 12.345s and 123.456s, 65536 of them in one batch of 1048576 from 17 CPUs, in 4096 batches";
+    app.ingest(Message::Events(vec![Event::warning(60 * S, Collector::Poller, text)]));
+    app.handle_key(KeyEvent::from(KeyCode::Char('5')));
+    for w in 60..=200 {
+        let rows = draw_on(&mut app, true, (w, 60)).rows;
+        let row = rows.iter().find_map(|r| Some(&r[r.find("lost 1234567")?..])).unwrap_or_else(|| panic!("{rows:#?}"));
+        let cut = |word: &&str| word.contains(|c: char| c.is_ascii_digit()) && !word.ends_with('…');
+        let shown: Vec<&str> = row.split([' ', ',', '│']).filter(cut).collect();
+        assert!(shown.iter().all(|number| text.split([' ', ',']).any(|word| word == *number)), "at {w}: {row}");
+    }
 }

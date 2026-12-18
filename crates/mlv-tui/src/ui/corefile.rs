@@ -27,7 +27,7 @@ pub(super) const NOT_WALKED: &str =
 pub(super) fn draw_panel(f: &mut Frame, area: Rect, app: &App, core: &CoreView) {
     let title =
         format!(" {} · a core file, written by {} · one moment, which does not change ", core.file, core.writer);
-    let block = table_block(title);
+    let block = table_block(title, area.width);
     let inner = block.inner(area);
     f.render_widget(block, area);
     let mut lines: Vec<(String, Style)> = Vec::new();
@@ -101,11 +101,14 @@ pub(super) fn draw_mappings(f: &mut Frame, area: Rect, app: &mut App) {
             Row::new(["start", "end", "size", "perm", "kind", "in core", "from file", "not known", "name"])
                 .style(dim().bold()),
         )
-        .block(table_block(format!(
-            " mappings · {total} · contents: in the core file, from the file mapped, not known · by {} (s) · Enter shows \
-             it on the map ",
-            app.mappings.sort.label()
-        )))
+        .block(table_block(
+            format!(
+                " mappings · {total} · contents: in the core file, from the file mapped, not known · by {} (s) · Enter \
+                 shows it on the map ",
+                app.mappings.sort.label()
+            ),
+            area.width,
+        ))
         .row_highlight_style(Style::new().bg(Color::Indexed(237)).bold());
     let mut state = TableState::default().with_selected(Some(selected - first));
     f.render_stateful_widget(table, area, &mut state);
@@ -155,12 +158,13 @@ pub(super) fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
     ];
     let table = Table::new(rows, widths)
         .header(Row::new(["tid", "", "instruction", "stack pointer", "in"]).style(dim().bold()))
-        .block(table_block(format!(" threads · {total} · Enter shows the stack on the map ")))
+        .block(table_block(format!(" threads · {total} · Enter shows the stack on the map "), area.width))
         .row_highlight_style(Style::new().bg(Color::Indexed(237)).bold());
     let mut state = TableState::default().with_selected(Some(selected - first));
     f.render_stateful_widget(table, list, &mut state);
     if let Some(t) = core.threads.get(selected) {
-        let block = table_block(format!(" registers of thread {}, and what they point to ", thread_label(app, t.tid)));
+        let title = format!(" registers of thread {}, and what they point to ", thread_label(app, t.tid));
+        let block = table_block(title, area.width);
         let inner = block.inner(registers);
         f.render_widget(block, registers);
         f.render_widget(Paragraph::new(register_lines(app, core, t, inner.width as usize)), inner);
@@ -256,21 +260,18 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-/// What the columns of the arenas' table mean, under what a walk of the heap
-/// found. Those of memory in RAM stay unknown.
-pub(super) fn arena_notes(walk: String) -> Vec<Line<'static>> {
-    let mut notes = vec![Line::styled(walk, Style::new().fg(Color::White))];
-    notes.extend(
-        [
-            " usable: mapped with access · live: bytes in blocks in use · free: usable minus live",
-            " largest free: the longest stretch without a live block · frag: share of free memory",
-            "   outside it (0% = all free memory in one piece)",
-            " in RAM, bloat (in RAM minus live) and trim (what malloc_trim would give back) are not in a core file",
-            " * not all of the arena could be walked: live is too low and free too high there",
-        ]
-        .map(|note| Line::styled(note, dim())),
-    );
-    notes
+/// What the columns of the arenas' table mean. Those of memory in RAM stay
+/// unknown.
+pub(super) fn arena_notes() -> Vec<Line<'static>> {
+    [
+        " usable: mapped with access · live: bytes in blocks in use · free: usable minus live",
+        " largest free: the longest stretch without a live block · frag: share of free memory",
+        "   outside it (0% = all free memory in one piece)",
+        " in RAM, bloat (in RAM minus live) and trim (what malloc_trim would give back) are not in a core file",
+        " * not all of the arena could be walked: live is too low and free too high there",
+    ]
+    .map(|note| Line::styled(note, dim()))
+    .to_vec()
 }
 
 /// "1 part", "3 parts" of a heap, in a message.
@@ -281,5 +282,6 @@ pub(crate) fn parts(n: u32) -> String {
 /// A tab with nothing to list from a core file, and why.
 pub(super) fn draw_nothing(f: &mut Frame, area: Rect, title: &str, why: &[&str]) {
     let lines: Vec<Line> = why.iter().map(|l| Line::styled(format!(" {l}"), dim())).collect();
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(table_block(format!(" {title} "))), area);
+    let block = table_block(format!(" {title} "), area.width);
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), area);
 }

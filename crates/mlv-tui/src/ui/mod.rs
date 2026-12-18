@@ -321,6 +321,13 @@ pub(crate) fn thread_label(app: &App, tid: u32) -> String {
     }
 }
 
+/// The name of a mapping, or on a narrow terminal, of a file, the name
+/// without its directories: that end of a path tells the files apart.
+fn mapping_name(v: &mlv_core::Vma, narrow: bool) -> &str {
+    let name = v.display_name();
+    if narrow { name.rsplit('/').next().unwrap_or(name) } else { name }
+}
+
 /// `text` cut to `width` characters, with an ellipsis if it was longer.
 pub(crate) fn clip(text: &str, width: usize) -> String {
     if text.chars().count() <= width {
@@ -337,13 +344,10 @@ const KERNEL_HALF: u64 = 1 << 63;
 
 /// The digits that show every address in the program's half of the address
 /// space whole, and those that show every mapped one whole.
-fn address_digits(app: &App) -> (usize, usize) {
+fn address_digits(view: &mlv_core::Model) -> (usize, usize) {
     let last = |v: &mlv_core::Vma| v.end - 1;
     let digits = |last: Option<u64>| addr_width(last.unwrap_or(0));
-    (
-        digits(app.view().vmas().rev().find(|v| v.start < KERNEL_HALF).map(last)),
-        digits(app.view().vmas().next_back().map(last)),
-    )
+    (digits(view.vmas().rev().find(|v| v.start < KERNEL_HALF).map(last)), digits(view.vmas().next_back().map(last)))
 }
 
 /// `addr` in `digits` hex digits: one that takes more keeps its last ones,
@@ -354,7 +358,16 @@ pub(crate) fn addr_text(addr: u64, digits: usize) -> String {
     if more == 0 { text } else { format!("…{}", &text[more + 1..]) }
 }
 
-fn table_block(title: String) -> Block<'static> {
+/// The border of a tab, or of a part of one, `width` columns wide. On a
+/// narrow terminal, its title loses the parts that do not fit, and on any
+/// where the border would cut a number short.
+fn table_block(title: String, width: u16) -> Block<'static> {
+    let room = width.saturating_sub(2) as usize;
+    let title = if width < MIN_WIDTH_FOR_INSPECTOR || fit::cuts_a_number(&title, room) {
+        fit::first_parts(&title, room).to_string()
+    } else {
+        title
+    };
     Block::bordered().title(title).border_style(faint())
 }
 
@@ -366,6 +379,14 @@ pub(crate) fn format_count(v: f64) -> String {
         v if v >= 1e3 => format!("{:.1}k", v / 1e3),
         v => format!("{v:.0}"),
     }
+}
+
+/// The `lines` of a tab without columns. One that is too long is cut, with an
+/// ellipsis where that is inside a number.
+fn draw_lines(f: &mut Frame, area: Rect, title: String, lines: Vec<Line<'static>>) {
+    let room = area.width.saturating_sub(2) as usize;
+    let lines: Vec<Line> = lines.into_iter().map(|line| fit::numbers_whole(line, room)).collect();
+    f.render_widget(Paragraph::new(lines).block(table_block(title, area.width)), area);
 }
 
 /// `n` in full where that takes at most `digits` columns, else as

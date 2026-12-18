@@ -28,8 +28,8 @@ use crate::app::{App, HEX_ROW_BYTES, HexSource};
 use crate::chunks;
 use crate::paint::{CURSOR_BYTES, Painter, Seen};
 use crate::palette::{Hue, darken, to_color};
-use crate::ui::fit::drop_to_fit;
-use crate::ui::{addr_text, clip, cursor_style, dim, faint};
+use crate::ui::fit::{drop_to_fit, first_parts};
+use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, addr_text, clip, cursor_style, dim, faint};
 
 /// The lightness of the color behind a block's bytes, as a share of the
 /// color's own: dark enough for the digits on it to read.
@@ -100,6 +100,11 @@ pub(super) fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
             )
         }
         HexSource::NotCaptured => " memory · nothing kept here up to this moment · x close ".to_string(),
+    };
+    // A core file's title is longer than the bytes are wide at 120 columns.
+    let title = match f.area().width < MIN_WIDTH_FOR_INSPECTOR || app.core.is_some() {
+        true => first_parts(&title, inner.width as usize).to_string(),
+        false => title,
     };
     let block = Block::bordered().title(Span::styled(title, title_style)).border_style(faint());
     f.render_widget(block, area);

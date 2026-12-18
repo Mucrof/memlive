@@ -4,7 +4,7 @@ use mlv_core::units::format_size_short;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 
 use crate::app::App;
 use crate::ui::table::{Column, ListRow, Listing, draw_listing};
@@ -142,7 +142,7 @@ pub(super) fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
                 Line::from(growth.unwrap_or_default()),
                 Line::from(rate(alloc_rate)),
                 Line::from(rate(free_rate)),
-                Line::styled(sparkline, Style::new().fg(Color::Magenta)),
+                Line::from(Span::styled(sparkline, Style::new().fg(Color::Magenta))),
                 Line::from(arena),
                 Line::from(xfree),
                 Line::from(count(h.tally.allocs)),
@@ -168,5 +168,6 @@ pub(super) fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
     } else {
         format!(" threads · {n}{baseline} · polled from /proc; stacks and depths need eBPF (run with sudo) ")
     };
-    draw_listing(f, area, Listing { title, columns: columns(), rows, selected: app.threads.selected });
+    let selected = Some(app.threads.selected);
+    draw_listing(f, area, Listing { title, columns: columns(), rows, selected });
 }

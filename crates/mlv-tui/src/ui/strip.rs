@@ -21,7 +21,7 @@ use crate::paint::Seen;
 use crate::palette::to_color;
 use crate::ui::fit::{Part, joined};
 use crate::ui::inspector::{ERROR, little_endian, look_reasons, look_swatch, mostly, page_state, selection_totals};
-use crate::ui::{CURSOR_RGB, clip, dim};
+use crate::ui::{CURSOR_RGB, clip, dim, mapping_name};
 
 /// The rows the map keeps before the strip takes any: its borders, the ruler
 /// and four rows of cells.
@@ -56,10 +56,8 @@ fn address(at: u64) -> Part {
     (0, vec![Span::raw(format!("{at:#x}")).bold()])
 }
 
-/// The name of a mapping, or of its file without the directories.
-fn mapping_name(v: &mlv_core::Vma) -> String {
-    let name = v.display_name();
-    clip(name.rsplit('/').next().unwrap_or(name), NAME)
+fn name_of(v: &mlv_core::Vma) -> String {
+    clip(mapping_name(v, true), NAME)
 }
 
 /// Where the cell at `cursor` is: its address, its mapping, and that one's
@@ -75,7 +73,7 @@ fn cell_place(app: &App, cursor: u64) -> Vec<Part> {
                 0 | 1 => String::new(),
                 n => format!(" and {} more", n - 1),
             };
-            parts.push(part(1, "", mapping_name(v) + &more));
+            parts.push(part(1, "", name_of(v) + &more));
             parts.push(part(2, "", format!("{} {}", format_size(v.len()), app.access_text(v))));
             let core = app.core.as_ref().and_then(|c| c.mapping(v.start));
             if let Some(m) = core.filter(|m| !m.no_access() && m.unknown() > 0) {
@@ -117,8 +115,8 @@ fn cell_contents(app: &App, cursor: u64, seen: &Seen, width: usize) -> Vec<Part>
         return parts;
     }
     let Some(look) = &seen.cursor else {
-        let before = view.prev_vma(cursor).map(|v| (3, mapping_name(v), "ends", cursor.saturating_sub(v.end), "below"));
-        let after = view.next_vma(cursor).map(|v| (2, mapping_name(v), "starts", v.start - cursor, "above"));
+        let before = view.prev_vma(cursor).map(|v| (3, name_of(v), "ends", cursor.saturating_sub(v.end), "below"));
+        let after = view.next_vma(cursor).map(|v| (2, name_of(v), "starts", v.start - cursor, "above"));
         let near = before.into_iter().chain(after);
         return near
             .map(|(rank, name, does, far, where_)| {
@@ -169,7 +167,7 @@ fn byte_place(app: &App, cursor: u64) -> Vec<Part> {
     }
     match app.view().vma_at(cursor) {
         Some(v) => {
-            parts.push(part(2, "", mapping_name(v)));
+            parts.push(part(2, "", name_of(v)));
             parts.push(part(3, "", format!("{} {}", format_size(v.len()), app.access_text(v))));
         }
         None => parts.push(part(1, "", format!("nothing {} here", app.mapped()))),

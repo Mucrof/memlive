@@ -223,6 +223,9 @@ whole legend with it.
 Where the screen has no room for every column of a table, the table leaves
 out whole columns, the least useful first. The border under it gives what
 they say of the selected row, so moving the selection reaches every value.
+Under a table without a selection, it names what is not shown. Below 90
+columns, the tabs also name files without their directories, and Events
+gives a range by its start and its size.
 
 At some widths, 120 columns among them, the map shortens the address of the
 kernel's `[vsyscall]` page to `…fffff600000`. Its sixteen digits would cost

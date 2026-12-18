@@ -6,11 +6,13 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{Paragraph, Wrap};
 
 use crate::app::App;
 use crate::ui::corefile::NOT_WALKED;
-use crate::ui::{dim, table_block};
+use crate::ui::fit::{cuts_a_number, joined};
+use crate::ui::table::{Column, ListRow, Listing, draw_listing};
+use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, count_text, dim, table_block};
 
 /// The name of an arena's bin: what it holds.
 fn bin_name(index: u16) -> String {
@@ -24,6 +26,19 @@ fn bin_name(index: u16) -> String {
         _ if high <= 10 << 10 => format!("large {low}–{}B", high - 16),
         _ => format!("large {}–{}", size(low), size(high - 16)),
     }
+}
+
+/// The first of `items` that fit in `width` columns, with spaces between
+/// them, and an ellipsis if there are more: one cut short, 48B×16, would
+/// read as 48B×1.
+fn whole_items(items: &[String], width: usize) -> String {
+    let mut text = items.join(" ");
+    let mut kept = items.len();
+    while text.chars().count() > width && kept > 0 {
+        kept -= 1;
+        text = format!("{} …", items[..kept].join(" "));
+    }
+    text
 }
 
 /// A bar of `share` (0 to 1) in `width` cells, in eighths.
@@ -67,7 +82,10 @@ pub(super) fn draw_malloc(f: &mut Frame, area: Rect, app: &mut App) {
             ),
             Line::styled(" would give back to the system.", dim()),
         ];
-        f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(table_block(" malloc ".into())), area);
+        f.render_widget(
+            Paragraph::new(text).wrap(Wrap { trim: false }).block(table_block(" malloc ".into(), area.width)),
+            area,
+        );
         return;
     };
     let title = if app.core.is_some() {
@@ -81,8 +99,35 @@ pub(super) fn draw_malloc(f: &mut Frame, area: Rect, app: &mut App) {
             if app.replay { "" } else { " · W walks again" }
         )
     };
-    // malloc's parameters, in words.
+    // malloc's parameters, in words: on a narrow terminal, their values alone.
+    let narrow = area.width < MIN_WIDTH_FOR_INSPECTOR;
     let params = match &report.params {
+        Some(p) if narrow => {
+            let part = |rank: u8, text: String| (rank, vec![Span::raw(text)]);
+            let of = match p.arena_max {
+                0 => "up to 8 per core".to_string(),
+                n => format!("up to {n}"),
+            };
+            let lines = [
+                vec![
+                    part(0, format!("mmap threshold {}", size(p.mmap_threshold))),
+                    part(1, format!("trim threshold {}", size(p.trim_threshold))),
+                    part(2, format!("top pad {}", size(p.top_pad))),
+                ],
+                vec![
+                    part(0, format!("arenas: {} of {of}", report.arenas.len())),
+                    part(1, format!("thread caches: {} chunks each of {} sizes", p.tcache_count, p.tcache_bins)),
+                    part(2, format!("up to {}", size(p.tcache_max_bytes))),
+                ],
+                vec![
+                    part(0, format!("mapped on their own: {} blocks, {}", p.mapped, size(p.mapped_bytes))),
+                    part(1, format!("most {}, {}", p.mapped_peak, size(p.mapped_bytes_peak))),
+                    part(2, format!("limit {}", p.mapped_limit)),
+                ],
+            ];
+            let room = area.width.saturating_sub(2) as usize;
+            lines.into_iter().filter_map(|parts| joined(" ", parts, room)).collect()
+        }
         Some(p) => {
             let threshold = if p.dynamic_threshold {
                 "it moves up to 32M as mapped blocks are freed"
@@ -131,14 +176,20 @@ pub(super) fn draw_malloc(f: &mut Frame, area: Rect, app: &mut App) {
     let inner = area.width.saturating_sub(2).max(1) as usize;
     let params_height = params.iter().map(|l| l.width().div_ceil(inner).max(1)).sum::<usize>() as u16 + 2;
     let arenas_height = (report.arenas.len() as u16 + 3).min(area.height / 3).max(4);
+    // A narrow terminal is most often a low one too: the notes get rows there
+    // once the tables have ten.
+    let notes_height = if narrow { area.height.saturating_sub(params_height + arenas_height + 10).min(8) } else { 4 };
     let [params_area, arenas_area, lower, notes] = Layout::vertical([
         Constraint::Length(params_height),
         Constraint::Length(arenas_height),
         Constraint::Min(4),
-        Constraint::Length(4),
+        Constraint::Length(notes_height),
     ])
     .areas(area);
-    f.render_widget(Paragraph::new(params).wrap(Wrap { trim: false }).block(table_block(title)), params_area);
+    f.render_widget(
+        Paragraph::new(params).wrap(Wrap { trim: false }).block(table_block(title, area.width)),
+        params_area,
+    );
     // The arenas, the main one first.
     let mut arenas: Vec<&mlv_core::walk::WalkedArena> = report.arenas.iter().collect();
     arenas.sort_by_key(|a| (!a.main, a.heaps.first().map_or(a.state, |h| h.0)));
@@ -149,7 +200,7 @@ pub(super) fn draw_malloc(f: &mut Frame, area: Rect, app: &mut App) {
         (false, Some(&(start, _))) => format!("arena at {start:#x}"),
         (false, None) => format!("arena {:#x}", a.state),
     };
-    let rows: Vec<Row> = arenas
+    let rows: Vec<ListRow> = arenas
         .iter()
         .map(|a| {
             let threads = match a.threads.as_slice() {
@@ -159,38 +210,39 @@ pub(super) fn draw_malloc(f: &mut Frame, area: Rect, app: &mut App) {
             };
             let (n, bytes) = a.bins.iter().fold((0u64, 0u64), |(n, b), t| (n + t.count as u64, b + t.bytes));
             let (fast_n, fast_bytes) = a.fast.iter().fold((0u64, 0u64), |(n, b), t| (n + t.count as u64, b + t.bytes));
-            Row::new(vec![
-                Cell::from(arena_name(a)),
-                Cell::from(threads),
-                Cell::from(size(a.system_mem)),
-                Cell::from(size(a.max_system_mem)),
-                Cell::from(size(a.top_size)),
-                Cell::from(n.to_string()),
-                Cell::from(size(bytes)),
-                Cell::from(if fast_n == 0 { "-".into() } else { format!("{fast_n} · {}", size(fast_bytes)) }),
-                Cell::from(if a.trim_known { size(a.trim_resident()) } else { "?".into() }),
-            ])
+            let cells = vec![
+                Line::from(arena_name(a)),
+                Line::from(threads),
+                Line::from(size(a.system_mem)),
+                Line::from(size(a.max_system_mem)),
+                Line::from(size(a.top_size)),
+                Line::from(count_text(n, 8)),
+                Line::from(size(bytes)),
+                Line::from(if fast_n == 0 { "-".into() } else { format!("{fast_n} · {}", size(fast_bytes)) }),
+                Line::from(if a.trim_known { size(a.trim_resident()) } else { "?".into() }),
+            ];
+            ListRow { cells, style: Style::new() }
         })
         .collect();
-    let header = Row::new(["arena", "threads", "from system", "most", "top", "in bins", "bytes", "fast bins", "trim"])
-        .style(dim().bold());
-    let widths = [
-        Constraint::Length(30),
-        Constraint::Length(11),
-        Constraint::Length(12),
-        Constraint::Length(9),
-        Constraint::Length(9),
-        Constraint::Length(8),
-        Constraint::Length(9),
-        Constraint::Length(13),
-        Constraint::Length(9),
+    let columns = vec![
+        Column::new(0, "arena", 30, 24),
+        Column::new(6, "threads", 11, 11),
+        Column::new(1, "from system", 12, 7),
+        Column::new(8, "most", 9, 7),
+        Column::new(5, "top", 9, 7),
+        Column::new(4, "in bins", 8, 8),
+        Column::new(2, "bytes", 9, 7),
+        Column::new(7, "fast bins", 13, 13),
+        // No core file tells it.
+        Column::new(if app.core.is_some() { 9 } else { 3 }, "trim", 9, 7),
     ];
-    let mut state = TableState::default().with_selected(Some(selected));
-    let table = Table::new(rows, widths)
-        .header(header)
-        .block(table_block(" arenas · ↑ ↓ choose the one whose bins are shown ".into()))
-        .row_highlight_style(Style::new().bg(Color::Indexed(237)).bold());
-    f.render_stateful_widget(table, arenas_area, &mut state);
+    let listing = Listing {
+        title: " arenas · ↑ ↓ choose the one whose bins are shown ".into(),
+        columns,
+        rows,
+        selected: Some(selected),
+    };
+    draw_listing(f, arenas_area, listing);
     // The chosen arena's bins, and the threads' caches.
     let [bins_area, caches_area] =
         Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(lower);
@@ -201,36 +253,42 @@ pub(super) fn draw_malloc(f: &mut Frame, area: Rect, app: &mut App) {
             if t.min == t.max { size(t.min) } else { format!("{}–{}", size(t.min), size(t.max)) }
         };
         let row = |name: String, t: &mlv_core::walk::BinTally| {
-            Row::new(vec![
-                Cell::from(name),
-                Cell::from(t.count.to_string()),
-                Cell::from(size(t.bytes)),
-                Cell::from(sizes(t)),
-                Cell::from(Span::styled(
+            let cells = vec![
+                Line::from(name),
+                Line::from(count_text(t.count.into(), 7)),
+                Line::from(size(t.bytes)),
+                Line::from(sizes(t)),
+                Line::from(Span::styled(
                     share_bar(t.bytes as f64 / total.max(1) as f64, bar_width),
                     Style::new().fg(Color::Indexed(110)),
                 )),
-            ])
+            ];
+            ListRow { cells, style: Style::new() }
         };
-        let mut rows: Vec<Row> = a.bins.iter().map(|t| row(bin_name(t.index), t)).collect();
+        let mut rows: Vec<ListRow> = a.bins.iter().map(|t| row(bin_name(t.index), t)).collect();
         rows.extend(a.fast.iter().map(|t| row(format!("fast {}", size((t.index as u64 + 2) * 16)), t)));
         let empty = rows.is_empty();
-        let header = Row::new(["bin", "chunks", "bytes", "sizes", "share"]).style(dim().bold());
-        let widths = [
-            Constraint::Length(19),
-            Constraint::Length(7),
-            Constraint::Length(8),
-            Constraint::Length(13),
-            Constraint::Min(4),
+        let columns = vec![
+            Column::new(0, "bin", 19, 18),
+            Column::new(2, "chunks", 7, 7),
+            Column::new(1, "bytes", 8, 7),
+            Column::new(4, "sizes", 13, 13),
+            Column::rest(3, "share", 4),
         ];
-        let title = if empty {
-            format!(" bins of the {}: none holds a chunk ", arena_name(a))
-        } else {
-            format!(" bins of the {}: {} free in them ", arena_name(a), size(total))
+        let (hold, free) = match empty {
+            true => ("none holds a chunk".to_string(), "none holds a chunk".to_string()),
+            false => (format!("{} free in them", size(total)), format!("{} free", size(total))),
         };
-        f.render_widget(Table::new(rows, widths).header(header).block(table_block(title)), bins_area);
+        let title = format!(" bins of the {}: {hold} ", arena_name(a));
+        let title = match narrow || cuts_a_number(&title, bins_area.width.saturating_sub(2) as usize) {
+            true => format!(" bins: {free} · {} ", arena_name(a)),
+            false => title,
+        };
+        draw_listing(f, bins_area, Listing { title, columns, rows, selected: None });
     }
-    let rows: Vec<Row> = report
+    // The columns the first three leave the last, inside the border.
+    let sizes_room = (caches_area.width as usize).saturating_sub(2 + 8 + 7 + 8 + 3);
+    let rows: Vec<ListRow> = report
         .caches
         .iter()
         .map(|c| {
@@ -240,18 +298,23 @@ pub(super) fn draw_malloc(f: &mut Frame, area: Rect, app: &mut App) {
                 .iter()
                 .map(|t| format!("{}×{}", size(if t.min == t.max { t.min } else { t.max }), t.count))
                 .collect();
-            Row::new(vec![
-                Cell::from(if c.tid == 0 { "?".to_string() } else { c.tid.to_string() }),
-                Cell::from(n.to_string()),
-                Cell::from(size(bytes)),
-                Cell::from(per_size.join(" ")),
-            ])
+            let cells = vec![
+                Line::from(if c.tid == 0 { "?".to_string() } else { c.tid.to_string() }),
+                Line::from(count_text(n, 7)),
+                Line::from(size(bytes)),
+                Line::from(whole_items(&per_size, sizes_room)),
+            ];
+            ListRow { cells, style: Style::new() }
         })
         .collect();
-    let header = Row::new(["thread", "chunks", "bytes", "chunks per size"]).style(dim().bold());
-    let widths = [Constraint::Length(8), Constraint::Length(7), Constraint::Length(8), Constraint::Min(10)];
+    let columns = vec![
+        Column::new(0, "thread", 8, 7),
+        Column::new(1, "chunks", 7, 7),
+        Column::new(0, "bytes", 8, 7),
+        Column::rest(2, "chunks per size", 15),
+    ];
     let title = format!(" threads' caches (tcache): {} ", report.caches.len());
-    f.render_widget(Table::new(rows, widths).header(header).block(table_block(title)), caches_area);
+    draw_listing(f, caches_area, Listing { title, columns, rows, selected: None });
     let text = vec![
         Line::styled(
             " bins: free chunks by size, to give out again · unsorted: freed lately · small: one size each · large: \

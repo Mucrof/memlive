@@ -6,12 +6,14 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Cell, Paragraph, Row, Table, Wrap};
+use ratatui::widgets::{Paragraph, Wrap};
 
 use crate::app::App;
 use crate::heapview::{arena_rows, settled_error_count};
 use crate::ui::corefile::{NEVER_HELD, NOT_WALKED, arena_notes, draw_nothing, parts};
-use crate::ui::{dim, table_block};
+use crate::ui::fit::wrapped;
+use crate::ui::table::{Column, ListRow, Listing, draw_listing};
+use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, count_text, dim, table_block};
 
 /// Per arena: how much is live, free, resident, and how fragmented the
 /// free memory is. Answers "why does RSS not drop after free": free memory that
@@ -19,16 +21,41 @@ use crate::ui::{dim, table_block};
 pub(super) fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
     let heap = app.view().heap();
     // What collection lost, at the moment shown.
-    let losses = loss_lines(app);
-    let losses_height = (losses.len() as u16 + 2).min(area.height / 3).max(3);
+    let mut losses = loss_lines(app);
+    let rows =
+        |lines: &[Line]| -> u16 { lines.iter().map(|line| wrapped_rows(line, area.width.saturating_sub(2))).sum() };
+    let most = (area.height / 3).max(3);
+    if app.core.is_some() && losses.len() > 1 && rows(&losses) + 2 > most {
+        // The last line is true of every core file.
+        losses.pop();
+    }
+    let losses_height = (rows(&losses) + 2).clamp(3, most);
     // What watching costs, on top: on as many lines as it takes, up to three.
     let own = own_line(app);
     let own_height = wrapped_rows(&own, area.width).min(3);
-    let [own_area, table_area, losses_area, notes] = Layout::vertical([
+    let arenas = arena_rows(app.view());
+    // Only the walk tells a core file's blocks.
+    let unwalked = app.core.is_some() && heap.last_walk.is_none();
+    // A narrow terminal is most often a low one too. There the notes take
+    // the rows that the arenas leave, rather than the other way round.
+    let narrow = area.width < MIN_WIDTH_FOR_INSPECTOR;
+    // What the walk found is numbers, whole at every width.
+    let mut notes = wrapped(walk_line(app), area.width as usize);
+    notes.extend(if app.core.is_some() { arena_notes() } else { column_notes() });
+    if narrow {
+        notes = notes.into_iter().flat_map(|line| wrapped(line, area.width as usize)).collect();
+    }
+    let [table_height, notes_height] = if narrow && !unwalked {
+        let room = area.height.saturating_sub(own_height + losses_height + 1);
+        [Constraint::Length((arenas.len() as u16 + 3).min(room)), Constraint::Min(0)]
+    } else {
+        [Constraint::Min(5), Constraint::Length((notes.len() as u16).max(9))]
+    };
+    let [own_area, table_area, losses_area, notes_area] = Layout::vertical([
         Constraint::Length(own_height),
-        Constraint::Min(5),
+        table_height,
         Constraint::Length(losses_height),
-        Constraint::Length(9),
+        notes_height,
     ])
     .areas(area);
     f.render_widget(Paragraph::new(own).wrap(Wrap { trim: false }), own_area);
@@ -36,12 +63,13 @@ pub(super) fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
         Some(_) => " what the core file lacks ",
         None => " losses, and the layers they touched ",
     };
-    f.render_widget(Paragraph::new(losses).wrap(Wrap { trim: false }).block(table_block(title.into())), losses_area);
-    if app.core.is_some() && heap.last_walk.is_none() {
-        // Only the walk tells a core file's blocks.
+    f.render_widget(
+        Paragraph::new(losses).wrap(Wrap { trim: false }).block(table_block(title.into(), area.width)),
+        losses_area,
+    );
+    if unwalked {
         return draw_nothing(f, table_area, "stats", &[NOT_WALKED]);
     }
-    let rows = arena_rows(app.view());
     let size = |b: u64| format_size_short(b);
     let malloc = heap.malloc.clone();
     // What malloc_trim(0) would give back of an arena's memory in RAM at
@@ -53,37 +81,37 @@ pub(super) fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
     };
     // What was in RAM is in no core file.
     let in_ram = |b: u64| if app.core.is_some() { "?".to_string() } else { size(b) };
-    let table_rows: Vec<Row> = rows
+    let rows: Vec<ListRow> = arenas
         .iter()
         .map(|r| {
-            Row::new(vec![
-                Cell::from(format!("{}{}", r.name(), if r.partly_unknown { " *" } else { "" })),
-                Cell::from(size(r.usable)),
-                Cell::from(in_ram(r.resident)),
-                Cell::from(size(r.live)),
-                Cell::from(r.blocks.to_string()),
-                Cell::from(size(r.free())),
-                Cell::from(in_ram(r.bloat())),
-                Cell::from(if r.standalone() { "-".into() } else { trim(r) }),
-                Cell::from(if r.standalone() { "-".into() } else { size(r.largest_free) }),
-                Cell::from(if r.standalone() { "-".into() } else { format!("{:.0}%", 100.0 * r.fragmentation()) }),
-            ])
+            let cells = vec![
+                Line::from(format!("{}{}", r.name(), if r.partly_unknown { " *" } else { "" })),
+                Line::from(size(r.usable)),
+                Line::from(in_ram(r.resident)),
+                Line::from(size(r.live)),
+                Line::from(count_text(r.blocks, 8)),
+                Line::from(size(r.free())),
+                Line::from(in_ram(r.bloat())),
+                Line::from(if r.standalone() { "-".into() } else { trim(r) }),
+                Line::from(if r.standalone() { "-".into() } else { size(r.largest_free) }),
+                Line::from(if r.standalone() { "-".into() } else { format!("{:.0}%", 100.0 * r.fragmentation()) }),
+            ];
+            ListRow { cells, style: Style::new() }
         })
         .collect();
-    let header =
-        Row::new(["arena", "usable", "in RAM", "live", "blocks", "free", "bloat", "trim", "largest free", "frag"])
-            .style(dim().bold());
-    let widths = [
-        Constraint::Length(27),
-        Constraint::Length(9),
-        Constraint::Length(9),
-        Constraint::Length(9),
-        Constraint::Length(8),
-        Constraint::Length(9),
-        Constraint::Length(9),
-        Constraint::Length(9),
-        Constraint::Length(13),
-        Constraint::Length(6),
+    // The columns that say "?" of every arena go first.
+    let [in_ram, bloat, trim] = if app.core.is_some() { [10, 11, 12] } else { [2, 3, 4] };
+    let columns = vec![
+        Column::new(0, "arena", 27, 25),
+        Column::new(7, "usable", 9, 7),
+        Column::new(in_ram, "in RAM", 9, 7),
+        Column::new(1, "live", 9, 7),
+        Column::new(6, "blocks", 8, 8),
+        Column::new(9, "free", 9, 7),
+        Column::new(bloat, "bloat", 9, 7),
+        Column::new(trim, "trim", 9, 7),
+        Column::new(8, "largest free", 13, 7),
+        Column::new(5, "frag", 6, 4),
     ];
     let t = heap.total();
     // Traced from the start, a free of an unknown block is a wrong one;
@@ -109,7 +137,13 @@ pub(super) fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
             heap.inferred_frees
         ),
     };
-    f.render_widget(Table::new(table_rows, widths).header(header).block(table_block(title)), table_area);
+    draw_listing(f, table_area, Listing { title, columns, rows, selected: None });
+    f.render_widget(Paragraph::new(notes), notes_area);
+}
+
+/// What the latest heap walk found.
+fn walk_line(app: &App) -> Line<'static> {
+    let heap = app.view().heap();
     let blocks = |n: u64| if n == 1 { "1 block".to_string() } else { format!("{n} blocks") };
     let walk = match heap.last_walk {
         Some(w) if app.core.is_some() => format!(
@@ -139,12 +173,12 @@ pub(super) fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
         }
         None => " no heap walk yet: blocks from before tracing are unknown until freed (W walks the heap)".into(),
     };
-    if app.core.is_some() {
-        f.render_widget(Paragraph::new(arena_notes(walk)), notes);
-        return;
-    }
-    let text = vec![
-        Line::styled(walk, Style::new().fg(Color::White)),
+    Line::styled(walk, Style::new().fg(Color::White))
+}
+
+/// What the columns of the table mean.
+fn column_notes() -> Vec<Line<'static>> {
+    vec![
         Line::styled(" usable: mapped with access · in RAM: resident pages · live: bytes in traced blocks", dim()),
         Line::styled(" free: usable minus live · bloat: in RAM minus live, memory freed but still held", dim()),
         Line::styled(
@@ -155,8 +189,7 @@ pub(super) fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
         Line::styled("   outside it (0% = all free memory in one piece)", dim()),
         Line::styled(" * the arena existed before tracing started: blocks allocated before are not counted", dim()),
         Line::styled("   until they are freed, so live is too low and free too high there", dim()),
-    ];
-    f.render_widget(Paragraph::new(text), notes);
+    ]
 }
 
 /// What watching costs the machine: memlive's own CPU and memory, and its

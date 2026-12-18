@@ -7,20 +7,22 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState};
+use ratatui::widgets::Paragraph;
 
 use crate::app::App;
 use crate::heapview::{SitesLine, Solo, lifetime_range, site_name, temporary_percent};
 use crate::history::Trend;
 use crate::ui::corefile::draw_nothing;
+use crate::ui::fit::{cuts_a_number, first_parts_of};
+use crate::ui::table::{Column, ListRow, Listing, draw_listing};
 use crate::ui::threads::{SPARK_COLUMNS, SPARK_STEP_NS};
-use crate::ui::{dim, signed_size, table_block};
+use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, count_text, dim, signed_size, table_block};
 
 /// The trend column of a site: its live bytes over the 32 s ending at
 /// `playhead`, 16 cells of 2 s each, scaled to its own peak there, after `↗`
 /// when the site only grows.
-fn trend_cell(series: Option<&crate::history::SiteSeries>, playhead: u64, trend: Option<Trend>) -> Cell<'static> {
-    let Some(series) = series else { return Cell::from("") };
+fn trend_cell(series: Option<&crate::history::SiteSeries>, playhead: u64, trend: Option<Trend>) -> Line<'static> {
+    let Some(series) = series else { return Line::from("") };
     const LEVELS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     let values: Vec<Option<u64>> = (0..SPARK_COLUMNS as u64)
         .map(|i| series.at(playhead.saturating_sub((SPARK_COLUMNS as u64 - 1 - i) * SPARK_STEP_NS)))
@@ -34,10 +36,10 @@ fn trend_cell(series: Option<&crate::history::SiteSeries>, playhead: u64, trend:
         })
         .collect();
     let grows = trend.is_some_and(|t| t.only_grows);
-    Cell::from(Line::from(vec![
+    Line::from(vec![
         Span::styled(if grows { "↗ " } else { "  " }, Style::new().fg(Color::Indexed(209)).bold()),
         Span::styled(line, Style::new().fg(Color::Indexed(110))),
-    ]))
+    ])
 }
 
 /// The histogram of `l` in one line, from its shortest lifetimes to its
@@ -75,6 +77,36 @@ fn lifetime_line(l: &Lifetimes, allocs: u64) -> Line<'static> {
     ])
 }
 
+/// Columns of a count of blocks, and of one of calls.
+const BLOCKS: u16 = 8;
+const CALLS: u16 = 9;
+
+/// The columns: those of the site's growth and of what it leaked stand there
+/// once a baseline and a leak scan have filled them, and then stay longer
+/// than the others on a `narrow` terminal.
+fn columns(narrow: bool, growth: bool, leaked: bool) -> Vec<Column> {
+    let mut columns = vec![
+        Column::new(0, "live", 9, 7),
+        Column::new(3, "share", 6, 4),
+        Column::new(4, "trend", 18, 18),
+        Column::new(2, "blocks", BLOCKS, BLOCKS),
+        Column::new(5, "allocs", CALLS, CALLS),
+        Column::new(8, "frees", CALLS, CALLS),
+        Column::new(7, "total", 9, 7),
+        Column::new(9, "temp", 5, 4),
+        Column::new(6, "lifetime", 12, 12),
+    ];
+    if growth {
+        columns.push(Column::new(1, "growth", 9, 8));
+    }
+    if leaked {
+        columns.push(Column::new(1, "leaked", 9, 7));
+    }
+    let title = if narrow { "site" } else { "site (first frame outside the allocator)" };
+    columns.push(Column::names(title, 20, 24));
+    columns
+}
+
 pub(super) fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
     if app.core.is_some() {
         let why = [
@@ -84,6 +116,7 @@ pub(super) fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
         ];
         return draw_nothing(f, area, "sites", &why);
     }
+    let narrow = area.width < MIN_WIDTH_FOR_INSPECTOR;
     // The bottom line: the lifetimes of the selected site or path.
     let [area, lifetimes_area] = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(area);
     let rows_visible = area.height.saturating_sub(3) as u64;
@@ -98,7 +131,7 @@ pub(super) fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
                 dim(),
             ),
         ];
-        f.render_widget(Paragraph::new(text).block(table_block(" sites ".into())), area);
+        f.render_widget(Paragraph::new(text).block(table_block(" sites ".into(), area.width)), area);
         return;
     }
     let lines = app.sites_lines();
@@ -122,7 +155,9 @@ pub(super) fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
         let bytes: u64 = stacks.iter().filter_map(|s| l.get(s)).map(|t| t.0).sum();
         if bytes == 0 { String::new() } else { size(bytes) }
     };
-    let table_rows: Vec<Row> = lines
+    let blocks = |n: u64| Line::from(count_text(n, BLOCKS.into()));
+    let calls = |n: u64| Line::from(count_text(n, CALLS.into()));
+    let rows: Vec<ListRow> = lines
         .iter()
         .map(|line| match line {
             SitesLine::Site(r) => {
@@ -137,24 +172,24 @@ pub(super) fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
                 };
                 let trend = trend_cell(app.timeline.sites.get(&r.name), playhead, r.trend);
                 let mut cells = vec![
-                    Cell::from(size(r.live_bytes)),
-                    Cell::from(format!("{:.0}%", share(r.live_bytes))),
+                    Line::from(size(r.live_bytes)),
+                    Line::from(format!("{:.0}%", share(r.live_bytes))),
                     trend,
-                    Cell::from(r.live_count.to_string()),
-                    Cell::from(r.allocs.to_string()),
-                    Cell::from(r.frees.to_string()),
-                    Cell::from(size(r.allocated_bytes)),
-                    Cell::from(temporary_percent(&r.lifetimes, r.allocs).map(|p| format!("{p}%")).unwrap_or_default()),
-                    Cell::from(r.lifetimes.median_bucket().map(lifetime_range).unwrap_or_default()),
+                    blocks(r.live_count),
+                    calls(r.allocs),
+                    calls(r.frees),
+                    Line::from(size(r.allocated_bytes)),
+                    Line::from(temporary_percent(&r.lifetimes, r.allocs).map(|p| format!("{p}%")).unwrap_or_default()),
+                    Line::from(r.lifetimes.median_bucket().map(lifetime_range).unwrap_or_default()),
                 ];
                 if show_growth {
-                    cells.push(Cell::from(r.growth.map(signed_size).unwrap_or_default()));
+                    cells.push(Line::from(r.growth.map(signed_size).unwrap_or_default()));
                 }
                 if show_leaked {
-                    cells.push(Cell::from(leaked_sites.get(&r.name).map(|&b| size(b)).unwrap_or_default()));
+                    cells.push(Line::from(leaked_sites.get(&r.name).map(|&b| size(b)).unwrap_or_default()));
                 }
-                cells.push(Cell::from(Line::from(vec![Span::styled(open, dim()), Span::raw(r.name.clone())])));
-                Row::new(cells).style(style)
+                cells.push(Line::from(vec![Span::styled(open, dim()), Span::raw(r.name.clone())]));
+                ListRow { cells, style }
             }
             SitesLine::Path { path, last, .. } => {
                 let branch = if *last { "  └ " } else { "  ├ " };
@@ -167,80 +202,55 @@ pub(super) fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
                 let stacks =
                     if path.stacks.len() > 1 { format!("  ({} stacks)", path.stacks.len()) } else { String::new() };
                 let mut cells = vec![
-                    Cell::from(size(path.live_bytes)),
-                    Cell::from(format!("{:.0}%", share(path.live_bytes))),
-                    Cell::from(""),
-                    Cell::from(path.live_count.to_string()),
-                    Cell::from(path.allocs.to_string()),
-                    Cell::from(path.frees.to_string()),
-                    Cell::from(size(path.allocated_bytes)),
-                    Cell::from(
+                    Line::from(size(path.live_bytes)),
+                    Line::from(format!("{:.0}%", share(path.live_bytes))),
+                    Line::from(""),
+                    blocks(path.live_count),
+                    calls(path.allocs),
+                    calls(path.frees),
+                    Line::from(size(path.allocated_bytes)),
+                    Line::from(
                         temporary_percent(&path.lifetimes, path.allocs).map(|p| format!("{p}%")).unwrap_or_default(),
                     ),
-                    Cell::from(path.lifetimes.median_bucket().map(lifetime_range).unwrap_or_default()),
+                    Line::from(path.lifetimes.median_bucket().map(lifetime_range).unwrap_or_default()),
                 ];
                 if show_growth {
-                    cells.push(Cell::from(path.growth.map(signed_size).unwrap_or_default()));
+                    cells.push(Line::from(path.growth.map(signed_size).unwrap_or_default()));
                 }
                 if show_leaked {
-                    cells.push(Cell::from(leaked_path(&path.stacks)));
+                    cells.push(Line::from(leaked_path(&path.stacks)));
                 }
-                cells.push(Cell::from(Line::from(vec![
+                cells.push(Line::from(vec![
                     Span::styled(branch, dim()),
                     Span::raw(callers),
                     Span::styled(stacks, dim()),
-                ])));
-                Row::new(cells).style(Style::new().fg(Color::Indexed(250)))
+                ]));
+                ListRow { cells, style: Style::new().fg(Color::Indexed(250)) }
             }
         })
         .collect();
     let n = lines.iter().filter(|l| matches!(l, SitesLine::Site(_))).count();
-    let shown = table_rows.len();
-    let mut header = vec!["live", "share", "trend", "blocks", "allocs", "frees", "total", "temp", "lifetime"];
-    let mut widths = vec![
-        Constraint::Length(9),
-        Constraint::Length(6),
-        Constraint::Length(18),
-        Constraint::Length(8),
-        Constraint::Length(9),
-        Constraint::Length(9),
-        Constraint::Length(9),
-        Constraint::Length(5),
-        Constraint::Length(12),
-    ];
-    if show_growth {
-        header.push("growth");
-        widths.push(Constraint::Length(9));
-    }
-    if show_leaked {
-        header.push("leaked");
-        widths.push(Constraint::Length(9));
-    }
-    header.push("site (first frame outside the allocator)");
-    widths.push(Constraint::Min(20));
-    let header = Row::new(header).style(dim().bold());
-    let diff = match &app.diff {
-        Some(b) => format!(" · growth since +{:.1}s", app.timeline.rel(b.ts_ns)),
-        None => " · d: baseline".into(),
+    let since = app.diff.as_ref().map(|b| format!(" · growth since +{:.1}s", app.timeline.rel(b.ts_ns)));
+    let scan = scanned.as_ref().map(|(_, which)| which.as_str());
+    let (baseline, scan_key) = (" · d: baseline", " · R: leak scan");
+    let totals = format!(" · {} live in {} blocks", size(total.live_bytes), total.live_count);
+    let sort = format!(" · by {} (s)", app.sites.sort.label());
+    let title = if narrow {
+        // The header has the totals as well. What growth and leaks are
+        // measured from is said here alone, so it comes before them.
+        let leaked = scan.map(|which| format!(" · leaked: {}", which.strip_prefix("scan ").unwrap_or(which)));
+        let keys = [(since.is_none(), baseline), (leaked.is_none(), scan_key)];
+        let keys: String = keys.into_iter().filter(|(shown, _)| *shown).map(|(_, key)| key).collect();
+        format!(" sites · {n}{sort}{}{}{totals}{keys} ", since.unwrap_or_default(), leaked.unwrap_or_default())
+    } else {
+        let since = since.unwrap_or(baseline.into());
+        let leaked = scan.map_or(scan_key.into(), |which| format!(" · leaked: {which}"));
+        let split = if mlv_core::site::SiteRule::by_line() { " · split by line (L)" } else { " · L: by line" };
+        format!(" sites · {n}{totals}{sort}{since}{leaked}{split} · l: call paths · Enter: on the map ")
     };
-    let leaks = match &scanned {
-        Some((_, which)) => format!(" · leaked: {which}"),
-        None => " · R: leak scan".into(),
-    };
-    let split = if mlv_core::site::SiteRule::by_line() { " · split by line (L)" } else { " · L: by line" };
-    let title = format!(
-        " sites · {n} · {} live in {} blocks · by {} (s){diff}{leaks}{split} · l: call paths · Enter: on the map ",
-        size(total.live_bytes),
-        total.live_count,
-        app.sites.sort.label()
-    );
-    let mut state = TableState::default().with_selected(Some(app.sites.selected.min(shown.saturating_sub(1))));
-    *state.offset_mut() = app.sites.selected.saturating_sub(rows_visible.saturating_sub(1) as usize);
-    let table = Table::new(table_rows, widths)
-        .header(header)
-        .block(table_block(title))
-        .row_highlight_style(Style::new().bg(Color::Indexed(237)).bold());
-    f.render_stateful_widget(table, area, &mut state);
+    let listing =
+        Listing { title, columns: columns(narrow, show_growth, show_leaked), rows, selected: Some(app.sites.selected) };
+    draw_listing(f, area, listing);
     let selected = lines.get(app.sites.selected.min(lines.len().saturating_sub(1)));
     let lifetimes = match selected {
         Some(SitesLine::Site(r)) => Some(lifetime_line(&r.lifetimes, r.allocs)),
@@ -248,6 +258,11 @@ pub(super) fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
         None => None,
     };
     if let Some(line) = lifetimes {
+        let width = lifetimes_area.width as usize;
+        let line = match narrow || cuts_a_number(&line.to_string(), width) {
+            true => first_parts_of(line, width),
+            false => line,
+        };
         f.render_widget(Paragraph::new(line), lifetimes_area);
     }
 }

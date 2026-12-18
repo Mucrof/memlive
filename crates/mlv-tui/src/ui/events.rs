@@ -1,42 +1,61 @@
 //! The Events tab: the event log through its filter.
 
-use mlv_core::units::{addr_width, format_size_short};
+use mlv_core::units::format_size_short;
 use mlv_core::{Body, Event};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
 
 use crate::app::App;
 use crate::heapview::call_site_name;
 use crate::ui::corefile::draw_nothing;
 use crate::ui::findings::{draw_biography, draw_findings};
 use crate::ui::header::exit_text;
-use crate::ui::{dim, table_block};
+use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, addr_text, address_digits, dim, draw_lines, mapping_name};
 
 /// Seconds from where the timeline begins, as the timeline counts them.
 pub(super) fn rel_secs(app: &App, ts: u64) -> f64 {
     app.timeline.rel(ts)
 }
 
-pub(super) fn event_line(app: &App, e: &Event, aw: usize) -> Line<'static> {
+/// How the lines of events write the memory they are about.
+#[derive(Clone, Copy)]
+pub(super) struct Places {
+    /// Digits of an address.
+    pub digits: usize,
+    /// On a narrow terminal, a range goes without its end, which its size
+    /// tells as well, and a file without its directories.
+    pub narrow: bool,
+}
+
+impl Places {
+    pub(super) fn at(self, addr: u64) -> String {
+        addr_text(addr, self.digits)
+    }
+
+    fn range(self, start: u64, end: u64) -> String {
+        if self.narrow { self.at(start) } else { format!("{}-{}", self.at(start), self.at(end)) }
+    }
+}
+
+pub(super) fn event_line(app: &App, e: &Event, places: Places) -> Line<'static> {
     let t = Span::styled(format!("{:>9.3}s ", rel_secs(app, e.ts_ns)), dim());
     let (tag, color, text) = match &e.body {
         Body::Map { vma: v, .. } => (
             "map   ",
             Color::Green,
             format!(
-                "{:0aw$x}-{:0aw$x} {} {:>7} {}",
-                v.start,
-                v.end,
+                "{} {} {:>7} {}",
+                places.range(v.start, v.end),
                 v.perms,
                 format_size_short(v.len()),
-                v.display_name()
+                mapping_name(v, places.narrow)
             ),
         ),
         Body::Unmap { start, len, .. } => {
-            ("unmap ", Color::Red, format!("{start:0aw$x}-{:0aw$x}      {:>7}", start + len, format_size_short(*len)))
+            let range = places.range(*start, start + len);
+            ("unmap ", Color::Red, format!("{range}      {:>7}", format_size_short(*len)))
         }
         Body::ThreadStart { tid, name } => ("thread", Color::Cyan, format!("{tid} started ({name})")),
         Body::ThreadExit { tid } => ("thread", Color::Cyan, format!("{tid} exited")),
@@ -49,9 +68,8 @@ pub(super) fn event_line(app: &App, e: &Event, aw: usize) -> Line<'static> {
             "kept  ",
             Color::Yellow,
             format!(
-                "{:0aw$x}-{:0aw$x}      {:>7} contents at {}: {} in RAM, copied",
-                c.start,
-                c.end,
+                "{}      {:>7} contents at {}: {} in RAM, copied",
+                places.range(c.start, c.end),
                 format_size_short(c.end - c.start),
                 c.label,
                 format_size_short(c.copied())
@@ -60,26 +78,28 @@ pub(super) fn event_line(app: &App, e: &Event, aw: usize) -> Line<'static> {
         Body::Protect { start, len, perms, .. } => (
             "prot  ",
             Color::Magenta,
-            format!("{start:0aw$x}-{:0aw$x} {perms} {:>7}", start + len, format_size_short(*len)),
+            format!("{} {perms} {:>7}", places.range(*start, start + len), format_size_short(*len)),
         ),
         Body::Remap { old_start, old_len, new_start, new_len, .. } => (
             "remap ",
             Color::Green,
             format!(
-                "{old_start:0aw$x}+{} -> {new_start:0aw$x}+{}",
+                "{}+{} -> {}+{}",
+                places.at(*old_start),
                 format_size_short(*old_len),
+                places.at(*new_start),
                 format_size_short(*new_len)
             ),
         ),
         Body::Discard { start, len, .. } => (
             "discrd",
             Color::Blue,
-            format!("{start:0aw$x}-{:0aw$x}      {:>7} pages dropped", start + len, format_size_short(*len)),
+            format!("{}      {:>7} pages dropped", places.range(*start, start + len), format_size_short(*len)),
         ),
         Body::ThreadStack { tid, start, end, .. } => (
             "stack ",
             Color::Cyan,
-            format!("{start:0aw$x}-{end:0aw$x} {:>12} for thread {tid}", format_size_short(end - start)),
+            format!("{} {:>12} for thread {tid}", places.range(*start, *end), format_size_short(end - start)),
         ),
         // The kernel's expected second report of a first free is listed,
         // but not in the color of a loss.
@@ -160,10 +180,12 @@ pub(super) fn draw_events(f: &mut Frame, area: Rect, app: &mut App) {
     }
     let log = app.view().event_log();
     let shown = app.events_shown();
-    let aw = addr_width(app.view().vmas().next_back().map(|v| v.end - 1).unwrap_or(0));
+    let (own, all) = address_digits(app.view());
+    let narrow = area.width < MIN_WIDTH_FOR_INSPECTOR;
+    let places = Places { digits: if narrow { own } else { all }, narrow };
     let end = shown.len().saturating_sub(app.events.scroll);
     let start = end.saturating_sub(height);
-    let mut lines: Vec<Line> = shown[start..end].iter().map(|e| event_line(app, e, aw)).collect();
+    let mut lines: Vec<Line> = shown[start..end].iter().map(|e| event_line(app, e, places)).collect();
     let follow = if app.events.scroll == 0 { "following" } else { "scrolled (End to follow)" };
     let source = if app.view().is_traced() {
         "traced through eBPF: every change, with the thread and code that made it"
@@ -193,7 +215,7 @@ pub(super) fn draw_events(f: &mut Frame, area: Rect, app: &mut App) {
             dim(),
         ));
     }
-    f.render_widget(Paragraph::new(lines).block(table_block(title)), area);
+    draw_lines(f, area, title, lines);
 }
 
 /// The Events tab's filter in words, with the range it stands for.

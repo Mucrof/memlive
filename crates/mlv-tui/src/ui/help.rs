@@ -389,7 +389,7 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
     } else {
         " help · ? Esc back ".to_string()
     };
-    f.render_widget(Paragraph::new(text).block(table_block(title)).scroll((app.help.scroll, 0)), area);
+    f.render_widget(Paragraph::new(text).block(table_block(title, area.width)).scroll((app.help.scroll, 0)), area);
 }
 
 #[cfg(test)]
