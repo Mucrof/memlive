@@ -158,6 +158,7 @@ no root.
 | `fragmentation` | The Stats tab, pages that cannot be given back, and what `malloc_trim` does |
 | `threshold` | malloc's mmap threshold: which blocks get a mapping of their own |
 | `arenas` | The arenas that malloc gives to threads, and what is left of them |
+| `fork` | Copy-on-write, by the colors for sharing, and following a child process |
 | `secret` | The search for a text in all of memory, in freed blocks too |
 
 The bottom rows of the screen say what to look at and which key to press. The

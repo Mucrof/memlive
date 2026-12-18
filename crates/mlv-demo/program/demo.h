@@ -23,6 +23,7 @@ void shop_counter(void);
 void mailbox(void);
 void photo_viewer(void);
 void warehouse(void);
+void price_list(void);
 void web_client(void);
 
 #endif

@@ -9,6 +9,7 @@ use mlv_tui::App;
 use mlv_tui::tour::Scenario;
 
 mod arenas;
+mod fork;
 mod fragmentation;
 mod leak;
 mod map;
@@ -30,6 +31,7 @@ pub static SCENARIOS: &[Scenario] = &[
     fragmentation::SCENARIO,
     threshold::SCENARIO,
     arenas::SCENARIO,
+    fork::SCENARIO,
     secret::SCENARIO,
 ];
 

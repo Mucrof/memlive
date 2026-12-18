@@ -139,6 +139,18 @@ const SHOWN: &[(&str, &[&[Seen]])] = &[
         ],
     ),
     (
+        "fork",
+        &[
+            &[Text("8M in 1 blocks")],
+            &[Text("match 1 of 1 for load_prices")],
+            &[Text(" KiB per cell")],
+            &[Text("color by sharing")],
+            &[Text("processes")],
+            &[Text("processes")],
+            &[Text("child of")],
+        ],
+    ),
+    (
         "secret",
         &[
             &[Text("64B in 1 blocks")],
@@ -508,6 +520,11 @@ fn threshold() {
 #[test]
 fn arenas() {
     on_both_screens("arenas");
+}
+
+#[test]
+fn fork() {
+    on_both_screens("fork");
 }
 
 #[test]
