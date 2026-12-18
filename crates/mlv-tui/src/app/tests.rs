@@ -1101,6 +1101,26 @@ fn capital_c_goes_back_through_the_colors_and_hash_switches_the_layout() {
     assert!(!app.grid.hilbert);
 }
 
+/// A message goes by itself after a few seconds. Held, as a tour holds them, it
+/// stays until the next key, which ends it only if it would have gone by then.
+#[test]
+fn a_held_message_stays_until_the_next_key() {
+    let mut app = app_with(&[(0x10000, 0x30000, "")]);
+    let age = |app: &mut App| app.status.as_mut().expect("a message").1 -= STATUS_TTL;
+    app.set_status("not held");
+    age(&mut app);
+    assert_eq!(app.status(), None);
+    app.hold_messages = true;
+    app.set_status("held");
+    age(&mut app);
+    assert_eq!(app.status(), Some("held"));
+    app.release_message();
+    assert_eq!(app.status(), None);
+    app.set_status("new");
+    app.release_message();
+    assert_eq!(app.status(), Some("new"));
+}
+
 /// A plain key that does nothing where it is pressed is answered on the
 /// status line, rather than ignored without a word; the keys that move
 /// through a tab say nothing.

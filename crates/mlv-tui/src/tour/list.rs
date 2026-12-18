@@ -1,0 +1,237 @@
+//! The list of scenarios: `memlive demo`. It runs before each session and
+//! comes back after it, on a terminal of its own, as the process picker does
+//! ([`crate::picker`]), and then shows what memlive printed as that session
+//! ended, which the list would otherwise cover.
+
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use anyhow::Result;
+use ratatui::crossterm::event::{Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::Line;
+use ratatui::widgets::{Block, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::{DefaultTerminal, Frame};
+
+use crate::input::{Next, TermInput};
+use crate::tour::Scenario;
+use crate::ui::dim;
+use crate::{HUNG_UP, LEAVE};
+
+/// How often the list looks whether a signal asked memlive to leave.
+const LOOK: Duration = Duration::from_millis(250);
+
+/// Shown until a scenario has ended.
+const INTRODUCTION: &str = "Each scenario starts a small program of memlive's own and leads you through it: what to \
+                            look at, and which key to press. Take as long as you like: the program waits for you at \
+                            each step. None needs root, and q ends one at any time.";
+
+/// The scenarios, and what became of those started.
+pub struct List {
+    scenarios: &'static [Scenario],
+    selected: usize,
+    /// Those led through to their last step.
+    finished: Vec<bool>,
+    /// The scenario that ended last, and what memlive printed then.
+    report: Option<(&'static str, String)>,
+    /// The first line of the report shown.
+    scroll: u16,
+}
+
+/// What a key in the list asks for.
+enum Asked {
+    Nothing,
+    Leave,
+    Start,
+}
+
+impl List {
+    pub fn new(scenarios: &'static [Scenario]) -> List {
+        List { scenarios, selected: 0, finished: vec![false; scenarios.len()], report: None, scroll: 0 }
+    }
+
+    /// The scenario `name` ended, `finished` if it was led through to its last
+    /// step, and memlive printed `report`. The next one is then selected.
+    pub fn ended(&mut self, name: &str, finished: bool, report: String) {
+        let Some(i) = self.scenarios.iter().position(|s| s.name == name) else { return };
+        self.finished[i] |= finished;
+        self.selected = if finished { (i + 1).min(self.scenarios.len() - 1) } else { i };
+        self.report = (!report.trim().is_empty()).then_some((self.scenarios[i].name, report));
+        self.scroll = 0;
+    }
+
+    /// Shows the list until the user chooses a scenario, or leaves (`None`).
+    pub fn choose(&mut self) -> Result<Option<&'static Scenario>> {
+        let (mut terminal, hook) = crate::take_terminal()?;
+        let chosen = self.run(&mut terminal);
+        let _ = ratatui::try_restore();
+        crate::give_back_hook(hook);
+        chosen
+    }
+
+    fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<Option<&'static Scenario>> {
+        let mut input = TermInput::start()?;
+        let mut dirty = true;
+        loop {
+            if LEAVE.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            if dirty && let Err(e) = terminal.draw(|f| self.draw(f)) {
+                return if input.hung_up() { Ok(None) } else { Err(e.into()) };
+            }
+            dirty = true;
+            match input.next(LOOK)? {
+                Next::HungUp => {
+                    HUNG_UP.store(true, Ordering::Relaxed);
+                    return Ok(None);
+                }
+                Next::Idle => dirty = false,
+                Next::Event(TermEvent::Key(key)) => match self.key(key) {
+                    Asked::Nothing => {}
+                    Asked::Leave => return Ok(None),
+                    Asked::Start => return Ok(self.scenarios.get(self.selected)),
+                },
+                Next::Event(_) => {}
+            }
+        }
+    }
+
+    fn key(&mut self, key: KeyEvent) -> Asked {
+        let last = self.scenarios.len().saturating_sub(1);
+        match key.code {
+            _ if key.kind == KeyEventKind::Release => {}
+            KeyCode::Char('q') | KeyCode::Esc => return Asked::Leave,
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return Asked::Leave,
+            KeyCode::Enter => return Asked::Start,
+            KeyCode::Down | KeyCode::Char('j') => self.selected = (self.selected + 1).min(last),
+            KeyCode::Up | KeyCode::Char('k') => self.selected = self.selected.saturating_sub(1),
+            KeyCode::Home => self.selected = 0,
+            KeyCode::End => self.selected = last,
+            KeyCode::PageDown => self.scroll = self.scroll.saturating_add(5),
+            KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(5),
+            _ => {}
+        }
+        Asked::Nothing
+    }
+
+    fn draw(&mut self, f: &mut Frame) {
+        let [list, text, foot] = Layout::vertical([
+            Constraint::Length(self.scenarios.len() as u16 + 2),
+            Constraint::Min(0),
+            Constraint::Length(1),
+        ])
+        .areas(f.area());
+        self.draw_scenarios(f, list);
+        match &self.report {
+            Some((name, report)) => {
+                self.scroll = draw_report(f, text, name, report, self.scroll);
+            }
+            None => {
+                let text = Rect { x: text.x + 2, width: text.width.saturating_sub(4), ..text };
+                f.render_widget(Paragraph::new(format!("\n{INTRODUCTION}")).wrap(Wrap { trim: true }), text);
+            }
+        }
+        f.render_widget(Paragraph::new(Line::styled(" ↑↓ jk move  Enter start  q quit", dim())), foot);
+        crate::ui::scrub(f.buffer_mut());
+    }
+
+    fn draw_scenarios(&self, f: &mut Frame, area: Rect) {
+        let names = self.scenarios.iter().map(|s| s.name.chars().count()).max().unwrap_or(0) as u16;
+        let rows = self.scenarios.iter().zip(&self.finished).map(|(s, finished)| {
+            let done = if *finished { "✓" } else { " " };
+            Row::new([done, s.name, s.title])
+        });
+        let table = Table::new(rows, [Constraint::Length(1), Constraint::Length(names + 1), Constraint::Min(10)])
+            .block(Block::bordered().title(" memlive demo · a guided tour "))
+            .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+        let mut state = TableState::default().with_selected(Some(self.selected));
+        f.render_stateful_widget(table, area, &mut state);
+    }
+}
+
+/// What memlive printed after scenario `name`, from line `scroll` on. Returns
+/// the line shown first, which leaves no room empty while there is more.
+fn draw_report(f: &mut Frame, area: Rect, name: &str, report: &str, scroll: u16) -> u16 {
+    let block = Block::bordered().title(format!(" what memlive prints at the end of a run: {name} "));
+    let text = Paragraph::new(report.trim_end().to_string()).wrap(Wrap { trim: false });
+    let lines = text.line_count(area.width.saturating_sub(2)) as u16;
+    let hidden = lines.saturating_sub(area.height.saturating_sub(2));
+    let scroll = scroll.min(hidden);
+    let block = match hidden {
+        0 => block,
+        _ => block.title_bottom(" PgUp PgDn: the rest "),
+    };
+    f.render_widget(text.scroll((scroll, 0)).block(block), area);
+    scroll
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    use super::*;
+
+    static SCENARIOS: [Scenario; 2] = [
+        Scenario { name: "one", title: "The first", follows_forks: false, steps: &[] },
+        Scenario { name: "two", title: "The second", follows_forks: false, steps: &[] },
+    ];
+
+    fn screen(list: &mut List, w: u16, h: u16) -> String {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| list.draw(f)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let row = |y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>();
+        (0..h).map(|y| row(y) + "\n").collect()
+    }
+
+    fn press(list: &mut List, code: KeyCode) {
+        assert!(matches!(list.key(KeyEvent::from(code)), Asked::Nothing));
+    }
+
+    /// The introduction stands under the scenarios until one has ended. The
+    /// report of that one then does, as far as it fits, with the rest a key
+    /// away, and the next scenario is chosen if it was led through.
+    #[test]
+    fn a_scenario_that_ended_leaves_its_report() {
+        let mut list = List::new(&SCENARIOS);
+        let first = screen(&mut list, 80, 24);
+        assert!(first.contains("one  The first") && first.contains("two  The second"), "{first}");
+        assert!(first.contains("None needs root") && !first.contains('✓'), "{first}");
+
+        list.ended("one", false, "only this\n".into());
+        assert_eq!(list.selected, 0, "left before its end, it can be started again");
+        let left = screen(&mut list, 80, 24);
+        assert!(left.contains("only this") && !left.contains('✓') && !left.contains("PgDn"), "{left}");
+
+        list.ended("one", true, (1..=40).map(|i| format!("line {i}\n")).collect());
+        assert_eq!(list.selected, 1);
+        let ended = screen(&mut list, 80, 24);
+        assert!(ended.contains("✓ one") && ended.contains("end of a run: one"), "{ended}");
+        assert!(ended.contains("line 1 ") && !ended.contains("line 40"), "{ended}");
+        (0..20).for_each(|_| press(&mut list, KeyCode::PageDown));
+        assert!(screen(&mut list, 80, 24).contains("line 40"));
+        press(&mut list, KeyCode::PageUp);
+        assert!(!screen(&mut list, 80, 24).contains("line 40"), "it scrolled no further than its end");
+    }
+
+    /// The keys stay within the list, and no size of the terminal is too small
+    /// to draw it.
+    #[test]
+    fn the_list_holds_at_its_ends_and_at_every_size() {
+        let mut list = List::new(&SCENARIOS);
+        press(&mut list, KeyCode::Up);
+        assert_eq!(list.selected, 0);
+        (0..3).for_each(|_| press(&mut list, KeyCode::Down));
+        assert_eq!(list.selected, 1);
+        assert!(matches!(list.key(KeyEvent::from(KeyCode::Enter)), Asked::Start));
+        assert!(matches!(list.key(KeyEvent::from(KeyCode::Char('q'))), Asked::Leave));
+        for report in ["", "a report"] {
+            list.ended("two", true, report.into());
+            for (w, h) in [(1, 1), (2, 3), (10, 5), (80, 6), (500, 200)] {
+                screen(&mut list, w, h);
+            }
+        }
+    }
+}

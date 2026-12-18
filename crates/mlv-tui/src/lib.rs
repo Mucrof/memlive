@@ -46,6 +46,7 @@ pub mod palette;
 pub mod picker;
 pub mod sessions;
 pub mod timeview;
+pub mod tour;
 pub mod ui;
 
 use std::io::Write;

@@ -30,6 +30,7 @@ use ratatui::widgets::Paragraph;
 use crate::app::App;
 use crate::history::{Mode, Moment};
 use crate::messages::{SessionEnd, keep_heap};
+use crate::tour::Tour;
 use crate::ui::{self, dim};
 
 /// A session: its interface and the stream it shows.
@@ -138,6 +139,8 @@ pub struct Processes {
     /// the list, if it started one: it ends with the session (see
     /// [`Processes::end_program`]).
     pub signal_program: Option<Box<dyn Fn(i32)>>,
+    /// Leads through the session, in rows of its own under it.
+    pub tour: Option<Tour>,
     /// The processes share one clock (see the module's documentation).
     /// Recordings made on different boots of a machine cannot: their
     /// clocks have nothing in common.
@@ -159,6 +162,8 @@ pub struct ShownKey {
     /// Each session's [`App::shown_key`], and when several are shown, the
     /// state their entries in the bar show.
     sessions: Vec<((u64, u64), u8)>,
+    /// [`Tour::changes`].
+    tour: u64,
 }
 
 /// Passes `rx`'s messages on through a thread that rings the interface's
@@ -192,6 +197,7 @@ impl Processes {
             keep_ended: KEEP_ENDED,
             made_room: Vec::new(),
             signal_program: None,
+            tour: None,
             shared_clock: true,
             relayed: false,
             footprint: Default::default(),
@@ -503,7 +509,15 @@ impl Processes {
             }
             self.footprint_shown += 1;
         }
-        dirty
+        dirty | self.with_tour(Tour::look).unwrap_or(false)
+    }
+
+    /// What `f` makes of the tour, if one leads through the session.
+    fn with_tour<T>(&mut self, f: impl FnOnce(&mut Tour, &mut Processes) -> T) -> Option<T> {
+        let mut tour = self.tour.take()?;
+        let made = f(&mut tour, self);
+        self.tour = Some(tour);
+        Some(made)
     }
 
     /// Changes when what lies around the map tab's body changed without a
@@ -538,7 +552,7 @@ impl Processes {
                 (p.app.shown_key(), state)
             })
             .collect();
-        ShownKey { active: self.active, sessions }
+        ShownKey { active: self.active, sessions, tour: self.tour.as_ref().map_or(0, Tour::changes) }
     }
 
     /// Changes with anything any collector sends: the frame after one
@@ -556,12 +570,13 @@ impl Processes {
 
     /// When the loop must come back though nothing may wake it: for a
     /// session's tick (see [`App::tick_at`]), for children whose sessions
-    /// are starting, and to measure memlive's footprint.
+    /// are starting, for the tour, and to measure memlive's footprint.
     pub fn tick_at(&self, now: Instant) -> Option<Instant> {
         let sessions = self.list.iter().filter_map(|p| p.app.tick_at(now));
         let pending = (!self.pending.is_empty()).then_some(now + crate::app::BUSY_POLL);
         let footprint = self.relayed.then(|| self.footprint.due());
-        sessions.chain(pending).chain(footprint).min()
+        let tour = self.tour.as_ref().and_then(|tour| tour.look_at(now));
+        sessions.chain(pending).chain(footprint).chain(tour).min()
     }
 
     /// Gives every process the span of time they share, and brings those
@@ -633,6 +648,13 @@ impl Processes {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        if self.with_tour(|tour, procs| tour.handle_key(procs, key)).is_none() {
+            self.press(key);
+        }
+    }
+
+    /// A key for the session shown, or one that shows another.
+    pub(crate) fn press(&mut self, key: KeyEvent) {
         let app = &self.list[self.active].app;
         if key.kind != KeyEventKind::Release && key.code == KeyCode::Char('P') && app.prompt.is_none() {
             if self.list.len() > 1 {
@@ -660,9 +682,12 @@ impl Processes {
     }
 
     /// Draws the session shown, below a line listing the processes when
-    /// there are several.
+    /// there are several, and above the tour's hint.
     pub fn draw(&mut self, f: &mut Frame) {
-        let area = f.area();
+        let area = match &self.tour {
+            Some(tour) => tour.draw_below(f, self),
+            None => f.area(),
+        };
         if self.list.len() < 2 {
             ui::draw_in(f, area, &mut self.list[self.active].app);
         } else {

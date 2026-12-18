@@ -205,6 +205,17 @@ impl App {
         }
     }
 
+    /// Whether what happened up to `t` is all there to be shown: the call
+    /// stacks are named, and the recording, written a moment behind, has come
+    /// to `t`.
+    pub(crate) fn knows_up_to(&mut self, t: u64) -> bool {
+        let recorded = self.player.as_mut().is_none_or(|p| {
+            p.refresh();
+            p.time_range().is_some_and(|(_, last)| last >= t)
+        });
+        recorded && self.live.heap().stacks().all(|(_, s)| s.frames.is_empty() || s.is_named())
+    }
+
     /// Leaves the present for the latest recorded moment, paused.
     pub(super) fn enter_history(&mut self) -> bool {
         if !matches!(self.mode, Mode::Live) {
@@ -486,7 +497,7 @@ impl App {
     }
 
     /// Shows the moment `t`, paused: Enter in the full-screen timeline.
-    fn go_to_time(&mut self, t: u64) {
+    pub(crate) fn go_to_time(&mut self, t: u64) {
         if !self.enter_history() {
             return;
         }

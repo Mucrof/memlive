@@ -367,6 +367,12 @@ pub struct App {
     pub flashes: Flashes,
     pub prompt: Option<Prompt>,
     status: Option<(String, Instant)>,
+    /// Messages stay on the status line until the next key at least, rather
+    /// than for a few seconds: a tour's hint may speak of one, however long it
+    /// is read.
+    pub(crate) hold_messages: bool,
+    /// No key was pressed since the message shown came, and it is held.
+    held: bool,
     /// The time of the latest wrong free said on the status line.
     error_announced_ns: u64,
     /// Where keyframes go when the recorder keeps no model, and the model when
@@ -517,6 +523,8 @@ impl App {
             flashes: Flashes::default(),
             prompt: None,
             status: None,
+            hold_messages: false,
+            held: false,
             error_announced_ns: 0,
             keyframes: None,
             saver: None,
@@ -957,6 +965,7 @@ impl App {
 
     pub fn set_status(&mut self, text: impl Into<String>) {
         self.status = Some((text.into(), Instant::now()));
+        self.held = self.hold_messages;
         self.changes += 1;
     }
 
@@ -964,11 +973,19 @@ impl App {
     /// for contents is, while one is under way. Asked while drawing, it has the
     /// next frame drawn when the message expires.
     pub fn status(&self) -> Option<&str> {
-        let Some((text, at)) = self.status.as_ref().filter(|(_, t)| t.elapsed() < STATUS_TTL) else {
+        let Some((text, at)) = self.status.as_ref().filter(|(_, t)| self.held || t.elapsed() < STATUS_TTL) else {
             return self.search_progress();
         };
-        self.chrome_by(*at + STATUS_TTL);
+        if !self.held {
+            self.chrome_by(*at + STATUS_TTL);
+        }
         Some(text.as_str())
+    }
+
+    /// A key was pressed: the message shown stays no longer than it would have
+    /// by itself.
+    pub(crate) fn release_message(&mut self) {
+        self.held = false;
     }
 
     /// Clears the status line, as Esc does, so that it shows the hints.
