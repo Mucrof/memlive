@@ -20,7 +20,6 @@
 //! - `fit` and `table`: what a line, and what a table, leaves out where it
 //!   has no room for all of it.
 
-use mlv_core::layout::cells_per_row_for;
 use mlv_core::units::{addr_width, format_size_short};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -40,7 +39,7 @@ use crate::ui::help::draw_help;
 use crate::ui::hex::draw_hex;
 use crate::ui::inspector::draw_inspector;
 use crate::ui::malloc::draw_malloc;
-use crate::ui::map::{draw_grid, gutter_width};
+use crate::ui::map::{draw_grid, gutter_and_cells};
 use crate::ui::mappings::draw_mappings;
 use crate::ui::sites::draw_sites;
 use crate::ui::stats::draw_stats;
@@ -263,11 +262,10 @@ fn inspector_width(app: &App, body_width: u16) -> u16 {
         let view = if roomy { hex::ROOMY_WIDTH } else { hex::CLOSE_WIDTH };
         return body_width.saturating_sub(view).clamp(INSPECTOR_WIDTH, INSPECTOR_MAX_WIDTH);
     }
+    const BORDERS: u16 = 2;
     let cell_w: u16 = if app.grid.dense { 1 } else { 2 };
-    // Borders and gutter.
-    let fixed = 2 + gutter_width(app);
-    let cells = body_width.saturating_sub(INSPECTOR_WIDTH + fixed) / cell_w;
-    let grid = fixed + cells_per_row_for(cells as u64) as u16 * cell_w;
+    let (gutter, cells) = gutter_and_cells(app, body_width.saturating_sub(INSPECTOR_WIDTH + BORDERS));
+    let grid = BORDERS + gutter + cells as u16 * cell_w;
     body_width.saturating_sub(grid).clamp(INSPECTOR_WIDTH, INSPECTOR_MAX_WIDTH)
 }
 

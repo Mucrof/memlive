@@ -5,7 +5,7 @@
 use mlv_core::cells::{CellSummary, summarize_row};
 use mlv_core::layout::{Curve, Fold, Geometry, Line as GridLine, cells_per_row_for};
 use mlv_core::pages::PAGE_SIZE;
-use mlv_core::units::{addr_width, format_size, format_size_short};
+use mlv_core::units::{format_size, format_size_short};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -16,15 +16,27 @@ use crate::app::{App, screen_rows};
 use crate::flashes::{Change, Recent};
 use crate::paint::{FillOf, Look, Painter, Seen};
 use crate::palette::{mix, to_color};
-use crate::ui::{CURSOR_RGB, KERNEL_HALF, cursor_style, dim, faint, put};
+use crate::ui::{CURSOR_RGB, KERNEL_HALF, addr_text, address_digits, cursor_style, dim, faint, put};
 
 /// The watched cell's yellow, from which it flashes white when it changes.
 const WATCH_YELLOW: (u8, u8, u8) = (230, 200, 40);
 
-/// Width of the address gutter left of the grid.
-pub(super) fn gutter_width(app: &App) -> u16 {
-    let max_addr = app.view().vmas().next_back().map(|v| v.end - 1).unwrap_or(0);
-    addr_width(max_addr) as u16 + 1
+/// How a map `width` columns wide inside its border divides them: the
+/// address gutter left of the grid, and the cells of a row, a power of two.
+///
+/// The gutter has room for every address, unless that costs the grid half
+/// its cells. The `[vsyscall]` page, which x86-64 kernels map into every
+/// process, takes four digits more than the program's own addresses, and at
+/// some widths those are the columns the larger grid lacks. Its address is
+/// shortened there (see [`addr_text`]).
+pub(super) fn gutter_and_cells(app: &App, width: u16) -> (u16, u64) {
+    let cell_w = if app.grid.dense { 1 } else { 2 };
+    let with = |digits: usize| {
+        let gutter = digits as u16 + 1;
+        (gutter, cells_per_row_for((width.saturating_sub(gutter) / cell_w) as u64))
+    };
+    let (own, all) = address_digits(app);
+    if with(own).1 > with(all).1 { with(own) } else { with(all) }
 }
 
 /// Draws `symbol` in the foreground of `style`, keeping the background the
@@ -193,13 +205,11 @@ fn draw_fold(buf: &mut Buffer, inner: Rect, sy: u16, labels: &[String; 3], curso
 
 pub(super) fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
     let inner = Block::bordered().inner(area);
-    let gutter = gutter_width(app);
-    let aw = gutter - 1;
+    let (gutter, cells) = gutter_and_cells(app, inner.width);
     let dense = app.grid.dense;
     let cell_w: u16 = if dense { 1 } else { 2 };
-    let avail = inner.width.saturating_sub(gutter) / cell_w;
     let term_rows = inner.height.saturating_sub(1); // the first line is the ruler
-    let layout = app.prepare_grid(cells_per_row_for(avail as u64), term_rows as u64);
+    let layout = app.prepare_grid(cells, term_rows as u64);
     let geom = layout.geometry();
     let rows = screen_rows(&layout, app.grid.top_line, term_rows as u64, dense);
     app.grid_hits = Some(crate::app::GridHits {
@@ -308,7 +318,7 @@ pub(super) fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
         if sub == 0 {
             let cursor_row = cursor.is_some_and(|c| geom.row_base(c) == base);
             let addr_style = if cursor_row { Style::new().fg(Color::White).bold() } else { dim() };
-            buf.set_string(inner.x, sy, format!("{base:0w$x}", w = aw as usize), addr_style);
+            buf.set_string(inner.x, sy, addr_text(base, gutter as usize - 1), addr_style);
         }
         let first = line_cells(&painter, app, &mut cache, geom, base, sub);
         let first_flashes = line_flashes(app, &mut flash_cache, geom, base, sub);

@@ -133,3 +133,32 @@ fn tables_cut_no_value_short() {
         }
     }
 }
+
+/// The map has as many cells a row with the `[vsyscall]` page as without it,
+/// at every width. Where its sixteen digits would cost the grid half its
+/// cells, as at 120 columns, its address says that digits are missing.
+#[test]
+fn the_vsyscall_page_costs_the_map_no_cells() {
+    let (mut with, mut without) = (long_values(true), long_values(false));
+    for w in 20..=300 {
+        for _ in 0..2 {
+            let cells = |app: &mut App| {
+                rows(app, w, 40);
+                app.grid_hits.as_ref().expect("the map says where it drew its cells").geom.columns
+            };
+            assert_eq!(cells(&mut with), cells(&mut without), "at {w} columns");
+            // Normal, then dense.
+            for app in [&mut with, &mut without] {
+                app.handle_key(KeyEvent::from(KeyCode::Char('D')));
+            }
+        }
+    }
+    with.jump_to(VSYSCALL);
+    let gutter = |app: &mut App, w: u16| -> String {
+        let rows = rows(app, w, 44);
+        let mut gutters = rows.iter().map(|r| r.trim_start_matches('│').split(' ').next().unwrap_or_default());
+        gutters.find(|g| g.ends_with("600000")).unwrap_or_else(|| panic!("no page at {w}: {rows:#?}")).to_string()
+    };
+    assert_eq!(gutter(&mut with, 120), "…fffff600000");
+    assert_eq!(gutter(&mut with, 130), "ffffffffff600000");
+}
