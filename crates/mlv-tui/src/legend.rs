@@ -1,4 +1,4 @@
-//! The legend under the inspector: what every color and glyph on screen means.
+//! The legend by the inspector: what every color and glyph on screen means.
 //!
 //! It is built from what the frame drew, so it neither explains colors that
 //! are not there nor leaves out one that is. Each entry shows its color in

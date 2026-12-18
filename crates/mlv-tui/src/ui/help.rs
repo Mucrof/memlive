@@ -145,7 +145,7 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
     let tabs: Vec<String> = Tab::ALL.iter().enumerate().map(|(i, t)| format!("{} {}", i + 1, t.title())).collect();
     let tabs = format!("switch tabs: {}", tabs.join(", "));
     let mut lines = vec![
-        section("Reading the map (the legend under the inspector explains every color on screen)"),
+        section("Reading the map (the legend explains every color on screen)"),
         Line::raw("  Each row starts at the address in the gutter; a cell's address is that base plus"),
         Line::raw("  column × cell size. Long stretches that hold nothing of the program's fold into one ┄ line"),
         Line::raw("  each: unmapped ones, those reserved without access, and memlive's own. A cell says three things:"),

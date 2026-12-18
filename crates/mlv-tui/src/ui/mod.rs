@@ -11,8 +11,9 @@
 //! - `hints`: the keys on the status line, when no message takes it.
 //! - `map`, `hex` and `minimap`: the Map tab's grid, the hex view that can
 //!   take its place, and the minimap under the inspector.
-//! - `inspector` and `strip`: the panel beside the map, and the lines under
-//!   it that stand in for the panel on a narrow terminal.
+//! - `inspector` and `strip`: the panel beside the map, with the legend
+//!   under it or beside it, and the lines under the map that stand in for
+//!   both on a narrow terminal.
 //! - `corefile`: what a core file's session has in place of the timeline, and of
 //!   the mappings' and threads' tables.
 //! - `mappings`, `threads`, `sites`, `stats`, `malloc`, `events` and
@@ -77,10 +78,31 @@ pub use map::{GHOST, HIT, flash_rgb, ghost_rgb};
 /// legend.
 const INSPECTOR_WIDTH: u16 = 40;
 
+/// A wide terminal's inspector can be wider, beside a map ([`WIDE_FROM`]).
 const INSPECTOR_MAX_WIDTH: u16 = 64;
 
 /// Below this width the inspector would squeeze the grid too much.
 const MIN_WIDTH_FOR_INSPECTOR: u16 = 90;
+
+/// From this width on, the panels beside the map take every column that it
+/// leaves, and the legend gets a column of its own where there is room. A
+/// map of 64 cells a row starts just below this width, and leaves the room
+/// from 231 columns on. Starting lower, the legend would have its column
+/// for a few widths beside a map of 32 cells, lose it, and get it back.
+const WIDE_FROM: u16 = 190;
+
+/// The narrowest inspector beside the legend's column.
+const INSPECTOR_BESIDE_LEGEND: u16 = 48;
+
+/// The legend's column: its notes are written for the narrowest inspector.
+const LEGEND_MIN_WIDTH: u16 = INSPECTOR_WIDTH;
+
+/// Here every label of memlive's own fits it, "shared with one other (fork,
+/// copy-on-write)" among them.
+const LEGEND_WIDTH: u16 = 49;
+
+/// The program's names can be longer.
+const LEGEND_MAX_WIDTH: u16 = INSPECTOR_MAX_WIDTH;
 
 /// From this terminal height on, the timeline draws the live heap and the
 /// rate of events under RSS; below it, RSS alone.
@@ -199,21 +221,37 @@ struct Panels {
     map: Rect,
     /// The inspector beside it.
     inspector: Option<Rect>,
-    /// The strip under it, on a terminal too narrow for an inspector. The
-    /// map's bottom border then holds the legend.
+    /// The legend beside that. Without a column of its own, it stands under
+    /// the inspector.
+    legend: Option<Rect>,
+    /// The strip under the map, on a terminal too narrow for an inspector.
+    /// The map's bottom border then holds the legend.
     strip: Option<Rect>,
 }
 
 impl Panels {
     fn of(app: &App, body: Rect) -> Panels {
-        if body.width >= MIN_WIDTH_FOR_INSPECTOR {
-            let side_width = inspector_width(app, body.width);
-            let [map, side] = Layout::horizontal([Constraint::Min(20), Constraint::Length(side_width)]).areas(body);
-            return Panels { map, inspector: Some(side), strip: None };
+        if body.width < MIN_WIDTH_FOR_INSPECTOR {
+            let rows = strip_rows(body.height);
+            let [map, strip] = Layout::vertical([Constraint::Min(0), Constraint::Length(rows)]).areas(body);
+            return Panels { map, inspector: None, legend: None, strip: Some(strip) };
         }
-        let rows = strip_rows(body.height);
-        let [map, strip] = Layout::vertical([Constraint::Min(0), Constraint::Length(rows)]).areas(body);
-        Panels { map, inspector: None, strip: Some(strip) }
+        let rest = body.width.saturating_sub(map_width(app, body.width));
+        let wide = body.width >= WIDE_FROM;
+        let own_column = wide && rest >= INSPECTOR_BESIDE_LEGEND + LEGEND_MIN_WIDTH;
+        let legend = if own_column {
+            let spare = rest.saturating_sub(INSPECTOR_MAX_WIDTH);
+            spare.clamp(LEGEND_WIDTH, LEGEND_MAX_WIDTH).min(rest - INSPECTOR_BESIDE_LEGEND)
+        } else {
+            0
+        };
+        // The line under the hex view's bytes has a use for more columns
+        // than the bytes take; a map has none.
+        let most = if wide && app.hex.is_none() { u16::MAX } else { INSPECTOR_MAX_WIDTH };
+        let side = (rest - legend).clamp(INSPECTOR_WIDTH, most);
+        let widths = [Constraint::Min(20), Constraint::Length(side), Constraint::Length(legend)];
+        let [map, side, legend] = Layout::horizontal(widths).areas(body);
+        Panels { map, inspector: Some(side), legend: own_column.then_some(legend), strip: None }
     }
 }
 
@@ -224,7 +262,7 @@ impl Panels {
 /// drawn anew, with what that map showed. The whole inspector needs that
 /// too: the map is drawn, and then covered.
 fn draw_map_tab(f: &mut Frame, body: Rect, all: Rect, app: &mut App, plan: BodyPlan) {
-    let Panels { map, inspector, strip } = Panels::of(app, body);
+    let Panels { map, inspector, legend: legend_area, strip } = Panels::of(app, body);
     let kept = app.kept_body.take().filter(|(kept, _)| plan == BodyPlan::Reuse && kept.area == map);
     let (kept, seen) = match kept {
         // A map reused still goes stale when it said it would.
@@ -245,7 +283,7 @@ fn draw_map_tab(f: &mut Frame, body: Rect, all: Rect, app: &mut App, plan: BodyP
         // The cells it covers take no clicks.
         app.grid_hits = None;
     } else if let Some(side) = inspector {
-        draw_inspector(f, side, app, &seen);
+        draw_inspector(f, side, legend_area, app, &seen);
     } else if let Some(strip) = strip {
         // The legend on the map's bottom border, where the map has one.
         let width = map.width.saturating_sub(2);
@@ -289,23 +327,20 @@ fn draw_map_body(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
     if app.hex.is_some() { draw_hex(f, area, app) } else { draw_grid(f, area, app) }
 }
 
-/// The grid uses a power of two of cells per row, so it rarely fills its
-/// area exactly: the inspector takes what is left over, up to
-/// [`INSPECTOR_MAX_WIDTH`]. Beside the hex view, it takes what the hex
-/// view's lines leave.
-fn inspector_width(app: &App, body_width: u16) -> u16 {
-    // The hex view's lines have a width of their own, closed up where the
-    // inspector would otherwise cover their text.
+/// The columns the map uses of a tab `body_width` columns wide, with room
+/// left for the narrowest inspector. The grid uses a power of two of cells
+/// per row, so it rarely fills its area exactly, and the panels beside it
+/// take what is left over. The hex view's lines have a width of their own,
+/// closed up where the inspector would otherwise cover their text.
+fn map_width(app: &App, body_width: u16) -> u16 {
     if app.hex.is_some() {
         let roomy = body_width >= hex::ROOMY_WIDTH + INSPECTOR_WIDTH;
-        let view = if roomy { hex::ROOMY_WIDTH } else { hex::CLOSE_WIDTH };
-        return body_width.saturating_sub(view).clamp(INSPECTOR_WIDTH, INSPECTOR_MAX_WIDTH);
+        return if roomy { hex::ROOMY_WIDTH } else { hex::CLOSE_WIDTH };
     }
     const BORDERS: u16 = 2;
     let cell_w: u16 = if app.grid.dense { 1 } else { 2 };
     let (gutter, cells) = gutter_and_cells(app, body_width.saturating_sub(INSPECTOR_WIDTH + BORDERS));
-    let grid = BORDERS + gutter + cells as u16 * cell_w;
-    body_width.saturating_sub(grid).clamp(INSPECTOR_WIDTH, INSPECTOR_MAX_WIDTH)
+    BORDERS + gutter + cells as u16 * cell_w
 }
 
 pub(crate) fn put(buf: &mut Buffer, x: u16, y: u16, symbol: &str, style: Style) {

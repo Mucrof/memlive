@@ -799,11 +799,11 @@ fn the_hex_view_shows_its_text_beside_the_inspector_and_no_value_cut_short() {
         let line = line.trim_matches('│').split('│').next().unwrap_or_default();
         line.split("  ").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).collect()
     };
-    let all = values(screen(200));
+    let all = values(screen(250));
     let whole =
         ["0x7f0040000070: u64 4609434218613702656", "i64 4609434218613702656", "f64 1.5", "hex 0x3ff8000000000000"];
     assert_eq!(all, whole);
-    for w in 50..=130 {
+    for w in (50..=130).chain([190, 200, 231]) {
         for value in values(screen(w)) {
             assert!(whole.contains(&value.as_str()), "{w} columns cut a value short: {value:?}");
         }

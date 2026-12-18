@@ -1,7 +1,8 @@
 //! The inspector: what the cursor's cell or the selection holds, its blocks
 //! and their call stacks, who made its memory, its pages, the stack of a
 //! thread, and the wrong frees there. It stands beside the map, with the
-//! legend under it, and whole over the map and the timeline (`e`).
+//! legend under it or on a wide terminal beside it, and whole over the map
+//! and the timeline (`e`).
 
 use mlv_core::heap::{HeapErrorKind, TCACHE_STRUCT, WALKED};
 use mlv_core::pages::{PAGE_SIZE, PageFlags};
@@ -56,6 +57,9 @@ struct Limits {
 /// Beside the map, where its rows are few.
 const BESIDE: Limits = Limits { frames: 12, origin_frames: 8, blocks: 5, mappings: 8 };
 
+/// There too, with the rows that the legend leaves it in a column of its own.
+const ALONE: Limits = Limits { frames: 24, origin_frames: 16, ..BESIDE };
+
 /// Over the map, where it scrolls: whole stacks. A coarse cell can hold
 /// thousands of mappings and blocks, which the Mappings tab and a finer cell
 /// list better.
@@ -75,11 +79,20 @@ fn kv(key: &str, value: impl Into<String>) -> Line<'static> {
 }
 
 /// The inspector beside the map: the description of the cursor's cell, the
-/// minimap if it is on, and the legend.
-pub(super) fn draw_inspector(f: &mut Frame, area: Rect, app: &App, seen: &Seen) {
+/// minimap if it is on, and the legend, unless these two have an area of
+/// their own.
+pub(super) fn draw_inspector(f: &mut Frame, area: Rect, beside: Option<Rect>, app: &App, seen: &Seen) {
     let block = Block::bordered().title(" inspect ").border_style(faint());
     let inner = block.inner(area);
     f.render_widget(block, area);
+    if let Some(beside) = beside {
+        let block = Block::bordered().title(" legend ").border_style(faint());
+        draw_legend(f, block.inner(beside), app, seen);
+        f.render_widget(block, beside);
+        let lines = description(app, seen, inner.width as usize, inner.height as usize, ALONE);
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+        return;
+    }
     let budget = inner.height.saturating_sub(INSPECTOR_MIN_LINES).max(6) as usize;
     let legend = legend::lines(app, seen, inner.width as usize, budget, std::time::Instant::now());
     let minimap_rows: u16 = if app.minimap && inner.height >= 30 { MINIMAP_ROWS } else { 0 };
@@ -109,6 +122,17 @@ fn draw_minimap(f: &mut Frame, area: Rect, app: &App) {
     }
 }
 
+/// The legend in a column of its own, with the minimap under it if it is on.
+fn draw_legend(f: &mut Frame, area: Rect, app: &App, seen: &Seen) {
+    let minimap_rows = if app.minimap && area.height >= 30 { MINIMAP_ROWS + 2 } else { 0 };
+    let [top, map_area] = Layout::vertical([Constraint::Min(0), Constraint::Length(minimap_rows)]).areas(area);
+    let lines = legend::lines(app, seen, top.width as usize, top.height as usize, std::time::Instant::now());
+    f.render_widget(Paragraph::new(lines), top);
+    if minimap_rows > 0 {
+        draw_minimap(f, map_area, app);
+    }
+}
+
 /// The whole inspector, over the map and the timeline: all there is to say
 /// of the cursor's cell, which scrolls where the screen is too low for it,
 /// with the legend in a column beside it, or after it where the screen is
@@ -122,19 +146,11 @@ pub(super) fn draw_whole(f: &mut Frame, area: Rect, app: &mut App, seen: &Seen) 
         .spacing(u16::from(beside))
         .areas(inner);
     let mut lines = description(app, seen, about.width as usize, usize::MAX, WHOLE);
-    let now = std::time::Instant::now();
     if beside {
-        let minimap_rows = if app.minimap && side.height >= 30 { MINIMAP_ROWS + 2 } else { 0 };
-        let [legend_area, map_area] =
-            Layout::vertical([Constraint::Min(0), Constraint::Length(minimap_rows)]).areas(side);
-        let legend = legend::lines(app, seen, side.width as usize, legend_area.height as usize, now);
-        f.render_widget(Paragraph::new(legend), legend_area);
-        if minimap_rows > 0 {
-            draw_minimap(f, map_area, app);
-        }
+        draw_legend(f, side, app, seen);
     } else {
         lines.push(Line::raw(""));
-        lines.extend(legend::lines(app, seen, about.width as usize, usize::MAX, now));
+        lines.extend(legend::lines(app, seen, about.width as usize, usize::MAX, std::time::Instant::now()));
     }
     let total = rows(&lines, about.width as usize) as u16;
     let last = total.saturating_sub(about.height);

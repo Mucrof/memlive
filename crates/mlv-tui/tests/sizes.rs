@@ -392,6 +392,54 @@ fn narrow_tabs_lose_whole_parts_of_a_title_and_keep_file_names() {
     }
 }
 
+/// On a wide terminal, the legend has a column of its own at the right end
+/// where the map leaves room for it, and no column beside the map's cells
+/// stays blank. A map whose rows have just doubled their cells leaves less:
+/// there the legend stands under the inspector, as on smaller terminals.
+#[test]
+fn a_wide_terminal_gives_the_legend_a_column() {
+    let panels = |app: &mut App, w: u16| -> (Vec<String>, u16) {
+        let rows = rows(app, w, 70);
+        // The header names the colors too.
+        let legends = rows[3..].iter().filter(|r| r.contains("color: ")).count();
+        assert_eq!(legends, 1, "one legend at {w}: {rows:#?}");
+        let titles =
+            rows[3].split(['┌', '─', '┐']).map(|t| t.trim().split(" · ").next().unwrap_or_default().to_string());
+        let hits = app.grid_hits.as_ref().expect("the map says where it drew its cells");
+        let cells = hits.x + hits.geom.columns as u16 * hits.cell_w;
+        (titles.filter(|t| !t.is_empty()).collect(), hits.right - cells)
+    };
+    let (two, three) = (["map", "inspect"].as_slice(), ["map", "inspect", "legend"].as_slice());
+    // Addresses of 12 digits, and of 16.
+    for (mut app, room_from) in [(with_blocks(), 231), (long_values(true), 235)] {
+        for w in 90..190 {
+            assert_eq!(panels(&mut app, w).0, two, "at {w} columns");
+        }
+        for (w, shown) in [(190, two), (room_from - 1, two), (room_from, three), (250, three), (280, three)] {
+            assert_eq!(panels(&mut app, w), (shown.iter().map(|t| t.to_string()).collect(), 0), "at {w} columns");
+        }
+        // 128 cells a row, and the room beside them.
+        for (w, shown) in [(320, two), (350, two), (363, three), (500, three)] {
+            assert_eq!(panels(&mut app, w), (shown.iter().map(|t| t.to_string()).collect(), 0), "at {w} columns");
+        }
+    }
+}
+
+/// The hex view's lines are shorter than the map's rows: from 190 columns
+/// on, they leave the legend its column.
+#[test]
+fn a_wide_terminal_shows_the_legend_beside_the_hex_view() {
+    let mut app = with_blocks().with_memory(Box::new(Text));
+    rows(&mut app, 120, 44);
+    app.handle_key(KeyEvent::from(KeyCode::Char('x')));
+    for (w, column) in [(180, false), (189, false), (190, true), (200, true), (250, true)] {
+        let rows = rows(&mut app, w, 44);
+        assert_eq!(rows[3].contains("┐┌ legend "), column, "at {w}: {}", rows[3]);
+        assert!(rows[3].contains("┐┌ inspect "), "at {w}: {}", rows[3]);
+        assert!(rows[4].contains("|memlive memlive |"), "the text is whole at {w}: {}", rows[4]);
+    }
+}
+
 /// On a terminal of 80 columns a prompt keeps the end of what is typed and
 /// its cursor in view, and a message that is longer takes the rows it needs.
 #[test]

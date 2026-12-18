@@ -199,9 +199,9 @@ From top to bottom:
   what (see [Mappings](#mappings)).
 - **The inspector**, beside the map, describes the cell under the cursor:
   its mapping and file, its pages in RAM, its RSS and PSS, and its heap
-  blocks with the call stacks that allocated them. Under it, the legend
-  explains every color on screen. `e` shows the whole inspector over the map
-  and the timeline, with the stacks in full.
+  blocks with the call stacks that allocated them. The legend, under it or
+  beside it, explains every color on screen. `e` shows the whole inspector
+  over the map and the timeline, with the stacks in full.
 - **The timeline**: resident memory, live heap and events per second over
   the session, with the marks.
 - **A line with the main keys** of the tab shown.
@@ -210,7 +210,7 @@ The Help tab (`?`) starts with this session: how memlive collects, what it
 lost, and its messages, warnings included. Then it explains every color and
 key.
 
-### On a narrow terminal
+### On a narrow or a wide terminal
 
 Below 90 columns the map has no inspector beside it. Two lines under the map
 describe the cursor's cell instead: its address and its mapping, then what
@@ -226,6 +226,13 @@ they say of the selected row, so moving the selection reaches every value.
 Under a table without a selection, it names what is not shown. Below 90
 columns, the tabs also name files without their directories, and Events
 gives a range by its start and its size.
+
+On a wide terminal the legend has a column of its own at the right end, and
+the inspector the whole height beside it: from about 230 columns on, and in
+the hex view from 190. A row of the map has a power of two of cells. Where
+twice as many have just become possible, at about 320 columns for example,
+they leave too little room for both, and the legend stands under the
+inspector again.
 
 At some widths, 120 columns among them, the map shortens the address of the
 kernel's `[vsyscall]` page to `…fffff600000`. Its sixteen digits would cost
