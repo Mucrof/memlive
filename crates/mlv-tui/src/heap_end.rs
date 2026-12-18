@@ -55,11 +55,7 @@ impl HeapEnd {
     pub fn with_scan(model: &Model, scan: Option<&ExitScan>, start_ns: u64) -> Option<HeapEnd> {
         let heap = model.heap();
         let since = heap.since_ns?;
-        // Many programs run for milliseconds.
-        let at = |ts: u64| match ts.saturating_sub(start_ns) as f64 / 1e9 {
-            s if s < 10.0 => format!("+{s:.3}s"),
-            s => format!("+{s:.1}s"),
-        };
+        let at = |ts: u64| from_start(ts, start_ns);
         let ended = match (model.exited(), scan.map(|s| &s.outcome)) {
             (Some(e), _) => e.sentence(),
             (None, Some(Outcome::Copied | Outcome::Found(_))) => "was exiting as recording stopped".into(),
@@ -163,6 +159,12 @@ impl HeapEnd {
         (model.exited().is_some() || found).then(|| HeapEnd::with_scan(model, scan, start_ns))?
     }
 
+    /// The lines of the report that are sentences: without the rows of its
+    /// table of sites, which are indented.
+    pub fn sentences(&self) -> impl Iterator<Item = &str> {
+        self.lines.iter().map(String::as_str).filter(|l| !l.starts_with(' '))
+    }
+
     /// The table of sites: those of the `leaked` stacks first, then those
     /// with the most live bytes.
     fn sites(&mut self, model: &Model, leaked: &[(StackId, Held)]) {
@@ -237,19 +239,36 @@ impl HeapEnd {
     }
 }
 
+/// `ts` counted from `start`: to the millisecond in the first seconds, since
+/// many programs run no longer. What came before it is below zero: a
+/// recording of a program's latest minutes starts from a model that knows
+/// what was before them.
+pub(crate) fn from_start(ts: u64, start: u64) -> String {
+    let sign = if ts < start { '-' } else { '+' };
+    match ts.abs_diff(start) as f64 / 1e9 {
+        s if s < 10.0 => format!("{sign}{s:.3}s"),
+        s => format!("{sign}{s:.1}s"),
+    }
+}
+
 /// The site of `stack` in words. One in a file without symbols has no name:
 /// where it lies in the file says more than its address in a run that is over.
-fn site_in_words(model: &Model, stack: StackId) -> String {
+pub(crate) fn site_in_words(model: &Model, stack: StackId) -> String {
     let text = site_text(model.heap(), stack);
     let at = model.heap().stack(stack).and_then(|st| st.frames.get(st.site_frame()?).copied());
     if text.starts_with("0x")
-        && let Some(pc) = at
-        && let Some(v) = model.vma_at(pc.saturating_sub(1))
-        && let Some(file) = v.name.as_deref().filter(|_| v.is_file_backed())
+        && let Some(place) = at.and_then(|pc| place_in_file(model, pc))
     {
-        return format!("{}+{:#x}", file.rsplit('/').next().unwrap_or(file), pc - v.start + v.offset);
+        return place;
     }
     text
+}
+
+/// Where the code that returns to `pc` lies in its file: "libfoo.so+0x1234".
+pub(crate) fn place_in_file(model: &Model, pc: u64) -> Option<String> {
+    let v = model.vma_at(pc.saturating_sub(1))?;
+    let file = v.name.as_deref().filter(|_| v.is_file_backed())?;
+    Some(format!("{}+{:#x}", file.rsplit('/').next().unwrap_or(file), pc - v.start + v.offset))
 }
 
 /// "1 free", "12 frees".
@@ -357,6 +376,15 @@ leaked: 4.9 KiB in 2 blocks that nothing points to any more, of 76.2 KiB in 13 b
            -     2.9 KiB        2  2 more sites
 peak: 76.2 KiB live at +3.700s; 13 allocations, 0 frees";
         assert_eq!(end.lines.join("\n"), expected);
+    }
+
+    #[test]
+    fn what_came_before_the_start_is_below_zero() {
+        assert_eq!([from_start(S, S), from_start(S + 9_999_000_000, S)], ["+0.000s", "+9.999s"]);
+        assert_eq!([from_start(13 * S, S), from_start(S, 3 * S + S / 2)], ["+12.0s", "-2.500s"]);
+        let m = model(vec![Body::HeapTraced { from_start: true }, alloc(0x1000, 10, 1), exit(0)]);
+        let end = HeapEnd::of(&m, 3 * S).expect("the heap was traced");
+        assert!(end.lines.iter().any(|l| l.starts_with("peak: 10 B live at -1.900s;")), "{end:?}");
     }
 
     /// What ended the program without a leak scan is said in place of a

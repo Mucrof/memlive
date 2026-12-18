@@ -34,7 +34,7 @@ impl Drop for Dir {
 #[test]
 fn an_export_to_standard_output_is_the_export_to_a_file() {
     let (dir, recording) = (Dir::new(), recording());
-    for format in ["cast", "pprof", "chrome", "csv", "jsonl"] {
+    for format in ["html", "cast", "pprof", "chrome", "csv", "jsonl"] {
         let file = dir.0.join(format!("export.{format}"));
         let args = ["export", &recording, "--format", format, "-o"];
         let to_file = Command::new(MEMLIVE).args(args).arg(&file).output().unwrap();

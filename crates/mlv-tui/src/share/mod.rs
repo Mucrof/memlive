@@ -1,6 +1,7 @@
 //! Files that show what memlive shows to people who have no memlive at
-//! hand: the screen as a picture ([`screen`]), and a replay as a cast that
-//! plays in a terminal ([`cast`]).
+//! hand: the screen as a picture ([`screen`]), a replay as a cast that
+//! plays in a terminal ([`cast`]), and a report of a recording as a page
+//! ([`report`]).
 //!
 //! # Text from the program
 //!
@@ -20,14 +21,15 @@
 //! # Memory contents
 //!
 //! Contents of the program's memory kept with `X` go into none of them: a
-//! cast never shows any, and a saved screen leaves out the bytes a
-//! recording kept (see [`crate::app::App::leave_out_kept`]).
+//! report and a cast never show any, and a saved screen leaves out the
+//! bytes a recording kept (see [`crate::app::App::leave_out_kept`]).
 
 use std::fmt::Write as _;
 
 use mlv_core::text::is_unsafe;
 
 pub mod cast;
+pub mod report;
 pub mod screen;
 pub mod theme;
 

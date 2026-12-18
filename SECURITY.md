@@ -52,9 +52,9 @@ functions and its marks are printed with anything a terminal would act on
 every frame of the interface. A CSV field that would start a spreadsheet
 formula is written as text.
 
-In a saved screen it is text too, never markup, and the page tells the
-browser to run and load nothing. A cast holds nothing a terminal would act
-on but the colors and the places of the characters memlive draws.
+In a report and in a saved screen it is text too, never markup, and either
+tells the browser to run and load nothing. A cast holds nothing a terminal
+would act on but the colors and the places of the characters memlive draws.
 
 ### The program's files
 

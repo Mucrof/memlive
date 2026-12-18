@@ -175,14 +175,18 @@ memlive run --record out.mlvr -- cmd args                    # record while you 
 memlive record -o out.mlvr --duration 10m -- cmd args        # record without the interface
 memlive record -o leak.mlvr --keep-last 10m --save-on 'rss>2G' --save-on crash -- cmd
 memlive replay out.mlvr
+memlive export out.mlvr --format html                        # a report for any browser
 memlive export out.mlvr --format pprof                       # or cast, chrome, csv, jsonl
 ```
 
 The third line is a flight recorder: it keeps only the last ten minutes,
 and writes them out when the resident memory passes 2 GiB or the program
-crashes. Exports open in asciinema (the replay itself, for someone without
-memlive), pprof, Perfetto or `chrome://tracing`, a spreadsheet, or your own
-scripts.
+crashes.
+
+The report is one page that shows someone without memlive how the program
+ended, what it leaked and where its memory went. The other exports open in
+asciinema (the replay itself), pprof, Perfetto or `chrome://tracing`, a
+spreadsheet, or your own scripts.
 
 A recording holds the program's command line, the paths it maps and the
 names of its functions, and memory contents only where you asked for them

@@ -130,6 +130,11 @@ pub(crate) fn write(out: &mut impl Write, origin: &Origin) -> Result<u64> {
 pub(crate) fn read_start(input: &mut impl Read) -> Result<(u32, Origin, u64)> {
     let mut start = [0u8; 12];
     input.read_exact(&mut start).context("reading the file header")?;
+    if start.starts_with(b"\x7fELF") {
+        bail!(
+            "not a memlive recording but a program or a core file: `memlive core` shows a core file, and S saves its screen"
+        );
+    }
     if &start[0..8] != FILE_MAGIC {
         bail!("not a memlive recording (bad magic number)");
     }
@@ -171,6 +176,14 @@ mod tests {
             page_size: 4096,
             collection: "eBPF + agent + /proc each 1s".into(),
         }
+    }
+
+    /// Whoever asks for a report of a core file is told what shows one.
+    #[test]
+    fn a_core_file_is_refused_with_the_command_for_it() {
+        let refused = |start: &[u8]| read_start(&mut &*start).unwrap_err().to_string();
+        assert!(refused(b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0\x04\0").contains("`memlive core`"));
+        assert_eq!(refused(b"GNU ld script"), "not a memlive recording (bad magic number)");
     }
 
     #[test]

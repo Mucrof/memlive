@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use mlv_core::Message;
 use mlv_format::{Header, Player, Reader};
 use mlv_tui::share::cast::{self, CastOptions, CastSummary};
+use mlv_tui::share::report::{self, About};
 use mlv_tui::{App, TargetSummary};
 
 use crate::cli::{CastArgs, ExportFormat};
@@ -30,7 +31,9 @@ pub(super) fn export(
     // start of the recording.
     let window = range.map(|(a, b)| (a.map_or(first.saturating_sub(1), moment), b.map_or(last, moment)));
     if window.is_some() && !matches!(format, ExportFormat::Pprof | ExportFormat::Jsonl | ExportFormat::Cast) {
-        bail!("--range applies to pprof, jsonl and cast: chrome exports the whole session, csv one moment (--at)");
+        bail!(
+            "--range applies to pprof, jsonl and cast: chrome and html export the whole session, csv one moment (--at)"
+        );
     }
     if drawn.any() && format != ExportFormat::Cast {
         bail!("--size, --speed, --tab and --color say how a cast is drawn: give them with --format cast");
@@ -39,6 +42,7 @@ pub(super) fn export(
         bail!("a cast shows a stretch of time, not a moment: give it with --range T1..T2");
     }
     let ext = match format {
+        ExportFormat::Html => "html",
         ExportFormat::Cast => "cast",
         ExportFormat::Pprof => "pb.gz",
         ExportFormat::Chrome => "json",
@@ -64,10 +68,10 @@ pub(super) fn export(
     let boot = boot_time_ns(player.reader().header());
     let unix_ns = |t: u64| (boot + t as i128).max(0) as u64;
     let no_heap = "this recording has no allocations (traced with eBPF as root, or by `memlive run`)";
-    // A profile is small and made first; the other formats grow with the
-    // recording or the heap, and are written as they are made, once nothing can
-    // refuse them any more.
-    let profile = match (format, window) {
+    // A profile and a report are small and made first; the other formats grow
+    // with the recording or the heap, and are written as they are made, once
+    // nothing can refuse them any more.
+    let made = match (format, window) {
         (ExportFormat::Pprof, None) => {
             player.seek_time(t)?;
             if player.model().heap().since_ns.is_none() {
@@ -81,6 +85,12 @@ pub(super) fn export(
                 bail!(no_heap);
             }
             Some(mlv_format::export::pprof_window(player.model(), &w, unix_ns(w.from_ns))?)
+        }
+        (ExportFormat::Html, _) => {
+            let reader = player.reader();
+            let unread = reader.was_recovered().then(|| reader.unread_bytes());
+            let about = About { header: reader.header(), unread };
+            Some(report::html(&mut replaying(reader.reopen()?), &about, at.map(moment))?.into_bytes())
         }
         (ExportFormat::Csv, _) => {
             player.seek_time(t)?;
@@ -100,7 +110,7 @@ pub(super) fn export(
     let mut played: Option<CastSummary> = None;
     let written = (|| -> Result<()> {
         match (format, window) {
-            (ExportFormat::Pprof, _) => writer.write_all(profile.as_deref().unwrap_or_default())?,
+            (ExportFormat::Pprof | ExportFormat::Html, _) => writer.write_all(made.as_deref().unwrap_or_default())?,
             (ExportFormat::Cast, w) => {
                 let reader = player.reader();
                 let mut app = replaying(reader.reopen()?);
@@ -139,6 +149,7 @@ pub(super) fn export(
     let rel = |t: u64| t.saturating_sub(first) as f64 / 1e9;
     let when = match (format, window) {
         (ExportFormat::Chrome, _) => String::new(),
+        (ExportFormat::Html, _) if at.is_none() => String::new(),
         (ExportFormat::Cast, _) => played.map_or(String::new(), |p| {
             format!(", {:.1} s at ×{} (asciinema plays it, agg makes a GIF of it)", p.seconds, p.speed)
         }),

@@ -26,6 +26,7 @@ Examples:
   memlive record -o s.mlvr -- ./prog      record without the interface
   memlive replay s.mlvr                   replay a recording
   memlive core core.1234                  look at a program's memory as a crash left it
+  memlive export s.mlvr --format html     a report of it that any browser opens
   memlive export s.mlvr --format pprof    the live heap per call stack, for pprof
   memlive doctor                          what memlive can see on this machine";
 
@@ -324,15 +325,16 @@ Examples:
         #[command(flatten)]
         site_rule: SiteArgs,
     },
-    /// Export a recording: a cast to share, or data for other tools.
+    /// Export a recording: a report to share, or data for other tools.
     ///
-    /// To show to someone who has no memlive: the replay as an asciinema
-    /// cast. For other tools: the live heap as a pprof profile, or with
-    /// --range what a window of time allocated; the whole session as a Chrome
-    /// trace (Perfetto); the mappings and live blocks as CSV; or the events as
-    /// JSON lines.
+    /// To show to someone who has no memlive: a report as a page that any
+    /// browser opens, or the replay as an asciinema cast. For other tools:
+    /// the live heap as a pprof profile, or with --range what a window of
+    /// time allocated; the whole session as a Chrome trace (Perfetto); the
+    /// mappings and live blocks as CSV; or the events as JSON lines.
     #[command(after_help = "\
 Examples:
+  memlive export s.mlvr --format html                 a report for any browser, in s.html
   memlive export s.mlvr --format cast --color site    the replay, for asciinema or agg, in s.cast
   memlive export s.mlvr --format pprof                the live heap at the end, in s.pb.gz
   memlive export s.mlvr --format pprof --range 10..20 what seconds 10 to 20 allocated
@@ -342,8 +344,9 @@ Examples:
         file: PathBuf,
         #[arg(long, value_enum)]
         format: ExportFormat,
-        /// The moment to export for pprof and CSV, in seconds from the start
-        /// of the recording (default: its end).
+        /// The moment to export for pprof and CSV, and the one a report lists
+        /// the allocation sites of, in seconds from the start of the recording
+        /// (default: its end).
         #[arg(long, conflicts_with = "range")]
         at: Option<f64>,
         /// A window of time for pprof, JSON lines and a cast, in seconds from
@@ -474,6 +477,9 @@ pub(super) enum Level {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(super) enum ExportFormat {
+    /// A report in one page: how the program ended, what leaked, memory over
+    /// time, the allocation sites, the wrong frees and the losses (.html).
+    Html,
     /// The replay as the interface draws it, in asciinema's format, which agg
     /// makes a GIF of (.cast).
     Cast,

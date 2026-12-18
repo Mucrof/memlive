@@ -1,7 +1,7 @@
-//! The files that show what memlive shows to others: a cast of a replay and
-//! a saved screen. Each is made of a session in which every text the program
-//! chooses tries to get out of the place it is put in, and says what the
-//! replay shows.
+//! The files that show what memlive shows to others: a report of a
+//! recording, a cast of its replay and a saved screen. Each is made of a
+//! session in which every text the program chooses tries to get out of the
+//! place it is put in, and says what the replay shows.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,12 +10,14 @@ use mlv_core::contents::Capture;
 use mlv_core::leaks::ExitScan;
 use mlv_core::walk::HeapWalk;
 use mlv_core::{
-    Body, Collector, Counters, Event, ExitInfo, FrameName, Layers, Loss, Perms, Source, SourceLine, Vma, VmaKind,
+    Body, Collector, Counters, Event, ExitInfo, FrameName, Layers, Loss, Model, Perms, Source, SourceLine, Vma, VmaKind,
 };
 use mlv_format::{ChunkKind, Header, Origin, Player, Reader, Writer, WriterConfig};
 use mlv_tui::app::Tab;
+use mlv_tui::heapview::{SiteSort, site_rows};
 use mlv_tui::history::{Mode, Moment};
 use mlv_tui::share::cast::{self, CastOptions};
+use mlv_tui::share::report::{self, About};
 use mlv_tui::share::screen::{Screen, off_screen};
 use mlv_tui::{App, Processes, TargetSummary, ui};
 use ratatui::buffer::Buffer;
@@ -145,11 +147,11 @@ fn recording(dir: &Dir, text: &str) -> PathBuf {
 }
 
 fn recorded(dir: &Dir, text: &str, cfg: WriterConfig) -> PathBuf {
-    written(dir, text, cfg, session(text))
+    written(dir, text, cfg, None, session(text))
 }
 
-/// A recording of `events`.
-fn written(dir: &Dir, text: &str, cfg: WriterConfig, events: Vec<Event>) -> PathBuf {
+/// A recording of `events`, which starts from `model`, if there is one.
+fn written(dir: &Dir, text: &str, cfg: WriterConfig, model: Option<Model>, events: Vec<Event>) -> PathBuf {
     let path = dir.0.join("s.mlvr");
     let origin = Origin { tool: "memlive 0".into(), collection: text.into(), page_size: 4096, ..Default::default() };
     let header = Header {
@@ -166,6 +168,7 @@ fn written(dir: &Dir, text: &str, cfg: WriterConfig, events: Vec<Event>) -> Path
     };
     let cfg = WriterConfig { summarizer: Some(mlv_tui::history::summarizer), ..cfg };
     let mut writer = Writer::create(&path, &header, cfg).unwrap();
+    model.map_or(Ok(()), |m| writer.start_from(m)).unwrap();
     events.into_iter().try_for_each(|e| writer.push(e)).unwrap();
     writer.finish().unwrap();
     path
@@ -199,6 +202,17 @@ fn replay(reader: Reader) -> App {
     app.replaying(Player::new(reader))
 }
 
+/// The report of the recording at `path`.
+fn report(path: &Path) -> String {
+    report_at(path, None).unwrap()
+}
+
+fn report_at(path: &Path, at: Option<u64>) -> anyhow::Result<String> {
+    let reader = Reader::open(path).unwrap();
+    let about = About { header: reader.header(), unread: None };
+    report::html(&mut replay(reader.reopen().unwrap()), &about, at)
+}
+
 /// The names of the elements `markup` starts, each once.
 fn elements(markup: &str) -> Vec<String> {
     let name = |s: &str| s.chars().take_while(|c| c.is_ascii_alphanumeric()).collect::<String>();
@@ -217,6 +231,135 @@ fn only_has(markup: &str, allowed: &[&str]) {
     assert!(markup.contains("&lt;script&gt;alert(1)&lt;/script&gt;"), "the text is shown as it is");
     let acted_on: Vec<char> = markup.chars().filter(|&c| c != '\n' && mlv_core::text::is_unsafe(c)).collect();
     assert!(acted_on.is_empty(), "{acted_on:?}");
+}
+
+const REPORT: &[&str] = &[
+    "a", "body", "circle", "code", "details", "div", "footer", "g", "h1", "h2", "h3", "head", "html", "li", "line",
+    "main", "meta", "ol", "p", "path", "rect", "section", "span", "strong", "style", "summary", "svg", "table", "td",
+    "text", "th", "title", "tr", "tspan", "ul",
+];
+
+/// Whatever a program calls itself, its threads, its functions, files,
+/// pools and marks, a report holds it as text: no element, no attribute,
+/// nothing a browser runs.
+#[test]
+fn a_report_shows_the_programs_text_and_no_more() {
+    let dir = Dir::new("report");
+    let html = report(&recording(&dir, HOSTILE));
+    only_has(&html, REPORT);
+    assert!(html.contains("default-src 'none'"));
+    assert!(!html.contains(std::str::from_utf8(KEPT).unwrap()), "memory contents kept with X");
+}
+
+/// The figures of a report are those a replay shows: the report's at the
+/// end, the sites with theirs, the wrong frees and the losses.
+#[test]
+fn a_report_says_what_the_replay_shows() {
+    let dir = Dir::new("figures");
+    let path = recording(&dir, "demo");
+    let html = report(&path);
+    let app = replay(Reader::open(&path).unwrap());
+    let end = app.end().heap.expect("its allocations were traced");
+    for said in end.sentences() {
+        // Its first letter is a capital there.
+        assert!(html.contains(&mlv_tui::share::escaped(&said[1..])), "{said:?} in {html}");
+    }
+    let size = mlv_core::units::format_size;
+    let heap = app.view().heap();
+    for row in site_rows(heap, None, SiteSort::Live).iter().filter(|r| r.live_count > 0) {
+        let at = html.find(&format!("<code>{}</code>", row.name)).unwrap_or_else(|| panic!("{} in {html}", row.name));
+        let cells = &html[at..at + html[at..].find("</tr>").unwrap()];
+        for figure in [size(row.live_bytes), row.live_count.to_string(), row.allocs.to_string(), row.frees.to_string()]
+        {
+            assert!(cells.contains(&format!("<td>{figure}</td>")), "{figure} of {}: {cells}", row.name);
+        }
+    }
+    assert!(html.contains(&format!("<div>Allocations</div><strong>{}</strong>", heap.own_total().allocs)), "{html}");
+    let in_ram = "<strong>2.7 MiB</strong><div>since it started; 2\u{a0}MiB at the end</div>";
+    assert!(html.contains(&format!("<div>Most in RAM (RSS)</div>{in_ram}")), "{html}");
+    assert!(html.contains("<strong class=\"bad\">1</strong><div>double or invalid</div>"), "{html}");
+    assert!(html.contains("Double free: free(0x7f0000090000) of a block freed before"), "{html}");
+    assert!(html.contains("The program <strong>exited with code 3</strong>"), "{html}");
+    let loss = html.find("lost: 12 records: allocator calls dropped by the agent").expect("the loss is said");
+    assert!(loss < html.find("The heap at the end").unwrap(), "before the figures it makes doubtful");
+    assert!(html.contains("grows demo") && html.contains("/s</td>"), "the site that only grows, with its rate");
+}
+
+/// A report of another moment has the sites live then.
+#[test]
+fn a_report_lists_the_sites_of_the_moment_asked_for() {
+    let dir = Dir::new("moment");
+    let reader = Reader::open(&recording(&dir, "demo")).unwrap();
+    let about = About { header: reader.header(), unread: Some(5) };
+    let html = report::html(&mut replay(reader.reopen().unwrap()), &about, Some(S + 10 * S)).unwrap();
+    assert!(html.contains("By what was live at +10.0s"), "{html}");
+    assert!(html.contains("<td>100 KiB</td>"), "a hundred of its blocks by then: {html}");
+    assert!(html.contains("its last 5 B could not be read"), "{html}");
+}
+
+/// A recording of snapshots alone does not know what came between them: its
+/// report says so, where losses are, and lists sites only as a snapshot has
+/// them, with that one's moment.
+#[test]
+fn a_report_of_snapshots_tells_of_no_other_moment() {
+    let dir = Dir::new("snapshots");
+    let of_the_peak = "Live at the peak, ";
+    assert!(report(&recording(&dir, "demo")).contains(of_the_peak));
+    let every = Some(std::time::Duration::from_secs(5));
+    let path = recorded(&dir, "demo", WriterConfig { snapshots_every: every, ..WriterConfig::default() });
+    let html = report(&path);
+    assert!(html.contains("the recording holds 6 snapshots and no events"), "{html}");
+    assert!(html.contains("<code>grows demo</code>") && html.contains("<td>200 KiB</td>"), "{html}");
+    assert!(!html.contains(of_the_peak), "the peak fell between two snapshots: {html}");
+    let moment = S + 13 * S;
+    let taken = Reader::open(&path).unwrap().chunks().iter().map(|c| c.t_last).filter(|&t| t <= moment).max().unwrap();
+    assert!(taken < moment - S, "a snapshot right before it would tell nothing");
+    let html = report_at(&path, Some(moment)).unwrap();
+    let said = format!("By what was live at the snapshot of +{:.1}s", (taken - S) as f64 / 1e9);
+    assert!(html.contains(&said), "{said}: {html}");
+}
+
+/// A recording of the latest part of a run starts from a model that knows
+/// what was before: that comes with no moment of the recording, nor with
+/// the sites of one.
+#[test]
+fn a_report_of_the_latest_part_tells_what_came_before() {
+    let dir = Dir::new("latest");
+    let mut events = session("demo");
+    let early = |ts, body| Event { tid: 7, ..Event::new(ts, Source::Agent, body) };
+    let at = events.partition_point(|e| e.ts_ns < 3 * S);
+    events.splice(
+        at..at,
+        [
+            early(3 * S, Body::Alloc { addr: ARENA + 0xa_0000, size: 1 << 18, stack: 2 }),
+            early(3 * S, Body::Free { addr: ARENA + 0xa_0000, size: None, stack: 2 }),
+        ],
+    );
+    let latest = events.split_off(events.partition_point(|e| e.ts_ns < 11 * S));
+    let start = latest[0].ts_ns;
+    let mut model = Model::default();
+    events.into_iter().for_each(|e| model.apply(e));
+    model.restart_count();
+    let html = report(&written(&dir, "demo", WriterConfig::default(), Some(model), latest));
+    assert!(html.contains("<div>before the recording starts</div>"), "{html}");
+    let peak = format!("live at -{:.3}s;", (start - 3 * S) as f64 / 1e9);
+    assert!(html.contains(&peak), "{peak}: {html}");
+    assert!(!html.contains("Live at the peak"), "{html}");
+    let began = mlv_tui::messages::utc(1_000_000_000_000 + start / 1_000_000).replace('T', " ");
+    assert!(html.contains(&format!("recorded from {} UTC", &began[..19])), "{began}: {html}");
+}
+
+/// What cannot be read is not passed over: a report without it would look
+/// like any other.
+#[test]
+fn a_report_of_a_moment_that_cannot_be_read_is_not_made() {
+    let dir = Dir::new("report-damaged");
+    let path = recording(&dir, "demo");
+    let lost = damage(&path);
+    let refused = format!("{:#}", report_at(&path, Some(lost)).unwrap_err());
+    assert!(refused.contains("is damaged"), "{refused}");
+    // The end, and all that its summary has, can still be told of.
+    report_at(&path, Some(S + 21 * S)).unwrap();
 }
 
 /// What a terminal shows after the frames of a cast: its cells, as far as a
@@ -400,7 +543,7 @@ fn a_casts_legend_is_of_the_casts_own_time() {
         (20, Body::Exit(ExitInfo { code: Some(0), ..Default::default() })),
     ];
     let events = events.map(|(at, body)| Event::new(S + at * S, Source::ProcPoll, body)).to_vec();
-    let path = written(&dir, "demo", WriterConfig::default(), events);
+    let path = written(&dir, "demo", WriterConfig::default(), None, events);
     for size in [(80, 24), (120, 40), (250, 70)] {
         let options = CastOptions { size, from_ns: S, to_ns: S + 20 * S, speed: Some(1.0) };
         let (cast, _) = cast_of(&path, Tab::Map, &options);

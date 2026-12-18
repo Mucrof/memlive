@@ -147,19 +147,25 @@ pub fn exit_report(ends: &[SessionEnd]) -> String {
         if more > 0 {
             out.push_str(&format!("  and {more} more messages, not kept\n"));
         }
-        for (loss, t) in l.losses() {
-            out.push_str(&format!("  lost: {}: {}\n", loss.count_of(t.count), loss.describe()));
-        }
-        for (layer, st) in l.marked() {
-            let state = match st.stopped {
-                Some((_, by)) => format!("stopped: {} failed", by.describe()),
-                None => format!("degraded, {} lost since {}", l.lost_since(layer), at(st.degraded_since.unwrap_or(0))),
-            };
-            out.push_str(&format!("  at the end, {}: {state}\n", layer.name()));
-        }
+        loss_lines(l, end.start_ns).iter().for_each(|line| out.push_str(&format!("  {line}\n")));
     }
     out.push_str(&heap_reports(ends));
     out
+}
+
+/// What `l` says was lost, a line for each kind, and for each layer that may
+/// be wrong at the end; times count from `start_ns`.
+pub(crate) fn loss_lines(l: &Ledger, start_ns: u64) -> Vec<String> {
+    let at = |ts: u64| format!("+{:.1}s", ts.saturating_sub(start_ns) as f64 / 1e9);
+    let lost = l.losses().iter().map(|(loss, t)| format!("lost: {}: {}", loss.count_of(t.count), loss.describe()));
+    let marked = l.marked().map(|(layer, st)| {
+        let state = match st.stopped {
+            Some((_, by)) => format!("stopped: {} failed", by.describe()),
+            None => format!("degraded, {} lost since {}", l.lost_since(layer), at(st.degraded_since.unwrap_or(0))),
+        };
+        format!("at the end, {}: {state}", layer.name())
+    });
+    lost.chain(marked).collect()
 }
 
 /// What the heaps of the programs of `ends` held, of those that have ended
