@@ -1,6 +1,7 @@
 //! Core files against the programs they are of: what memlive reads from a core
-//! file is what it reads from the live program at the same stop, and a program
-//! that a signal ended says which, where and in which thread.
+//! file is what it reads from the live program at the same stop, a program that
+//! a signal ended says which, where and in which thread, and the threads' call
+//! stacks are the ones gdb has.
 //!
 //! gdb writes the core files (`gcore`, and `generate-core-file` once its
 //! program has crashed), and the kernel too where it is set to write them as
@@ -18,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use mlv_core::memory::MemoryReader;
 use mlv_core::pointers::{Holder, PointerHit, PointerScanner};
+use mlv_core::symbols::bare_name;
 use mlv_core::walk::{HeapWalk, WalkBound};
 use mlv_proc::corefile::{Cause, CoreFile, CoreMapping, Missing, OnDisk, Writer};
 use mlv_proc::heapwalk;
@@ -26,6 +28,7 @@ use mlv_proc::memory::ProcessMemory;
 use mlv_proc::pointers::ProcessPointers;
 use mlv_proc::stop::Stopped;
 use mlv_testkit::{Need, built, skip, skip_part};
+use mlv_trace::corestack::{CoreNames, CoreUnwinder, FrameKind};
 
 /// A directory of the test's own, removed with what is in it.
 struct Dir(PathBuf);
@@ -180,6 +183,105 @@ fn gcore(pid: u32, dir: &Dir) -> Option<PathBuf> {
     Some(file)
 }
 
+/// Prints the call stacks of all threads as gdb has them, from the innermost
+/// frame out: "gdb-thread TID", then "gdb-frame INSTRUCTION STACK-POINTER KIND
+/// NAME" for each frame, then "gdb-end WHY". A function that was inlined, or
+/// that jumped to another at its end, has no frame of its own: gdb works those
+/// out from the debug information.
+const FRAMES_OF_GDB: &str = r#"
+import gdb
+KINDS = {gdb.NORMAL_FRAME: "normal", gdb.SIGTRAMP_FRAME: "signal"}
+for thread in gdb.selected_inferior().threads():
+    thread.switch()
+    print("gdb-thread", thread.ptid[1] or thread.ptid[0])
+    frame = gdb.newest_frame()
+    while frame is not None:
+        if frame.type() in KINDS:
+            sp = int(frame.read_register("sp")) & (1 << 64) - 1
+            print("gdb-frame %#x %#x %s %s" % (frame.pc(), sp, KINDS[frame.type()], frame.name()))
+        reason, frame = frame.unwind_stop_reason(), frame.older()
+    print("gdb-end", gdb.frame_stop_reason_string(reason))
+"#;
+
+/// Settings with which gdb follows a stack to its end.
+const WHOLE_STACKS: [&str; 4] = [
+    "set debuginfod enabled off",
+    "set backtrace past-main on",
+    "set backtrace past-entry on",
+    "set backtrace limit 0",
+];
+
+/// gdb, with no settings of the user's, to print stacks among what `commands`
+/// do: "stacks" among them stands for that.
+fn gdb(dir: &Dir, commands: &[&str]) -> Command {
+    let script = dir.0.join("frames.py");
+    std::fs::write(&script, FRAMES_OF_GDB).expect("writing gdb's script");
+    let stacks = format!("source {}", script.display());
+    let mut command = Command::new("gdb");
+    command.args(["-batch", "-nx"]);
+    for of in WHOLE_STACKS.iter().chain(commands) {
+        command.arg("-ex").arg(if *of == "stacks" { &stacks } else { *of });
+    }
+    command
+}
+
+/// A frame as gdb printed it: its instruction, its stack pointer, whether it is
+/// the kernel's for a signal, and its function's name.
+#[derive(Debug, PartialEq, Eq)]
+struct GdbFrame(u64, u64, bool, String);
+
+/// The stacks gdb printed, by thread, each with why it ended.
+fn stacks_of_gdb(output: &[u8]) -> BTreeMap<u32, (Vec<GdbFrame>, String)> {
+    let mut stacks = BTreeMap::new();
+    let mut thread = 0;
+    for line in String::from_utf8_lossy(output).lines() {
+        match line.split_once(' ').unwrap_or_default() {
+            ("gdb-thread", tid) => {
+                thread = tid.parse().expect("a thread id");
+                stacks.insert(thread, (Vec::new(), String::new()));
+            }
+            ("gdb-frame", of) => {
+                let f: Vec<&str> = of.splitn(4, ' ').collect();
+                let frame = GdbFrame(hex(f[0]), hex(f[1]), f[2] == "signal", f[3].to_string());
+                stacks.get_mut(&thread).expect("its thread").0.push(frame);
+            }
+            ("gdb-end", why) => stacks.get_mut(&thread).expect("its thread").1 = why.to_string(),
+            _ => {}
+        }
+    }
+    stacks
+}
+
+/// Checks the call stacks of the core file's threads against gdb's: the same
+/// instructions and stack pointers, frame by frame, to each thread's first
+/// function, and the same functions of the program.
+fn same_stacks(core: &CoreFile, gdb: &BTreeMap<u32, (Vec<GdbFrame>, String)>, what: &str) {
+    assert_eq!(gdb.len(), core.threads.len(), "{what}: gdb lists the threads {:?}", gdb.keys());
+    let (mut unwinder, mut names) = (CoreUnwinder::new(core), CoreNames::new(core));
+    for t in &core.threads {
+        let (theirs, end) = &gdb[&t.tid];
+        let stack = unwinder.walk(t);
+        let ours: Vec<GdbFrame> = stack
+            .frames
+            .iter()
+            .zip(theirs.iter().map(Some).chain(std::iter::repeat(None)))
+            .map(|(f, their)| {
+                // gdb writes parameters and lambdas its own way, and the
+                // functions of other files go by several names.
+                let own = core.mapping(f.code()).is_some_and(|m| m.vma.name == core.program);
+                let name = names.name(f).function().to_string();
+                let name = match their {
+                    Some(their) if !own || bare_name(&their.3) == bare_name(&name) => their.3.clone(),
+                    _ => name,
+                };
+                GdbFrame(f.ip, f.sp, f.kind == FrameKind::Signal, name)
+            })
+            .collect();
+        assert_eq!(&ours, theirs, "{what}, thread {}: ours ends with {:?}", t.tid, stack.cut);
+        assert_eq!((stack.cut, end.as_str()), (None, "outermost"), "{what}, thread {}", t.tid);
+    }
+}
+
 /// Checks the mappings of a core file against `/proc/PID/maps` at the same
 /// stop: as many, at the same places, of the same files at the same offsets,
 /// with the names the kernel gives some, and every permission the file tells.
@@ -249,8 +351,9 @@ fn blocks(walk: &HeapWalk) -> Vec<(u64, u64)> {
 
 /// The core file gcore writes of heap-workers says what the stopped program
 /// says: the same mappings as `/proc/PID/maps`, the same bytes wherever it
-/// knows them, the same threads and registers, the same chunks in a walk of the
-/// heap, the same blocks in a leak scan, and the same pointers to a block.
+/// knows them, the same threads, registers and call stacks, the same chunks in a
+/// walk of the heap, the same blocks in a leak scan, and the same pointers to a
+/// block.
 #[test]
 fn a_core_file_says_what_the_live_program_says() {
     let Some(program) = built!("MLV_HEAP_WORKERS") else { return };
@@ -259,8 +362,10 @@ fn a_core_file_says_what_the_live_program_says() {
     let pid = held.pid();
     let maps = held.maps();
     let Some(file) = gcore(pid, &dir) else { return };
+    let stacks = run(gdb(&dir, &["stacks"]).arg("-p").arg(pid.to_string())).expect("gdb, as gcore ran");
     assert!(held.is_stopped() && held.maps() == maps, "the program ran on");
     let core = CoreFile::open(&file).expect("opening the core file");
+    same_stacks(&core, &stacks_of_gdb(&stacks.stdout), "heap-workers");
 
     assert_eq!((core.writer, core.pid, &*core.name), (Writer::Gdb, pid, "heap-workers"));
     assert!(core.signal.is_none(), "{:?}", core.signal);
@@ -352,6 +457,9 @@ fn stacks_gdb_could_not_read_are_no_zeros() {
         let at = core.mapping(t.sp()).expect("a stack");
         assert_eq!(at.missing, Some(Missing::Lost), "{at:?}");
         assert!(core.memory().read(t.sp(), &mut [0; 8]).is_err(), "what is lost cannot be read");
+        let stack = CoreUnwinder::new(&core).walk(t);
+        let cut = stack.cut.expect("nothing is known of its callers");
+        assert!(stack.frames.len() == 1 && cut.contains("gdb could not read it"), "{cut}: {:?}", stack.frames);
     }
     assert!(core.missing.iter().any(|m| m.contains("the stacks of 4 threads")), "{:?}", core.missing);
     // The blocks are in arenas, which gdb reads: the walk finds them all.
@@ -395,8 +503,9 @@ fn said(output: &[u8]) -> Said {
 }
 
 /// Opens the core file of the program that ended as `kind` and checks that it
-/// says what the program said, and how it ended.
-fn check_crash(file: &Path, kind: &str, writer: Writer, said: &Said) {
+/// says what the program said, how it ended, and what gdb, whose output has it,
+/// says of its call stacks.
+fn check_crash(file: &Path, kind: &str, writer: Writer, said: &Said, gdb: Option<&[u8]>) {
     let core = CoreFile::open(file).unwrap_or_else(|e| panic!("{kind}: {e:#}"));
     assert_eq!(core.writer, writer);
     assert_eq!(&*core.name, "crashes");
@@ -409,7 +518,7 @@ fn check_crash(file: &Path, kind: &str, writer: Writer, said: &Said) {
         "jump" => (libc::SIGSEGV, Some(0x1234)),
         "stack" => (libc::SIGSEGV, signal.address()),
         "wild" => (libc::SIGSEGV, None),
-        "abort" => (libc::SIGABRT, None),
+        "abort" | "handler" => (libc::SIGABRT, None),
         _ => unreachable!(),
     };
     assert_eq!((signal.number, signal.address()), (number, address), "{kind}: {signal:?}");
@@ -420,7 +529,7 @@ fn check_crash(file: &Path, kind: &str, writer: Writer, said: &Said) {
             assert!(at.abs_diff(first.sp()) < 64 << 10, "{at:#x} is not at the stack pointer {:#x}", first.sp());
         }
         "jump" => assert_eq!(first.ip, 0x1234),
-        "abort" => assert!(signal.from_itself(core.pid), "{signal:?}"),
+        "abort" | "handler" => assert!(signal.from_itself(core.pid), "{signal:?}"),
         _ => {}
     }
     same_mappings(&core, &said.maps);
@@ -438,6 +547,9 @@ fn check_crash(file: &Path, kind: &str, writer: Writer, said: &Said) {
     for &(addr, size) in &said.blocks {
         assert!(in_use.contains(&(addr, addr + size)), "{kind}: {addr:#x} of {size} bytes, which the program holds");
     }
+    if let Some(output) = gdb {
+        same_stacks(&core, &stacks_of_gdb(output), kind);
+    }
     // The program's own code, from its file: the same build is there.
     let code = core.mappings.iter().find(|m| m.vma.perms.exec && m.vma.name == core.program).expect("its code");
     assert_eq!(code.from_file + code.held, code.vma.end - code.vma.start, "{code:?}");
@@ -447,14 +559,15 @@ fn check_crash(file: &Path, kind: &str, writer: Writer, said: &Said) {
 /// address for one that no program can have.
 fn kinds() -> &'static [&'static str] {
     if cfg!(target_arch = "x86_64") {
-        &["null", "constant", "stack", "jump", "abort", "wild"]
+        &["null", "constant", "stack", "jump", "abort", "handler", "wild"]
     } else {
-        &["null", "constant", "stack", "jump", "abort"]
+        &["null", "constant", "stack", "jump", "abort", "handler"]
     }
 }
 
 /// A core file gdb writes of a program that has crashed under it says which
-/// signal it was, at what address and in which thread.
+/// signal it was, at what address and in which thread, and how each thread came
+/// to be where it was.
 #[test]
 fn a_crash_under_gdb_says_its_signal_address_and_thread() {
     let Some(program) = built!("MLV_CRASHES") else { return };
@@ -462,9 +575,13 @@ fn a_crash_under_gdb_says_its_signal_address_and_thread() {
     for kind in kinds() {
         let file = dir.0.join(format!("core-{kind}"));
         let write = format!("generate-core-file {}", file.display());
-        let mut command = Command::new("gdb");
-        command.args(["-batch", "-nx", "-ex", "set debuginfod enabled off", "-ex", "run", "-ex", &write, "--args"]);
-        let Some(out) = run(command.arg(program).arg(kind)) else {
+        // gdb stops the program at the first signal, where its handler is the
+        // one that ends it.
+        let handled = if *kind == "handler" { "handle SIGSEGV nostop noprint pass" } else { "handle SIGSEGV stop" };
+        let mut command = gdb(&dir, &[handled, "run", "stacks", &write]);
+        // SAFETY: what runs between fork and exec makes system calls only.
+        unsafe { command.pre_exec(without_guards_in_place) };
+        let Some(out) = run(command.arg("--args").arg(program).arg(kind)) else {
             return skip(Need::Gdb, "gdb runs the program and writes its core file");
         };
         let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -472,7 +589,7 @@ fn a_crash_under_gdb_says_its_signal_address_and_thread() {
             return skip(Need::Ptrace, "gdb may not trace the program it starts");
         }
         assert!(file.exists(), "gdb wrote no core file:\n{text}");
-        check_crash(&file, kind, Writer::Gdb, &said(&out.stdout));
+        check_crash(&file, kind, Writer::Gdb, &said(&out.stdout), Some(&out.stdout));
         std::fs::remove_file(&file).expect("removing it");
     }
 }
@@ -514,6 +631,11 @@ fn a_crash_the_kernel_wrote_says_its_signal_address_and_thread() {
             std::fs::read_dir(&dir.0).expect("its directory").flatten().map(|f| f.path()).collect();
         let [file] = files.as_slice() else { panic!("{kind}: {files:?}") };
         assert!(file.file_name().is_some_and(|n| !n.as_bytes().is_empty() && n != OsStr::new("crashes")));
-        check_crash(file, kind, Writer::Kernel, &said(&out.stdout));
+        let open = format!("core-file {}", file.display());
+        let gdb = run(&mut gdb(&Dir::new(&format!("stacks-{kind}")), &[&open, "stacks"])).map(|out| out.stdout);
+        if gdb.is_none() {
+            skip_part(Need::Gdb, "its call stacks are compared with gdb's");
+        }
+        check_crash(file, kind, Writer::Kernel, &said(&out.stdout), gdb.as_deref());
     }
 }

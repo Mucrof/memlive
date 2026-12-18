@@ -11,10 +11,13 @@
 // KIND is how it ends: "null" writes to a field of a structure at address 0,
 // "constant" to memory that can only be read, "wild" to an address no program
 // can have; "stack" calls itself without end, "jump" calls an address where
-// nothing is, and "abort" calls abort().
+// nothing is, "abort" calls abort(), and "handler" does that in a signal's
+// handler, on a stack of its own, after a write to address 0.
 
 #include <malloc.h>
 #include <pthread.h>
+#include <semaphore.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,6 +33,12 @@ struct node {
 
 static struct node *list;
 static const char *kind;
+
+// Posted once the first thread is past creating the second one. glibc has no
+// unwind information for the code right after that system call, as the new
+// thread goes on from there too, on a stack of its own. What gdb says of the
+// first thread's stack there is a guess.
+static sem_t created;
 
 __attribute__((noinline)) static int deeper(int n) {
     volatile char frame[4096];
@@ -48,15 +57,30 @@ static void print_maps(void) {
     fflush(stdout);
 }
 
+__attribute__((noinline)) static void on_signal(int signal) {
+    (void)signal;
+    abort();
+}
+
+// Has SIGSEGV handled on a stack of its own, in the heap.
+static void handle_signal(void) {
+    stack_t own = {.ss_sp = malloc(1 << 16), .ss_size = 1 << 16};
+    struct sigaction action = {.sa_handler = on_signal, .sa_flags = SA_ONSTACK};
+    sigaltstack(&own, NULL);
+    sigaction(SIGSEGV, &action, NULL);
+}
+
 static void *end(void *unused) {
     (void)unused;
+    sem_wait(&created);
     volatile uint64_t word = 0x6d656d6c69766521;
     char *constant = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (!strcmp(kind, "handler")) handle_signal();
     printf("thread %ld\n", (long)syscall(SYS_gettid));
     printf("word %p %llx\n", (void *)&word, (unsigned long long)word);
     printf("at %p\n", (void *)(constant + 0x123));
     print_maps();
-    if (!strcmp(kind, "null")) {
+    if (!strcmp(kind, "null") || !strcmp(kind, "handler")) {
         struct node *volatile none = NULL;
         none->payload[1] = 7;
     } else if (!strcmp(kind, "constant")) {
@@ -89,7 +113,9 @@ int main(int argc, char **argv) {
     // files hold nothing.
     free(malloc(24));
     pthread_t thread;
+    sem_init(&created, 0, 0);
     if (pthread_create(&thread, NULL, end, NULL) != 0) return 1;
+    sem_post(&created);
     pthread_join(thread, NULL);
     return 0;
 }
