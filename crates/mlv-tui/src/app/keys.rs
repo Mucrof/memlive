@@ -9,7 +9,7 @@ use ratatui::crossterm::event::{
 };
 
 use crate::app::grid::LineTarget;
-use crate::app::{App, FindingsKind, Prompt, PromptKind, Tab};
+use crate::app::{App, FindingsKind, InspectorView, Prompt, PromptKind, Tab};
 use crate::eventfilter::EventFilter;
 use crate::heapview::{self, SitesLine, Solo};
 use crate::palette::ColorMode;
@@ -49,7 +49,7 @@ impl App {
         if self.prompt.is_some() {
             return false;
         }
-        let on_map = self.tab == Tab::Map && self.hex.is_none() && self.time_view.is_none();
+        let on_map = self.tab == Tab::Map && self.hex.is_none() && self.time_view.is_none() && !self.inspector.open;
         let cell = if on_map { self.cell_at(ev.column, ev.row) } else { None };
         let pointed = cell.or_else(|| if on_map { self.fold_at(ev.column, ev.row) } else { None });
         match ev.kind {
@@ -127,6 +127,9 @@ impl App {
             return self.ask_where_to_save();
         }
         if self.time_view.is_some() && self.handle_time_view_key(key) {
+            return;
+        }
+        if self.tab == Tab::Map && self.inspector.open && self.handle_inspector_key(key) {
             return;
         }
         if self.tab == Tab::Map && self.hex.is_some() && self.handle_hex_key(key) {
@@ -306,6 +309,7 @@ impl App {
             KeyCode::Char('i') => self.pick_block(1),
             KeyCode::Char('I') => self.pick_block(-1),
             KeyCode::Char('x') => self.open_hex(),
+            KeyCode::Char('e') => self.inspector = InspectorView { open: true, ..InspectorView::default() },
             KeyCode::Char('F') => {
                 self.grid.flashes = !self.grid.flashes;
                 self.flashes.clear();
@@ -358,6 +362,25 @@ impl App {
             }
             _ => self.unbound(key),
         }
+    }
+
+    /// Keys of the whole inspector: those that scroll it and close it.
+    /// Returns false for the others, which act on the map under it: `h` and
+    /// `l` go to the cell before and after, `i` to the cell's next block.
+    fn handle_inspector_key(&mut self, key: KeyEvent) -> bool {
+        let view = &mut self.inspector;
+        let page = view.rows.saturating_sub(1).max(1);
+        match key.code {
+            KeyCode::Char('e') | KeyCode::Esc => view.open = false,
+            // The hex view, or the map it closes to, is what `x` asks for.
+            KeyCode::Char('x') => {
+                view.open = false;
+                return false;
+            }
+            _ if !is_scroll_key(key) => return false,
+            _ => view.scroll = scrolled(key, view.scroll, page),
+        }
+        true
     }
 
     fn handle_mappings_key(&mut self, key: KeyEvent) {
@@ -455,7 +478,7 @@ impl App {
                 }
                 match first {
                     Some(a) => self.jump_to(a),
-                    None => self.tab = Tab::Map,
+                    None => self.show_map(),
                 }
                 self.set_status(format!("solo: {} (s on the map ends it)", heapview::short_name(&name)));
             }
@@ -572,15 +595,7 @@ impl App {
             return self.unbound(key);
         }
         const PAGE: u16 = 10;
-        self.help.scroll = match key.code {
-            KeyCode::Up | KeyCode::Char('k') => self.help.scroll.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => self.help.scroll.saturating_add(1),
-            KeyCode::PageUp => self.help.scroll.saturating_sub(PAGE),
-            KeyCode::PageDown => self.help.scroll.saturating_add(PAGE),
-            KeyCode::Home => 0,
-            KeyCode::End => u16::MAX,
-            _ => self.help.scroll,
-        };
+        self.help.scroll = scrolled(key, self.help.scroll, PAGE);
     }
 
     fn handle_prompt_key(&mut self, key: KeyEvent) {
@@ -615,7 +630,6 @@ impl App {
     }
 }
 
-/// Up/down/page/home/end navigation in a list of `len` items.
 /// Whether `key` moves through a list or a text: the arrows, `j` `k`,
 /// PgUp, PgDn, Home and End.
 fn is_scroll_key(key: KeyEvent) -> bool {
@@ -631,6 +645,21 @@ fn is_scroll_key(key: KeyEvent) -> bool {
     )
 }
 
+/// The first row shown of a text once `key` scrolled it from row `from`.
+/// Drawing keeps it within the text: End asks for the last row there is.
+fn scrolled(key: KeyEvent, from: u16, page: u16) -> u16 {
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k') => from.saturating_sub(1),
+        KeyCode::Down | KeyCode::Char('j') => from.saturating_add(1),
+        KeyCode::PageUp => from.saturating_sub(page),
+        KeyCode::PageDown => from.saturating_add(page),
+        KeyCode::Home => 0,
+        KeyCode::End => u16::MAX,
+        _ => from,
+    }
+}
+
+/// Up/down/page/home/end navigation in a list of `len` items.
 fn list_nav(key: KeyEvent, selected: usize, len: usize, page: usize) -> usize {
     if len == 0 {
         return 0;

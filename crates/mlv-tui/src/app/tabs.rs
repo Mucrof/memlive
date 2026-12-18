@@ -87,6 +87,20 @@ pub struct EventsTab {
     pub filter: EventFilter,
 }
 
+/// The whole inspector (`e` on the map): everything there is to say of the
+/// cursor's cell, over the map and the timeline.
+#[derive(Debug, Default)]
+pub struct InspectorView {
+    pub open: bool,
+    /// The first row shown.
+    pub scroll: u16,
+    /// The rows on screen, set by the renderer.
+    pub rows: u16,
+    /// The address it describes, as last drawn: another one starts at its
+    /// top.
+    pub about: Option<u64>,
+}
+
 /// The Help tab's state.
 pub struct HelpTab {
     /// The first line shown.

@@ -37,7 +37,7 @@ use crate::ui::events::draw_events;
 use crate::ui::header::draw_header;
 use crate::ui::help::draw_help;
 use crate::ui::hex::draw_hex;
-use crate::ui::inspector::draw_inspector;
+use crate::ui::inspector::{draw_inspector, draw_whole};
 use crate::ui::malloc::draw_malloc;
 use crate::ui::map::{draw_grid, gutter_and_cells};
 use crate::ui::mappings::draw_mappings;
@@ -165,7 +165,7 @@ pub fn draw_in(f: &mut Frame, area: Rect, app: &mut App) {
         app.forget_redraw();
     }
     match app.tab {
-        Tab::Map => draw_map_tab(f, body, app, plan),
+        Tab::Map => draw_map_tab(f, body, body.union(timeline), app, plan),
         Tab::Mappings if app.core.is_some() => corefile::draw_mappings(f, body, app),
         Tab::Threads if app.core.is_some() => corefile::draw_threads(f, body, app),
         Tab::Mappings => draw_mappings(f, body, app),
@@ -179,18 +179,22 @@ pub fn draw_in(f: &mut Frame, area: Rect, app: &mut App) {
     app.update_rates();
     draw_header(f, header, app);
     draw_tabs(f, tabs, app);
-    match &app.core {
-        Some(core) => corefile::draw_panel(f, timeline, app, core),
-        None => timeview::draw_panel(f, timeline, app),
+    if app.tab != Tab::Map || !app.inspector.open {
+        match &app.core {
+            Some(core) => corefile::draw_panel(f, timeline, app, core),
+            None => timeview::draw_panel(f, timeline, app),
+        }
     }
     draw_status(f, status, app);
 }
 
 /// The map tab: the map, or the hex view in its place, and the inspector
-/// beside it when there is room. The map is copied from the frame that kept
-/// it when the loop planned so and the room for it is the same; the
-/// inspector is drawn anew, with what that map showed.
-fn draw_map_tab(f: &mut Frame, body: Rect, app: &mut App, plan: BodyPlan) {
+/// beside it when there is room, or whole over `all`, which the timeline is
+/// part of. The map is copied from the frame that kept it when the loop
+/// planned so and the room for it is the same; the inspector is drawn anew,
+/// with what that map showed. It needs that under the whole inspector too,
+/// where the map is drawn and then covered.
+fn draw_map_tab(f: &mut Frame, body: Rect, all: Rect, app: &mut App, plan: BodyPlan) {
     let (map, side) = if body.width >= MIN_WIDTH_FOR_INSPECTOR {
         let side_width = inspector_width(app, body.width);
         let [map, side] = Layout::horizontal([Constraint::Min(20), Constraint::Length(side_width)]).areas(body);
@@ -213,7 +217,11 @@ fn draw_map_tab(f: &mut Frame, body: Rect, app: &mut App, plan: BodyPlan) {
             ((plan != BodyPlan::Draw).then(|| copy_area(f.buffer_mut(), map)), seen)
         }
     };
-    if let Some(side) = side {
+    if app.inspector.open {
+        draw_whole(f, all, app, &seen);
+        // The cells it covers take no clicks.
+        app.grid_hits = None;
+    } else if let Some(side) = side {
         draw_inspector(f, side, app, &seen);
     }
     *app.kept_body.borrow_mut() = kept.map(|kept| (kept, seen));

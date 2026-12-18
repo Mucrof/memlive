@@ -461,7 +461,9 @@ fn the_hex_view_draws_on_terminals_without_rows() {
 fn narrow_terminals_drop_the_inspector() {
     let mut app = sample_app();
     let screen = render(&mut app, 60, 20);
-    assert!(!screen.contains("inspect"));
+    assert!(!screen.contains("┌ inspect") && screen.contains(" e inspector "), "its key in its place: {screen}");
+    let screen = render(&mut app, 90, 20);
+    assert!(screen.contains("┌ inspect ") && !screen.contains(" e inspector "), "{screen}");
 }
 
 /// With allocations traced: the Sites and Stats tabs, the blocks in the
@@ -635,6 +637,27 @@ fn the_inspector_says_that_a_stack_was_cut() {
     assert!(screen.contains("(cut) ← eval_frame_2 ← eval_frame_3"), "{screen}");
 }
 
+/// The sample process with the cursor on a page that holds one block, whose
+/// call stack is 16 functions deep: malloc, then level_1 to level_15.
+fn with_a_deep_stack() -> App {
+    let mut app = sample_app();
+    let agent = |body| Event { ts_ns: 2, tid: 4242, src: Source::Agent, body };
+    let arena = 0x7f00_0000_0000u64;
+    let frames: Vec<u64> = (0..16).map(|i| 0x5555_5555_7000 + 0x10 * i).collect();
+    let mut names: Vec<mlv_core::FrameName> = vec!["malloc".into()];
+    names.extend((1..16).map(|i| format!("level_{i}").into()));
+    app.ingest(Message::Events(vec![
+        agent(Body::HeapTraced { from_start: false }),
+        agent(Body::Stack { id: 2, frames, cut: false }),
+        agent(Body::StackNames { id: 2, names }),
+        agent(Body::Alloc { addr: arena + 0x10, size: 4000, stack: 2 }),
+    ]));
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 4096;
+    app.jump_to(arena);
+    app
+}
+
 /// A block whose stack has more rows than the inspector's panel has left,
 /// and a mapping whose stack has: the panel shows as many rows as fit, and
 /// the line that ends the stack says how many callers follow. Cut at the
@@ -651,25 +674,12 @@ fn a_stack_longer_than_the_inspector_says_how_many_callers_follow() {
         assert!((2..most).contains(&shown), "{shown} rows shown: {screen}");
         assert!(screen.contains(&row(shown - 1)) && !screen.contains(&row(shown)), "{shown} rows: {screen}");
     };
-    let mut app = sample_app();
-    let agent = |body| Event { ts_ns: 2, tid: 4242, src: Source::Agent, body };
-    let arena = 0x7f00_0000_0000u64;
-    let frames: Vec<u64> = (0..16).map(|i| 0x5555_5555_7000 + 0x10 * i).collect();
-    let mut names: Vec<mlv_core::FrameName> = vec!["malloc".into()];
-    names.extend((1..16).map(|i| format!("level_{i}").into()));
-    app.ingest(Message::Events(vec![
-        agent(Body::HeapTraced { from_start: false }),
-        agent(Body::Stack { id: 2, frames, cut: false }),
-        agent(Body::StackNames { id: 2, names }),
-        agent(Body::Alloc { addr: arena + 0x10, size: 4000, stack: 2 }),
-    ]));
-    app.grid.fit = false;
-    app.grid.bytes_per_cell = 4096;
-    app.jump_to(arena);
+    let mut app = with_a_deep_stack();
     let row = |i: usize| if i == 0 { "malloc ".to_string() } else { format!("level_{i} ") };
     check(&render(&mut app, 160, 32), 12, &row);
 
     // The code that made a mapping, shown where the cell holds no block.
+    let agent = |body| Event { ts_ns: 2, tid: 4242, src: Source::Agent, body };
     let perms = Perms::parse("rw-p").unwrap();
     let region = Vma {
         start: 0x7f00_2000_0000,
@@ -690,6 +700,91 @@ fn a_stack_longer_than_the_inspector_says_how_many_callers_follow() {
     ]));
     app.jump_to(0x7f00_2000_0000);
     check(&render(&mut app, 160, 38), 8, &|i| format!("mapper_{i} "));
+}
+
+/// `e` shows the whole inspector over the map and the timeline, with the
+/// legend beside it, also on a terminal that has no room for the inspector
+/// beside the map. What does not fit scrolls, so that every row of a deep
+/// stack can be read; another cell is described from its first row on.
+#[test]
+fn the_whole_inspector_scrolls_through_all_it_says() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    for (w, h) in [(60, 20), (80, 24), (120, 30)] {
+        let mut app = with_a_deep_stack();
+        render(&mut app, w, h);
+        let press = |app: &mut App, code| app.handle_key(KeyEvent::from(code));
+        press(&mut app, KeyCode::Char('e'));
+        let screen = render(&mut app, w, h);
+        assert!(screen.contains(" inspect · lines 1–") && screen.contains(" · e Esc back "), "{w}×{h}: {screen}");
+        assert!(!screen.contains("timeline ·") && !screen.contains(" map ·"), "{w}×{h}: {screen}");
+        let mut seen = screen;
+        let mut top = 0;
+        loop {
+            press(&mut app, KeyCode::PageDown);
+            seen.push_str(&render(&mut app, w, h));
+            if app.inspector.scroll == top {
+                break;
+            }
+            top = app.inspector.scroll;
+        }
+        for i in 1..16 {
+            assert!(seen.contains(&format!("level_{i} ")), "level_{i} is out of reach at {w}×{h}: {seen}");
+        }
+        assert!(!seen.contains("more callers"), "{w}×{h}: {seen}");
+        assert!(seen.contains("color: kind (c)") && seen.contains("RSS     "), "{w}×{h}: {seen}");
+        // The next cell, from its top.
+        press(&mut app, KeyCode::Char('l'));
+        let screen = render(&mut app, w, h);
+        assert!(screen.contains("cursor  0x7f0000001000"), "{w}×{h}: {screen}");
+        assert_eq!(app.inspector.scroll, 0);
+    }
+}
+
+/// The map under the whole inspector stays as it was, and takes no clicks.
+/// `e`, Esc and `x` uncover it, and so does what shows something on the map
+/// from another tab; Help comes back to the inspector.
+#[test]
+fn the_whole_inspector_gives_the_map_back_as_it_was() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEventKind};
+    let press = |app: &mut App, code| app.handle_key(KeyEvent::from(code));
+    let mut app = with_a_deep_stack().with_memory(Box::new(Counting));
+    for (w, h) in [(80, 24), (120, 44)] {
+        let before = render(&mut app, w, h);
+        let hits = app.grid_hits.clone().expect("the map says where it drew its cells");
+        press(&mut app, KeyCode::Char('e'));
+        render(&mut app, w, h);
+        let cursor = app.grid.cursor;
+        let row = hits.rows.iter().position(|r| r.is_some()).unwrap() as u16;
+        let (x, y) = (hits.x + 4 * hits.cell_w, hits.y + row);
+        assert!(!app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, y)));
+        app.handle_mouse(mouse(MouseEventKind::ScrollDown, x, y));
+        assert_eq!(app.grid.cursor, cursor, "a covered cell takes no click, and the wheel does not zoom");
+        assert!(app.inspector.scroll > 0, "the wheel scrolls");
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.inspector.open);
+        assert_eq!(render(&mut app, w, h), before, "the map as it was at {w}×{h}");
+    }
+    press(&mut app, KeyCode::Char('e'));
+    press(&mut app, KeyCode::Char('e'));
+    assert!(!app.inspector.open);
+    press(&mut app, KeyCode::Char('e'));
+    press(&mut app, KeyCode::Char('x'));
+    assert!(app.hex.is_some() && !app.inspector.open, "the hex view is not covered");
+    press(&mut app, KeyCode::Char('e'));
+    let screen = render(&mut app, 80, 24);
+    assert!(screen.contains("behind a byte:") && screen.contains("mapping "), "what the hex view shows: {screen}");
+    press(&mut app, KeyCode::Char('x'));
+    assert!(app.hex.is_none() && !app.inspector.open, "x closes the hex view to the map");
+    // From another tab: Help goes back to the inspector, a mapping is shown
+    // on the map.
+    press(&mut app, KeyCode::Char('e'));
+    press(&mut app, KeyCode::Char('?'));
+    press(&mut app, KeyCode::Esc);
+    assert!(app.tab == Tab::Map && app.inspector.open);
+    press(&mut app, KeyCode::Char('2'));
+    render(&mut app, 80, 24);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.tab == Tab::Map && !app.inspector.open, "Enter in a list shows the map");
 }
 
 /// A block allocated by a helper the compiler inlined: the inspector shows

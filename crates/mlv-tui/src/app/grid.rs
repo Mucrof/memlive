@@ -906,9 +906,18 @@ impl App {
         }
     }
 
+    /// Shows the Map tab, and from another tab the map itself: a whole
+    /// inspector left open there would cover what was asked for.
+    pub(super) fn show_map(&mut self) {
+        if self.tab != Tab::Map {
+            self.inspector.open = false;
+        }
+        self.tab = Tab::Map;
+    }
+
     /// Puts the cursor on `addr` and shows the Map tab.
     pub fn jump_to(&mut self, addr: u64) {
-        self.tab = Tab::Map;
+        self.show_map();
         self.grid.cursor = Some(self.geometry().cell_base(addr));
         self.grid.aim = Some(addr);
         // The inspector shows the block at `addr` (`picked_block`).

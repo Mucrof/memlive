@@ -1,6 +1,7 @@
-//! The inspector beside the map: what the cursor's cell or the selection
-//! holds, its blocks and their call stacks, who made its memory, its
-//! pages, the stack of a thread, and the wrong frees there.
+//! The inspector: what the cursor's cell or the selection holds, its blocks
+//! and their call stacks, who made its memory, its pages, the stack of a
+//! thread, and the wrong frees there. It stands beside the map, with the
+//! legend under it, and whole over the map and the timeline (`e`).
 
 use mlv_core::heap::{HeapErrorKind, TCACHE_STRUCT, WALKED};
 use mlv_core::pages::{PAGE_SIZE, PageFlags};
@@ -10,7 +11,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph, Wrap};
+use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
 use crate::app::App;
 use crate::heapview::{
@@ -20,6 +21,7 @@ use crate::heapview::{
 use crate::legend;
 use crate::paint::{FillOf, Look, Seen};
 use crate::palette::{ColorMode, to_color};
+use crate::ui::fit::drop_to_fit;
 use crate::ui::map::cell_style;
 use crate::ui::minimap::{MINIMAP_ROWS, draw_minimap_image, minimap_lines};
 use crate::ui::{CURSOR_RGB, clip, dim, faint, thread_label};
@@ -27,6 +29,34 @@ use crate::ui::{CURSOR_RGB, clip, dim, faint, thread_label};
 /// Lines of the inspector kept for the description of the cursor's cell
 /// when the legend is long.
 const INSPECTOR_MIN_LINES: u16 = 16;
+
+/// The narrowest column the description or the legend reads well in: what
+/// they have in the narrowest panel beside the map, inside its border.
+const COLUMN_MIN: u16 = 38;
+
+/// The widest column the legend takes beside the description.
+const LEGEND_MAX: u16 = 60;
+
+/// How much of what can be long the inspector lists.
+#[derive(Clone, Copy)]
+struct Limits {
+    /// Rows of the call stack of a block, and of the one that made a
+    /// mapping.
+    frames: usize,
+    origin_frames: usize,
+    /// Blocks of the cell, the picked one among them.
+    blocks: usize,
+    /// Mappings that share the cell.
+    mappings: usize,
+}
+
+/// Beside the map, where its rows are few.
+const BESIDE: Limits = Limits { frames: 12, origin_frames: 8, blocks: 5, mappings: 8 };
+
+/// Over the map, where it scrolls: whole stacks. A coarse cell can hold
+/// thousands of mappings and blocks, which the Mappings tab and a finer cell
+/// list better.
+const WHOLE: Limits = Limits { frames: usize::MAX, origin_frames: usize::MAX, blocks: 20, mappings: 100 };
 
 /// The rows `lines` take in a panel `width` columns wide, wrapped as the
 /// inspector draws them.
@@ -41,6 +71,8 @@ fn kv(key: &str, value: impl Into<String>) -> Line<'static> {
     Line::from(vec![Span::styled(format!("{key:<8}"), dim()), Span::raw(value.into())])
 }
 
+/// The inspector beside the map: the description of the cursor's cell, the
+/// minimap if it is on, and the legend.
 pub(super) fn draw_inspector(f: &mut Frame, area: Rect, app: &App, seen: &Seen) {
     let block = Block::bordered().title(" inspect ").border_style(faint());
     let inner = block.inner(area);
@@ -55,21 +87,80 @@ pub(super) fn draw_inspector(f: &mut Frame, area: Rect, app: &App, seen: &Seen) 
     ])
     .areas(inner);
     if minimap_rows > 0 {
-        match crate::graphics::graphics() {
-            // An image where the terminal shows images.
-            Some(g) => draw_minimap_image(f, map_area, app, g),
-            None => {
-                let lines = minimap_lines(app, map_area.width as usize, minimap_rows as usize);
-                f.render_widget(Paragraph::new(lines), map_area);
-            }
+        draw_minimap(f, map_area, app);
+    }
+    let lines = description(app, seen, inner.width as usize, top.height as usize, BESIDE);
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), top);
+    f.render_widget(Paragraph::new(legend), bottom);
+}
+
+/// The minimap in `area`, under its title.
+fn draw_minimap(f: &mut Frame, area: Rect, app: &App) {
+    match crate::graphics::graphics() {
+        // An image where the terminal shows images.
+        Some(g) => draw_minimap_image(f, area, app, g),
+        None => {
+            let lines = minimap_lines(app, area.width as usize, MINIMAP_ROWS as usize);
+            f.render_widget(Paragraph::new(lines), area);
         }
     }
+}
 
+/// The whole inspector, over the map and the timeline: all there is to say
+/// of the cursor's cell, which scrolls where the screen is too low for it,
+/// with the legend in a column beside it, or after it where the screen is
+/// too narrow for two.
+pub(super) fn draw_whole(f: &mut Frame, area: Rect, app: &mut App, seen: &Seen) {
+    f.render_widget(Clear, area);
+    let inner = Block::bordered().inner(area);
+    let beside = inner.width > 2 * COLUMN_MIN;
+    let legend_width = if beside { (inner.width * 3 / 8).clamp(COLUMN_MIN, LEGEND_MAX) } else { 0 };
+    let [about, side] = Layout::horizontal([Constraint::Min(0), Constraint::Length(legend_width)])
+        .spacing(u16::from(beside))
+        .areas(inner);
+    let mut lines = description(app, seen, about.width as usize, usize::MAX, WHOLE);
+    let now = std::time::Instant::now();
+    if beside {
+        let minimap_rows = if app.minimap && side.height >= 30 { MINIMAP_ROWS + 2 } else { 0 };
+        let [legend_area, map_area] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(minimap_rows)]).areas(side);
+        let legend = legend::lines(app, seen, side.width as usize, legend_area.height as usize, now);
+        f.render_widget(Paragraph::new(legend), legend_area);
+        if minimap_rows > 0 {
+            draw_minimap(f, map_area, app);
+        }
+    } else {
+        lines.push(Line::raw(""));
+        lines.extend(legend::lines(app, seen, about.width as usize, usize::MAX, now));
+    }
+    let total = rows(&lines, about.width as usize) as u16;
+    let last = total.saturating_sub(about.height);
+    // Another cell is described from its first row on.
+    let cursor = app.hex.as_ref().map(|h| h.cursor).or(app.grid.cursor);
+    let view = &mut app.inspector;
+    if view.about != cursor {
+        (view.about, view.scroll) = (cursor, 0);
+    }
+    (view.scroll, view.rows) = (view.scroll.min(last), about.height);
+    let mut title = vec![(0, " inspect".to_string()), (0, " · e Esc back ".to_string())];
+    if last > 0 {
+        let shown = format!(" · lines {}–{} of {total}", view.scroll + 1, (view.scroll + about.height).min(total));
+        title.splice(1..1, [(1, shown), (2, " · j/k PgUp/PgDn scroll".to_string())]);
+    }
+    drop_to_fit(&mut title, inner.width as usize, |parts| parts.iter().map(|(_, part)| part.chars().count()).sum());
+    let title: String = title.into_iter().map(|(_, part)| part).collect();
+    f.render_widget(Block::bordered().title(title).border_style(faint()), area);
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((view.scroll, 0)), about);
+}
+
+/// What there is to say of the cursor's cell, or of the byte under the hex
+/// cursor, in lines of `width` columns. Of a call stack, as much as the
+/// `height` rows there are for all of it leave (see [`stack_shown`]).
+fn description(app: &App, seen: &Seen, width: usize, height: usize, limits: Limits) -> Vec<Line<'static>> {
     let mut lines: Vec<Line> = Vec::new();
-    let width = inner.width as usize;
-    // The rows of the panel left below `lines`: a section with a call stack
-    // shows as much of it as fits there (see `call_stack_lines`).
-    let left = |lines: &[Line<'static>]| (top.height as usize).saturating_sub(rows(lines, width));
+    // The rows left below `lines`: a section with a call stack shows as much
+    // of it as fits there (see `call_stack_lines`).
+    let left = |lines: &[Line<'static>]| height.saturating_sub(rows(lines, width));
     let geom = app.geometry();
     // With the hex view open, describe the byte under the hex cursor.
     let (cursor, cell_bytes) = match &app.hex {
@@ -80,7 +171,7 @@ pub(super) fn draw_inspector(f: &mut Frame, area: Rect, app: &App, seen: &Seen) 
         let cell_end = cursor.saturating_add(cell_bytes);
         lines.push(Line::from(vec![Span::styled("cursor  ", dim()), Span::raw(format!("{cursor:#x}")).bold()]));
         if app.hex.is_some() {
-            lines.extend(value_lines(app, &seen.hex_bytes, seen.hex_word, inner.width as usize));
+            lines.extend(value_lines(app, &seen.hex_bytes, seen.hex_word, width));
         } else {
             lines.push(kv("cell", format!("{} [{:#x} …", format_size(cell_bytes), cursor)));
             lines.push(kv("", format!("…{cell_end:#x})")));
@@ -94,9 +185,9 @@ pub(super) fn draw_inspector(f: &mut Frame, area: Rect, app: &App, seen: &Seen) 
         if let Some(look) = &seen.cursor {
             lines.extend(look_lines(app, look));
         }
-        lines.extend(error_lines(app, cursor, cell_end, inner.width as usize));
+        lines.extend(error_lines(app, cursor, cell_end, width));
         lines.extend(page_lines(app, cursor, cell_end));
-        let blocks = block_lines(app, cursor, cell_end, width, left(&lines));
+        let blocks = block_lines(app, cursor, cell_end, width, left(&lines), limits);
         let no_blocks = blocks.is_empty();
         lines.extend(blocks);
         lines.push(Line::raw(""));
@@ -116,7 +207,8 @@ pub(super) fn draw_inspector(f: &mut Frame, area: Rect, app: &App, seen: &Seen) 
                 let access = app.access_text(v);
                 lines.push(kv("size", format!("{}  {access}  {}", format_size(v.len()), v.kind.label())));
                 let room = left(&lines);
-                lines.extend(origin_lines(app, cursor, cell_end, no_blocks, width, room));
+                let frames = if no_blocks { limits.origin_frames } else { 0 };
+                lines.extend(origin_lines(app, cursor, cell_end, frames, width, room));
                 lines.extend(stack_lines(app, cursor, v));
                 if v.is_file_backed() {
                     lines.push(kv("file", format!("offset {:#x}", v.offset)));
@@ -173,7 +265,7 @@ pub(super) fn draw_inspector(f: &mut Frame, area: Rect, app: &App, seen: &Seen) 
         if touching.len() > 1 {
             lines.push(Line::raw(""));
             lines.push(Line::styled(format!("{} mappings share this cell:", touching.len()), dim()));
-            for v in touching.iter().take(8) {
+            for v in touching.iter().take(limits.mappings) {
                 lines.push(Line::raw(format!(
                     " {} {} {}",
                     format_size_short(v.len()),
@@ -181,15 +273,15 @@ pub(super) fn draw_inspector(f: &mut Frame, area: Rect, app: &App, seen: &Seen) 
                     v.display_name().rsplit('/').next().unwrap_or("")
                 )));
             }
-            if touching.len() > 8 {
-                lines.push(Line::styled(format!(" … and {} more", touching.len() - 8), dim()));
+            let more = touching.len().saturating_sub(limits.mappings);
+            if more > 0 {
+                lines.push(Line::styled(format!(" … and {more} more"), dim()));
             }
         }
     } else {
         lines.push(Line::styled("no data yet", dim()));
     }
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), top);
-    f.render_widget(Paragraph::new(legend), bottom);
+    lines
 }
 
 /// The value under the hex cursor, from `bytes`, read from the cursor on
@@ -302,7 +394,7 @@ fn look_lines(app: &App, look: &Look) -> Vec<Line<'static>> {
 /// with its size, age, thread and site, and the call stack of the one picked
 /// with `i`, in the `room` rows the panel has left; for a large one the
 /// totals.
-fn block_lines(app: &App, start: u64, end: u64, width: usize, room: usize) -> Vec<Line<'static>> {
+fn block_lines(app: &App, start: u64, end: u64, width: usize, room: usize, limits: Limits) -> Vec<Line<'static>> {
     let heap = app.view().heap();
     if heap.since_ns.is_none() {
         return Vec::new();
@@ -331,13 +423,12 @@ fn block_lines(app: &App, start: u64, end: u64, width: usize, room: usize) -> Ve
     let now = app.view().last_ts_ns();
     let blocks = cell_blocks(heap, start, end);
     let picked = app.picked_block(start, &blocks);
-    // Five blocks at a time, the picked one among them.
-    const SHOWN: usize = 5;
-    let first = (picked + 1).saturating_sub(SHOWN);
+    // So many blocks at a time, the picked one among them.
+    let first = (picked + 1).saturating_sub(limits.blocks);
     if first > 0 {
         lines.push(Line::styled(format!("… {first} blocks before"), dim()));
     }
-    for (i, b) in blocks.iter().enumerate().skip(first).take(SHOWN) {
+    for (i, b) in blocks.iter().enumerate().skip(first).take(limits.blocks) {
         // A block a heap walk found has no age, thread or site of its own.
         let (when, site) = match (&b.pool, b.stack) {
             (None, WALKED) if app.core.is_some() => ("in use".to_string(), String::new()),
@@ -368,13 +459,13 @@ fn block_lines(app: &App, start: u64, end: u64, width: usize, room: usize) -> Ve
             lines.push(Line::styled(clip(&format!("  {site}"), width), dim()));
         }
     }
-    let after = blocks.len().saturating_sub(first + SHOWN);
+    let after = blocks.len().saturating_sub(first + limits.blocks);
     if after > 0 {
         lines.push(Line::styled(format!("… and {after} more blocks"), dim()));
     }
     if let Some(b) = blocks.get(picked) {
         let room = room.saturating_sub(rows(&lines, width));
-        lines.extend(call_stack_lines(heap, b, blocks.len(), width, room));
+        lines.extend(call_stack_lines(heap, b, blocks.len(), width, room, limits.frames));
     }
     // Where glibc keeps the free memory here, as the latest walk found it.
     let free: Vec<_> = heap.walked_free_in(start, end).collect();
@@ -412,21 +503,19 @@ fn mostly(app: &App, start: u64, end: u64) -> String {
     if percent == 0 { format!("{who} (<1%)") } else { format!("{who} ({percent}%)") }
 }
 
-/// Most frames of a call stack the inspector shows.
-const INSPECTOR_FRAMES: usize = 12;
-
 /// The call stack of a block, innermost first, a row for each function of
 /// the frames' sources (those the compiler inlined marked so, each with its
 /// file and line where known): the rows inside the allocator dimmed, the
 /// site bold, then its callers. A stack not named yet has a row for each
-/// frame, its address. At most [`INSPECTOR_FRAMES`] rows, fewer where the
-/// panel has fewer `room` rows left (see [`stack_shown`]).
+/// frame, its address. At most `most` rows, fewer where the panel has fewer
+/// `room` rows left (see [`stack_shown`]).
 fn call_stack_lines(
     heap: &mlv_core::heap::Heap,
     b: &CellBlock,
     of: usize,
     width: usize,
     room: usize,
+    most: usize,
 ) -> Vec<Line<'static>> {
     let Some(st) = heap.stack(b.stack).filter(|st| !st.frames.is_empty()) else { return Vec::new() };
     // Said here too: the inspector may lack the rows to reach the stack's end.
@@ -435,7 +524,7 @@ fn call_stack_lines(
     let mut lines = vec![kv("stack", which)];
     let rows = stack_rows(&st);
     let ends = |shown| stack_end(&st, rows.len(), shown).is_some() || !st.is_named();
-    let shown = stack_shown(rows.len(), INSPECTOR_FRAMES, room.saturating_sub(self::rows(&lines, width)), ends);
+    let shown = stack_shown(rows.len(), most, room.saturating_sub(self::rows(&lines, width)), ends);
     for (i, row) in rows.iter().enumerate().take(shown) {
         let style = match st.site_line {
             Some(site) if i == site => Style::new().bold(),
@@ -488,15 +577,13 @@ fn stack_end(st: &mlv_core::stacks::Stack, rows: usize, shown: usize) -> Option<
     }
 }
 
-/// Most frames of the call stack that made a mapping the inspector shows.
-const ORIGIN_FRAMES: usize = 8;
-
 /// Who made the memory under the cursor: the traced call, the function that
 /// made it, its thread and time; and the call stack, innermost first, the C
-/// library's and the allocator's frames dimmed and the call site bold, unless
-/// the cell holds blocks whose own stacks the inspector shows. The stack
-/// takes at most the `room` rows the panel has left (see [`stack_shown`]).
-fn origin_lines(app: &App, start: u64, end: u64, with_stack: bool, width: usize, room: usize) -> Vec<Line<'static>> {
+/// library's and the allocator's frames dimmed and the call site bold. At
+/// most `most` rows of the stack, none where the cell holds blocks whose own
+/// stacks the inspector shows, and no more than the `room` rows the panel
+/// has left (see [`stack_shown`]).
+fn origin_lines(app: &App, start: u64, end: u64, most: usize, width: usize, room: usize) -> Vec<Line<'static>> {
     let view = app.view();
     let Some(o) = view.origin_at(start).or_else(|| view.origins_in(start, end).next()) else { return Vec::new() };
     let mut lines = vec![
@@ -512,7 +599,7 @@ fn origin_lines(app: &App, start: u64, end: u64, with_stack: bool, width: usize,
             ),
         ),
     ];
-    let Some(st) = view.heap().stack(o.stack).filter(|st| with_stack && !st.frames.is_empty()) else { return lines };
+    let Some(st) = view.heap().stack(o.stack).filter(|st| most > 0 && !st.frames.is_empty()) else { return lines };
     if st.cut {
         lines.push(kv("", format!("its stack cut at {} frames", st.frames.len())));
     }
@@ -520,7 +607,7 @@ fn origin_lines(app: &App, start: u64, end: u64, with_stack: bool, width: usize,
     let site = view.call_site(o.stack).and_then(|site| st.lines().position(|l| l == site));
     let rows = stack_rows(&st);
     let ends = |shown| stack_end(&st, rows.len(), shown).is_some();
-    let shown = stack_shown(rows.len(), ORIGIN_FRAMES, room.saturating_sub(self::rows(&lines, width)), ends);
+    let shown = stack_shown(rows.len(), most, room.saturating_sub(self::rows(&lines, width)), ends);
     for (i, row) in rows.iter().enumerate().take(shown) {
         let style = match site {
             Some(s) if i == s => Style::new().bold(),

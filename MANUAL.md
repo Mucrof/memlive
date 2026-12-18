@@ -200,7 +200,8 @@ From top to bottom:
 - **The inspector**, beside the map, describes the cell under the cursor:
   its mapping and file, its pages in RAM, its RSS and PSS, and its heap
   blocks with the call stacks that allocated them. Under it, the legend
-  explains every color on screen.
+  explains every color on screen. `e` shows the whole inspector over the map
+  and the timeline, with the stacks in full.
 - **The timeline**: resident memory, live heap and events per second over
   the session, with the marks.
 - **A line with the main keys** of the tab shown.
@@ -210,6 +211,8 @@ lost, and its messages, warnings included. Then it explains every color and
 key.
 
 ### On a narrow terminal
+
+Below 90 columns the map has no inspector beside it: `e` shows it.
 
 Where the screen has no room for every column of a table, the table leaves
 out whole columns, the least useful first. The border under it gives what
@@ -254,6 +257,7 @@ the map half the cells of every row.
 
 | Key | |
 |---|---|
+| `e` | the whole inspector, over the map and the timeline: call stacks in full, and more of the cell's blocks and mappings. `j` `k`, PgUp, PgDn scroll it, `h` `l` go to the previous and the next cell; `e` or Esc closes it |
 | `i` `I` | next, previous block of the cursor's cell, with its call stack in the inspector |
 | `{` `}` | previous, next traced block; in a cell of 64 KiB or less, each of its blocks in turn, shown by the inspector |
 | `v` | select a range (an array, a run of blocks): the inspector totals it, `Z` fits it, `B` and `p` work on it; `v` or Esc ends it |

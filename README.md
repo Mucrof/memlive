@@ -151,7 +151,7 @@ it is and what: unmapped, reserved without access, or memlive's own.
 | `i` `I` | next, previous heap block in the cell, with the call stack that allocated it |
 | `W`, `R`, `p` | walk the heap, scan for leaks, find who points at a block |
 | `B` | biography: every recorded event that changed this cell |
-| `x` | hex view, with pointer following |
+| `e`, `x` | the whole inspector, with call stacks in full; hex view, with pointer following |
 | `/`, `n` `N` | find what memory holds (`"text"`, `x:de ad`, `=42`), or blocks by size or site; next, previous |
 | `d` | take a baseline; then green is what grew since, orange what shrank |
 | `1`–`8`, `?`, `q` | switch tabs, help, quit |

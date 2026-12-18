@@ -57,7 +57,7 @@ pub use grid::{
 pub use hex::{HEX_ROW_BYTES, HexSource, HexState, hex_top_limit, read_resident};
 pub use jobs::{BiographyNews, BiographyState, BiographyView, FindingsKind, FindingsState, FindingsView, Found};
 pub use keys::BIG_STEP;
-pub use tabs::{EventsTab, HelpTab, MallocTab, MappingsTab, SitesTab, SortKey, ThreadsTab};
+pub use tabs::{EventsTab, HelpTab, InspectorView, MallocTab, MappingsTab, SitesTab, SortKey, ThreadsTab};
 
 const STATUS_TTL: Duration = Duration::from_secs(4);
 
@@ -423,6 +423,8 @@ pub struct App {
     pub threads: ThreadsTab,
     pub sites: SitesTab,
     pub malloc: MallocTab,
+    /// The whole inspector over the map, while it is open (`e`).
+    pub inspector: InspectorView,
     /// The block of the cursor's cell whose call stack the inspector shows
     /// (`i` steps through them): the cell's address and the block's index
     /// among [`heapview::cell_blocks`].
@@ -538,6 +540,7 @@ impl App {
             threads: ThreadsTab { selected: 0, arenas: Default::default() },
             sites: SitesTab { selected: 0, sort: SiteSort::Live, open: None },
             malloc: MallocTab { selected: 0 },
+            inspector: InspectorView::default(),
             picked: None,
             solo: None,
             diff: None,
@@ -1138,6 +1141,7 @@ impl App {
             (g.hilbert, g.dense, g.borders, g.shading, g.bars);
         self.grid.true_scale = g.true_scale;
         self.minimap = other.minimap;
+        self.inspector.open = other.inspector.open;
         // The processes share one clock: the full-screen timeline stays open on
         // the same window of time.
         self.hold_timeline = other.hold_timeline;
