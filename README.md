@@ -10,9 +10,9 @@ running, record a session, and replay it later.
 
 ![memlive running examples/memdemo.py: a grid of colored cells maps the address space; a 256 MiB mapping lights up page by page and loses every other MiB; the view fits that mapping, pauses and steps back in time, returns to live, then shows the Sites, Mappings and Events tabs](assets/demo.gif)
 
-*The demo from Quick start: a 256 MiB mapping comes into RAM page by page,
-then gives every other MiB back to the kernel. The strip under the terminal
-describes each key as it is pressed; it is not part of memlive.*
+*`examples/memdemo.py`, from Quick start: a 256 MiB mapping comes into RAM
+page by page, then gives every other MiB back to the kernel. The strip under
+the terminal describes each key as it is pressed; it is not part of memlive.*
 
 ## What it is for
 
@@ -48,13 +48,15 @@ describes each key as it is pressed; it is not part of memlive.*
 ```
 cargo build --release
 sudo install -m 755 target/release/memlive /usr/local/bin/
-memlive run -- python3 examples/memdemo.py
+memlive demo                                  # a guided tour
+memlive run -- python3 examples/memdemo.py    # a program started under memlive
 ```
 
-The demo loops: it maps memory and touches it page by page, gives half of it
-back, maps memory that takes no RAM, and starts threads. Move with the arrow
-keys, zoom with `+` and `-`, press `?` for help and `q` to quit, which ends
-the demo too.
+The demo needs neither root nor a program of yours. It leads through what
+memlive shows, on small programs of its own: a leak, a fragmented heap, a use
+after free and more. Hints say what to look at and which key to press. With any
+other program, move with the arrow keys, zoom with `+` and `-`, press `?` for
+help and `q` to quit, which also ends a program that memlive started.
 
 Installing into `/usr/local/bin` matters for `sudo`: it usually searches
 only system directories, so `sudo memlive` would not find the binary in
@@ -94,6 +96,7 @@ memlive says when it cannot trace a program's allocator. The
 ## Usage
 
 ```
+memlive demo                 # learn memlive with programs of its own
 memlive run -- cmd args      # start a program and watch it from its first instruction
 memlive attach PID           # watch a running process of yours
 memlive top                  # pick a process from a list, by memory or by growth
