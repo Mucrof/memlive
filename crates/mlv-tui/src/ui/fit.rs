@@ -49,9 +49,77 @@ pub(super) fn joined(lead: &'static str, mut parts: Vec<Part>, width: usize) -> 
     Some(line)
 }
 
+/// `line` on as many rows of `width` columns as it takes. Its last span
+/// wraps between words, under where its text starts; what comes before it,
+/// a key or a name, stands on the first row alone.
+pub(super) fn wrapped(mut line: Line<'static>, width: usize) -> Vec<Line<'static>> {
+    if line.width() <= width || width == 0 {
+        return vec![line];
+    }
+    let Some(last) = line.spans.pop() else { return vec![line] };
+    let text = last.content.trim_start();
+    line.push_span(Span::raw(" ".repeat(last.content.len() - text.len())));
+    let lead = line.width();
+    // Where that leaves too little room, the rows after the first start
+    // further left.
+    const ROOM: usize = 20;
+    let indent = if width >= lead + ROOM { lead } else { lead.min(width / 3) };
+    let wide = |text: &str| Span::raw(text).width();
+    let mut rows = vec![String::new()];
+    let mut used = lead;
+    for word in text.split(' ') {
+        let mut word = word;
+        let mut row = rows.last().map_or("", |row| row);
+        let between = usize::from(!row.is_empty());
+        if used + between + wide(word) > width && (!row.is_empty() || indent + wide(word) <= width || used >= width) {
+            rows.push(String::new());
+            (used, row) = (indent, "");
+        }
+        if !row.is_empty() {
+            rows.last_mut().expect("a row").push(' ');
+            used += 1;
+        }
+        // One longer than a row breaks at the row's end.
+        while used + wide(word) > width {
+            let end = word.char_indices().nth(width - used).map_or(word.len(), |(at, _)| at);
+            rows.last_mut().expect("a row").push_str(&word[..end]);
+            rows.push(String::new());
+            (word, used) = (&word[end..], indent);
+        }
+        rows.last_mut().expect("a row").push_str(word);
+        used += wide(word);
+    }
+    let mut rows = rows.into_iter().map(|row| Span::styled(row, last.style));
+    line.extend(rows.next());
+    let style = line.style;
+    let rest = rows.map(|row| Line::from(vec![Span::raw(" ".repeat(indent)), row]).style(style));
+    std::iter::once(line).chain(rest).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_wraps_under_itself() {
+        let text = |line: Line<'static>, width| -> Vec<String> {
+            let rows = wrapped(line, width);
+            rows.iter().map(|row| row.spans.iter().map(|s| s.content.as_ref()).collect()).collect()
+        };
+        let key = || Line::from(vec![Span::raw("  b  "), Span::raw("contours between mappings")]);
+        assert_eq!(text(key(), 30), ["  b  contours between mappings"]);
+        assert_eq!(text(key(), 25), ["  b  contours between", "     mappings"]);
+        assert_eq!(text(key(), 16), ["  b  contours", "     between", "     mappings"]);
+        assert_eq!(text(key(), 12), ["  b  ", "    contours", "    between", "    mappings"]);
+        assert_eq!(text(Line::raw("  two words"), 8), ["  two", "  words"]);
+        assert_eq!(text(Line::raw("/a/path/without/spaces"), 9), ["/a/path/w", "ithout/sp", "aces"]);
+        for width in 0..40 {
+            let rows = text(key(), width);
+            let all: String = rows.iter().flat_map(|row| row.chars()).filter(|c| *c != ' ').collect();
+            assert_eq!(all, "bcontoursbetweenmappings", "nothing is lost at {width}");
+            assert!(width < 5 || rows.iter().all(|row| row.chars().count() <= width), "{width}: {rows:?}");
+        }
+    }
 
     #[test]
     fn the_highest_rank_goes_first_and_rank_0_stays() {

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use mlv_core::heap::NO_STACK;
 use mlv_core::pages::{PageFlags, PageRun};
 use mlv_core::vma::classify;
-use mlv_core::{Body, Event, Message, Perms, Source, Vma, VmaUsage};
+use mlv_core::{Body, Collector, Event, Message, Perms, Source, Vma, VmaUsage};
 use mlv_tui::app::Tab;
 use mlv_tui::{App, TargetSummary, ui};
 use ratatui::Terminal;
@@ -279,5 +279,33 @@ fn a_low_map_keeps_its_rows() {
         let strip = rows.iter().filter(|r| r.starts_with(" 0x7f0000001000") || r.starts_with(" looks ")).count();
         assert_eq!(strip, lines, "at 80×{h}: {rows:#?}");
         assert_eq!(app.grid_hits.map(|hits| hits.rows.len()), Some(cells), "rows of cells at 80×{h}");
+    }
+}
+
+/// Help says the same at every width: where one of its lines does not fit,
+/// they wrap, and no word of them is lost.
+#[test]
+fn help_says_the_same_at_every_width() {
+    let mut app = with_blocks();
+    let message = "a message as long as it takes to say what went wrong, ".repeat(4) + "and where";
+    app.ingest(Message::Events(vec![Event::warning(5 * S, Collector::Poller, message.as_str())]));
+    app.clear_status();
+    app.tab = Tab::Help;
+    let text = |app: &mut App, w: u16| -> Vec<String> {
+        let rows = rows(app, w, 900);
+        rows[4..].iter().take_while(|r| !r.starts_with('└')).map(|r| r.trim_matches('│').to_string()).collect()
+    };
+    let words = |text: Vec<String>| -> Vec<String> { text.join(" ").split_whitespace().map(String::from).collect() };
+    let whole = words(text(&mut app, 300));
+    assert!(whole.len() > 1000 && whole.join(" ").contains(&message), "{whole:?}");
+    for w in [60, 80, 89, 90, 100, 120, 150, 189] {
+        assert_eq!(words(text(&mut app, w)), whole, "at {w} columns");
+    }
+    // Where its lines do not fit, they are joined before they wrap: the first
+    // two rows of the text on reading the map are full.
+    for (w, full) in [(80, 65), (120, 105)] {
+        let rows = text(&mut app, w);
+        let at = rows.iter().position(|r| r.contains("Each row starts at the address")).expect("the text on the map");
+        assert!(rows[at..at + 2].iter().all(|r| r.trim().chars().count() > full), "at {w}: {:#?}", &rows[at..at + 2]);
     }
 }

@@ -8,6 +8,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::Paragraph;
 
 use crate::app::{App, Tab};
+use crate::ui::fit::wrapped;
 use crate::ui::{corefile, table_block};
 
 /// Help's first section: how each layer is collected, or why it is not; each
@@ -84,6 +85,39 @@ fn session_lines(app: &App) -> Vec<Line<'static>> {
     lines
 }
 
+/// The lines of Help with those that go on with the one before joined to it,
+/// for a screen too narrow for some of them. Such a line has nothing where a
+/// key stands, and the one before it was full. A line that starts something
+/// new there is marked by an alignment, which leaves its look as it is.
+fn joined_lines(lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
+    /// A line this long was broken where its words did not fit.
+    const FULL: usize = 75;
+    // The blank columns before a line's text, and the text.
+    let parts = |line: &Line<'static>| -> Option<(usize, String)> {
+        let text = line.spans.last()?.content.trim_start().to_string();
+        Some((line.width() - Span::raw(&text).width(), text))
+    };
+    let blank =
+        |line: &Line| line.spans.split_last().is_some_and(|(_, lead)| lead.iter().all(|s| s.content.trim().is_empty()));
+    let mut out: Vec<Line<'static>> = Vec::new();
+    // How long the line last joined was.
+    let mut before = 0;
+    for line in lines {
+        let here = parts(&line).filter(|(lead, _)| *lead > 0 && blank(&line));
+        let length = parts(&line).map_or(0, |(_, text)| text.chars().count());
+        let goes_on = here.as_ref().is_some_and(|(lead, _)| {
+            let new = line.alignment.is_some();
+            before >= FULL && !new && out.last().and_then(parts).is_some_and(|(above, _)| above == *lead)
+        });
+        match (goes_on, here, out.last_mut().and_then(|line| line.spans.last_mut())) {
+            (true, Some((_, text)), Some(above)) => above.content = format!("{} {text}", above.content).into(),
+            _ => out.push(line),
+        }
+        before = length;
+    }
+    out
+}
+
 /// The help tab: how to read the map first, then the keys. It scrolls, since
 /// it is taller than most terminals.
 pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
@@ -98,6 +132,9 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
     let key = |k: &str, what: &str| {
         Line::from(vec![Span::styled(format!("  {k:<21} "), Style::new().fg(Color::Cyan)), Span::raw(what.to_string())])
     };
+    // Under a key, but something new: a narrow screen does not join it to
+    // the line above.
+    let also = |what: &str| key("", what).left_aligned();
     let channel = |name: &str, what: &str| {
         Line::from(vec![
             Span::styled(format!("    {name:<7}"), Style::new().fg(Color::Cyan)),
@@ -147,20 +184,20 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("", "several: n N go through them. Names are read from the files on disk (symbol tables)"),
         key("c  C", "color by kind / permissions / object / page state / recent writes / recent accesses /"),
         key("", "sharing / site / thread / arena / block age / block size: c the next, C the previous"),
-        key("", "site: each heap block by the code that allocated it, and memory outside the allocator by the"),
+        also("site: each heap block by the code that allocated it, and memory outside the allocator by the"),
         key(
             "",
             "code that mapped it (mmap, mremap, brk, shmat), when that call was traced; the inspector's \"made by\"",
         ),
         key("", "and the Mappings tab name it, the Events tab follows each change with it (←)"),
-        key("", "block age and size: each cell takes its largest block's, from orange to blue: allocated in the"),
+        also("block age and size: each cell takes its largest block's, from orange to blue: allocated in the"),
         key("", "last second, 10 s, minute, or longer ago; up to 64 B, 1 KiB, 128 KiB, or larger"),
-        key("", "recent writes: while shown live, the program's soft-dirty bits are cleared each second (it then"),
+        also("recent writes: while shown live, the program's soft-dirty bits are cleared each second (it then"),
         key("", "takes a page fault per page it writes per second, about 1% of a core for the C++ testbed)"),
-        key("", "recent accesses (root): each second the pages in view are marked idle, and those read or"),
+        also("recent accesses (root): each second the pages in view are marked idle, and those read or"),
         key("", "written since are found (idle page tracking); pages shared with other processes, or not in"),
         key("", "RAM, are not tracked. It costs memlive about 1 µs of kernel time per page in RAM in view"),
-        key("", "sharing (copy-on-write view): pages in RAM that share their frame with other mappings; after"),
+        also("sharing (copy-on-write view): pages in RAM that share their frame with other mappings; after"),
         key("", "a fork, the parent's pages are shared with the child until one of them writes and copies"),
         key("", "them. As root, how many mappings share each frame (one other: the forked child)"),
         key("o", "shades on/off: a cell's color is darker the less of it is in RAM"),
@@ -211,7 +248,7 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
     // The program of a core file has ended already.
     if app.core.is_none() {
         lines.extend([
-            key("", "One is made by itself as the program exits, unless --no-leak-scan: the Sites tab then"),
+            also("One is made by itself as the program exits, unless --no-leak-scan: the Sites tab then"),
             key("", "shows what each site leaked, and memlive prints a report after you quit"),
         ]);
     }
@@ -293,7 +330,7 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("", "glibc's chunk headers, the size words between blocks, are dimmed"),
         key("", "the inspector reads the bytes from the cursor on as integers of 1 to 8 bytes, a double and a"),
         key("", "C string; for a pointer, it and the line under the view name the block it points into"),
-        key("", "in the past (a replay, or paused) it shows the latest contents kept with X, at or before the"),
+        also("in the past (a replay, or paused) it shows the latest contents kept with X, at or before the"),
         key("", "moment shown, that cover the cursor; the title names their mark and how long before that"),
         key("", "moment they were kept"),
         Line::raw(""),
@@ -314,7 +351,7 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("", "❚❚ at a moment of the past, ■ exited by then, ○ not started yet then)"),
         key("", "one clock for all: times count from the first process's start, every timeline spans them all,"),
         key("", "and pausing, moving in time or playing moves every process with the one shown"),
-        key("", "each child has its own rewind buffer; a forked child opens on its parent's view (the"),
+        also("each child has its own rewind buffer; a forked child opens on its parent's view (the"),
         key("", "copy-on-write view compares them); `memlive replay A.mlvr B.mlvr` shows recordings the same way"),
         Line::raw(""),
         section("Mouse"),
@@ -331,7 +368,15 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("Esc", "cancel a prompt, stop a search, clear the message"),
         key("q, Ctrl+C", "quit (a launched program is terminated)"),
     ]);
-    let text = Text::from(session.into_iter().chain(lines).collect::<Vec<_>>());
+    let width = area.width.saturating_sub(2) as usize;
+    let lines = if lines.iter().all(|line| line.width() <= width) { lines } else { joined_lines(lines) };
+    let lines = session.into_iter().chain(lines);
+    let text = Text::from(match area.width {
+        // Narrower than the column of keys, it shows nothing to read, and
+        // would only cost thousands of rows.
+        0..30 => lines.collect::<Vec<_>>(),
+        _ => lines.flat_map(|line| wrapped(line, width)).collect(),
+    });
     let total = text.lines.len() as u16;
     let last = total.saturating_sub(area.height.saturating_sub(2));
     app.help.scroll = app.help.scroll.min(last);
@@ -345,4 +390,36 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         " help · ? Esc back ".to_string()
     };
     f.render_widget(Paragraph::new(text).block(table_block(title)).scroll((app.help.scroll, 0)), area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sentence_over_several_lines_becomes_one() {
+        let under =
+            |key: &str, text: &str| Line::from(vec![Span::raw(format!("  {key:<3} ")), Span::raw(text.to_string())]);
+        let full = "a line as long as the columns it was broken for let it become, which goes on in the";
+        let lines = vec![
+            under("k", full),
+            under("", full),
+            under("", "next. A short line ends it."),
+            under("", "what follows a short line: not joined"),
+            under("l", full),
+            under("m", "another key"),
+            under("n", full),
+            under("", "something new under the same key").left_aligned(),
+        ];
+        let text: Vec<String> = joined_lines(lines).iter().map(|l| l.to_string()).collect();
+        let wanted = [
+            format!("  k   {full} {full} next. A short line ends it."),
+            "      what follows a short line: not joined".to_string(),
+            format!("  l   {full}"),
+            "  m   another key".to_string(),
+            format!("  n   {full}"),
+            "      something new under the same key".to_string(),
+        ];
+        assert_eq!(text, wanted);
+    }
 }
