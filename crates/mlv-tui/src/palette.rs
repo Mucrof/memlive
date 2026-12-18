@@ -151,6 +151,27 @@ impl ColorMode {
         cycle[if forward { after } else { before } % n]
     }
 
+    /// The modes of a session opened from a core file, which says nothing of
+    /// pages in RAM nor of who allocated a block: the heap's only once it was
+    /// walked (`heap`).
+    pub fn of_a_core(heap: bool) -> Vec<ColorMode> {
+        let mut modes = vec![ColorMode::Kind, ColorMode::Perms, ColorMode::Object];
+        if heap {
+            modes.extend([ColorMode::Arena, ColorMode::Size]);
+        }
+        modes
+    }
+
+    /// The mode after this one in `cycle`, or before it, from the last round to
+    /// the first; the first for a mode outside it.
+    pub fn step_in(self, cycle: &[ColorMode], forward: bool) -> ColorMode {
+        let n = cycle.len();
+        match cycle.iter().position(|m| *m == self) {
+            Some(i) => cycle[(i + if forward { 1 } else { n - 1 }) % n],
+            None => cycle[0],
+        }
+    }
+
     /// Whether a collector works only while the mode is shown: write heat,
     /// access heat and the copy-on-write scan.
     pub fn collected(self) -> bool {
@@ -740,12 +761,37 @@ pub fn perms_key(p: Perms) -> u64 {
     (p.read as u64) | (p.write as u64) << 1 | (p.exec as u64) << 2 | (p.shared as u64) << 3
 }
 
+/// Set in the class key of a mapping from a core file, which tells neither
+/// shared from private, and of one whose permissions it does not tell.
+const CORE_PERMS: u64 = 1 << 4;
+const PERMS_NOT_TOLD: u64 = 1 << 5;
+
+/// The class key of a core file's mapping for [`ColorMode::Perms`]: all whose
+/// permissions are not told are one class.
+pub fn core_perms_key(p: Perms, known: bool) -> u64 {
+    if known { perms_key(p) | CORE_PERMS } else { PERMS_NOT_TOLD }
+}
+
 fn perms_of_key(key: u64) -> Perms {
     Perms { read: key & 1 != 0, write: key & 2 != 0, exec: key & 4 != 0, shared: key & 8 != 0 }
 }
 
+/// The permissions of a class as `/proc` writes them, "r-xp", without the last
+/// letter for a core file's: "r-x".
+pub fn perms_letters(key: u64) -> String {
+    let letters = perms_of_key(key).to_string();
+    match key {
+        _ if key & PERMS_NOT_TOLD != 0 => "???".into(),
+        _ if key & CORE_PERMS != 0 => letters[..3].into(),
+        _ => letters,
+    }
+}
+
 /// "r-xp read/exec", for the legend.
 pub fn perms_label(key: u64) -> String {
+    if key & PERMS_NOT_TOLD != 0 {
+        return "not told by the core file".into();
+    }
     let p = perms_of_key(key);
     let what = match (p.read, p.write, p.exec) {
         (false, false, false) => "no access",
@@ -757,12 +803,15 @@ pub fn perms_label(key: u64) -> String {
         (false, false, true) => "exec only",
         (false, true, true) => "write/exec",
     };
-    format!("{p} {what}{}", if p.shared { ", shared" } else { "" })
+    format!("{} {what}{}", perms_letters(key), if p.shared { ", shared" } else { "" })
 }
 
 /// Every combination of read, write and execute has its own color; shared
 /// mappings are a lighter version of it.
 fn perms_rgb(key: u64) -> (u8, u8, u8) {
+    if key & PERMS_NOT_TOLD != 0 {
+        return ANON_OBJECT_RGB;
+    }
     let p = perms_of_key(key);
     let base = match (p.read, p.write, p.exec) {
         (false, false, false) => (130, 130, 130),

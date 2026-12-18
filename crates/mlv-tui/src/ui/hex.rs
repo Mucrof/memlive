@@ -56,6 +56,10 @@ pub(super) fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
         _ => Style::new().fg(Color::Yellow),
     };
     let title = match source {
+        HexSource::Present if app.core.is_some() => {
+            " memory in the core file · hjkl move · f follow pointer · Backspace back · g address · x close "
+                .to_string()
+        }
         HexSource::Present => {
             " memory · hjkl move · f follow pointer · Backspace back · g address · x close ".to_string()
         }
@@ -75,7 +79,7 @@ pub(super) fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
     f.render_widget(block, area);
     // The program's bytes change without an event saying so: while they are
     // read from the program, they are read again a few times a second.
-    if present && app.memory.is_some() && app.live().exited().is_none() {
+    if present && app.memory.is_some() && app.core.is_none() && app.live().exited().is_none() {
         app.redraw_by(std::time::Instant::now() + REREAD);
     }
     // One read per page per frame: of pages in RAM in the present, of the
@@ -137,7 +141,7 @@ pub(super) fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
         put(inner.x, sy, &format!("{addr:016x}"), dim());
         let x0 = inner.x + 18;
         if view.vma_at(addr).is_none() {
-            put(x0, sy, "unmapped", faint());
+            put(x0, sy, app.unmapped(), faint());
             continue;
         }
         let Some(data) = pages.get(&page) else { continue };

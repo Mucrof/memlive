@@ -8,7 +8,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::Paragraph;
 
 use crate::app::{App, Tab};
-use crate::ui::table_block;
+use crate::ui::{corefile, table_block};
 
 /// Help's first section: how each layer is collected, or why it is not; each
 /// layer's state; the losses; and the messages, with their time and source.
@@ -89,7 +89,10 @@ fn session_lines(app: &App) -> Vec<Line<'static>> {
 pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
     // Opening Help reads the session's messages.
     app.messages_read = app.session_ledger().message_count();
-    let session = session_lines(app);
+    let session = match &app.core {
+        Some(core) => corefile::help_lines(app, core, area.width.saturating_sub(2)),
+        None => session_lines(app),
+    };
     let section = |s: &str| Line::styled(s.to_string(), Style::new().fg(Color::White).bold());
     // At least one space after a key: the longest fill the column.
     let key = |k: &str, what: &str| {

@@ -14,7 +14,8 @@ use ratatui::style::Color;
 use crate::app::App;
 use crate::heapview::{CountBy, Holder, Holders, Solo, call_site_key, untraced};
 use crate::palette::{
-    ColorMode, Family, HeatAge, Hue, InRam, PageState, Shades, Sharing, SizeClass, kind_from_key, object_key,
+    ColorMode, Family, HeatAge, Hue, InRam, PageState, Shades, Sharing, SizeClass, core_perms_key, kind_from_key,
+    object_key,
 };
 
 /// How much of a cell its bar fills: the cell's mapped share, or in the
@@ -123,13 +124,15 @@ pub struct Look {
     pub fill: Option<Fill>,
     /// Allocator memory from before tracing started: drawn hatched.
     pub unknown: bool,
+    /// Nothing of its contents is in the core file shown: drawn `??`.
+    pub lacking: bool,
 }
 
 impl Look {
-    /// Whether the cell is drawn as "not scanned yet" (`??`) instead of
-    /// with its usual glyph.
+    /// Whether the cell is drawn as not known (`??`) instead of with its
+    /// usual glyph: not scanned yet, or not in the core file.
     pub fn unscanned(&self) -> bool {
-        self.in_ram == Some(InRam::Unscanned) || self.hue == Hue::Page(PageState::Unknown)
+        self.lacking || self.in_ram == Some(InRam::Unscanned) || self.hue == Hue::Page(PageState::Unknown)
     }
 
     /// The glyph the grid draws in both characters of the cell, before
@@ -274,6 +277,11 @@ impl<'a> Painter<'a> {
 
     /// The class key of a mapping, for `mlv_core::cells::summarize_row`.
     pub fn class_of(&self, vma: &Vma) -> u64 {
+        if self.app.color_mode == ColorMode::Perms
+            && let Some(m) = self.app.core.as_ref().and_then(|c| c.mapping(vma.start))
+        {
+            return core_perms_key(vma.perms, m.access_known());
+        }
         let key = self.app.color_mode.class_of(vma);
         if self.app.color_mode == ColorMode::Object
             && let Some(name) = &vma.name
@@ -338,8 +346,9 @@ impl<'a> Painter<'a> {
             self.seen.steps.insert(step);
         }
         let fill = self.bars.then(|| self.fill(cell, &hue, kept));
-        let look =
-            Look { base, rgb: shades.rgb(step), color: shades.color(step), in_ram, fill, unknown: cell.unknown, hue };
+        let lacking = self.app.core.as_ref().is_some_and(|c| c.lacks(addr, addr.saturating_add(self.bytes_per_cell)));
+        let (rgb, color) = (shades.rgb(step), shades.color(step));
+        let look = Look { base, rgb, color, in_ram, fill, unknown: cell.unknown, lacking, hue };
         *self.seen.hues.entry(look.hue.clone()).or_default() += 1;
         if self.app.grid.cursor == Some(addr) && self.app.hex.is_none() {
             self.seen.cursor = Some(look.clone());

@@ -5,6 +5,7 @@
 //! status line. The rest of its methods are in modules by subject:
 //!
 //! - `playback`: time, from the present to a moment of the recording.
+//! - `corefile`: what the keys do in a session opened from a core file.
 //! - `grid`: the map's place and scale, selections, jumps and search.
 //! - `hex`: the hex view.
 //! - `jobs`: work done beside the interface, whose results it polls for.
@@ -25,6 +26,7 @@ use mlv_core::walk::WalkBound;
 use mlv_core::{Body, Event, Message, Model};
 use mlv_format::Player;
 
+use crate::coreview::CoreView;
 use crate::eventfilter::EventFilter;
 use crate::flashes::Flashes;
 use crate::heapview::{self, Baseline, SiteSort, Solo};
@@ -33,6 +35,7 @@ use crate::legend::LegendMemory;
 use crate::palette::{ColorMode, KeyedHues, detect_truecolor};
 use crate::timeview::TimeView;
 
+mod corefile;
 mod grid;
 mod hex;
 mod jobs;
@@ -297,6 +300,9 @@ pub struct App {
     walk_announced: Option<u64>,
     /// True when replaying a file: there is no present to return to.
     pub replay: bool,
+    /// Of a session opened from a core file: what the file says besides the
+    /// model. Its one moment never changes.
+    pub core: Option<CoreView>,
     /// Nothing more will arrive: the collectors are gone (`memlive serve`
     /// went away) while the program may still run. A live view then says
     /// so instead of LIVE.
@@ -457,6 +463,7 @@ impl App {
             shown: std::cell::Cell::new(None),
             walk_announced: None,
             replay: false,
+            core: None,
             stream_ended: false,
             timeline: Timeline::default(),
             time_view: None,

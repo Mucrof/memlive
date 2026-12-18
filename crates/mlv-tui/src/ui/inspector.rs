@@ -105,7 +105,7 @@ pub(super) fn draw_inspector(f: &mut Frame, area: Rect, app: &App, seen: &Seen) 
         match shown {
             Some(v) => {
                 if at_start.is_none() {
-                    lines.push(Line::styled("(cell start unmapped; first mapping in it)", dim()));
+                    lines.push(Line::styled(format!("(cell start {}; first mapping in it)", app.unmapped()), dim()));
                 }
                 lines.push(Line::from(vec![
                     Span::styled("mapping ", dim()),
@@ -113,13 +113,17 @@ pub(super) fn draw_inspector(f: &mut Frame, area: Rect, app: &App, seen: &Seen) 
                 ]));
                 lines.push(kv("range", format!("{:#x}", v.start)));
                 lines.push(kv("", format!("…{:#x}", v.end)));
-                lines.push(kv("size", format!("{}  {}  {}", format_size(v.len()), v.perms, v.kind.label())));
+                let access = app.access_text(v);
+                lines.push(kv("size", format!("{}  {access}  {}", format_size(v.len()), v.kind.label())));
                 let room = left(&lines);
                 lines.extend(origin_lines(app, cursor, cell_end, no_blocks, width, room));
                 lines.extend(stack_lines(app, cursor, v));
                 if v.is_file_backed() {
                     lines.push(kv("file", format!("offset {:#x}", v.offset)));
-                    lines.push(kv("", format!("dev {:02x}:{:02x} inode {}", v.dev.0, v.dev.1, v.inode)));
+                    // A core file does not say which file it was.
+                    if app.core.is_none() {
+                        lines.push(kv("", format!("dev {:02x}:{:02x} inode {}", v.dev.0, v.dev.1, v.inode)));
+                    }
                 }
                 let in_ram = app.view().residency().counts(v.start, v.end);
                 if in_ram.known > 0 {
@@ -133,6 +137,7 @@ pub(super) fn draw_inspector(f: &mut Frame, area: Rect, app: &App, seen: &Seen) 
                     ));
                 }
                 match app.view().usage(v) {
+                    _ if app.core.is_some() => lines.extend(held_lines(app, v)),
                     Some(u) => {
                         lines
                             .push(kv("RSS", format!("{}  PSS {}", format_size_short(u.rss), format_size_short(u.pss))));
@@ -153,7 +158,7 @@ pub(super) fn draw_inspector(f: &mut Frame, area: Rect, app: &App, seen: &Seen) 
                 }
             }
             None => {
-                lines.push(Line::styled("nothing mapped in this cell", dim()));
+                lines.push(Line::styled(format!("nothing {} in this cell", app.mapped()), dim()));
                 if let Some(p) = app.view().prev_vma(cursor) {
                     lines.push(kv("before", format!("{} ends", p.display_name())));
                     lines.push(kv("", format!("{} below", format_size(cursor.saturating_sub(p.end)))));
@@ -172,7 +177,7 @@ pub(super) fn draw_inspector(f: &mut Frame, area: Rect, app: &App, seen: &Seen) 
                 lines.push(Line::raw(format!(
                     " {} {} {}",
                     format_size_short(v.len()),
-                    v.perms,
+                    app.access_text(v),
                     v.display_name().rsplit('/').next().unwrap_or("")
                 )));
             }
@@ -264,6 +269,9 @@ fn look_lines(app: &App, look: &Look) -> Vec<Line<'static>> {
     let (style, glyph) = cell_style(look, app.truecolor);
     let glyph = if app.grid.dense { "█" } else { glyph };
     let mut why = Vec::new();
+    if look.lacking {
+        why.push("contents not known".to_string());
+    }
     if look.unknown && !app.grid.dense {
         why.push("contents unknown".to_string());
     }
@@ -332,6 +340,10 @@ fn block_lines(app: &App, start: u64, end: u64, width: usize, room: usize) -> Ve
     for (i, b) in blocks.iter().enumerate().skip(first).take(SHOWN) {
         // A block a heap walk found has no age, thread or site of its own.
         let (when, site) = match (&b.pool, b.stack) {
+            (None, WALKED) if app.core.is_some() => ("in use".to_string(), String::new()),
+            (None, TCACHE_STRUCT) if app.core.is_some() => {
+                ("in use".to_string(), format!("glibc's per-thread cache of thread {}", thread_label(app, b.tid)))
+            }
             (Some(pool), _) => (format!("pool {pool} t{}", b.tid), site_text(heap, b.stack)),
             (None, WALKED) => {
                 (format!("found by the walk +{:.1}s", app.timeline.rel(b.born_ns)), site_name(heap, b.stack))
@@ -352,7 +364,9 @@ fn block_lines(app: &App, start: u64, end: u64, width: usize, room: usize) -> Ve
             Span::raw(format!("{} ", format_size_short(b.size))),
             Span::styled(when, dim()),
         ]));
-        lines.push(Line::styled(clip(&format!("  {site}"), width), dim()));
+        if !site.is_empty() {
+            lines.push(Line::styled(clip(&format!("  {site}"), width), dim()));
+        }
     }
     let after = blocks.len().saturating_sub(first + SHOWN);
     if after > 0 {
@@ -365,7 +379,8 @@ fn block_lines(app: &App, start: u64, end: u64, width: usize, room: usize) -> Ve
     // Where glibc keeps the free memory here, as the latest walk found it.
     let free: Vec<_> = heap.walked_free_in(start, end).collect();
     for &(s, e, state) in free.iter().take(2) {
-        let at = heap.last_walk.map(|w| format!(", as the walk at +{:.1}s found it", app.timeline.rel(w.ts_ns)));
+        let walk = heap.last_walk.filter(|_| app.core.is_none());
+        let at = walk.map(|w| format!(", as the walk at +{:.1}s found it", app.timeline.rel(w.ts_ns)));
         lines.push(Line::from(vec![
             Span::styled(format!("{s:#x} "), Style::new().fg(Color::White)),
             Span::raw(format!("{} free", format_size_short(e - s))),
@@ -540,7 +555,8 @@ fn stack_lines(app: &App, cursor: u64, v: &mlv_core::Vma) -> Vec<Line<'static>> 
         let t = app.view().threads().get(&tid)?;
         let now = t.sp.filter(|sp| *sp <= top).map(|sp| format_size_short(top - sp))?;
         let deepest = t.sp_lowest.filter(|sp| *sp <= top).map(|sp| format_size_short(top - sp)).unwrap_or_default();
-        Some(kv("depth", format!("{now} now, {deepest} deepest")))
+        // One moment of it, in a core file.
+        Some(kv("depth", if app.core.is_some() { now } else { format!("{now} now, {deepest} deepest") }))
     };
     if v.name.as_deref() == Some("[stack]") {
         lines.push(kv("thread", format!("{} (main)", thread_label(app, app.target.pid))));
@@ -557,7 +573,8 @@ fn stack_lines(app: &App, cursor: u64, v: &mlv_core::Vma) -> Vec<Line<'static>> 
     } else if st.exact {
         lines.push(kv("part", format!("thread stack, {}", format_size_short(st.end - st.start))));
     } else {
-        // Created before tracing started: bounds are the whole mapping.
+        // Created before tracing started, or seen in a core file: bounds are
+        // the whole mapping.
         lines.push(kv("part", format!("thread stack, {} mapping", format_size_short(st.end - st.start))));
     }
     lines.push(kv("thread", who));
@@ -567,9 +584,41 @@ fn stack_lines(app: &App, cursor: u64, v: &mlv_core::Vma) -> Vec<Line<'static>> 
     lines
 }
 
+/// How much of a core file's mapping is known, from where, and why not the rest;
+/// and whether its permissions are all told.
+fn held_lines(app: &App, v: &mlv_core::Vma) -> Vec<Line<'static>> {
+    let Some(m) = app.core.as_ref().and_then(|c| c.mapping(v.start)) else { return Vec::new() };
+    let mut lines = Vec::new();
+    if m.as_loaded {
+        lines.push(kv("perm", "from its file's headers"));
+    } else if !m.access_known() {
+        lines.push(kv("perm", "? is not told by the core file"));
+    }
+    if m.no_access() {
+        return lines;
+    }
+    let parts = [(m.held, "in the core file"), (m.from_file, "from the file mapped"), (m.unknown(), "not known:")];
+    for (i, (bytes, what)) in parts.into_iter().filter(|(bytes, _)| *bytes > 0).enumerate() {
+        lines.push(kv(if i == 0 { "bytes" } else { "" }, format!("{} {what}", format_size_short(bytes))));
+    }
+    lines.extend(m.missing.as_deref().map(|why| kv("", why)));
+    lines
+}
+
 /// Residency of the cursor's cell: its one mapped page, wherever in the
 /// cell it lies, described exactly, or counts.
 fn page_lines(app: &App, start: u64, end: u64) -> Vec<Line<'static>> {
+    // Which pages were in RAM is in no core file. One writes nothing for pages
+    // of zeros, though, and that says something of them.
+    if let Some(core) = &app.core {
+        let memory = app.memory.as_deref().filter(|_| end - start <= PAGE_SIZE && core.known_in(start, end) > 0);
+        return match memory.and_then(|m| m.written(start, end)) {
+            Some(parts) if parts.is_empty() => {
+                vec![kv("page", "zeros: a hole in the core file,"), kv("", "never touched, or a guard page")]
+            }
+            _ => Vec::new(),
+        };
+    }
     let page_start = start - start % PAGE_SIZE;
     let page_end = end.next_multiple_of(PAGE_SIZE);
     let mapped = || app.view().overlapping(page_start, page_end);

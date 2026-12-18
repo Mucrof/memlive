@@ -22,6 +22,7 @@ pub(super) fn draw_header(f: &mut Frame, area: Rect, app: &App) {
     let t = &app.target;
     let what = if t.cmdline.is_empty() { t.name.clone() } else { t.cmdline.clone() };
     let mode = match t.parent {
+        _ if app.core.is_some() => "core file".into(),
         Some(parent) => format!("child of {parent}"),
         None if t.launched => "run".into(),
         None => "attach".into(),
@@ -36,7 +37,12 @@ pub(super) fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         left.push_span(Span::styled("  ⇒ ", dim()));
         left.push_span(Span::raw(name.to_string()).bold());
     }
+    let ended = app.core.as_ref().map(|c| match &c.signal {
+        Some(signal) => Span::styled(format!("■ {signal} "), Style::new().fg(Color::Red).bold()),
+        None => Span::styled("■ NO SIGNAL ", Style::new().fg(Color::DarkGray).bold()),
+    });
     let state = match (&app.mode, exit_text(app)) {
+        _ if ended.is_some() => ended.unwrap_or_default(),
         (Mode::Live, Some(text)) => Span::styled(format!("■ {text} "), Style::new().fg(Color::Red).bold()),
         (Mode::Live, None) if app.stream_ended => {
             Span::styled("■ COLLECTION ENDED ", Style::new().fg(Color::DarkGray).bold())
@@ -116,17 +122,25 @@ fn second_line(app: &App, width: u16) -> (Line<'static>, Line<'static>) {
         let style = if drift == 0 { dim() } else { Style::new().fg(Color::Yellow) };
         part(3, vec![Span::styled(format!("  drift {}", sz(drift)), style)]);
     }
-    part(4, vec![Span::styled("  RSS ", dim()), Span::raw(sz(c.rss))]);
-    part(
-        12,
-        vec![Span::styled(
-            format!(" (anon {} file {} shmem {})", sz(c.rss_anon), sz(c.rss_file), sz(c.rss_shmem)),
-            dim(),
-        )],
-    );
-    part(10, vec![Span::styled("  peak ", dim()), Span::raw(sz(c.rss_peak))]);
-    part(11, vec![Span::styled("  swap ", dim()), Span::raw(sz(c.swap))]);
-    part(9, vec![Span::styled("  VSZ ", dim()), Span::raw(sz(app.view().mapped_bytes()))]);
+    // A core file says nothing of memory in RAM, but holds part of it.
+    if let Some(core) = &app.core {
+        let held = core.mappings.iter().map(|m| m.held).sum();
+        part(4, vec![Span::styled("  in the core file ", dim()), Span::raw(sz(held))]);
+    } else {
+        part(4, vec![Span::styled("  RSS ", dim()), Span::raw(sz(c.rss))]);
+        part(
+            12,
+            vec![Span::styled(
+                format!(" (anon {} file {} shmem {})", sz(c.rss_anon), sz(c.rss_file), sz(c.rss_shmem)),
+                dim(),
+            )],
+        );
+        part(10, vec![Span::styled("  peak ", dim()), Span::raw(sz(c.rss_peak))]);
+        part(11, vec![Span::styled("  swap ", dim()), Span::raw(sz(c.swap))]);
+    }
+    // A core file that can leave mappings out does not tell how much there was.
+    let size = if app.mapped() == "listed" { "  listed " } else { "  VSZ " };
+    part(9, vec![Span::styled(size, dim()), Span::raw(sz(app.view().mapped_bytes()))]);
     part(8, vec![Span::styled("  mappings ", dim()), Span::raw(app.view().vma_count().to_string())]);
     part(7, vec![Span::styled("  threads ", dim()), Span::raw(app.view().threads().len().to_string())]);
     // Child processes, once there are any: all those started so far, since

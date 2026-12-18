@@ -80,6 +80,24 @@ shown as a program's is. Otherwise, a crafted file is read as a genuine
 one: what its events claim, as the pages a scan found in RAM, can still
 make the replayed model large.
 
+### Core files made by others
+
+A core file is read as data: nothing in it is run. Every offset, count and
+size in it is checked before use. Mappings that cannot be, such as two at
+one place, are left out and counted; at most 1 048 576 program headers,
+131 072 threads and 64 MiB of a note are read; and nothing is set aside for
+what the file only claims to hold, so that a small file that claims
+terabytes opens in little memory. The walk of its heap takes at most half of
+the memory available when it starts.
+
+A core file names the program and the libraries it had mapped, and `memlive
+core` looks those paths up on this machine, for the code the core file
+leaves out and the names of functions. A path can lead anywhere you may
+read. Only a regular file of at most 1 GiB is opened, and only its ELF
+headers are read unless its build ID and program headers are those the core
+file holds. `memlive core` needs no root: there is no reason to run it with
+sudo.
+
 ## What memlive writes as root
 
 Everything memlive writes belongs to the user who ran sudo. A recording,

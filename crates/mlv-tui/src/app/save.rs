@@ -29,6 +29,9 @@ impl App {
         if let Some(s) = &self.saving {
             return self.set_status(format!("still saving to {}: one copy at a time", s.path.display()));
         }
+        if self.core.is_some() {
+            return self.set_status("there is nothing to save: the core file holds all that is shown");
+        }
         if self.saver.is_none() {
             return self.set_status(match (self.replay, &self.recording) {
                 (true, _) => "a replay shows a recording that is saved already",

@@ -46,6 +46,8 @@ mod cli;
 #[cfg(feature = "collect")]
 mod collectors;
 #[cfg(feature = "collect")]
+mod corefile;
+#[cfg(feature = "collect")]
 mod doctor;
 #[cfg(feature = "collect")]
 mod follow;
@@ -230,6 +232,8 @@ fn run_command() -> Result<()> {
         Command::View { socket, record, no_dvr, rewind_limit, site_rule: _ } => {
             remote::view(&socket, record, no_dvr, rewind_limit)
         }
+        #[cfg(feature = "collect")]
+        Command::Core { file } => corefile::open(&file),
         Command::Replay { files, site_rule: _ } => replay(&files),
         Command::Export { file, format, at, range, output, site_rule: _ } => export(&file, format, at, range, output),
         #[cfg(feature = "collect")]

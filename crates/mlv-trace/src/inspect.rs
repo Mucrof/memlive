@@ -7,11 +7,13 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::ControlFlow;
 use std::path::Path;
+use std::sync::Arc;
 
 use blazesym::SymType;
 use blazesym::inspect::Inspector;
 use blazesym::inspect::source::{Elf, Source};
 use mlv_core::symbols::{FoundSymbol, MappedFile, SymbolFinder, SymbolKind, SymbolSearch, bare_name, named};
+use mlv_proc::corefile::{CoreFile, OnDisk};
 
 use crate::demangle::demangle;
 
@@ -25,11 +27,19 @@ pub struct ElfSymbols {
     /// The live program whose view of the file system (its root in /proc)
     /// the files are opened in; a replay reads the files by their paths.
     pid: Option<u32>,
+    /// The core file whose program's files are searched: those found to be the
+    /// very ones.
+    core: Option<Arc<CoreFile>>,
 }
 
 impl ElfSymbols {
     pub fn new(pid: Option<u32>) -> ElfSymbols {
-        ElfSymbols { pid }
+        ElfSymbols { pid, core: None }
+    }
+
+    /// For the program of a core file.
+    pub fn of_core(core: Arc<CoreFile>) -> ElfSymbols {
+        ElfSymbols { pid: None, core: Some(core) }
     }
 
     /// For the live program `pid`, whose files may be in another mount
@@ -45,6 +55,9 @@ impl ElfSymbols {
     /// others run on has none.
     fn open(&self, path: &str, inode: u64) -> std::io::Result<mlv_proc::mapped::MappedFile> {
         use mlv_proc::mapped::{MAX_FILE_BYTES, open_in};
+        if let Some(core) = &self.core {
+            return core.file(inode);
+        }
         let root = self.pid.map(|pid| mlv_proc::target::memory_file(pid, "root")).filter(|r| r.exists());
         open_in(root.as_deref(), Path::new(path), inode, MAX_FILE_BYTES)
     }
@@ -68,6 +81,11 @@ impl SymbolFinder for ElfSymbols {
         let (mut exact, mut partial) = (Vec::new(), Vec::new());
         let inspector = Inspector::new();
         for (path, maps) in by_path {
+            // A core file tells which files are data, with nothing to search.
+            let info = self.core.as_ref().and_then(|core| core.file_info(maps[0].inode));
+            if info.is_some_and(|f| f.on_disk == OnDisk::Data) {
+                continue;
+            }
             let opened = match self.open(path, maps[0].inode) {
                 Ok(f) => f,
                 // Devices and other special files the program maps are not

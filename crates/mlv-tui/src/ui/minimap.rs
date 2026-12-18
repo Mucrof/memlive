@@ -14,6 +14,16 @@ use crate::palette::{kind_rgb, to_color};
 /// Rows of braille the minimap takes.
 pub(super) const MINIMAP_ROWS: u16 = 8;
 
+/// What a lit dot stands for: memory in RAM, or only mapped memory while no
+/// page was scanned, as none ever is in a core file.
+fn lit_by(app: &App) -> &'static str {
+    match (app.view().residency().is_empty(), app.core.is_some()) {
+        (false, _) => "in RAM",
+        (true, true) => "mapped",
+        (true, false) => "mapped (no page scanned)",
+    }
+}
+
 /// The minimap: every accessible mapping of the address space, one after the
 /// other without the gaps between them, in braille characters of 2 by 4 dots.
 /// Each dot stands for an equal share of the mapped bytes and is lit where a
@@ -59,11 +69,7 @@ pub(super) fn minimap_lines(app: &App, width: usize, rows: usize) -> Vec<Line<'s
     }
     const BITS: [[u32; 2]; 4] = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
     let mut lines = vec![Line::styled(
-        format!(
-            "minimap · a dot is {} · lit: {} (M)",
-            format_size_short(per_dot),
-            if scanned { "in RAM" } else { "mapped (no page scanned)" }
-        ),
+        format!("minimap · a dot is {} · lit: {} (M)", format_size_short(per_dot), lit_by(app)),
         Style::new().fg(Color::White),
     )];
     for cy in 0..rows {
@@ -112,11 +118,7 @@ pub(super) fn draw_minimap_image(f: &mut Frame, area: Rect, app: &App, g: crate:
     let scanned = !view.residency().is_empty();
     f.render_widget(
         Line::styled(
-            format!(
-                "minimap · a pixel is {} · bright: {} (M)",
-                format_size_short(per_pixel),
-                if scanned { "in RAM" } else { "mapped (no page scanned)" }
-            ),
+            format!("minimap · a pixel is {} · bright: {} (M)", format_size_short(per_pixel), lit_by(app)),
             Style::new().fg(Color::White),
         ),
         Rect { height: 1, ..area },

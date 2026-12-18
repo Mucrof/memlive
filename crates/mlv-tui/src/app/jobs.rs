@@ -182,6 +182,14 @@ impl App {
             return;
         }
         self.walk_announced = Some(w.ts_ns);
+        if self.core.is_some() {
+            let of = self.live.heap().total();
+            let mut text = format!("the heap is walked: {} in {} blocks", format_size(of.live_bytes), of.live_count);
+            if w.skipped > 0 {
+                text.push_str(&format!("; {} could not be: Help says which", crate::ui::corefile::parts(w.skipped)));
+            }
+            return self.set_status(text);
+        }
         let blocks = |n: u64| if n == 1 { "1 block".to_string() } else { format!("{n} blocks") };
         let mut text = format!(
             "heap walk: {} chunks, {} from before tracing found, {} chunks free in threads' caches; \
@@ -313,6 +321,10 @@ impl App {
         };
         let blocks: Vec<(u64, u64)> = self.live.heap().allocations().map(|(a, al)| (a, a + al.size.max(1))).collect();
         if what == FindingsKind::Leaks {
+            if blocks.is_empty() && self.core.is_some() {
+                self.set_status("no blocks known: the heap is being walked, or could not be (see Help)");
+                return;
+            }
             if blocks.is_empty() {
                 self.set_status("no live blocks known: a leak scan needs traced allocations or a heap walk (W)");
                 return;

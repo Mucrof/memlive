@@ -11,6 +11,8 @@
 //! - `map`, `hex` and `minimap`: the Map tab's grid, the hex view that can
 //!   take its place, and the minimap under the inspector.
 //! - `inspector`: the panel beside the map.
+//! - `corefile`: what a core file's session has in place of the timeline, and of
+//!   the mappings' and threads' tables.
 //! - `mappings`, `threads`, `sites`, `stats`, `malloc`, `events` and
 //!   `help`: the other tabs, with `findings` for the pointer scans and the
 //!   biographies the Events tab shows.
@@ -41,6 +43,7 @@ use crate::ui::sites::draw_sites;
 use crate::ui::stats::draw_stats;
 use crate::ui::threads::draw_threads;
 
+pub(crate) mod corefile;
 mod events;
 mod findings;
 mod header;
@@ -157,6 +160,8 @@ pub fn draw_in(f: &mut Frame, area: Rect, app: &mut App) {
     }
     match app.tab {
         Tab::Map => draw_map_tab(f, body, app, plan),
+        Tab::Mappings if app.core.is_some() => corefile::draw_mappings(f, body, app),
+        Tab::Threads if app.core.is_some() => corefile::draw_threads(f, body, app),
         Tab::Mappings => draw_mappings(f, body, app),
         Tab::Sites => draw_sites(f, body, app),
         Tab::Stats => draw_stats(f, body, app),
@@ -168,7 +173,10 @@ pub fn draw_in(f: &mut Frame, area: Rect, app: &mut App) {
     app.update_rates();
     draw_header(f, header, app);
     draw_tabs(f, tabs, app);
-    timeview::draw_panel(f, timeline, app);
+    match &app.core {
+        Some(core) => corefile::draw_panel(f, timeline, app, core),
+        None => timeview::draw_panel(f, timeline, app),
+    }
     draw_status(f, status, app);
 }
 
@@ -273,8 +281,8 @@ pub(crate) fn put(buf: &mut Buffer, x: u16, y: u16, symbol: &str, style: Style) 
 
 pub(crate) fn thread_label(app: &App, tid: u32) -> String {
     match app.view().threads().get(&tid) {
-        Some(t) => format!("{tid} {}", t.name),
-        None => tid.to_string(),
+        Some(t) if !t.name.is_empty() => format!("{tid} {}", t.name),
+        _ => tid.to_string(),
     }
 }
 

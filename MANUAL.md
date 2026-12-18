@@ -16,6 +16,7 @@ and the Help tab (`?`) of a running session lists every key.
 - [With or without root](#with-or-without-root)
 - [Languages and allocators](#languages-and-allocators)
 - [Recording, replay and export](#recording-replay-and-export)
+- [Core files](#core-files)
 - [Options and environment](#options-and-environment)
 - [Annotating your program](#annotating-your-program)
 - [Troubleshooting](#troubleshooting)
@@ -136,6 +137,7 @@ there the full build stops at once with a message that says so.
 | `view SOCKET` | Show what `serve` collects. |
 | `replay FILE...` | Replay recordings. |
 | `export FILE --format FORMAT` | Export a recording for other tools. |
+| `core FILE` | Look at a core file, a program's memory as a crash left it (see [Core files](#core-files)). |
 | `doctor [PID]` | Report what this machine allows, and with a PID whether that process can be watched, and how attaching as root would trace its allocations (the agent, uprobes or nothing) and why: a static program, a malloc of its own, a Rust allocator crate, musl, a seccomp filter, a stop by job control, a debugger. As root it also loads the eBPF programs and measures what tracing an allocation costs. |
 
 ### serve and view
@@ -696,6 +698,83 @@ quit: recordings are finished, and a program it started is ended. Under
 Stopped so, or by Ctrl-C, while `run` or `record` still prepares the
 program it was given, memlive never starts it and records nothing: it
 says "interrupted before NAME was started", in the log of `--log` too.
+
+## Core files
+
+A core file holds a program's memory, its threads and their registers as
+they were at one moment. The kernel writes one when a signal ends a
+program, and gdb's `gcore` writes one of a program that runs on.
+
+```
+memlive core core.1234
+```
+
+shows it as a session that does not change. It needs no root, and neither
+the program nor gdb.
+
+**What happened comes first.** In the timeline's place, a panel says which
+signal ended the program, the address it names and what that means, which
+thread got it, and the code that thread was in, with its file and line
+where the program has debug information. The map starts at that address if
+memory is mapped there. Nothing is at a null or wild pointer: the map then
+starts at the thread's stack, which holds the variables and callers that
+led to it (`x` shows the bytes). `E` goes back there.
+
+**What works as on a live program:**
+
+- the map by kind, permissions, backing object, arena and block size;
+- the hex view, with `f` to follow a pointer;
+- the heap: memlive walks it once, as it opens the file, for the blocks on
+  the map and the Stats and Malloc tabs;
+- who points at a block (`p`) and the leak scan (`R`);
+- `g`, for addresses, mappings and functions.
+
+The Threads tab lists every thread with the code it was in, the one that
+got the signal first, and the registers of the one selected with what they
+point to.
+
+**What no core file says**, memlive does not show: which pages were in RAM,
+the names of the threads but for the main one, which code allocated a
+block, and when anything happened. The keys that need it say why they do
+nothing. Three things are shown as they are known:
+
+- **Permissions** have three letters, as no core file tells shared from
+  private, and `?` stands for one the file does not tell. gdb marks all it
+  writes readable, and leaves code out: the permissions of a program's or
+  library's part are then those its own file asks for, which the inspector
+  says ("from its file's headers").
+- **Contents that are not known** are drawn `??`, and the inspector and the
+  hex view say why. Core files leave out the code and constants of programs
+  and libraries. memlive reads those from the file at the same path, but
+  only if it is the very one: with the build ID and the program headers that
+  the core file holds. After an upgrade, or on another machine, they stay
+  unknown.
+- **Addresses** where a file of gdb's lists no mapping are called *unlisted*,
+  not unmapped: gdb leaves out the kernel's own pages (`[vvar]`) and memory
+  the program marked not to be dumped, without a word.
+
+**Where core files come from:**
+
+| | |
+|---|---|
+| `ulimit -c unlimited`, then run the program | the kernel writes the file that `/proc/sys/kernel/core_pattern` names, `core` in most cases, unless that pipes it to a program, as below |
+| `coredumpctl dump -o core` | the latest crash systemd kept; a PID or a program's name picks another |
+| `apport-unpack REPORT DIR` | Ubuntu's crash reports, in `/var/crash`: the core file is `DIR/CoreDump` |
+| `gcore -o core PID` | a running program, which goes on afterwards: gdb writes `core.PID` |
+
+**A file can lack more.** The panel and Help say so:
+
+- One cut short, by `ulimit -c` or a full disk, opens with what it has.
+- gdb gives up on a mapping at the first page it cannot read, and leaves
+  zeros for the rest. With glibc 2.42 and later on Linux 6.13 and later,
+  that loses the stacks of all threads but the main one, which share
+  mappings with guard pages in them. memlive shows them as not known. The
+  kernel's own core files have them.
+- A leak scan names the memory it could not read: a block may be pointed at
+  from there.
+
+A compressed file is refused with the command that unpacks it, and one of
+another kind of machine, or of a 32-bit program, by name.
 
 ## Options and environment
 

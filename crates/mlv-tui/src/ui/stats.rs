@@ -10,6 +10,7 @@ use ratatui::widgets::{Cell, Paragraph, Row, Table, Wrap};
 
 use crate::app::App;
 use crate::heapview::{arena_rows, settled_error_count};
+use crate::ui::corefile::{NEVER_HELD, NOT_WALKED, arena_notes, draw_nothing, parts};
 use crate::ui::{dim, table_block};
 
 /// Per arena: how much is live, free, resident, and how fragmented the
@@ -31,12 +32,15 @@ pub(super) fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
     ])
     .areas(area);
     f.render_widget(Paragraph::new(own).wrap(Wrap { trim: false }), own_area);
-    f.render_widget(
-        Paragraph::new(losses)
-            .wrap(Wrap { trim: false })
-            .block(table_block(" losses, and the layers they touched ".into())),
-        losses_area,
-    );
+    let title = match app.core {
+        Some(_) => " what the core file lacks ",
+        None => " losses, and the layers they touched ",
+    };
+    f.render_widget(Paragraph::new(losses).wrap(Wrap { trim: false }).block(table_block(title.into())), losses_area);
+    if app.core.is_some() && heap.last_walk.is_none() {
+        // Only the walk tells a core file's blocks.
+        return draw_nothing(f, table_area, "stats", &[NOT_WALKED]);
+    }
     let rows = arena_rows(app.view());
     let size = |b: u64| format_size_short(b);
     let malloc = heap.malloc.clone();
@@ -47,17 +51,19 @@ pub(super) fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
         Some(_) => "?".to_string(),
         None => "-".to_string(),
     };
+    // What was in RAM is in no core file.
+    let in_ram = |b: u64| if app.core.is_some() { "?".to_string() } else { size(b) };
     let table_rows: Vec<Row> = rows
         .iter()
         .map(|r| {
             Row::new(vec![
                 Cell::from(format!("{}{}", r.name(), if r.partly_unknown { " *" } else { "" })),
                 Cell::from(size(r.usable)),
-                Cell::from(size(r.resident)),
+                Cell::from(in_ram(r.resident)),
                 Cell::from(size(r.live)),
                 Cell::from(r.blocks.to_string()),
                 Cell::from(size(r.free())),
-                Cell::from(size(r.bloat())),
+                Cell::from(in_ram(r.bloat())),
                 Cell::from(if r.standalone() { "-".into() } else { trim(r) }),
                 Cell::from(if r.standalone() { "-".into() } else { size(r.largest_free) }),
                 Cell::from(if r.standalone() { "-".into() } else { format!("{:.0}%", 100.0 * r.fragmentation()) }),
@@ -92,17 +98,26 @@ pub(super) fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
     } else {
         format!("{} frees of blocks untraced or lost", heap.frees_of_unknown)
     };
-    let title = format!(
-        " stats · {} live in {} blocks · {} allocations, {} frees · {unknown} · {} inferred frees ",
-        size(t.live_bytes),
-        t.live_count,
-        t.allocs,
-        t.frees,
-        heap.inferred_frees
-    );
+    let title = match app.core {
+        Some(_) => format!(" stats · {} live in {} blocks ", size(t.live_bytes), t.live_count),
+        None => format!(
+            " stats · {} live in {} blocks · {} allocations, {} frees · {unknown} · {} inferred frees ",
+            size(t.live_bytes),
+            t.live_count,
+            t.allocs,
+            t.frees,
+            heap.inferred_frees
+        ),
+    };
     f.render_widget(Table::new(table_rows, widths).header(header).block(table_block(title)), table_area);
     let blocks = |n: u64| if n == 1 { "1 block".to_string() } else { format!("{n} blocks") };
     let walk = match heap.last_walk {
+        Some(w) if app.core.is_some() => format!(
+            " {} chunks in glibc's records, {} of them in use{}",
+            w.chunks,
+            w.in_use,
+            if w.skipped > 0 { format!("; {} not walked (Help says which)", parts(w.skipped)) } else { String::new() },
+        ),
         Some(w) => format!(
             " heap walk +{:.1}s: {} chunks, {} from before tracing found, {} that tracing thought live were free, \
              threads stopped {:.1} ms{}{}{} (W walks again; A walks the whole heap)",
@@ -124,6 +139,10 @@ pub(super) fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
         }
         None => " no heap walk yet: blocks from before tracing are unknown until freed (W walks the heap)".into(),
     };
+    if app.core.is_some() {
+        f.render_widget(Paragraph::new(arena_notes(walk)), notes);
+        return;
+    }
     let text = vec![
         Line::styled(walk, Style::new().fg(Color::White)),
         Line::styled(" usable: mapped with access · in RAM: resident pages · live: bytes in traced blocks", dim()),
@@ -170,7 +189,7 @@ fn own_line(app: &App) -> Line<'static> {
                 None => format!(" · recording {bytes}, {place} ({})", r.path.display()),
             }));
         }
-        None if app.replay => {}
+        None if app.replay || app.core.is_some() => {}
         None => spans.push(Span::styled(" · no rewind buffer (--no-dvr)", dim())),
     }
     if app.served {
@@ -202,6 +221,11 @@ fn wrapped_rows(line: &Line, width: u16) -> u16 {
 /// The losses of the model shown, kind by kind, then the state of each layer
 /// they touched.
 fn loss_lines(app: &App) -> Vec<Line<'static>> {
+    if let Some(core) = &app.core {
+        let style = Style::new().fg(Color::Yellow);
+        let lacks = core.missing.iter().map(|m| Line::styled(format!(" {m}"), style));
+        return lacks.chain([Line::styled(format!(" {NEVER_HELD}"), dim())]).collect();
+    }
     let ledger = app.view().ledger();
     let rel = |ts: u64| format!("+{:.1}s", app.timeline.rel(ts));
     let mut lines = Vec::new();

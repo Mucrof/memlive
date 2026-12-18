@@ -19,15 +19,20 @@ pub enum SortKey {
     Size,
     Rss,
     Swap,
+    /// How much of it a core file holds.
+    InCore,
 }
 
 impl SortKey {
-    pub(super) fn next(self) -> SortKey {
+    /// The order after this one, of a live program's mappings or of a core
+    /// file's (`core`).
+    pub(super) fn next(self, core: bool) -> SortKey {
         match self {
             SortKey::Address => SortKey::Size,
+            SortKey::Size if core => SortKey::InCore,
             SortKey::Size => SortKey::Rss,
             SortKey::Rss => SortKey::Swap,
-            SortKey::Swap => SortKey::Address,
+            SortKey::Swap | SortKey::InCore => SortKey::Address,
         }
     }
 
@@ -37,6 +42,7 @@ impl SortKey {
             SortKey::Size => "size",
             SortKey::Rss => "RSS",
             SortKey::Swap => "swap",
+            SortKey::InCore => "bytes in the core file",
         }
     }
 }
@@ -99,6 +105,10 @@ impl App {
             SortKey::Size => v.sort_by_key(|x| std::cmp::Reverse(x.len())),
             SortKey::Rss => v.sort_by_key(|x| std::cmp::Reverse(usage(x, |u| u.rss))),
             SortKey::Swap => v.sort_by_key(|x| std::cmp::Reverse(usage(x, |u| u.swap))),
+            SortKey::InCore => {
+                let held = |x: &Vma| self.core.as_ref().and_then(|c| c.mapping(x.start)).map_or(0, |m| m.held);
+                v.sort_by_key(|x| std::cmp::Reverse(held(x)));
+            }
         }
         v
     }

@@ -21,6 +21,7 @@ Examples:
   memlive run --record s.mlvr -- ./prog   keep the session in a recording
   memlive record -o s.mlvr -- ./prog      record without the interface
   memlive replay s.mlvr                   replay a recording
+  memlive core core.1234                  look at a program's memory as a crash left it
   memlive export s.mlvr --format pprof    the live heap per call stack, for pprof
   memlive doctor                          what memlive can see on this machine";
 
@@ -249,6 +250,27 @@ Examples:
         rewind_limit: Option<u64>,
         #[command(flatten)]
         site_rule: SiteArgs,
+    },
+    #[cfg(feature = "collect")]
+    /// Look at a core file: a program's memory as a crash left it.
+    ///
+    /// Reads what the kernel wrote when a signal ended a program, or what
+    /// `gcore` wrote of a running one, and needs no root: the mappings, the
+    /// threads with their registers, the hex view, the blocks of glibc's heap,
+    /// what points to an address, and the blocks nothing points to. The map
+    /// starts at the crash, and the panel below says which signal it was, at
+    /// what address and in which thread. What a core file does not hold is said
+    /// to be unknown. It must be of a 64-bit program of this kind of machine.
+    #[command(after_help = "\
+Examples:
+  memlive core core.1234                  a core file the kernel wrote (ulimit -c unlimited)
+  gcore -o dump 1234; memlive core dump.1234
+                                          a running program, as it is now
+  coredumpctl dump -o core; memlive core core
+                                          the latest crash systemd kept")]
+    Core {
+        /// The core file.
+        file: PathBuf,
     },
     /// Replay recordings made with --record or `memlive record`.
     ///
@@ -586,7 +608,7 @@ impl Command {
                 &site_rule.site_skip
             }
             #[cfg(feature = "collect")]
-            Command::Serve { .. } | Command::Doctor { .. } => &[],
+            Command::Serve { .. } | Command::Doctor { .. } | Command::Core { .. } => &[],
         }
     }
 }

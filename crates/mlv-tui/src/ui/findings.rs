@@ -24,11 +24,16 @@ pub(super) fn draw_findings(f: &mut Frame, area: Rect, app: &App) {
     let heap = app.live().heap();
     let aw = addr_width(app.live().vmas().next_back().map(|v| v.end - 1).unwrap_or(0));
     let keys = "j k select, Enter: go there, Esc: the log";
+    let not_known = app.core.as_ref().map_or(0, |core| core.pointers_not_known());
     let what = match view.what {
         FindingsKind::WhoPoints { start, end } => format!("who points into [{start:#x}, {end:#x})"),
         FindingsKind::Leaks => "leak scan".to_string(),
     };
     let (title, lines): (String, Vec<Line>) = match &view.state {
+        FindingsState::Working(_) if app.core.is_some() => (
+            format!(" {what} · reading the core file "),
+            vec![Line::styled(" the memory the core file holds is read; the interface stays usable meanwhile", dim())],
+        ),
         FindingsState::Working(_) => (
             format!(" {what} · the program is stopped and read "),
             vec![Line::styled(" its threads are stopped while its memory is read, usually for milliseconds", dim())],
@@ -40,6 +45,7 @@ pub(super) fn draw_findings(f: &mut Frame, area: Rect, app: &App) {
                 .map(|h| match h.holder {
                     mlv_core::pointers::Holder::Memory(at) => {
                         let place = match heap.at(at) {
+                            Some((b, _)) if app.core.is_some() => format!("in block {b:#x} (+{:#x})", at - b),
                             Some((b, al)) => {
                                 format!("in block {b:#x} (+{:#x}), {}", at - b, short_name(&site_name(heap, al.stack)))
                             }
@@ -66,7 +72,11 @@ pub(super) fn draw_findings(f: &mut Frame, area: Rect, app: &App) {
                     ]),
                 })
                 .collect();
-            (format!(" {what} · {} pointers · {keys} ", hits.len()), lines)
+            let unread = match not_known {
+                0 => String::new(),
+                n => format!(", {} that may hold more are not known", format_size_short(n)),
+            };
+            (format!(" {what} · {} pointers{unread} · {keys} ", hits.len()), lines)
         }
         FindingsState::Done(Found::Leaks(r)) => {
             let bytes: u64 = r.unreachable.iter().map(|(s, e)| e - s).sum();
@@ -75,7 +85,7 @@ pub(super) fn draw_findings(f: &mut Frame, area: Rect, app: &App) {
                 .unreachable
                 .iter()
                 .map(|&(s, e)| {
-                    let (site, age) = match heap.at(s) {
+                    let (site, age) = match heap.at(s).filter(|_| app.core.is_none()) {
                         Some((_, al)) => (
                             short_name(&site_name(heap, al.stack)).to_string(),
                             format!("{:.1}s old", now.saturating_sub(al.born_ns) as f64 / 1e9),
@@ -91,13 +101,20 @@ pub(super) fn draw_findings(f: &mut Frame, area: Rect, app: &App) {
                 .collect();
             (
                 format!(
-                    " {what} · {} of {} blocks unreachable, {} · roots {} and blocks {} read, stopped {:.1} ms · {keys} ",
+                    " {what} · {} of {} blocks unreachable, {}{} · roots {} and blocks {} read{} · {keys} ",
                     r.unreachable.len(),
                     r.blocks,
                     format_size_short(bytes),
+                    match not_known {
+                        0 => String::new(),
+                        n => format!(", unless from the {} not known", format_size_short(n)),
+                    },
                     format_size_short(r.root_bytes),
                     format_size_short(r.block_bytes),
-                    r.stopped_ns as f64 / 1e6
+                    match app.core {
+                        Some(_) => String::new(),
+                        None => format!(", stopped {:.1} ms", r.stopped_ns as f64 / 1e6),
+                    }
                 ),
                 lines,
             )

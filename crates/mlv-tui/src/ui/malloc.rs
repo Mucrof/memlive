@@ -9,6 +9,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState, Wrap};
 
 use crate::app::App;
+use crate::ui::corefile::NOT_WALKED;
 use crate::ui::{dim, table_block};
 
 /// The name of an arena's bin: what it holds.
@@ -41,7 +42,9 @@ fn share_bar(share: f64, width: usize) -> String {
 pub(super) fn draw_malloc(f: &mut Frame, area: Rect, app: &mut App) {
     let size = |b: u64| format_size_short(b);
     let Some(report) = app.view().heap().malloc.clone() else {
-        let why = if app.replay {
+        let why = if app.core.is_some() {
+            NOT_WALKED
+        } else if app.replay {
             "No heap walk before this moment of the recording."
         } else {
             "No heap walk yet. W walks the heap: memlive stops the program's threads while it reads glibc's own \
@@ -67,13 +70,17 @@ pub(super) fn draw_malloc(f: &mut Frame, area: Rect, app: &mut App) {
         f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(table_block(" malloc ".into())), area);
         return;
     };
-    let title = format!(
-        " malloc · glibc {} · walk at +{:.1}s, threads stopped {:.1} ms{} ",
-        report.glibc,
-        app.timeline.rel(report.ts_ns),
-        report.stopped_ns as f64 / 1e6,
-        if app.replay { "" } else { " · W walks again" }
-    );
+    let title = if app.core.is_some() {
+        format!(" malloc · glibc {} · its records in the core file ", report.glibc)
+    } else {
+        format!(
+            " malloc · glibc {} · walk at +{:.1}s, threads stopped {:.1} ms{} ",
+            report.glibc,
+            app.timeline.rel(report.ts_ns),
+            report.stopped_ns as f64 / 1e6,
+            if app.replay { "" } else { " · W walks again" }
+        )
+    };
     // malloc's parameters, in words.
     let params = match &report.params {
         Some(p) => {

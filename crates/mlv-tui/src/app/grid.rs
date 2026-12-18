@@ -915,7 +915,7 @@ impl App {
             if self.view().vma_at(addr).is_none() {
                 let shown = self.layout().line_showing(addr).is_some();
                 let instead = if shown { "" } else { "; showing the nearest row" };
-                self.set_status(format!("{addr:#x} is not mapped{instead}"));
+                self.set_status(format!("{addr:#x} is not {}{instead}", self.mapped()));
             }
             return;
         }
@@ -1163,9 +1163,12 @@ impl App {
             self.set_status("no more traced blocks in that direction");
             return;
         };
-        let site = heapview::short_name(&heapview::site_name(heap, al.stack)).to_string();
+        let of = match self.core {
+            Some(_) => String::new(),
+            None => format!(" of {}", heapview::short_name(&heapview::site_name(heap, al.stack))),
+        };
         self.jump_to(a);
-        self.set_status(format!("{a:#x}: {} block of {site} ({{ previous, }} next)", format_size(al.size)));
+        self.set_status(format!("{a:#x}: {} block{of} ({{ previous, }} next)", format_size(al.size)));
     }
 }
 

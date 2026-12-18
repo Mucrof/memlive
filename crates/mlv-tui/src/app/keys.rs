@@ -126,6 +126,9 @@ impl App {
         if self.tab == Tab::Map && self.hex.is_some() && self.handle_hex_key(key) {
             return;
         }
+        if self.handle_core_key(key) {
+            return;
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Char('q') => self.quit = true,
@@ -224,8 +227,14 @@ impl App {
     fn step_color_mode(&mut self, forward: bool) {
         let traced = self.view().heap().since_ns.is_some();
         let calls = self.view().origins_in(0, u64::MAX).next().is_some();
-        self.color_mode = self.color_mode.step(traced, calls, self.write_heat, forward);
-        let cycle = ColorMode::cycle(traced, calls, self.write_heat);
+        let cycle = match self.core {
+            Some(_) => ColorMode::of_a_core(traced),
+            None => ColorMode::cycle(traced, calls, self.write_heat),
+        };
+        self.color_mode = match self.core {
+            Some(_) => self.color_mode.step_in(&cycle, forward),
+            None => self.color_mode.step(traced, calls, self.write_heat, forward),
+        };
         let place = cycle.iter().position(|m| *m == self.color_mode).map_or(0, |i| i + 1);
         let named = format!("color by {} ({place} of {})", self.color_mode.label(), cycle.len());
         let why = match self.color_mode {
@@ -345,7 +354,7 @@ impl App {
     fn handle_mappings_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char('s') => {
-                self.mappings.sort = self.mappings.sort.next();
+                self.mappings.sort = self.mappings.sort.next(self.core.is_some());
                 self.mappings.selected = 0;
                 self.set_status(format!("sorted by {}", self.mappings.sort.label()));
             }
@@ -456,16 +465,24 @@ impl App {
             return self.unbound(key);
         }
         if key.code != KeyCode::Enter {
-            let n = self.view().threads().len();
+            let n = self.core.as_ref().map_or(self.view().threads().len(), |c| c.threads.len());
             self.threads.selected = list_nav(key, self.threads.selected, n, self.grid.rows_visible as usize);
             return;
         }
-        let Some(t) = self.view().threads().values().nth(self.threads.selected) else { return };
+        // A core file's threads are listed with the one that crashed first.
+        let t = match &self.core {
+            Some(c) => c.threads.get(self.threads.selected).and_then(|t| self.view().threads().get(&t.tid)),
+            None => self.view().threads().values().nth(self.threads.selected),
+        };
+        let Some(t) = t else { return };
         // Where the thread is in its stack right now, else its stack.
         let main_stack = || self.view().vmas().find(|v| v.name.as_deref() == Some("[stack]")).map(|v| v.end - 1);
         let stack_top =
             t.stack.map(|(_, end)| end - 1).or_else(|| (t.tid == self.target.pid).then(main_stack).flatten());
         match t.sp.or(stack_top) {
+            Some(addr) if self.core.is_some() && self.view().vma_at(addr).is_none() => {
+                self.set_status(format!("this thread's stack pointer, {addr:#x}, points into no mapping"))
+            }
             Some(addr) => self.jump_to(addr),
             None => self.set_status("this thread's stack is not known (thread creation is traced only with eBPF)"),
         }

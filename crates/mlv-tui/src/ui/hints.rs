@@ -15,6 +15,19 @@ fn pinned(app: &App) -> (&'static str, &'static str) {
 
 /// The keys of what is shown, in the order shown.
 fn hints(app: &App) -> Vec<Hint> {
+    let mut list = hints_of_a_program(app);
+    if let Some(core) = &app.core {
+        // What it answers only with why it cannot.
+        list.retain(|&(_, keys, _)| !matches!(keys, "o" | "t" | "space" | "W" | "d" | "B" | "X"));
+        if app.tab == Tab::Map && app.hex.is_none() && core.start.is_some() {
+            list.insert(0, (2, "E", "crash"));
+        }
+    }
+    list
+}
+
+/// The keys of what is shown of a running program, or a recording of one.
+fn hints_of_a_program(app: &App) -> Vec<Hint> {
     if app.time_view.is_some() {
         return vec![
             (1, "h l", "cursor"),

@@ -168,6 +168,7 @@ impl App {
     /// picks, whose bytes the player reads from the recording.
     pub fn hex_read(&mut self, addr: u64, len: usize) -> Result<Vec<u8>, String> {
         let (ts, capture) = match self.hex_source() {
+            HexSource::Present if self.core.is_some() => return self.read_core(addr, len),
             HexSource::Present if self.live.exited().is_some() => {
                 return Err("the program has ended: its memory is no longer read".into());
             }
@@ -195,6 +196,27 @@ impl App {
         }
     }
 
+    /// `len` bytes at `addr`, within one page, of a core file: reading it
+    /// changes nothing, so what it holds is read whatever its page was.
+    fn read_core(&self, addr: u64, len: usize) -> Result<Vec<u8>, String> {
+        let memory = self.memory.as_deref().ok_or("no access to memory contents in this session")?;
+        let mut buf = vec![0; len];
+        match memory.read(addr, &mut buf) {
+            Ok(n) if n == len => Ok(buf),
+            _ => Err(self.core.as_ref().map_or_else(String::new, |c| c.why_not_known(addr))),
+        }
+    }
+
+    /// The site of a block with call stack `stack` as a name, to follow its
+    /// size ("24 B make_name"): a core file knows no block's, and says only
+    /// that it is one.
+    pub fn block_site(&self, stack: mlv_core::heap::StackId) -> String {
+        match self.core {
+            Some(_) if stack == mlv_core::heap::WALKED => "block".into(),
+            _ => short_name(&site_name(self.view().heap(), stack)).to_string(),
+        }
+    }
+
     /// Where a pointer to `value` points: its address, and the block that
     /// holds that byte, by its size and site and the byte's offset in it
     /// ("24 B make_name +0x8"), or else the mapping, by its name and the
@@ -206,8 +228,8 @@ impl App {
         let heap = view.heap();
         Some(match heap.at(value) {
             Some((block, al)) => {
-                let site = site_name(heap, al.stack);
-                (target, format!("{} {} +{:#x}", format_size(al.size), short_name(&site), value - block))
+                let site = self.block_site(al.stack);
+                (target, format!("{} {site} +{:#x}", format_size(al.size), value - block))
             }
             None => (target, format!("{} +{:#x}", vma.display_name(), value - vma.start)),
         })

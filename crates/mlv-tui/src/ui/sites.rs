@@ -12,6 +12,7 @@ use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState};
 use crate::app::App;
 use crate::heapview::{SitesLine, Solo, lifetime_range, site_name, temporary_percent};
 use crate::history::Trend;
+use crate::ui::corefile::draw_nothing;
 use crate::ui::threads::{SPARK_COLUMNS, SPARK_STEP_NS};
 use crate::ui::{dim, signed_size, table_block};
 
@@ -75,6 +76,14 @@ fn lifetime_line(l: &Lifetimes, allocs: u64) -> Line<'static> {
 }
 
 pub(super) fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
+    if app.core.is_some() {
+        let why = [
+            "Which code allocated a block, which thread, and when, is not in a core file.",
+            "The blocks themselves are: the Stats tab counts them per arena, the Malloc tab shows glibc's own records \
+             of them, and on the map c colors them by arena and by size.",
+        ];
+        return draw_nothing(f, area, "sites", &why);
+    }
     // The bottom line: the lifetimes of the selected site or path.
     let [area, lifetimes_area] = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(area);
     let rows_visible = area.height.saturating_sub(3) as u64;

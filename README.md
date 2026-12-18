@@ -30,6 +30,9 @@ describes each key as it is pressed; it is not part of memlive.*
 - **Going back in time.** Pause, step event by event, and see every recorded
   event that ever touched an address. Double frees and frees of invalid
   pointers are caught with the call stacks involved.
+- **Looking at a crash.** Open a core file: which signal ended the program,
+  at what address, in which thread, and all of its memory on the same map,
+  with the hex view, the heap walk and the pointer scans.
 - **Learning how malloc works.** Watch glibc lay out its arenas, bins and
   thread caches in a real program.
 
@@ -88,6 +91,7 @@ memlive run -- cmd args      # start a program and watch it from its first instr
 memlive attach PID           # watch a running process of yours
 memlive top                  # pick a process from a list, by memory or by growth
 sudo memlive attach PID      # as root: every change traced, allocations included
+memlive core FILE            # a program's memory as a crash, or gcore, left it
 memlive doctor [PID]         # what this machine, and that process, let memlive see
 ```
 

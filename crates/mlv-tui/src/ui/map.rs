@@ -158,9 +158,9 @@ fn fold_labels(app: &App, start: u64, end: u64, what: Fold) -> [String; 3] {
         // fold containing it runs from the end of user space through the hole
         // into the kernel's half.
         Fold::Unmapped if start < KERNEL_HALF && end > KERNEL_HALF => {
-            ("unmapped", [" (end of user space; hole and kernel half)", " (end of user space)"])
+            (app.unmapped(), [" (end of user space; hole and kernel half)", " (end of user space)"])
         }
-        Fold::Unmapped => ("unmapped", ["", ""]),
+        Fold::Unmapped => (app.unmapped(), ["", ""]),
         Fold::Reserved => ("reserved", [", no access", ""]),
         Fold::Agent => ("of memlive's agent", [", not the program's", ""]),
     };

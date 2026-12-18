@@ -143,6 +143,7 @@ pub fn hue_label(app: &App, hue: &Hue) -> String {
         }
         Hue::Arena { id, .. } => id.label(),
         Hue::Bloat => "free but in RAM (bloat)".to_string(),
+        Hue::UnknownHeap if app.core.is_some() => "heap not walked".to_string(),
         Hue::UnknownHeap => "heap from before tracing".to_string(),
         Hue::Untraced => "blocks from before tracing (heap walk)".to_string(),
         Hue::NoBlock => "no live block".to_string(),
@@ -307,6 +308,8 @@ fn footer(app: &App, seen: &Seen, hues: &[&Hue], width: usize, shading: bool, de
             }
             spans.push(Span::styled(" (o)", dim()));
             footer.push(Line::from(spans));
+        } else if app.core.is_some() {
+            footer.push(note("in RAM: not in a core file, no shades"));
         } else if !app.grid.shading {
             footer.push(note("in RAM: not shown (o shows it)"));
         } else {
@@ -341,9 +344,11 @@ fn footer(app: &App, seen: &Seen, hues: &[&Hue], width: usize, shading: bool, de
     }
     if !dense {
         if seen.hatched && !seen.hues.contains_key(&Hue::UnknownHeap) {
-            footer.push(note("╱╱ heap from before tracing"));
+            footer.push(note(&format!("╱╱ {}", hue_label(app, &Hue::UnknownHeap))));
         }
-        if seen.unscanned {
+        if seen.unscanned && app.core.is_some() {
+            footer.push(note("?? contents not in the core file"));
+        } else if seen.unscanned {
             footer.push(note("?? pages not scanned yet"));
         }
         if app.grid.borders {

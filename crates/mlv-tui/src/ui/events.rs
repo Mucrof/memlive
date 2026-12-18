@@ -10,6 +10,7 @@ use ratatui::widgets::Paragraph;
 
 use crate::app::App;
 use crate::heapview::call_site_name;
+use crate::ui::corefile::draw_nothing;
 use crate::ui::findings::{draw_biography, draw_findings};
 use crate::ui::header::exit_text;
 use crate::ui::{dim, table_block};
@@ -147,6 +148,14 @@ pub(super) fn draw_events(f: &mut Frame, area: Rect, app: &mut App) {
     if app.biography.is_some() {
         draw_biography(f, area, app);
         return;
+    }
+    if app.core.is_some() {
+        let why = [
+            "A core file holds one moment: no events, and no history of an address.",
+            "p finds the pointers into the cursor's cell, the selection or a block of the hex view, and R the blocks \
+             that nothing points at. Both show here.",
+        ];
+        return draw_nothing(f, area, "events", &why);
     }
     let log = app.view().event_log();
     let shown = app.events_shown();

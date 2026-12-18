@@ -182,7 +182,7 @@ fn limit_from(size: RewindSize, room: u64, available: Option<u64>) -> BufferLimi
 
 /// The memory available for programs to grow into without swapping, from
 /// `/proc/meminfo`; None where the kernel does not say.
-fn mem_available() -> Option<u64> {
+pub(super) fn mem_available() -> Option<u64> {
     let info = std::fs::read_to_string("/proc/meminfo").ok()?;
     let line = info.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
     let kib: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
