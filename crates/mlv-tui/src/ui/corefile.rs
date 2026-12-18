@@ -2,17 +2,21 @@
 //! the program, in the timeline's place, and the tables of its mappings and
 //! threads, whose columns are what a core file tells.
 
-use mlv_core::units::{addr_width, format_size_short};
+use mlv_core::units::format_size_short;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{Paragraph, Wrap};
 
 use crate::app::App;
 use crate::coreview::{CoreThread, CoreView};
 use crate::palette::{kind_rgb, to_color};
-use crate::ui::{clip, dim, table_block, thread_label};
+use crate::ui::fit::wrapped;
+use crate::ui::table::{Column, ListRow, Listing, draw_listing, shows_all};
+use crate::ui::{
+    MIN_WIDTH_FOR_INSPECTOR, addr_text, address_digits, clip, dim, mapping_name, table_block, thread_label,
+};
 
 /// What no core file holds, whoever wrote it.
 pub(super) const NEVER_HELD: &str =
@@ -55,80 +59,86 @@ pub(super) fn draw_panel(f: &mut Frame, area: Rect, app: &App, core: &CoreView) 
     f.render_widget(Paragraph::new(drawn), inner);
 }
 
+/// The columns of the mappings, with addresses of `digits`.
+fn mapping_columns(digits: usize) -> Vec<Column> {
+    let digits = digits as u16;
+    vec![
+        Column::new(0, "start", digits, digits),
+        Column::new(4, "end", digits, digits),
+        Column::new(0, "size", 7, 7),
+        Column::new(0, "perm", 4, 4),
+        Column::new(3, "kind", 14, 13),
+        Column::new(1, "in core", 7, 7),
+        Column::new(2, "from file", 9, 7),
+        Column::new(0, "not known", 9, 7),
+        Column::names("name", 20, 24),
+    ]
+}
+
 /// The mappings, with how much of each is known, and from where, in place of
-/// how much of a live program's is in RAM.
+/// how much of a live program's is in RAM. Of a great many, only the rows on
+/// screen are made.
 pub(super) fn draw_mappings(f: &mut Frame, area: Rect, app: &mut App) {
     let rows_visible = area.height.saturating_sub(3).max(1) as usize;
     app.grid.rows_visible = rows_visible as u64;
     let Some(core) = &app.core else { return };
-    let aw = addr_width(app.view().vmas().next_back().map(|v| v.end - 1).unwrap_or(0));
+    // Short addresses, before any column is left out.
+    let (own, all) = address_digits(app.view());
+    let digits = if shows_all(&mapping_columns(all), area.width.saturating_sub(2)) { all } else { own };
     let total = app.view().vma_count();
     let selected = app.mappings.selected.min(total.saturating_sub(1));
     let first = selected.saturating_sub(rows_visible - 1);
     let size = |bytes: u64| if bytes == 0 { "-".to_string() } else { format_size_short(bytes) };
-    let rows = app.sorted_mappings().into_iter().skip(first).take(rows_visible).map(|v| {
+    let row = |v: &mlv_core::Vma| {
         let color = to_color(kind_rgb(v.kind), app.truecolor);
         let m = core.mapping(v.start);
         let of = |bytes: fn(&crate::coreview::CoreMap) -> u64| size(m.map_or(0, bytes));
-        Row::new(vec![
-            Cell::from(format!("{:0aw$x}", v.start)),
-            Cell::from(format!("{:0aw$x}", v.end)),
-            Cell::from(format_size_short(v.len())),
-            Cell::from(app.access_text(v)),
-            Cell::from(Span::styled(v.kind.label(), Style::new().fg(color))),
-            Cell::from(of(|m| m.held)),
-            Cell::from(of(|m| m.from_file)),
-            Cell::from(Span::styled(
-                of(|m| if m.no_access() { 0 } else { m.unknown() }),
-                Style::new().fg(Color::Yellow),
-            )),
-            Cell::from(v.display_name().to_string()),
-        ])
-    });
-    let widths = [
-        Constraint::Length(aw as u16),
-        Constraint::Length(aw as u16),
-        Constraint::Length(7),
-        Constraint::Length(4),
-        Constraint::Length(14),
-        Constraint::Length(7),
-        Constraint::Length(9),
-        Constraint::Length(9),
-        Constraint::Min(10),
-    ];
-    let table = Table::new(rows, widths)
-        .header(
-            Row::new(["start", "end", "size", "perm", "kind", "in core", "from file", "not known", "name"])
-                .style(dim().bold()),
-        )
-        .block(table_block(
-            format!(
-                " mappings · {total} · contents: in the core file, from the file mapped, not known · by {} (s) · Enter \
-                 shows it on the map ",
-                app.mappings.sort.label()
-            ),
-            area.width,
-        ))
-        .row_highlight_style(Style::new().bg(Color::Indexed(237)).bold());
-    let mut state = TableState::default().with_selected(Some(selected - first));
-    f.render_stateful_widget(table, area, &mut state);
+        let unknown = of(|m| if m.no_access() { 0 } else { m.unknown() });
+        let cells = vec![
+            Line::from(addr_text(v.start, digits)),
+            Line::from(addr_text(v.end, digits)),
+            Line::from(format_size_short(v.len())),
+            Line::from(app.access_text(v)),
+            Line::from(Span::styled(v.kind.label(), Style::new().fg(color))),
+            Line::from(of(|m| m.held)),
+            Line::from(of(|m| m.from_file)),
+            Line::from(Span::styled(unknown, Style::new().fg(Color::Yellow))),
+            Line::from(mapping_name(v, area.width < MIN_WIDTH_FOR_INSPECTOR).to_string()),
+        ];
+        ListRow { cells, style: Style::new() }
+    };
+    let rows = app.sorted_mappings().into_iter().skip(first).take(rows_visible).map(row).collect();
+    let title = format!(
+        " mappings · {total} · by {} (s) · Enter shows it on the map · contents: in the core file, from the file mapped, \
+         not known ",
+        app.mappings.sort.label()
+    );
+    let columns = mapping_columns(digits);
+    draw_listing(f, area, Listing { title, columns, rows, selected: Some(selected - first) });
 }
 
-/// Registers side by side under the threads.
+/// The most registers side by side under the threads, and the columns that the
+/// name and the value of one can take.
 const REGISTER_COLUMNS: usize = 2;
+const REGISTER_WIDTH: usize = 24;
+
+/// The rows the list of threads keeps where the screen is too low for it and
+/// for every register: two threads, under the header and inside the border.
+const THREADS_ROWS: u16 = 5;
 
 /// The threads, each with the code it was in, and the registers of the one
 /// selected with what they point to.
 pub(super) fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
     let Some(core) = &app.core else { return };
-    let rows_of_registers = core.registers.len().div_ceil(REGISTER_COLUMNS) as u16 + 2;
-    let [list, registers] =
-        Layout::vertical([Constraint::Min(4), Constraint::Length(rows_of_registers.min(area.height / 2))]).areas(area);
+    let beside = (area.width as usize / REGISTER_WIDTH).clamp(1, REGISTER_COLUMNS);
+    let rows_of_registers = core.registers.len().div_ceil(beside);
+    let registers_height = (rows_of_registers as u16 + 2).min(area.height.saturating_sub(THREADS_ROWS));
+    let [list, registers] = Layout::vertical([Constraint::Min(0), Constraint::Length(registers_height)]).areas(area);
     let rows_visible = list.height.saturating_sub(3).max(1) as usize;
     let total = core.threads.len();
     let selected = app.threads.selected.min(total.saturating_sub(1));
     let first = selected.saturating_sub(rows_visible - 1);
-    let rows = core.threads.iter().enumerate().skip(first).take(rows_visible).map(|(i, t)| {
+    let row = |(i, t): (usize, &CoreThread)| {
         let crashed = i == 0 && core.signal.is_some();
         let what = match (crashed, t.tid == app.target.pid) {
             (true, true) => "main, got the signal",
@@ -141,42 +151,45 @@ pub(super) fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
             Some(_) => app.code_text(t),
             None => format!("nothing is {} there", app.mapped()),
         };
-        Row::new(vec![
-            Cell::from(t.tid.to_string()),
-            Cell::from(Span::styled(what, style)),
-            Cell::from(format!("{:#x}", t.ip)),
-            Cell::from(format!("{:#x}", t.sp)),
-            Cell::from(code),
-        ])
-    });
-    let widths = [
-        Constraint::Length(8),
-        Constraint::Length(20),
-        Constraint::Length(18),
-        Constraint::Length(18),
-        Constraint::Min(20),
+        let cells = vec![
+            Line::from(t.tid.to_string()),
+            Line::from(Span::styled(what, style)),
+            Line::from(format!("{:#x}", t.ip)),
+            Line::from(format!("{:#x}", t.sp)),
+            Line::from(code),
+        ];
+        ListRow { cells, style: Style::new() }
+    };
+    let rows = core.threads.iter().enumerate().skip(first).take(rows_visible).map(row).collect();
+    let columns = vec![
+        Column::new(0, "tid", 8, 7),
+        Column::new(0, "", 20, 20),
+        Column::new(1, "instruction", 18, 18),
+        Column::new(2, "stack pointer", 18, 18),
+        Column::names("in", 20, 36),
     ];
-    let table = Table::new(rows, widths)
-        .header(Row::new(["tid", "", "instruction", "stack pointer", "in"]).style(dim().bold()))
-        .block(table_block(format!(" threads · {total} · Enter shows the stack on the map "), area.width))
-        .row_highlight_style(Style::new().bg(Color::Indexed(237)).bold());
-    let mut state = TableState::default().with_selected(Some(selected - first));
-    f.render_stateful_widget(table, list, &mut state);
+    let title = format!(" threads · {total} · Enter shows the stack on the map ");
+    draw_listing(f, list, Listing { title, columns, rows, selected: Some(selected - first) });
     if let Some(t) = core.threads.get(selected) {
         let title = format!(" registers of thread {}, and what they point to ", thread_label(app, t.tid));
-        let block = table_block(title, area.width);
+        let mut block = table_block(title, area.width);
         let inner = block.inner(registers);
+        let has_no_row = |i: &usize| i % rows_of_registers >= inner.height as usize;
+        let hidden = (0..core.registers.len()).filter(has_no_row).count();
+        if hidden > 0 {
+            block = block.title_bottom(Line::styled(format!(" not shown: {hidden} of them "), dim()));
+        }
         f.render_widget(block, registers);
-        f.render_widget(Paragraph::new(register_lines(app, core, t, inner.width as usize)), inner);
+        f.render_widget(Paragraph::new(register_lines(app, core, t, beside, inner.width as usize)), inner);
     }
     app.grid.rows_visible = rows_visible as u64;
 }
 
-/// A thread's registers in [`REGISTER_COLUMNS`] columns, read down each, with
-/// what each value points to.
-fn register_lines(app: &App, core: &CoreView, t: &CoreThread, width: usize) -> Vec<Line<'static>> {
-    let rows = core.registers.len().div_ceil(REGISTER_COLUMNS);
-    let each = width / REGISTER_COLUMNS;
+/// A thread's registers in so many `columns`, read down each, with what each
+/// value points to.
+fn register_lines(app: &App, core: &CoreView, t: &CoreThread, columns: usize, width: usize) -> Vec<Line<'static>> {
+    let rows = core.registers.len().div_ceil(columns);
+    let each = width / columns;
     let one = |i: usize| -> Vec<Span<'static>> {
         let (Some(name), Some(&value)) = (core.registers.get(i), t.regs.get(i)) else { return Vec::new() };
         // A file's name alone: two registers share a line.
@@ -191,7 +204,7 @@ fn register_lines(app: &App, core: &CoreView, t: &CoreThread, width: usize) -> V
         let target = format!("{:<room$}", clip(&target, room.saturating_sub(1)));
         vec![Span::styled(name, dim()), Span::styled(hex, Style::new().fg(Color::White)), Span::raw(target)]
     };
-    (0..rows).map(|r| Line::from((0..REGISTER_COLUMNS).flat_map(|c| one(c * rows + r)).collect::<Vec<_>>())).collect()
+    (0..rows).map(|r| Line::from((0..columns).flat_map(|c| one(c * rows + r)).collect::<Vec<_>>())).collect()
 }
 
 /// Help's first section: what the file says happened, what it lacks, what
@@ -201,10 +214,10 @@ pub(super) fn help_lines(app: &App, core: &CoreView, width: u16) -> Vec<Line<'st
     const NAME: usize = 17;
     let mut lines = vec![Line::styled("This core file", Style::new().fg(Color::White).bold())];
     let mut field = |name: &str, texts: Vec<String>| {
-        let wrapped = texts.iter().flat_map(|text| wrap(text, (width as usize).saturating_sub(NAME)));
-        for (i, line) in wrapped.enumerate() {
+        for (i, text) in texts.into_iter().enumerate() {
             let name = format!("{:<NAME$}", if i == 0 { format!("  {name}") } else { String::new() });
-            lines.push(Line::from(vec![Span::styled(name, Style::new().fg(Color::Cyan)), Span::raw(line)]));
+            let line = Line::from(vec![Span::styled(name, Style::new().fg(Color::Cyan)), Span::raw(text)]);
+            lines.extend(wrapped(line, width as usize));
         }
     };
     field("file", vec![format!("{}, written by {}", core.file, core.writer)]);
@@ -239,24 +252,6 @@ pub(super) fn help_lines(app: &App, core: &CoreView, width: u16) -> Vec<Line<'st
         ]),
     );
     lines.push(Line::raw(""));
-    lines
-}
-
-/// `text` in lines of at most `width` columns, cut between words; a longer
-/// word has a line of its own.
-fn wrap(text: &str, width: usize) -> Vec<String> {
-    let mut lines = vec![String::new()];
-    for word in text.split(' ') {
-        let line = lines.last_mut().expect("never empty");
-        if line.is_empty() {
-            line.push_str(word);
-        } else if Span::raw(&*line).width() + 1 + Span::raw(word).width() <= width {
-            line.push(' ');
-            line.push_str(word);
-        } else {
-            lines.push(word.to_string());
-        }
-    }
     lines
 }
 

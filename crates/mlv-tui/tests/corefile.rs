@@ -4,6 +4,7 @@
 //! `mlv-proc` reads files, and `mlv-testbed` compares real ones with live
 //! programs.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use mlv_core::memory::MemoryReader;
@@ -481,6 +482,87 @@ fn the_mappings_say_where_their_contents_are_from() {
     assert!(first.contains(&format!("{:x}", CRASHED + (8 << 20))), "{first}\n{s}");
     press(&mut app, KeyCode::Char('s'));
     assert!(render(&mut app, 160, 44).contains("by address"));
+}
+
+/// At every width, the two tables show no value that a wide terminal does not,
+/// which one cut short would be. The columns that do not fit are on the border,
+/// of the selected row, and a place in the code cut inside a number says so.
+#[test]
+fn a_core_files_tables_cut_no_value_short() {
+    let words = |text: &str| -> BTreeSet<String> {
+        text.split([' ', '│']).filter(|w| !w.is_empty()).map(String::from).collect()
+    };
+    let mut app = session();
+    let place = "a_function_with_a_long_name+0x1234 (a-library.so.6+0x98765)";
+    app.core.as_mut().unwrap().threads[0].place = place.into();
+    for (tab, key, columns) in [
+        (Tab::Mappings, "7f0010000000", ["end 7f0010180000", "kind code"]),
+        (Tab::Threads, "got the signal", ["instruction 0x555555556345", "stack pointer 0x7f0000ffee60"]),
+    ] {
+        app.tab = tab;
+        (0..6).for_each(|_| press(&mut app, KeyCode::Down));
+        if tab == Tab::Threads {
+            press(&mut app, KeyCode::Home);
+        }
+        let look = |app: &mut App, w: u16| -> (String, String) {
+            let s = render(app, w, 30);
+            let row = s.lines().find(|l| l.contains(key)).unwrap_or_else(|| panic!("no {key} at {w}:\n{s}"));
+            let border = s.lines().skip(4).find(|l| l.starts_with('└')).expect("the table's bottom border");
+            (row.to_string(), border.to_string())
+        };
+        let (whole, border) = look(&mut app, 300);
+        assert!(!border.contains("selected:"), "nothing is left out at 300 columns: {border}");
+        // A file's name may lose its end, or on a narrow terminal its
+        // directories.
+        let name = "/usr/lib/libc.so.6";
+        let is_name = |word: &str| name.starts_with(word) && word.len() > 15 || name.ends_with(word);
+        // A place may end anywhere but inside a number.
+        let is_place = |word: &str| place.contains(word) && (!word.contains("+0") || word.ends_with("98765"));
+        let mut marked = 0;
+        for w in 60..=200 {
+            let (shown, border) = look(&mut app, w);
+            let known = |word: &String| words(&whole).contains(word) || is_name(word) || is_place(word);
+            let cut = words(&shown).into_iter().filter(|word| !known(word)).collect::<Vec<_>>();
+            assert!(cut.iter().all(|word| word.ends_with('…')), "cut at {w} columns: {cut:?}");
+            marked += usize::from(shown.contains('…'));
+            if w >= 80 {
+                for column in columns {
+                    let value = column.rsplit(' ').next().unwrap();
+                    assert!(shown.contains(value) || border.contains(column), "{column:?} at {w}: {shown} {border}");
+                }
+            }
+        }
+        assert!(tab == Tab::Mappings || marked > 0, "the place was never cut inside a number");
+    }
+}
+
+/// On a terminal of 80 by 24, every register of x86-64 is there, and three
+/// threads. Where the screen is too low for that, the border says how many
+/// registers are not shown.
+#[test]
+fn registers_without_a_row_are_counted() {
+    const REGISTERS: [&str; 16] =
+        ["rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
+    let mut app = session();
+    let core = app.core.as_mut().unwrap();
+    core.registers = &REGISTERS;
+    // As long as a value gets.
+    let value = |i: u64| 0xffff_ffff_0000_abc0 + i;
+    for t in &mut core.threads {
+        t.regs = (0..16).map(value).collect();
+    }
+    app.tab = Tab::Threads;
+    for w in 27..=80 {
+        let s = render(&mut app, w, 60);
+        assert!((0..16).all(|i| s.contains(&format!("{:#x}", value(i)))), "at {w} columns:\n{s}");
+    }
+    for (h, threads, hidden) in [(44, 2, 0), (24, 2, 0), (20, 2, 6), (17, 2, 12), (15, 2, 16)] {
+        let s = render(&mut app, 80, h);
+        let shown = (0..16).filter(|&i| s.contains(&format!("{:#x}", value(i)))).count();
+        assert_eq!(shown, 16 - hidden, "at 80×{h}:\n{s}");
+        assert_eq!(s.contains(&format!("not shown: {hidden} of them")), hidden > 0, "at 80×{h}:\n{s}");
+        assert_eq!(s.lines().filter(|l| l.contains("signal ") || l.contains(" main ")).count(), threads, "{s}");
+    }
 }
 
 /// The threads' table starts with the one that got the signal, and shows the

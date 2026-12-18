@@ -22,6 +22,10 @@ fn hints(app: &App, width: u16) -> Vec<Hint> {
     if let Some(core) = &app.core {
         // What it answers only with why it cannot.
         list.retain(|&(_, keys, _)| !matches!(keys, "o" | "t" | "space" | "W" | "d" | "B" | "X"));
+        if app.tab == Tab::Sites || app.tab == Tab::Events && app.findings.is_none() {
+            // It lists nothing.
+            list.retain(|&(_, keys, _)| matches!(keys, "Tab" | "q"));
+        }
         if app.tab == Tab::Map && app.hex.is_none() && !app.inspector.open && core.start.is_some() {
             list.insert(0, (2, "E", "crash"));
         }
