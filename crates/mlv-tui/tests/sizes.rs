@@ -461,6 +461,33 @@ fn a_narrow_terminal_shows_what_is_typed_and_whole_messages() {
     assert!(message.starts_with("true scale: ") && message.ends_with("(u folds it again)"), "{message}");
 }
 
+/// At every width, a message is whole, over as many rows as it takes, and
+/// typing longer than the line shows its end. A message too long for six
+/// rows says that it goes on.
+#[test]
+fn long_messages_and_typing_show_their_ends() {
+    let mut app = with_blocks();
+    let path = format!("/home/someone/{}/recording-1234567890.mlvr", "a-directory/".repeat(8));
+    let message = format!("saved 1234567 events, 98.7M, to {path}");
+    for w in 60..=200 {
+        app.set_status(message.clone());
+        let screen = rows(&mut app, w, 44);
+        // A path longer than a row is cut into rows, without a space.
+        let end: String = screen[38..].iter().map(|r| r.trim()).collect::<Vec<_>>().concat().replace(' ', "");
+        assert!(end.ends_with(&message.replace(' ', "")), "at {w} columns: {:#?}", &screen[38..]);
+    }
+    app.set_status("a word and ".repeat(100));
+    let screen = rows(&mut app, 120, 44);
+    assert!(screen[38].starts_with(" a word") && screen[43].trim_end().ends_with('…'), "{:#?}", &screen[36..]);
+    app.clear_status();
+    app.handle_key(KeyEvent::from(KeyCode::Char('/')));
+    path.chars().for_each(|c| app.handle_key(KeyEvent::from(KeyCode::Char(c))));
+    for w in 60..=160 {
+        let line = rows(&mut app, w, 44).pop().unwrap_or_default();
+        assert!(line.contains(": …") && line.ends_with("1234567890.mlvr█"), "at {w} columns: {line}");
+    }
+}
+
 /// The timeline, under the tabs and over the whole screen, loses whole parts
 /// of its lines where they do not fit, and no number its end.
 #[test]

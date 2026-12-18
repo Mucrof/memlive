@@ -482,10 +482,16 @@ pub(crate) fn time_state(app: &App) -> String {
     }
 }
 
+/// The most rows a message takes, the status line's among them.
+const MESSAGE_ROWS: usize = 6;
+
 fn draw_status(f: &mut Frame, area: Rect, app: &App) {
+    if area.is_empty() {
+        return;
+    }
+    let width = area.width as usize;
     let line = if let Some(p) = &app.prompt {
-        // A narrow terminal keeps its columns for what is typed, and shows
-        // the end of that when it is longer.
+        // A narrow terminal keeps its columns for what is typed.
         let narrow = area.width < MIN_WIDTH_FOR_INSPECTOR;
         let mut label = match p.kind {
             PromptKind::Goto if narrow => "go to (address or name): ".into(),
@@ -500,30 +506,32 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
         };
         // Where its examples leave too little, a label goes without them.
         const TYPED: usize = 20;
-        let width = area.width as usize;
         if let Some((what, _)) = label.split_once(" (").filter(|_| narrow && label.chars().count() + TYPED > width) {
             label = format!("{what}: ");
         }
+        // Typing longer than the room left shows its end.
         let room = width.saturating_sub(label.chars().count() + 1);
         let typed = p.input.chars().count();
-        let shown: String = match typed > room && narrow {
+        let shown: String = match typed > room {
             true => std::iter::once('…').chain(p.input.chars().skip(typed + 1 - room.max(1))).collect(),
             false => p.input.clone(),
         };
         Line::from(vec![Span::styled(label, Style::new().fg(Color::Yellow)), Span::raw(shown), "█".into()])
     } else if let Some(s) = app.status() {
-        let message = Line::styled(format!(" {s}"), Style::new().fg(Color::Yellow));
-        // On a narrow terminal, a long message takes rows of the timeline
-        // above for the seconds it stays.
-        if area.width < MIN_WIDTH_FOR_INSPECTOR && !area.is_empty() {
-            let rows = fit::wrapped(message, area.width as usize);
-            let more = (rows.len() as u16 - 1).min(2).min(area.y);
-            let area = Rect { y: area.y - more, height: area.height + more, ..area };
-            f.render_widget(Clear, area);
-            f.render_widget(Paragraph::new(rows), area);
-            return;
+        // A message longer than the line takes rows of the timeline above,
+        // for the seconds it stays.
+        let style = Style::new().fg(Color::Yellow);
+        let mut rows = fit::wrapped(Line::styled(format!(" {s}"), style), width);
+        let most = MESSAGE_ROWS.min(area.y as usize + 1);
+        if rows.len() > most {
+            rows.truncate(most);
+            rows[most - 1] = Line::styled(clip(&format!("{} …", rows[most - 1]), width), style);
         }
-        message
+        let more = rows.len() as u16 - 1;
+        let area = Rect { y: area.y - more, height: area.height + more, ..area };
+        f.render_widget(Clear, area);
+        f.render_widget(Paragraph::new(rows), area);
+        return;
     } else {
         let hints = hints::line(app, area.width);
         Line::styled(hints, dim())
