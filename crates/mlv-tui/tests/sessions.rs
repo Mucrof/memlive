@@ -249,3 +249,34 @@ fn an_ended_child_makes_room_for_a_new_one() {
     let [(102, said)] = &heaps[..] else { panic!("{heaps:?}") };
     assert!(said.starts_with("24 B in 1 block still live"), "{said}");
 }
+
+/// Once the user quit, the status line says that the program memlive started
+/// is being ended, whichever process is shown, rather than stand still for a
+/// second without a word. One that has ended already, or that memlive did not
+/// start, is not spoken of.
+#[test]
+fn quitting_says_that_the_program_is_being_ended() {
+    let said = |launched: bool, ended: bool| {
+        let (tx, rx) = mpsc::sync_channel(4);
+        let (_child, of_child) = mpsc::sync_channel(4);
+        let parent = App::new(target(42, "server", None));
+        let mut procs = Processes::new(vec![(parent, rx), (App::new(target(43, "worker", Some(42))), of_child)]);
+        procs.handle_key(key('P'));
+        // A prompt a signal to memlive left open.
+        procs.handle_key(key('g'));
+        if launched {
+            procs.signal_program = Some(Box::new(|_| ()));
+        }
+        if ended {
+            let exit = Event::new(9, Source::ProcPoll, Body::Exit(Default::default()));
+            tx.send(Message::Events(vec![exit])).unwrap();
+        }
+        procs.ingest(Instant::now() + Duration::from_secs(1));
+        procs.stopping();
+        let s = screen(&mut procs, 80, 30);
+        assert!(s.contains("stopping…") && s.contains("child of 42"), "{s}");
+        s.contains("ending server: it is killed if it has not exited in a second")
+    };
+    assert!(said(true, false));
+    assert!(!said(true, true) && !said(false, false));
+}

@@ -427,8 +427,8 @@ program. `E` shows the latest one with the call stacks of the frees.
 
 When the program ends, memlive reports what it left in its heap: `record`
 as it ends, and the interface once you quit, for each program that has
-ended by then. One that still runs when you quit has none, though `run` ends
-it: with `--record`, a replay of its recording has one.
+ended by then. Quitting ends the program `run` started, so it has a report
+too. One memlive attached to and that still runs has none.
 
 ```
 memlive: the heap of pid 4242 (./prog), which exited with code 0:

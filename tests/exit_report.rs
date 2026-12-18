@@ -1,9 +1,9 @@
 //! The report after a run, from the interface: in a terminal of its own,
-//! memlive watches a program that leaks, which ends; once the user quits, the
-//! terminal shows what leaked, site by site, the recording kept has it, and a
-//! replay says the same. So does a viewer of `memlive serve`, whose scan is
-//! made by serve. `record` and the scan itself are tested in mlv-testbed
-//! (`tests/leaks.rs`).
+//! memlive watches a program that leaks, which ends, or which quitting ends;
+//! the terminal then shows what leaked, site by site, the recording kept has
+//! it, and a replay says the same. So does a viewer of `memlive serve`, whose
+//! scan is made by serve. `record` and the scan itself are tested in
+//! mlv-testbed (`tests/leaks.rs`).
 #![cfg(feature = "collect")]
 
 use std::fs::File;
@@ -25,20 +25,28 @@ const MEMLIVE: &str = env!("CARGO_BIN_EXE_memlive");
 /// starts meanwhile would keep a copy.
 static SPAWNING: Mutex<()> = Mutex::new(());
 
-/// A program that keeps a block and loses three, and ends a little later.
+/// A program that keeps a block and loses three, and ends a little later: by
+/// itself, or with an argument once it gets SIGTERM, which it handles if the
+/// argument is "handles".
 const PROGRAM: &str = r#"
+#include <signal.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
+static volatile sig_atomic_t told;
+static void tell(int sig) { told = sig; }
 void *volatile kept;
 __attribute__((noinline)) void keeps(void) { kept = malloc(100); }
 __attribute__((noinline)) void forgets(void) {
     for (int i = 0; i < 3; i++) kept = malloc(1000);
     kept = 0;
 }
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "handles")) signal(SIGTERM, tell);
     forgets();
     keeps();
-    usleep(300000);
+    if (argc == 1) told = usleep(300000) == 0;
+    while (!told) usleep(1000);
     return 0;
 }
 "#;
@@ -224,6 +232,28 @@ fn the_interface_reports_what_leaked_once_the_user_quits() {
     let mut replay = Session::start(&["replay", recording.to_str().unwrap()]);
     replay.until("REPLAY");
     assert_eq!(expect_leaks(&replay.quit()), lines, "the replay says the same");
+}
+
+/// Quitting ends the program memlive started, and the report says what its
+/// heap held then: with a leak scan if it exits when told to, and without one
+/// if the signal ends it.
+#[test]
+fn quitting_ends_the_program_and_reports_it() {
+    let dir = Dir::new("quit");
+    let Some(program) = dir.program() else { return };
+    for how in ["handles", "dies"] {
+        let mut session = Session::start(&["run", "--", program.to_str().unwrap(), how]);
+        session.terminal.write_all(b"3").unwrap();
+        session.until("keeps");
+        let printed = session.quit();
+        if how == "handles" {
+            expect_leaks(&printed);
+            continue;
+        }
+        let end =
+            "which was killed by SIGTERM (15):\n  3.0 KiB in 4 blocks still live; no leak scan: SIGTERM ended it\n";
+        assert!(printed.contains(end), "{printed}");
+    }
 }
 
 /// A viewer of `memlive serve` gets what leaked from serve, which looks

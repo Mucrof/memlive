@@ -664,7 +664,7 @@ pub(super) struct Collectors {
     pub(super) traced_only: bool,
     /// The program's pin, which guards its pid for as long as anything
     /// here may stop the program's threads (see `Pin::guard`).
-    _pin: Option<Arc<mlv_proc::target::Pin>>,
+    pin: Option<Arc<mlv_proc::target::Pin>>,
 }
 
 impl Collectors {
@@ -969,7 +969,7 @@ impl Collectors {
             tracer,
             family: family.filter(|_| fed.is_some()).map(|f| (f.clone(), pid)),
             traced_only: false,
-            _pin: pin,
+            pin,
         })
     }
 
@@ -1023,7 +1023,7 @@ impl Collectors {
             tracer: None,
             family: Some((family.clone(), pid)),
             traced_only: true,
-            _pin: None,
+            pin: None,
         }
     }
 
@@ -1128,6 +1128,9 @@ pub(super) fn watch(
     // its SIGHUP having asked to leave.
     let leave = || mlv_tui::LEAVE.load(std::sync::atomic::Ordering::Relaxed);
     let mut procs = mlv_tui::Processes::new(vec![(app, rx)]);
+    if launched && let Some(pin) = c.pin.clone() {
+        procs.signal_program = Some(Box::new(move |sig| drop(pin.signal(sig))));
+    }
     let mut unseen = Vec::new();
     let (result, mut stopping) = if leave() {
         procs.leave();

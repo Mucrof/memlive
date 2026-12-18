@@ -159,6 +159,7 @@ pub fn run_holding(mut procs: Processes, follow: Option<&mut dyn Follow>) -> Res
     let mut stopping = Stopping { hook: Some(hook), mouse, result: Some(result), ends: Vec::new() };
     procs.stopping();
     let _ = terminal.draw(|f| procs.draw(f));
+    procs.end_program();
     // Recordings that are kept go on until the collectors stop, from the
     // interface's models.
     procs.leave();

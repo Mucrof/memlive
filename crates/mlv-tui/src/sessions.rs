@@ -77,6 +77,12 @@ pub const MAX_PROCESSES: usize = 16;
 /// turn, each session started and dropped at once.
 pub const KEEP_ENDED: Duration = Duration::from_secs(5);
 
+/// How long the program memlive started may take to end once told to, as the
+/// session ends, and how long its end may take to reach the interface once it
+/// was killed.
+const TIME_TO_END: Duration = Duration::from_secs(1);
+const TIME_TO_DIE: Duration = Duration::from_millis(250);
+
 /// A child being followed whose session has not started yet.
 struct Pending {
     child: u32,
@@ -128,6 +134,10 @@ pub struct Processes {
     /// What the heaps held of those that made room, for the report at the
     /// end.
     made_room: Vec<SessionEnd>,
+    /// Sends a signal to the program memlive started, the first process of
+    /// the list, if it started one: it ends with the session (see
+    /// [`Processes::end_program`]).
+    pub signal_program: Option<Box<dyn Fn(i32)>>,
     /// The processes share one clock (see the module's documentation).
     /// Recordings made on different boots of a machine cannot: their
     /// clocks have nothing in common.
@@ -181,6 +191,7 @@ impl Processes {
             told_follow: false,
             keep_ended: KEEP_ENDED,
             made_room: Vec::new(),
+            signal_program: None,
             shared_clock: true,
             relayed: false,
             footprint: Default::default(),
@@ -404,15 +415,47 @@ impl Processes {
         true
     }
 
-    /// The interface is done: each session whose recording is kept and goes
-    /// on hands its model over to the recorder (see [`App::leave`]), every
-    /// one told first and then each one drained, so that it takes about as
-    /// long as the slowest.
-    /// The user quit: every session says "stopping…".
+    /// The user quit: every session says "stopping…". Where the program
+    /// memlive started still runs, the status line says that it is being
+    /// ended: no key does anything until it has, which can take a second (see
+    /// [`Processes::end_program`]).
     pub fn stopping(&mut self) {
         for p in &mut self.list {
             p.app.stopping = true;
         }
+        if self.signal_program.is_some() && !self.program_ended() {
+            let name = self.list[0].app.target.name.clone();
+            let shown = self.shown();
+            // One left open takes no more keys, and would hide the status.
+            shown.prompt = None;
+            shown.set_status(format!("ending {name}: it is killed if it has not exited in a second"));
+        }
+    }
+
+    /// The user quit: the program memlive started ends first, and the session
+    /// takes in what it does until then, so that the report after the session
+    /// has what its heap held as it ended. It is told to end, and killed if it
+    /// has not in a second, as by the collectors when they stop.
+    pub fn end_program(&mut self) {
+        let Some(signal) = self.signal_program.take() else { return };
+        for (sig, time) in [(libc::SIGTERM, TIME_TO_END), (libc::SIGKILL, TIME_TO_DIE)] {
+            if self.program_ended() {
+                return;
+            }
+            signal(sig);
+            let until = Instant::now() + time;
+            while !self.program_ended() && Instant::now() < until {
+                if !self.ingest(until) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        }
+    }
+
+    /// The first process has ended, or its stream, which would have told.
+    fn program_ended(&self) -> bool {
+        let first = &self.list[0];
+        first.ended || first.app.live().exited().is_some()
     }
 
     /// What each session's ledger said at the end, what its program's heap
@@ -428,6 +471,10 @@ impl Processes {
         shown.chain(std::mem::take(&mut self.made_room)).collect()
     }
 
+    /// The interface is done: each session whose recording is kept and goes
+    /// on hands its model over to the recorder (see [`App::leave`]), every
+    /// one told first and then each one drained, so that it takes about as
+    /// long as the slowest.
     pub fn leave(&mut self) {
         let leaving: Vec<bool> = self.list.iter_mut().map(|p| p.app.leave()).collect();
         for (p, left) in self.list.iter_mut().zip(leaving) {

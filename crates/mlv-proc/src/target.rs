@@ -521,26 +521,36 @@ impl Pin {
     /// yet, if it has ended (a zombie keeps its pid until its parent reaps
     /// it).
     pub fn holds(&self) -> bool {
-        use std::os::fd::AsRawFd;
         match &self.by {
-            Held::Descriptor(fd) => {
-                // Signal 0 sends nothing: the kernel only looks the process
-                // up, and fails with ESRCH once it is gone.
-                // SAFETY: a plain system call, with no signal information.
-                let sent = unsafe {
-                    libc::syscall(
-                        libc::SYS_pidfd_send_signal,
-                        fd.as_raw_fd() as libc::c_long,
-                        0 as libc::c_long,
-                        std::ptr::null::<libc::siginfo_t>(),
-                        0 as libc::c_long,
-                    )
-                };
-                // EPERM: it is there, and this process may not signal it.
-                sent == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-            }
+            // Signal 0 sends nothing: the kernel only looks the process up,
+            // and fails with ESRCH once it is gone. EPERM: it is there, and
+            // this process may not signal it.
+            Held::Descriptor(_) => self.signal(0).map_or_else(|e| e.raw_os_error() == Some(libc::EPERM), |()| true),
             Held::Start(start) => matches!(started(self.pid), Some((s, _)) if s == *start),
         }
+    }
+
+    /// Sends the process the signal `sig`, which no other process gets: by
+    /// the pidfd, or on a kernel without them by the pid, unless the process
+    /// has ended.
+    pub fn signal(&self, sig: i32) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let sent = match &self.by {
+            // SAFETY: a plain system call, with no signal information.
+            Held::Descriptor(fd) => unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    fd.as_raw_fd() as libc::c_long,
+                    sig as libc::c_long,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0 as libc::c_long,
+                )
+            },
+            Held::Start(_) if self.ended() => return Err(io::Error::from_raw_os_error(libc::ESRCH)),
+            // SAFETY: a plain system call.
+            Held::Start(_) => unsafe { libc::kill(self.pid as libc::pid_t, sig) as libc::c_long },
+        };
+        if sent == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
     }
 }
 
