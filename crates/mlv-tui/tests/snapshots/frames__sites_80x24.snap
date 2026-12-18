@@ -1,0 +1,108 @@
+---
+source: crates/mlv-tui/tests/frames.rs
+expression: "snapshot_rows_on(&mut app, 0..usize::MAX, size)"
+---
+styles, 24-bit:
+  0374 fg=i209 bg=- bold
+  180e fg=i110 bg=-
+  31a5 fg=- bg=- bold
+  35ba fg=#ff1e1e bg=- bold
+  4149 fg=cyan bg=-
+  4299 fg=i244 bg=i237 bold
+  4795 fg=i110 bg=i237 bold
+  50a4 fg=i238 bg=-
+  7a69 fg=i244 bg=-
+  82f8 fg=i244 bg=- bold
+  abf8 fg=white bg=- bold underlined
+  b6eb fg=green bg=- bold
+  b6f7 fg=i209 bg=i237 bold
+  bda7 fg=- bg=i237 bold
+  d245 fg=- bg=-
+styles, 256 colors:
+  0374 fg=i209 bg=- bold
+  180e fg=i110 bg=-
+  31a5 fg=- bg=- bold
+  4149 fg=cyan bg=-
+  4299 fg=i244 bg=i237 bold
+  4795 fg=i110 bg=i237 bold
+  50a4 fg=i238 bg=-
+  7a69 fg=i244 bg=-
+  82f8 fg=i244 bg=- bold
+  abf8 fg=white bg=- bold underlined
+  b6eb fg=green bg=- bold
+  b6f7 fg=i209 bg=i237 bold
+  bda7 fg=- bg=i237 bold
+  d245 fg=- bg=-
+  eb55 fg=i196 bg=- bold
+00| memlive · pid 4242 · attach · ./demo --level 3        ● LIVE cell 4 KiB (page)
+  24  31a5×8 7a69×23 d245×24 b6eb×7 7a69×18
+  256 31a5×8 7a69×23 d245×24 b6eb×7 7a69×18
+01| heap 71.5K in 48 blocks  RSS 3M  peak 0B  VSZ 76.3M  mappings 17  threads 3
+  24  7a69×6 d245×5 7a69×19 d245×2 7a69×7 d245×2 7a69×6 d245×5 7a69×11 d245×2 7a69×10 d245×5
+  256 7a69×6 d245×5 7a69×19 d245×2 7a69×7 d245×2 7a69×6 d245×5 7a69×11 d245×2 7a69×10 d245×5
+02| 1 Map  2 Mappings  3 Sites  4 Threads  5 Events  6 Stats  7 Malloc  8 Help
+  24  7a69×20 abf8×7 7a69×53
+  256 7a69×20 abf8×7 7a69×53
+03|┌ sites · 3 · by live bytes (s) · 71.5K live in 48 blocks · d: baseline ───────┐
+  24  50a4×80
+  256 50a4×80
+04|│live      share  trend              blocks   site                             │
+  24  50a4×1 82f8×78 50a4×1
+  256 50a4×1 82f8×78 50a4×1
+05|│29.7K     42%       ▂▄▆████████████ 14       ▸ Image::decode()                │
+  24  50a4×1 bda7×17 b6f7×2 4795×16 bda7×10 4299×2 bda7×31 50a4×1
+  256 50a4×1 bda7×17 b6f7×2 4795×16 bda7×10 4299×2 bda7×31 50a4×1
+06|│23.9K     33%    ↗  ▄▆█████████████ 16       ▸ Parser::token()                │
+  24  50a4×1 d245×17 0374×2 180e×16 d245×10 7a69×2 d245×31 50a4×1
+  256 50a4×1 d245×17 0374×2 180e×16 d245×10 7a69×2 d245×31 50a4×1
+07|│17.9K     25%       ▃▆█▇▇▇▇▇▇▇▇▇▇▇▇ 18       ▸ Cache::grow()                  │
+  24  50a4×1 d245×17 0374×2 180e×16 d245×10 7a69×2 d245×31 50a4×1
+  256 50a4×1 d245×17 0374×2 180e×16 d245×10 7a69×2 d245×31 50a4×1
+08|│                                                                              │
+  24  50a4×1 d245×78 50a4×1
+  256 50a4×1 d245×78 50a4×1
+09|│                                                                              │
+  24  50a4×1 d245×78 50a4×1
+  256 50a4×1 d245×78 50a4×1
+10|│                                                                              │
+  24  50a4×1 d245×78 50a4×1
+  256 50a4×1 d245×78 50a4×1
+11|│                                                                              │
+  24  50a4×1 d245×78 50a4×1
+  256 50a4×1 d245×78 50a4×1
+12|│                                                                              │
+  24  50a4×1 d245×78 50a4×1
+  256 50a4×1 d245×78 50a4×1
+13|│                                                                              │
+  24  50a4×1 d245×78 50a4×1
+  256 50a4×1 d245×78 50a4×1
+14|│                                                                              │
+  24  50a4×1 d245×78 50a4×1
+  256 50a4×1 d245×78 50a4×1
+15|│                                                                              │
+  24  50a4×1 d245×78 50a4×1
+  256 50a4×1 d245×78 50a4×1
+16|│                                                                              │
+  24  50a4×1 d245×78 50a4×1
+  256 50a4×1 d245×78 50a4×1
+17|└ selected: allocs 17 · frees 3 · total 32.9K · temp 0% · lifetime 4.3s–8.6s ──┘
+  24  50a4×1 7a69×18 d245×2 7a69×9 d245×1 7a69×9 d245×5 7a69×8 d245×2 7a69×12 d245×10 50a4×3
+  256 50a4×1 7a69×18 d245×2 7a69×9 d245×1 7a69×9 d245×5 7a69×8 d245×2 7a69×12 d245×10 50a4×3
+18| lifetimes 2.1s–4.3s ▄█ 4.3s–8.6s · median 4.3s–8.6s · 3 freed · 0% temporary
+  24  7a69×20 d245×1 180e×2 d245×1 7a69×9 d245×47
+  256 7a69×20 d245×1 180e×2 d245×1 7a69×9 d245×47
+19|┌ timeline · ● LIVE +32.0s · session 32.0s · no recording (rewind off) ────────┐
+  24  50a4×80
+  256 50a4×80
+20|│RSS                                                                    ███████│
+  24  50a4×1 4149×3 d245×68 4149×7 50a4×1
+  256 50a4×1 4149×3 d245×68 4149×7 50a4×1
+21|│                                                                             ▲│
+  24  50a4×1 d245×77 35ba×1 50a4×1
+  256 50a4×1 d245×77 eb55×1 50a4×1
+22|└ peak RSS 3M ─────────────────────────────────────────────────────────────────┘
+  24  50a4×1 7a69×6 4149×4 7a69×2 50a4×67
+  256 50a4×1 7a69×6 4149×4 7a69×2 50a4×67
+23| j k select  Enter show on map  s sort  l h call paths  q quit  ? help
+  24  7a69×70 d245×10
+  256 7a69×70 d245×10

@@ -488,3 +488,50 @@ fn help_says_the_same_at_every_width() {
         assert!(rows[at..at + 2].iter().all(|r| r.trim().chars().count() > full), "at {w}: {:#?}", &rows[at..at + 2]);
     }
 }
+
+/// Every view draws on terminals of any shape without a panic: a single
+/// cell, a few rows, the sizes on both sides of where the screen lays itself
+/// out anew, and a wall of a thousand columns. What stays open while the
+/// terminal changes its size is drawn at each in turn.
+#[test]
+fn no_size_of_the_terminal_panics() {
+    let press = |app: &mut App, keys: &str| keys.chars().for_each(|c| app.handle_key(KeyEvent::from(KeyCode::Char(c))));
+    let map = || with_blocks().with_memory(Box::new(Text));
+    let views: [(&str, &dyn Fn() -> App); 16] = [
+        ("map", &map),
+        ("dense Hilbert map with the minimap", &|| with(map(), |app| press(app, "D#M"))),
+        ("map at true scale", &|| with(map(), |app| press(app, "u0"))),
+        ("selection", &|| with(map(), |app| press(app, "vlljj"))),
+        ("colors by site, against a baseline", &|| with(map(), |app| press(app, "d"))),
+        ("hex view", &|| with(map(), |app| press(app, "x"))),
+        ("whole inspector", &|| with(map(), |app| press(app, "e"))),
+        ("whole inspector of a byte", &|| with(map(), |app| press(app, "xe"))),
+        ("full-screen timeline", &|| with(map(), |app| press(app, "t"))),
+        ("prompt", &|| with(map(), |app| press(app, "/a long word to look for"))),
+        ("long values, mappings", &|| with(long_values(true), |app| press(app, "2"))),
+        ("sites with their call paths", &|| with(map(), |app| press(app, "d3l"))),
+        ("long values, threads", &|| with(long_values(true), |app| press(app, "4"))),
+        ("events", &|| with(map(), |app| press(app, "5"))),
+        ("stats", &|| with(long_values(true), |app| press(app, "6"))),
+        ("help", &|| with(map(), |app| press(app, "8"))),
+    ];
+    let widths = [1, 2, 3, 5, 10, 19, 20, 29, 30, 39, 45, 79, 80, 89, 90, 119, 120, 128, 129, 179, 180, 187, 235, 1000];
+    let heights = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15, 16, 17, 24, 39, 40, 70, 300];
+    let sizes = widths.iter().flat_map(|&w| [(w, 1), (w, 5), (w, 24)]);
+    let sizes: Vec<(u16, u16)> =
+        sizes.chain(heights.iter().flat_map(|&h| [(1, h), (20, h), (80, h), (250, h)])).collect();
+    for (name, view) in views {
+        // A first frame puts the cursor where the keys start from.
+        let mut app = view();
+        for &(w, h) in &sizes {
+            let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rows(&mut app, w, h)));
+            assert!(drawn.is_ok(), "{name} at {w}×{h}");
+        }
+    }
+}
+
+fn with(mut app: App, change: impl Fn(&mut App)) -> App {
+    rows(&mut app, 120, 44);
+    change(&mut app);
+    app
+}

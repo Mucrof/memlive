@@ -649,3 +649,17 @@ fn the_prompt_fits_a_small_terminal() {
         assert!(last.contains("\"text\"") && last.contains("x:"), "{last}");
     }
 }
+
+/// With matches marked, the map, its legend and the hex view draw at any size.
+#[test]
+fn the_marks_draw_on_terminals_of_any_size() {
+    let (mut app, _) = live();
+    find(&mut app, "\"user=");
+    for view in ["map", "hex"] {
+        for (w, h) in (1..=130).step_by(3).chain([300, 1000]).flat_map(|w| [1, 3, 6, 12, 24, 70].map(|h| (w, h))) {
+            let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(draw(&mut app, w, h))));
+            assert!(drawn.is_ok(), "the {view} at {w}×{h}");
+        }
+        press(&mut app, KeyCode::Char('x'));
+    }
+}

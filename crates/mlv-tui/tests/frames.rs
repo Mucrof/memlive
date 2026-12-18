@@ -955,3 +955,34 @@ fn no_number_around_the_tables_is_cut_short() {
         assert!(shown.iter().all(|number| text.split([' ', ',']).any(|word| word == *number)), "at {w}: {row}");
     }
 }
+
+/// A terminal of 80 by 24, the size many open at, and one of 250 by 70, over
+/// a whole screen: the map zoomed into the heap, the Sites tab with a
+/// baseline, the hex view and Help. The narrow one has two lines under the
+/// map in place of the inspector, a legend on the map's border, and tables
+/// without the columns that do not fit; the wide one has the legend in a
+/// column beside the inspector, and no blank column beside the cells.
+#[test]
+fn narrow_and_wide_terminals() {
+    for size in [(80, 24), (250, 70)] {
+        let name = |view: &str| format!("{view}_{}x{}", size.0, size.1);
+        let mut app = process();
+        with_call_stacks(&mut app);
+        app.color_mode = ColorMode::Site;
+        app.grid.fit = false;
+        app.grid.bytes_per_cell = 4096;
+        app.jump_to(ARENA);
+        insta::assert_snapshot!(name("map"), snapshot_rows_on(&mut app, 0..usize::MAX, size));
+        app.handle_key(KeyEvent::from(KeyCode::Char('3')));
+        insta::assert_snapshot!(name("sites"), snapshot_rows_on(&mut app, 0..usize::MAX, size));
+        app.handle_key(KeyEvent::from(KeyCode::Char('8')));
+        insta::assert_snapshot!(name("help"), snapshot_rows_on(&mut app, 0..usize::MAX, size));
+        let (mut app, base) = records();
+        app.grid.fit = false;
+        app.grid.bytes_per_cell = 16;
+        app.jump_to(base + 0x70);
+        draw_on(&mut app, true, size);
+        app.handle_key(KeyEvent::from(KeyCode::Char('x')));
+        insta::assert_snapshot!(name("hex"), snapshot_rows_on(&mut app, 0..usize::MAX, size));
+    }
+}

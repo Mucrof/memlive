@@ -287,8 +287,9 @@ fn terminals_a_row_or_two_tall_do_not_panic() {
 
 /// Terminals from 0×0 to 4×4 cells draw every tab, in every color mode, live,
 /// paused and replaying, with each of the views that take the place of the map
-/// or of the screen (the full-screen timeline, the hex view, a prompt, a
-/// biography, a selection, a difference), without a panic. The views open after
+/// or of the screen (the full-screen timeline, the hex view, the whole
+/// inspector, a prompt, a biography, a selection, a difference), without a
+/// panic. The views open after
 /// a first draw, which puts the map's cursor where they start from: the live
 /// sessions read memory, and the replay has a capture, for the hex view. A
 /// biography is read from the recording, which only the replay has here.
@@ -334,7 +335,7 @@ fn terminals_of_up_to_four_by_four_cells_draw_every_tab_and_mode() {
         ColorMode::Age,
         ColorMode::Size,
     ];
-    let views: [&[char]; 7] = [&[], &['t'], &['x'], &['g'], &['B'], &['v', 'l'], &['d']];
+    let views: [&[char]; 8] = [&[], &['t'], &['x'], &['g'], &['B'], &['v', 'l'], &['d'], &['e']];
     for state in ["live", "paused", "replaying"] {
         for tab in Tab::ALL {
             for mode in modes {
@@ -359,6 +360,7 @@ fn terminals_of_up_to_four_by_four_cells_draw_every_tab_and_mode() {
                     }
                     let opened = match keys {
                         ['x'] => app.hex.is_some(),
+                        ['e'] => app.inspector.open,
                         ['v', 'l'] => app.selection.is_some(),
                         ['B'] => app.biography.is_some() == (state == "replaying"),
                         _ => true,
