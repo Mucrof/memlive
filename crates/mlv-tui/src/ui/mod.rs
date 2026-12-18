@@ -27,7 +27,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph};
+use ratatui::widgets::{Block, Clear, Paragraph};
 
 use crate::app::{App, BodyPlan, PromptKind, Tab};
 use crate::history::Mode;
@@ -428,19 +428,46 @@ pub(crate) fn time_state(app: &App) -> String {
 
 fn draw_status(f: &mut Frame, area: Rect, app: &App) {
     let line = if let Some(p) = &app.prompt {
-        // A narrow terminal keeps its columns for what is typed.
+        // A narrow terminal keeps its columns for what is typed, and shows
+        // the end of that when it is longer.
         let narrow = area.width < MIN_WIDTH_FOR_INSPECTOR;
-        let label = match p.kind {
+        let mut label = match p.kind {
+            PromptKind::Goto if narrow => "go to (address or name): ".into(),
             PromptKind::Goto => "go to (hex address, mapping, function or variable): ".into(),
+            PromptKind::Granularity if narrow => "bytes per cell: ".into(),
             PromptKind::Granularity => "bytes per cell (4K … 64G, power of two): ".into(),
             PromptKind::Search if narrow => "look for (name, size, tid N, \"text\", x:ff, =42): ".into(),
             PromptKind::Search => "look for (name; size 1K-4K, >1M; tid N; contents \"text\", x:de ad, =42): ".into(),
             PromptKind::EventFilter => "show events: ".into(),
+            PromptKind::Save if narrow => "save as: ".into(),
             PromptKind::Save => format!("save {} as (a new file; Esc: not saved): ", app.what_is_saved()),
         };
-        Line::from(vec![Span::styled(label, Style::new().fg(Color::Yellow)), Span::raw(p.input.clone()), "█".into()])
+        // Where its examples leave too little, a label goes without them.
+        const TYPED: usize = 20;
+        let width = area.width as usize;
+        if let Some((what, _)) = label.split_once(" (").filter(|_| narrow && label.chars().count() + TYPED > width) {
+            label = format!("{what}: ");
+        }
+        let room = width.saturating_sub(label.chars().count() + 1);
+        let typed = p.input.chars().count();
+        let shown: String = match typed > room && narrow {
+            true => std::iter::once('…').chain(p.input.chars().skip(typed + 1 - room.max(1))).collect(),
+            false => p.input.clone(),
+        };
+        Line::from(vec![Span::styled(label, Style::new().fg(Color::Yellow)), Span::raw(shown), "█".into()])
     } else if let Some(s) = app.status() {
-        Line::styled(format!(" {s}"), Style::new().fg(Color::Yellow))
+        let message = Line::styled(format!(" {s}"), Style::new().fg(Color::Yellow));
+        // On a narrow terminal, a long message takes rows of the timeline
+        // above for the seconds it stays.
+        if area.width < MIN_WIDTH_FOR_INSPECTOR && !area.is_empty() {
+            let rows = fit::wrapped(message, area.width as usize);
+            let more = (rows.len() as u16 - 1).min(2).min(area.y);
+            let area = Rect { y: area.y - more, height: area.height + more, ..area };
+            f.render_widget(Clear, area);
+            f.render_widget(Paragraph::new(rows), area);
+            return;
+        }
+        message
     } else {
         let hints = hints::line(app, area.width);
         Line::styled(hints, dim())

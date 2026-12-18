@@ -282,6 +282,27 @@ fn a_low_map_keeps_its_rows() {
     }
 }
 
+/// On a terminal of 80 columns a prompt keeps the end of what is typed and
+/// its cursor in view, and a message that is longer takes the rows it needs.
+#[test]
+fn a_narrow_terminal_shows_what_is_typed_and_whole_messages() {
+    let mut app = with_blocks();
+    let press = |app: &mut App, keys: &str| keys.chars().for_each(|c| app.handle_key(KeyEvent::from(KeyCode::Char(c))));
+    press(&mut app, "/");
+    assert_eq!(rows(&mut app, 80, 24)[23].trim_end(), "look for (name, size, tid N, \"text\", x:ff, =42): █");
+    assert_eq!(rows(&mut app, 60, 24)[23].trim_end(), "look for: █");
+    let name = "a_function_whose_name_is_longer_than_the_columns_that_are_left_for_it";
+    press(&mut app, name);
+    let line = rows(&mut app, 80, 24)[23].clone();
+    assert!(line.ends_with("_columns_that_are_left_for_it█") && line.contains(": …"), "{line}");
+    app.handle_key(KeyEvent::from(KeyCode::Esc));
+    // "true scale: … nothing folded (u folds it again)": 98 columns.
+    press(&mut app, "u");
+    let screen = rows(&mut app, 80, 24);
+    let message = format!("{} {}", screen[22].trim(), screen[23].trim());
+    assert!(message.starts_with("true scale: ") && message.ends_with("(u folds it again)"), "{message}");
+}
+
 /// Help says the same at every width: where one of its lines does not fit,
 /// they wrap, and no word of them is lost.
 #[test]
