@@ -5,8 +5,10 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, mpsc};
 
 use mlv_core::focus::Focus;
+use mlv_core::search::Pattern;
 use mlv_core::{Body, Model};
 use mlv_format::wire::{Reply, Request, ToViewer};
+use mlv_proc::search::ITSELF;
 use mlv_proc::{ProcessMemory, target};
 
 use super::*;
@@ -14,10 +16,10 @@ use crate::remote::serve::process::{ENDED, Handles, Stream, Unsent};
 
 /// What serve reads of a process by its pid is the process's only while it
 /// has not ended: once the pid names another process, as when the program
-/// ended and a later one got its pid, a read and a scan are refused, and a
-/// copy of memory and a heap walk made by the pid are taken out of the
-/// stream, with the copy's mark, each with a warning. The process served
-/// here holds a pin of one that has ended, and the pid of one that runs.
+/// ended and a later one got its pid, a read, a scan and a search are
+/// refused, and a copy of memory and a heap walk made by the pid are taken out
+/// of the stream, with the copy's mark, each with a warning. The process
+/// served here holds a pin of one that has ended, and the pid of one that runs.
 #[test]
 fn nothing_is_read_once_the_pid_names_another_process() {
     let _alone = lock(&SCANS);
@@ -61,14 +63,16 @@ fn nothing_is_read_once_the_pid_names_another_process() {
     let (viewer, mut theirs) = viewer_pair();
     p.handle(&viewer, Request::Read { id: 1, addr: stack, len: 16 });
     p.handle(&viewer, Request::Reach { id: 2, blocks: vec![(stack, 16)] });
+    p.handle(&viewer, Request::Search { id: 3, what: Pattern::Bytes(b"sleep".to_vec()), from: 0, limit: 1 });
     let mut replies = std::collections::BTreeMap::new();
-    while replies.len() < 2 {
+    while replies.len() < 3 {
         if let ToViewer::Reply { id, reply } = frame(&mut theirs) {
             replies.insert(id, reply);
         }
     }
     assert_eq!(replies[&1], Reply::Memory(Err(ENDED.into())));
     assert_eq!(replies[&2], Reply::Reach(Err(ENDED.into())));
+    assert_eq!(replies[&3], Reply::Found(Err(ENDED.into())));
     // A copy, with its mark, and a walk, made by the pid; a mark of the
     // user's and an allocation stay.
     let at = |ts, body| mlv_core::Event::new(ts, mlv_core::Source::Launcher, body);
@@ -221,8 +225,8 @@ fn events_not_sent_after_the_end_are_counted_and_said() {
 /// set-user-ID program must not stay readable, as root, by any process of
 /// its user. Here the program makes itself undumpable, which gives its
 /// files in /proc to root as a set-user-ID program's are: a read of its
-/// memory is refused, saying why, its stream is cut at the program it
-/// executed, and nothing of later batches is sent.
+/// memory and a search in it are refused, saying why, its stream is cut at
+/// the program it executed, and nothing of later batches is sent.
 #[test]
 fn a_process_that_comes_to_run_as_another_user_is_served_no_more() {
     use std::io::{BufRead, Write};
@@ -276,9 +280,22 @@ fn a_process_that_comes_to_run_as_another_user_is_served_no_more() {
         })
     };
     assert!(matches!(read(1), Reply::Memory(Ok(ref bytes)) if bytes.len() == 16));
+    let search = || Request::Search { id: 3, what: Pattern::Bytes(b"undumpable".to_vec()), from: 0, limit: 1 };
+    let found = |viewer: &Arc<Viewer>, theirs: &mut UnixStream| {
+        p.handle(viewer, search());
+        wait_for(theirs, |frame| match frame {
+            ToViewer::Reply { reply: Reply::Found(found), .. } => Some(found),
+            _ => None,
+        })
+    };
+    // A viewer that is the program itself holds what it looks for.
+    let (ours, mut its_own) = UnixStream::pair().unwrap();
+    let itself = Viewer::start(&ours, pid).unwrap();
+    assert_eq!(found(&itself, &mut its_own), Err(ITSELF.into()));
     writeln!(tell.as_mut().unwrap(), "go").unwrap();
     assert_eq!(said.next().unwrap().unwrap(), "undumpable");
     assert_eq!(read(2), Reply::Memory(Err(ANOTHER_USER.into())));
+    assert_eq!(found(&viewer, &mut theirs), Err(ANOTHER_USER.into()));
     let at = |ts, body| mlv_core::Event::new(ts, mlv_core::Source::Ebpf, body);
     let alloc = |addr| Body::Alloc { addr, size: 16, stack: 0 };
     let mut events = vec![at(5, alloc(0x1000)), at(6, Body::Exec { name: "sudo".into() }), at(7, alloc(0x2000))];

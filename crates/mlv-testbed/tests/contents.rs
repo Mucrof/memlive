@@ -142,23 +142,44 @@ fn contents_are_found_in_a_core_file() {
     }
 }
 
-/// `/` on a terminal: in a program memlive started, the text's block is named by
-/// its size and the function that made it; in a core file of the program, by the
-/// size the heap gives it.
+/// `/` on a terminal: in a program memlive started, and the same through
+/// `memlive serve`, the text's block is named by its size and the function that
+/// made it; in a core file of the program, by the size the heap gives it.
 #[test]
 fn the_interface_names_the_block() {
     let Some(program) = built!("MLV_CONTENTS") else { return };
     let memlive = common::memlive();
-    let mut live = Session::start(Command::new(&memlive).args(["run", "--no-dvr", "--", program]));
-    // The first block is keep_user's, then come those of what it prints.
-    live.wait_for("its blocks", |screen| screen.contains("LIVE") && screen.contains(" blocks"));
-    live.look_for("\"user=demo\"");
-    live.wait_for("the text", |screen| screen.contains("match 1 of 1 for \"user=demo\": 0x"));
-    live.says_again(" 48 B keep_user +0x10 (n, N: next, previous)");
-    live.leave();
+    let dir = Dir::new("named");
+    let socket = dir.0.join("serve.sock");
+    let mut serve = Command::new(&memlive);
+    serve.arg("serve").arg("--socket").arg(&socket).args(["--", program]);
+    // Under sudo it would write the socket as the user, who may not write to a
+    // directory of root's.
+    for var in ["SUDO_UID", "SUDO_GID", "PKEXEC_UID", "DOAS_USER"] {
+        serve.env_remove(var);
+    }
+    let mut serve = Reap(serve.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !socket.exists() {
+        assert!(serve.0.try_wait().unwrap().is_none() && Instant::now() < deadline, "serve does not listen");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut run = Command::new(&memlive);
+    run.args(["run", "--no-dvr", "--", program]);
+    let mut view = Command::new(&memlive);
+    view.args(["view", "--no-dvr"]).arg(&socket);
+    for mut command in [run, view] {
+        let mut live = Session::start(&mut command);
+        // The first block is keep_user's, then come those of what it prints.
+        live.wait_for("its blocks", |screen| screen.contains("LIVE") && screen.contains(" blocks"));
+        live.look_for("\"user=demo\"");
+        live.wait_for("the text", |screen| screen.contains("match 1 of 1 for \"user=demo\": 0x"));
+        live.says_again(" 48 B keep_user +0x10 (n, N: next, previous)");
+        live.leave();
+    }
+    assert!(serve.0.wait().unwrap().success(), "serve ends with its last viewer");
 
     let p = Program::start(program, &[]);
-    let dir = Dir::new("named");
     let Some(file) = gcore(p.pid(), &dir) else { return };
     let mut core = Session::start(Command::new(&memlive).arg("core").arg(&file));
     core.wait_for("the heap walked", |screen| screen.contains("the heap is walked"));

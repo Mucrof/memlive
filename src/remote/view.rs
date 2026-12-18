@@ -13,6 +13,7 @@ use mlv_core::contents::CaptureRequest;
 use mlv_core::focus::Focus;
 use mlv_core::memory::MemoryReader;
 use mlv_core::pointers::{PointerHit, PointerScanner, Reachability};
+use mlv_core::search::{ContentSearcher, Pattern, Step};
 use mlv_core::{Message, Model};
 use mlv_format::Recorder;
 use mlv_format::wire::{self, Reply, Request, ToServer, ToViewer};
@@ -133,6 +134,19 @@ impl PointerScanner for RemotePointers {
     }
 }
 
+/// Contents looked for by the collector.
+struct RemoteContents(Arc<Client>, u32);
+
+impl ContentSearcher for RemoteContents {
+    fn look(&self, what: &Pattern, from: u64, limit: usize) -> Result<Step, String> {
+        let (what, limit) = (what.clone(), limit as u32);
+        match self.0.call(self.1, |id| Request::Search { id, what, from, limit }, SCAN_TIMEOUT)? {
+            Reply::Found(r) => r,
+            _ => Err("an unexpected answer from the collector".into()),
+        }
+    }
+}
+
 /// Where the reader sends each process's stream, by pid.
 type Routes = Arc<Mutex<HashMap<u32, mpsc::SyncSender<Message>>>>;
 
@@ -223,6 +237,7 @@ impl ViewContext {
         }
         if p.memory {
             app = app.with_memory(Box::new(RemoteMemory(self.client.clone(), pid)));
+            app = app.with_contents(Arc::new(RemoteContents(self.client.clone(), pid)));
         }
         // Marks go into the collector's stream, and come back in it.
         let (marks_tx, marks_rx) = mlv_core::pipeline();
@@ -530,26 +545,35 @@ mod tests {
     /// test that fails then fails, rather than waiting for ever.
     const PATIENCE: Duration = Duration::from_secs(60);
 
-    /// The viewer's side never waits for a reply that cannot come: a
-    /// caller returns once the connection closes, well before its time
-    /// limit, and a later one at once.
-    #[test]
-    fn a_call_ends_when_the_connection_closes() {
+    /// A viewer's end of a connection, with its reader as in `view`, which
+    /// reads until the connection closes; and the collector's end.
+    fn connected() -> (Arc<Client>, std::thread::JoinHandle<()>, UnixStream) {
         let (ours, theirs) = UnixStream::pair().unwrap();
         let client = Arc::new(Client {
             writer: Mutex::new(ours.try_clone().unwrap()),
             next: AtomicU64::new(1),
             waiting: Mutex::new(Some(HashMap::new())),
         });
-        // The viewer's reader, as in `view`: it reads until the connection
-        // closes.
         let reader = {
             let (client, mut ours) = (client.clone(), ours);
             std::thread::spawn(move || {
-                while wire::read_frame::<ToViewer>(&mut ours).is_ok() {}
+                while let Ok(frame) = wire::read_frame::<ToViewer>(&mut ours) {
+                    if let ToViewer::Reply { id, reply } = frame {
+                        client.deliver(id, reply);
+                    }
+                }
                 client.closed();
             })
         };
+        (client, reader, theirs)
+    }
+
+    /// The viewer's side never waits for a reply that cannot come: a
+    /// caller returns once the connection closes, well before its time
+    /// limit, and a later one at once.
+    #[test]
+    fn a_call_ends_when_the_connection_closes() {
+        let (client, reader, theirs) = connected();
         // A collector that reads the request and goes away without an
         // answer.
         let collector = std::thread::spawn(move || {
@@ -563,6 +587,37 @@ mod tests {
         assert!(matches!(collector.join().unwrap(), ToServer::For { pid: 7, request: Request::Read { .. } }));
         reader.join().unwrap();
         assert_eq!(client.call(7, read, PATIENCE), Err("the collector is gone".to_string()));
+    }
+
+    /// A search for contents goes to the collector step by step, as it was asked
+    /// for, and what it answers comes back.
+    #[test]
+    fn contents_are_looked_for_by_the_collector() {
+        let (client, reader, mut theirs) = connected();
+        let what = Pattern::parse("\"user=").unwrap().unwrap();
+        let found = Step {
+            hits: vec![mlv_core::search::Hit { at: 0x7f00_0000_02a8, len: 5 }],
+            next: Some(0x7f00_0010_0000),
+            read: 1 << 20,
+            ..Step::default()
+        };
+        let answers = [Ok(found.clone()), Err("the program has ended".to_string())];
+        let collector = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            for answer in answers {
+                let ToServer::For { pid, request } = wire::read_request(&mut theirs).unwrap() else { panic!() };
+                let Request::Search { id, what, from, limit } = request else { panic!("{request:?}") };
+                asked.push((pid, what, from, limit));
+                wire::write_frame(&mut theirs, &ToViewer::Reply { id, reply: Reply::Found(answer) }).unwrap();
+            }
+            asked
+        });
+        let searcher = RemoteContents(client, 7);
+        assert_eq!(searcher.look(&what, 0, 100), Ok(found));
+        assert_eq!(searcher.look(&what, 0x7f00_0010_0000, 99), Err("the program has ended".into()));
+        assert_eq!(collector.join().unwrap(), [(7, what.clone(), 0, 100), (7, what.clone(), 0x7f00_0010_0000, 99)]);
+        reader.join().unwrap();
+        assert_eq!(searcher.look(&what, 0, 1), Err("the collector is gone".into()));
     }
 
     /// A mark serve could not set is kept, as a warning of the interface,

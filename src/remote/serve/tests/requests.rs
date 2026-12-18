@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use mlv_core::contents::CaptureRequest;
 use mlv_core::focus::Focus;
+use mlv_core::search::Pattern;
 use mlv_core::{Body, Message, Model};
 use mlv_format::wire::{self, Reply, Request, ToServer, ToViewer};
 use mlv_proc::{ProcessMemory, target};
@@ -355,6 +356,50 @@ fn a_viewer_sends_only_marks_and_its_scans_take_one_thread() {
     let _ = std::fs::remove_dir_all(socket.parent().unwrap());
 }
 
+/// A viewer looks for contents in steps, each from where the one before ended,
+/// and what is found is there. What a viewer may not look for, as it would take
+/// too long or is nothing at all, is refused, and the search after it is made.
+#[test]
+fn a_viewer_searches_memory_in_steps() {
+    let _alone = lock(&SCANS);
+    let (_program, pid, socket, server) = serve_sleep("search");
+    let stream = connect(&socket);
+    let mut reader = stream.try_clone().unwrap();
+    greeting(&mut reader);
+    let mut writer = stream.try_clone().unwrap();
+    let mut ask = |request| -> Reply {
+        wire::write_frame(&mut writer, &ToServer::For { pid, request }).unwrap();
+        wait_for(&mut reader, |frame| match frame {
+            ToViewer::Reply { reply, .. } => Some(reply),
+            _ => None,
+        })
+    };
+    for (what, why) in [(vec![], "nothing to look for"), (vec![0; 60 << 10], "61440 bytes are too many")] {
+        let refused = ask(Request::Search { id: 1, what: Pattern::Bytes(what), from: 0, limit: 10 });
+        assert!(matches!(&refused, Reply::Found(Err(e)) if e.starts_with(why)), "{refused:?}");
+    }
+    // The program's arguments, which the kernel put on its stack.
+    let what = Pattern::Bytes(b"sleep\x001000\0".to_vec());
+    let (mut from, mut hits, mut read) = (0, Vec::new(), 0);
+    loop {
+        let reply = ask(Request::Search { id: 2, what: what.clone(), from, limit: 10 });
+        let Reply::Found(Ok(step)) = reply else { panic!("{reply:?}") };
+        hits.extend(step.hits);
+        read += step.read;
+        match step.next {
+            Some(next) => assert!(std::mem::replace(&mut from, next) < next, "the step went nowhere"),
+            None => break,
+        }
+    }
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert!(read > 64 << 10, "{read} bytes were looked at");
+    let there = ask(Request::Read { id: 3, addr: hits[0].at, len: hits[0].len });
+    assert_eq!(there, Reply::Memory(Ok(b"sleep\x001000\0".to_vec())));
+    drop((stream, reader, writer));
+    server.join().unwrap().unwrap();
+    let _ = std::fs::remove_dir_all(socket.parent().unwrap());
+}
+
 /// Every request a viewer makes is answered: scans that wait when the
 /// program ends get an answer each, and so do requests made once it has
 /// ended, or about a process serve does not serve. Serve reaps the program
@@ -408,11 +453,12 @@ fn requests_are_answered_when_the_program_ends() {
     // Serve reaped the program it started, and says how it ended.
     assert_eq!(exit.unwrap().signal, Some(libc::SIGKILL), "{exit:?}");
     assert!(!Path::new(&format!("/proc/{pid}")).exists(), "the program was reaped");
-    // Requests once it has ended: a scan, a read, a mark and a copy, all
-    // answered that the program has ended, whatever process has its pid by
-    // now; and requests about a process serve does not serve.
+    // Requests once it has ended: a scan, a read, a search, a mark and a
+    // copy, all answered that the program has ended, whatever process has its
+    // pid by now; and requests about a process serve does not serve.
     assert!(ask(pid, reach(100)));
     assert!(ask(pid, Request::Read { id: 101, addr: 0x1000, len: 16 }));
+    assert!(ask(pid, Request::Search { id: 103, what: Pattern::Bytes(vec![1]), from: 0, limit: 1 }));
     let mark = |label: &str| {
         Request::Mark(mlv_core::Event::new(0, mlv_core::Source::Agent, Body::Mark { label: label.into() }))
     };
@@ -422,7 +468,7 @@ fn requests_are_answered_when_the_program_ends() {
     assert!(ask(u32::MAX, mark("m")));
     let mut replies = std::collections::BTreeMap::new();
     let (mut refused, mut ended) = (None, Vec::new());
-    while replies.len() < 3 || refused.is_none() || ended.len() < 2 {
+    while replies.len() < 4 || refused.is_none() || ended.len() < 2 {
         match frame(&mut reader) {
             ToViewer::Reply { id, reply } => {
                 replies.insert(id, reply);
@@ -442,6 +488,7 @@ fn requests_are_answered_when_the_program_ends() {
     }
     assert_eq!(replies[&100], Reply::Reach(Err(ENDED.into())));
     assert_eq!(replies[&101], Reply::Memory(Err(ENDED.into())));
+    assert_eq!(replies[&103], Reply::Found(Err(ENDED.into())));
     assert_eq!(
         ended,
         [format!("{}: {ENDED}", mlv_core::MARK_NOT_SET), format!("{} at after: {ENDED}", mlv_core::contents::NOT_KEPT)]

@@ -127,7 +127,7 @@ the program itself.
 ### What a viewer can do
 
 - Read the memory of the processes served, anywhere, up to 1 MiB per
-  request.
+  request, and look for contents in all of it that is in RAM.
 - Copy memory at a mark, walk their heaps and scan them for pointers. Each
   of these stops their threads for a moment.
 - Set marks.
@@ -162,9 +162,11 @@ Only the program and the children it follows:
   with labels of at most 256 bytes.
 - Send a request of more than 64 KiB, except a leak scan of at most
   2 097 152 blocks, which takes up to 40 MiB.
-- Have more than one scan made at a time for it, with 4 more waiting.
-  `serve` also stops the program for only one scan at a time, whatever the
-  number of viewers.
+- Have more than one scan or search made at a time for it, with 4 more
+  waiting. `serve` also stops the program for only one scan at a time, and
+  makes only one search at a time, whatever the number of viewers. A request
+  to search takes about a tenth of a second, whatever it asks for: at most
+  1024 bytes to look for, and 100,000 matches.
 - Have `serve` follow more than 16 processes, the program included: as
   many as the interface shows.
 - Be one of more than 8 viewers at once.

@@ -23,7 +23,7 @@
 //! read and on the screen: there it would find its own copies. So it does not
 //! search itself.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mlv_core::memory::MemoryReader;
@@ -36,9 +36,16 @@ use crate::memory::{self, ProcessMemory};
 use crate::pagemap::{Method, PageScanner};
 use crate::target::{self, MapsRead, Pin};
 
+/// Why memlive's own memory is not searched.
+pub const ITSELF: &str = "memlive does not search its own memory, which holds what it looks for";
+
 /// How long a step takes, about: as long as a user waits without noticing, for
 /// the progress shown or for a search to end that was given up.
 const STEP: Duration = Duration::from_millis(100);
+
+/// Held while a step reads a program's memory: one search at a time keeps a
+/// processor busy, however many viewers of `memlive serve` ask.
+static SEARCHING: Mutex<()> = Mutex::new(());
 
 /// How many pages in RAM the page map is asked about at a time. They are read
 /// right after, so that the program has little time to give one back: the kernel
@@ -86,10 +93,11 @@ impl ProcessContents {
 
 impl ContentSearcher for ProcessContents {
     fn look(&self, what: &Pattern, from: u64, limit: usize) -> Result<Step, String> {
-        let until = Instant::now() + STEP;
         if self.pid == std::process::id() {
-            return Err("memlive does not search its own memory, which holds what it looks for".into());
+            return Err(ITSELF.into());
         }
+        let _one = SEARCHING.lock().unwrap_or_else(|e| e.into_inner());
+        let until = Instant::now() + STEP;
         self.ended()?;
         let maps = match target::read_maps(self.pid) {
             Ok(MapsRead::Live(maps)) => maps,

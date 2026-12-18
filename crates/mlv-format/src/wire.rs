@@ -4,7 +4,8 @@
 //! the sequencer releases, as a recording would hold it; the viewer sends what
 //! the collector must know or do for it: which range is on screen, whether
 //! write heat is shown, walks of the heap, reads of memory for the hex view,
-//! pointer scans, marks, and copies of memory contents to keep at marks.
+//! searches for contents, pointer scans, marks, and copies of memory contents to
+//! keep at marks.
 //!
 //! Each frame is the length of its body (4 bytes, little-endian), then the
 //! body in postcard, like the payloads of recordings. A connection starts
@@ -14,6 +15,7 @@ use std::io::{self, Read, Write};
 
 use mlv_core::contents::CaptureRequest;
 use mlv_core::pointers::{PointerHit, Reachability};
+use mlv_core::search::{Pattern, Step};
 use mlv_core::{Event, Model};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -117,11 +119,12 @@ pub struct Process {
 /// frame once a batch; version 20, each frame named by its source, the
 /// functions at its address with their files and lines; version 21, the leak
 /// scan at the program's exit, which the collector makes, as events and in the
-/// model, and the heap's peak there.
+/// model, and the heap's peak there; version 22, the search for contents of
+/// memory.
 /// New fields go into [`Process`], which comes after the version is
 /// checked, not into [`Hello`], whose fields an older or newer viewer must
 /// still decode to find the version.
-pub const VERSION: u32 = 21;
+pub const VERSION: u32 = 22;
 
 /// From the collector to the viewer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -158,6 +161,7 @@ pub enum Reply {
     Memory(Result<Vec<u8>, String>),
     Pointers(Result<Vec<PointerHit>, String>),
     Reach(Result<Reachability, String>),
+    Found(Result<Step, String>),
 }
 
 /// From the viewer to the collector.
@@ -214,6 +218,14 @@ pub enum Request {
     Reach {
         id: u64,
         blocks: Vec<(u64, u64)>,
+    },
+    /// Look for contents in memory, from address `from` on: a step of a search,
+    /// which says where the next goes on (see [`mlv_core::search`]).
+    Search {
+        id: u64,
+        what: Pattern,
+        from: u64,
+        limit: u32,
     },
 }
 

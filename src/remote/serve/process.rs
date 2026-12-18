@@ -12,8 +12,10 @@ use mlv_core::focus::Focus;
 use mlv_core::leaks::Judge;
 use mlv_core::memory::MemoryReader;
 use mlv_core::pointers::PointerScanner;
+use mlv_core::search::ContentSearcher;
 use mlv_core::{Body, Message, Model};
 use mlv_format::wire::{self, Reply, Request, ToViewer};
+use mlv_proc::search::{ITSELF, ProcessContents};
 use mlv_proc::{ProcessMemory, target};
 use mlv_tui::TargetSummary;
 
@@ -345,6 +347,21 @@ impl Process {
                     not_made: Box::new(move |why| ToViewer::Reply { id, reply: Reply::Reach(Err(why.into())) }),
                 });
             }
+            // One step of a search, which takes a moment whatever is asked for
+            // ([`mlv_core::search::step`] checks it).
+            Request::Search { id, what, from, limit } => {
+                let (pid, pin, itself) = (self.pid, self.pin.clone(), viewer.peer == self.pid);
+                viewer.scan(Scan {
+                    make: Box::new(move || {
+                        let found = scanned(&pin, || match itself {
+                            true => Err(ITSELF.into()),
+                            false => ProcessContents::new(pid).look(&what, from, limit as usize),
+                        });
+                        ToViewer::Reply { id, reply: Reply::Found(found) }
+                    }),
+                    not_made: Box::new(move |why| ToViewer::Reply { id, reply: Reply::Found(Err(why.into())) }),
+                });
+            }
         }
     }
 
@@ -606,6 +623,7 @@ pub(super) fn refuse(viewer: &Viewer, pid: u32, request: Request, why: &str) {
         Request::Read { id, .. } => ToViewer::Reply { id, reply: Reply::Memory(Err(why.into())) },
         Request::WhoPoints { id, .. } => ToViewer::Reply { id, reply: Reply::Pointers(Err(why.into())) },
         Request::Reach { id, .. } => ToViewer::Reply { id, reply: Reply::Reach(Err(why.into())) },
+        Request::Search { id, .. } => ToViewer::Reply { id, reply: Reply::Found(Err(why.into())) },
         Request::Mark(_) => ToViewer::Warning { pid, text: format!("{}: {why}", mlv_core::MARK_NOT_SET) },
         // As the walker says when a walk fails.
         Request::Walk => ToViewer::Warning { pid, text: format!("the heap could not be walked: {why}") },

@@ -20,8 +20,8 @@ use crate::remote::lock;
 /// reads loses nothing; one that has read nothing for [`STALL`] while they
 /// waited is let go, with a message.
 pub(super) struct Viewer {
-    /// The process that connected, for serve's messages.
-    peer: u32,
+    /// The process that connected.
+    pub(super) peer: u32,
     /// Its connection, shut down when the viewer goes, which ends its
     /// writer and its reader: each has a copy of its own.
     socket: UnixStream,
@@ -32,8 +32,8 @@ pub(super) struct Viewer {
     /// Its connection closed, or serve let it go: nothing more is sent to
     /// it.
     pub(super) gone: AtomicBool,
-    /// Where its pointer scans wait for the one thread that makes them,
-    /// one after the other (started at its first scan).
+    /// Where its pointer scans and searches wait for the one thread that makes
+    /// them, one after the other (started at its first).
     pub(super) scans: Mutex<Option<mpsc::SyncSender<Scan>>>,
 }
 

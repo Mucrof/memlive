@@ -22,6 +22,7 @@
 //! steps, is found like the rest, and once.
 
 use memchr::memmem;
+use serde::{Deserialize, Serialize};
 
 use crate::pages::PAGE_SIZE;
 
@@ -35,7 +36,7 @@ pub const MAX_HITS: usize = 100_000;
 const PIECE: usize = 1 << 20;
 
 /// What to look for.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Pattern {
     /// These bytes, at any address.
     Bytes(Vec<u8>),
@@ -43,7 +44,7 @@ pub enum Pattern {
 }
 
 /// A number, as the words of memory that hold it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Number {
     /// The word of 8 bytes: an integer, or a double.
     pub wide: u64,
@@ -54,7 +55,7 @@ pub struct Number {
 }
 
 /// A place where the contents looked for were found.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hit {
     pub at: u64,
     pub len: u32,
@@ -86,9 +87,15 @@ impl Pattern {
     }
 
     fn of_bytes(bytes: Vec<u8>) -> Result<Pattern, String> {
-        match bytes.len() {
+        let pattern = Pattern::Bytes(bytes);
+        pattern.check().map(|()| pattern)
+    }
+
+    /// Why it cannot be looked for: it has no bytes, or too many.
+    fn check(&self) -> Result<(), String> {
+        match self.longest() {
             0 => Err("nothing to look for".into()),
-            1..=MAX_PATTERN => Ok(Pattern::Bytes(bytes)),
+            1..=MAX_PATTERN => Ok(()),
             n => Err(format!("{n} bytes are too many to look for: at most {MAX_PATTERN}")),
         }
     }
@@ -384,7 +391,7 @@ impl<'a> Sweep<'a> {
 }
 
 /// Memory that a search did not look at, in bytes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeftOut {
     /// Swapped out: reading it would bring it back into RAM.
     pub swapped: u64,
@@ -403,7 +410,7 @@ impl std::ops::AddAssign for LeftOut {
 }
 
 /// What a step of a search found.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Step {
     /// In address order.
     pub hits: Vec<Hit>,
@@ -449,6 +456,10 @@ pub trait Memory {
 /// Looks for `what` in the mappings `maps` of `mem`, `[start, end)` in address
 /// order, from the address `from` on: until there are `limit` hits, or a part is
 /// done and `enough` says that this is enough for one step.
+///
+/// Another process may have asked for it, through `memlive serve`. So `what` is
+/// checked here, whoever made it, and there are never more than [`MAX_HITS`]
+/// hits.
 pub fn step(
     mem: &mut dyn Memory,
     maps: impl IntoIterator<Item = (u64, u64)>,
@@ -457,8 +468,9 @@ pub fn step(
     limit: usize,
     mut enough: impl FnMut() -> bool,
 ) -> Result<Step, String> {
+    what.check()?;
     let page_of = |at: u64| at & !(PAGE_SIZE - 1);
-    let mut sweep = Sweep::new(what, from, limit);
+    let mut sweep = Sweep::new(what, from, limit.min(MAX_HITS));
     let mut out = Step::default();
     let mut parts = Vec::new();
     'memory: for (start, end) in maps {
@@ -645,6 +657,22 @@ mod tests {
                 (x >> 32) as u8 % 3
             })
             .collect()
+    }
+
+    /// What to look for, and how many hits to give, may come from a process that
+    /// is not trusted.
+    #[test]
+    fn a_step_is_bounded_whatever_is_asked_for() {
+        let bytes = vec![0; 2 * MAX_HITS * 8];
+        let state = vec![State::There; bytes.len().div_ceil(PAGE)];
+        let mut mem = Pages { bytes: &bytes, state: &state, read_at_most: usize::MAX, pages_at_once: 1024 };
+        let maps = [(BASE, BASE + (bytes.len() / PAGE * PAGE) as u64)];
+        let mut look = |what: &Pattern| step(&mut mem, maps, what, 0, usize::MAX, || false);
+        assert_eq!(look(&Pattern::Bytes(Vec::new())), Err("nothing to look for".into()));
+        let long = Pattern::Bytes(vec![0; MAX_PATTERN + 1]);
+        assert_eq!(look(&long), Err("1025 bytes are too many to look for: at most 1024".into()));
+        let full = look(&Pattern::parse("=0").unwrap().unwrap()).unwrap();
+        assert_eq!((full.hits.len(), full.next), (MAX_HITS, Some(BASE + 8 * MAX_HITS as u64)));
     }
 
     /// Pages of a program that are in RAM or not, read in short pieces and
