@@ -1,0 +1,35 @@
+//! What a line leaves out when the screen has no room for all of it: whole
+//! parts, the least useful first. Cut at the screen's edge instead, a
+//! number loses its last digits and reads as another number.
+
+/// Leaves out of `parts`, each with its rank, what has no room in `width`
+/// columns: the part of the highest rank first, and of several the last. A
+/// part of rank 0 always stays. `wide` gives the columns the parts left
+/// take.
+pub(super) fn drop_to_fit<T>(parts: &mut Vec<(u8, T)>, width: usize, wide: impl Fn(&[(u8, T)]) -> usize) {
+    while wide(parts) > width {
+        let droppable = (0..parts.len()).filter(|&i| parts[i].0 > 0);
+        let Some(i) = droppable.max_by_key(|&i| (parts[i].0, i)) else { break };
+        parts.remove(i);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_highest_rank_goes_first_and_rank_0_stays() {
+        let wide = |parts: &[(u8, &str)]| parts.iter().map(|p| p.1.len()).sum();
+        let kept = |width| {
+            let mut parts = vec![(0, "must"), (2, "useful"), (3, "less"), (3, "also"), (1, "needed")];
+            drop_to_fit(&mut parts, width, wide);
+            parts.into_iter().map(|p| p.1).collect::<Vec<_>>()
+        };
+        assert_eq!(kept(24), ["must", "useful", "less", "also", "needed"]);
+        assert_eq!(kept(23), ["must", "useful", "less", "needed"], "of one rank, the last");
+        assert_eq!(kept(16), ["must", "useful", "needed"]);
+        assert_eq!(kept(15), ["must", "needed"], "in their order");
+        assert_eq!(kept(0), ["must"]);
+    }
+}

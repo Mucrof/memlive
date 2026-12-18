@@ -16,6 +16,7 @@
 //! - `mappings`, `threads`, `sites`, `stats`, `malloc`, `events` and
 //!   `help`: the other tabs, with `findings` for the pointer scans and the
 //!   biographies the Events tab shows.
+//! - `fit`: what a line leaves out where it has no room for all of it.
 
 use mlv_core::layout::cells_per_row_for;
 use mlv_core::units::format_size_short;
@@ -46,6 +47,7 @@ use crate::ui::threads::draw_threads;
 pub(crate) mod corefile;
 mod events;
 mod findings;
+mod fit;
 mod header;
 mod help;
 mod hex;

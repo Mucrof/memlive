@@ -11,6 +11,7 @@ use ratatui::widgets::Paragraph;
 
 use crate::app::{App, stop_name};
 use crate::history::Mode;
+use crate::ui::fit::drop_to_fit;
 use crate::ui::{dim, format_count, time_state};
 
 pub(super) fn exit_text(app: &App) -> Option<String> {
@@ -155,16 +156,11 @@ fn second_line(app: &App, width: u16) -> (Line<'static>, Line<'static>) {
     if !own.is_empty() {
         part(OWN_RANK, own);
     }
-    let wide = |spans: &[Span]| spans.iter().map(|s| s.width()).sum::<usize>();
-    let mut total: usize = parts.iter().map(|(_, s)| wide(s)).sum();
-    // At least two spaces between the left part and the right one.
-    let gap = |parts: &[(u8, Vec<Span>)]| if parts.iter().any(|(r, _)| *r == OWN_RANK) { 2 } else { 0 };
-    while total + gap(&parts) > width as usize {
-        // The least useful part left, the last of its rank.
-        let Some(i) = (0..parts.len()).filter(|&i| parts[i].0 > 0).max_by_key(|&i| (parts[i].0, i)) else { break };
-        total -= wide(&parts[i].1);
-        parts.remove(i);
-    }
+    drop_to_fit(&mut parts, width as usize, |parts| {
+        // At least two spaces between the left part and the right one.
+        let gap = if parts.iter().any(|(r, _)| *r == OWN_RANK) { 2 } else { 0 };
+        gap + parts.iter().flat_map(|(_, spans)| spans).map(|s| s.width()).sum::<usize>()
+    });
     let right = parts.iter().position(|(r, _)| *r == OWN_RANK).map(|i| parts.remove(i).1).unwrap_or_default();
     let mut spans: Vec<Span<'static>> = parts.into_iter().flat_map(|(_, s)| s).collect();
     // One space before the first part, where the others have two.

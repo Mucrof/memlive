@@ -2,6 +2,7 @@
 //! fit, the least useful left out first, and the way to Help always last.
 
 use crate::app::{App, Tab};
+use crate::ui::fit::drop_to_fit;
 
 /// A key and what it does, with its rank: when the line is too narrow,
 /// hints of a higher rank are left out first. They are shown in the order
@@ -125,21 +126,10 @@ fn hints_of_a_program(app: &App) -> Vec<Hint> {
 /// The hint line for a width of `width` columns: " hjkl move  + - zoom …
 /// ? help".
 pub(super) fn line(app: &App, width: u16) -> String {
-    let mut list = hints(app);
-    let (keys, what) = pinned(app);
     let item = |keys: &str, what: &str| format!(" {keys} {what} ");
-    let wide = |s: &str| s.chars().count();
-    let mut total = wide(&item(keys, what)) + list.iter().map(|h| wide(&item(h.1, h.2))).sum::<usize>();
-    while total > width as usize {
-        // The least useful hint left, the last of its rank.
-        let Some(i) = (0..list.len()).max_by_key(|&i| (list[i].0, i)) else { break };
-        total -= wide(&item(list[i].1, list[i].2));
-        list.remove(i);
-    }
-    list.iter()
-        .map(|h| item(h.1, h.2))
-        .chain(std::iter::once(item(keys, what)))
-        .collect::<String>()
-        .trim_end()
-        .to_string()
+    let mut items: Vec<(u8, String)> = hints(app).iter().map(|h| (h.0, item(h.1, h.2))).collect();
+    let (keys, what) = pinned(app);
+    items.push((0, item(keys, what)));
+    drop_to_fit(&mut items, width as usize, |items| items.iter().map(|(_, i)| i.chars().count()).sum());
+    items.into_iter().map(|(_, i)| i).collect::<String>().trim_end().to_string()
 }
