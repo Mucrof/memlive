@@ -132,7 +132,8 @@ the view stands in time (LIVE, PAUSED, PAST, REPLAY); the tabs (`1` Map,
 `2` Mappings, `3` Sites, `4` Threads, `5` Events, `6` Stats, `7` Malloc,
 `8` Help); the map, with an inspector beside it describing the cell under
 the cursor and a legend for every color on screen; and a timeline of
-resident memory, live heap and events over the session.
+resident memory, live heap and events over the session. Below 90 columns, two
+lines under the map stand in for the inspector, and `e` shows all of it.
 
 Each row of the map starts with its address. A long stretch that holds
 nothing of the program's folds into a single `┄` line, which says how large

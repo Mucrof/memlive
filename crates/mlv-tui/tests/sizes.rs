@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use mlv_core::heap::NO_STACK;
+use mlv_core::pages::{PageFlags, PageRun};
 use mlv_core::vma::classify;
 use mlv_core::{Body, Event, Message, Perms, Source, Vma, VmaUsage};
 use mlv_tui::app::Tab;
@@ -161,4 +162,122 @@ fn the_vsyscall_page_costs_the_map_no_cells() {
     };
     assert_eq!(gutter(&mut with, 120), "…fffff600000");
     assert_eq!(gutter(&mut with, 130), "ffffffffff600000");
+}
+
+/// A program with two blocks in the arena's second page, made by functions
+/// with names, and the pages of the arena scanned.
+fn with_blocks() -> App {
+    let mut app = App::new(TargetSummary { pid: 4242, name: "demo".into(), ..TargetSummary::default() });
+    let by = |ts_ns, body| Event { ts_ns, tid: 4242, src: Source::Agent, body };
+    let mut events = vec![
+        map(EXE, EXE + 0x5000, "r-xp", Some("/usr/bin/demo")),
+        map(ARENA, ARENA_END, "rw-p", None),
+        map(ARENA_END, ARENA + (64 << 20), "---p", None),
+        Event::new(S, Source::ProcPoll, Body::ThreadStart { tid: 4242, name: "demo".into() }),
+        by(S, Body::HeapTraced { from_start: true }),
+    ];
+    for (id, name) in [(1, "make_buffer"), (2, "make_vector")] {
+        let pc = 0x5555_5555_6000 + id as u64;
+        events.push(by(S, Body::Stack { id, frames: vec![pc], cut: false }));
+        events.push(by(S, Body::StackNames { id, names: vec![name.into()] }));
+        events
+            .push(by(2 * S, Body::Alloc { addr: ARENA + 0x1000 + 0x100 * id as u64, size: 96 * id as u64, stack: id }));
+    }
+    let runs = vec![PageRun { start: ARENA, end: ARENA + 0x10000, flags: PageFlags(PageFlags::PRESENT) }];
+    events.push(Event::new(3 * S, Source::PageScan, Body::PageRuns { start: ARENA, end: ARENA_END, runs }));
+    app.ingest(Message::Events(events));
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 4096;
+    app.jump_to(ARENA + 0x1000);
+    app
+}
+
+/// Memory that reads as "memlive " over and over.
+struct Text;
+
+impl mlv_core::memory::MemoryReader for Text {
+    fn read(&self, addr: u64, buf: &mut [u8]) -> Result<usize, String> {
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = b"memlive "[(addr as usize + i) % 8];
+        }
+        Ok(buf.len())
+    }
+}
+
+/// The two lines under the map on a terminal `w` columns wide and 24 high,
+/// each as its parts.
+fn strip(app: &mut App, w: u16) -> [Vec<String>; 2] {
+    let rows = rows(app, w, 24);
+    [17, 18].map(|y| rows[y].trim().split(" · ").map(String::from).collect())
+}
+
+/// On a terminal of 80 by 24, two lines under the map describe the cursor's
+/// cell, and the map's bottom border is the legend.
+#[test]
+fn a_narrow_map_describes_the_cursors_cell_under_it() {
+    let mut app = with_blocks().with_memory(Box::new(Text));
+    let press = |app: &mut App, keys: &str| keys.chars().for_each(|c| app.handle_key(KeyEvent::from(KeyCode::Char(c))));
+    let [place, contents] = strip(&mut app, 80);
+    assert_eq!(place, ["0x7f0000001000", "[anon]", "2 MiB rw-p", "64K in RAM", "anonymous"]);
+    assert_eq!(contents, ["looks ▂▂ anonymous", "all in RAM", "block 1 of 2 (i) 96B make_buffer"]);
+    let legend = rows(&mut app, 80, 24)[16].clone();
+    assert!(legend.starts_with("└ kind (c)  ███ code  ███ anonymous  ─"), "{legend}");
+    press(&mut app, "i");
+    assert!(strip(&mut app, 80)[1].contains(&"block 2 of 2 (i) 192B make_vector".to_string()), "the block i picks");
+    // A selection, then a cell without a mapping.
+    press(&mut app, "vll");
+    let [_, contents] = strip(&mut app, 80);
+    assert_eq!(contents[..4], ["selected 12 KiB", "12K mapped", "12K in RAM", "heap 288B in 2 blocks"]);
+    press(&mut app, "v");
+    app.jump_to(EXE + 0x6000);
+    let [place, contents] = strip(&mut app, 80);
+    assert_eq!(place, ["0x55555555a000", "nothing mapped in this cell"]);
+    assert_eq!(contents, ["demo ends 4 KiB below", "[anon] starts 41.7 TiB above"]);
+    // The byte under the hex view's cursor.
+    app.jump_to(ARENA + 0x1100);
+    press(&mut app, "x");
+    press(&mut app, "lll");
+    let [place, contents] = strip(&mut app, 80);
+    assert_eq!(place, ["0x7f0000001103", "in 96 B make_buffer +0x3", "[anon]", "2 MiB rw-p"]);
+    assert_eq!(contents, ["u8 108 'l'", "u32 1702259052", "string \"live memlive memlive memlive m…"]);
+    // One where nothing is mapped has no page to speak of.
+    press(&mut app, "g55555555a000");
+    app.handle_key(KeyEvent::from(KeyCode::Enter));
+    assert_eq!(strip(&mut app, 80), [vec!["0x55555555a000", "nothing mapped here"], vec![""]]);
+}
+
+/// Narrower still, the lines lose whole parts, the least useful first: what
+/// a line says, the line of a wider terminal says too.
+#[test]
+fn the_lines_under_a_narrow_map_lose_whole_parts() {
+    let mut app = with_blocks().with_memory(Box::new(Text));
+    let check = |app: &mut App| {
+        let mut wider = strip(app, 89);
+        for w in (40..89).rev() {
+            let narrower = strip(app, w);
+            for (line, wide) in narrower.iter().zip(&wider) {
+                assert!(line.iter().all(|part| wide.contains(part)), "at {w} columns: {line:?}, wider: {wide:?}");
+                assert!(!line[0].is_empty(), "nothing left at {w} columns");
+            }
+            wider = narrower;
+        }
+    };
+    check(&mut app);
+    app.handle_key(KeyEvent::from(KeyCode::Char('v')));
+    check(&mut app);
+    app.handle_key(KeyEvent::from(KeyCode::Esc));
+    app.handle_key(KeyEvent::from(KeyCode::Char('x')));
+    check(&mut app);
+}
+
+/// A low terminal keeps rows for the map before the lines under it get any.
+#[test]
+fn a_low_map_keeps_its_rows() {
+    for (h, lines, cells) in [(24, 2, 11), (17, 2, 4), (16, 1, 4), (15, 0, 4), (12, 0, 1)] {
+        let mut app = with_blocks();
+        let rows = rows(&mut app, 80, h);
+        let strip = rows.iter().filter(|r| r.starts_with(" 0x7f0000001000") || r.starts_with(" looks ")).count();
+        assert_eq!(strip, lines, "at 80×{h}: {rows:#?}");
+        assert_eq!(app.grid_hits.map(|hits| hits.rows.len()), Some(cells), "rows of cells at 80×{h}");
+    }
 }

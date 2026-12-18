@@ -9,7 +9,7 @@ use mlv_core::units::{format_size, format_size_short};
 use mlv_core::walk::ChunkState;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Style, Stylize};
+use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
@@ -29,6 +29,9 @@ use crate::ui::{CURSOR_RGB, clip, dim, faint, thread_label};
 /// Lines of the inspector kept for the description of the cursor's cell
 /// when the legend is long.
 const INSPECTOR_MIN_LINES: u16 = 16;
+
+/// The style of a wrong free's summary.
+pub(super) const ERROR: Style = Style::new().fg(Color::Indexed(203)).add_modifier(Modifier::BOLD);
 
 /// The narrowest column the description or the legend reads well in: what
 /// they have in the narrowest panel beside the map, inside its border.
@@ -284,6 +287,14 @@ fn description(app: &App, seen: &Seen, width: usize, height: usize, limits: Limi
     lines
 }
 
+/// The number in the first `n` of `bytes`, 8 at most, the least significant
+/// byte first.
+pub(super) fn little_endian(bytes: &[u8], n: usize) -> Option<u64> {
+    let mut le = [0u8; 8];
+    le[..n].copy_from_slice(bytes.get(..n)?);
+    Some(u64::from_le_bytes(le))
+}
+
 /// The value under the hex cursor, from `bytes`, read from the cursor on
 /// with the least significant byte first, as x86-64 and aarch64 store
 /// numbers: as integers of 1, 2, 4 and 8 bytes, signed too where that
@@ -291,11 +302,7 @@ fn description(app: &App, seen: &Seen, width: usize, height: usize, limits: Limi
 /// that holds the cursor, points, if it points into a mapping.
 fn value_lines(app: &App, bytes: &[u8], word: Option<u64>, width: usize) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
-    let value = |n: usize| {
-        let mut le = [0u8; 8];
-        le[..n].copy_from_slice(bytes.get(..n)?);
-        Some(u64::from_le_bytes(le))
-    };
+    let value = |n: usize| little_endian(bytes, n);
     for n in [1usize, 2, 4, 8] {
         let Some(v) = value(n) else { break };
         let bits = n as u32 * 8;
@@ -329,6 +336,21 @@ fn value_lines(app: &App, bytes: &[u8], word: Option<u64>, width: usize) -> Vec<
     lines
 }
 
+/// What the range selected with `v` holds: how much of it is mapped, how
+/// much is in RAM, where pages have been scanned, and its heap blocks.
+pub(super) fn selection_totals(app: &App, start: u64, end: u64) -> [Option<String>; 3] {
+    let mapped: u64 = app.view().overlapping(start, end).map(|v| v.end.min(end) - v.start.max(start)).sum();
+    let residency = app.view().residency();
+    let scanned = residency.counts(start, end).known > 0;
+    let heap = app.view().heap();
+    let blocks = heap.since_ns.map(|_| heap.summary(start, end)).filter(|s| s.count > 0);
+    [
+        Some(format!("{} mapped", format_size_short(mapped))),
+        scanned.then(|| format!("{} in RAM", format_size_short(residency.resident_bytes(start, end)))),
+        blocks.map(|s| format!("heap {} in {} blocks", format_size_short(s.allocated), s.count)),
+    ]
+}
+
 /// The range selected with `v`: where it is, and what it holds.
 fn selection_lines(app: &App, start: u64, end: u64) -> Vec<Line<'static>> {
     let mark = Style::new().fg(to_color(CURSOR_RGB, app.truecolor)).bold();
@@ -336,52 +358,46 @@ fn selection_lines(app: &App, start: u64, end: u64) -> Vec<Line<'static>> {
         Line::from(vec![Span::styled(format!("{:<8}", "select"), mark), Span::raw(format!("{start:#x}"))]),
         kv("", format!("…{end:#x}) {}", format_size(end - start))),
     ];
-    let mapped: u64 = app.view().overlapping(start, end).map(|v| v.end.min(end) - v.start.max(start)).sum();
-    let residency = app.view().residency();
-    let mut what = vec![format!("{} mapped", format_size_short(mapped))];
-    if residency.counts(start, end).known > 0 {
-        what.push(format!("{} in RAM", format_size_short(residency.resident_bytes(start, end))));
-    }
-    lines.push(kv("", what.join(", ")));
-    let heap = app.view().heap();
-    if heap.since_ns.is_some() {
-        let s = heap.summary(start, end);
-        if s.count > 0 {
-            lines.push(kv("", format!("heap {} in {} blocks", format_size_short(s.allocated), s.count)));
-        }
-    }
+    let [mapped, in_ram, heap] = selection_totals(app, start, end);
+    lines.push(kv("", mapped.into_iter().chain(in_ram).collect::<Vec<_>>().join(", ")));
+    lines.extend(heap.map(|total| kv("", total)));
     lines.push(kv("keys", "Z fit · B its history"));
     lines.push(kv("", "p who points in · v, Esc end"));
     lines
 }
 
-/// How the cursor's cell looks on the map, which the cursor hides, and
-/// what its color, shade and bar say: the legend's entry for it, in words.
-fn look_lines(app: &App, look: &Look) -> Vec<Line<'static>> {
+/// The two characters the map draws for a cell that looks as `look` does.
+pub(super) fn look_swatch(app: &App, look: &Look) -> Span<'static> {
     let (style, glyph) = cell_style(look, app.truecolor);
-    let glyph = if app.grid.dense { "█" } else { glyph };
-    let mut why = Vec::new();
-    if look.lacking {
-        why.push("contents not known".to_string());
-    }
-    if look.unknown && !app.grid.dense {
-        why.push("contents unknown".to_string());
-    }
-    if let Some(step) = look.in_ram {
-        why.push(step.phrase().to_string());
-    }
-    if let Some(fill) = look.fill.filter(|_| !look.unknown && !look.unscanned()) {
+    Span::styled(if app.grid.dense { "█" } else { glyph }.repeat(2), style)
+}
+
+/// What a cell's hatching, its shade and its bar say, in words.
+pub(super) fn look_reasons(app: &App, look: &Look) -> [Option<String>; 3] {
+    let fill = look.fill.filter(|_| !look.unknown && !look.unscanned()).map(|fill| {
         let of = match (fill.of, &app.solo) {
             (FillOf::Mapped, _) => "mapped".to_string(),
             (FillOf::LiveBlocks, _) => "in live blocks".to_string(),
             (FillOf::Solo, Some(solo)) => format!("in blocks of {}", legend::solo_name(solo)),
             (FillOf::Solo, None) => "in the chosen blocks".to_string(),
         };
-        why.push(format!("{} {of}", fill.level.phrase()));
-    }
+        format!("{} {of}", fill.level.phrase())
+    });
+    let contents = match (look.lacking, look.unknown && !app.grid.dense) {
+        (true, _) => Some("contents not known".to_string()),
+        (false, true) => Some("contents unknown".to_string()),
+        (false, false) => None,
+    };
+    [contents, look.in_ram.map(|step| step.phrase().to_string()), fill]
+}
+
+/// How the cursor's cell looks on the map, which the cursor hides, and
+/// what its color, shade and bar say: the legend's entry for it, in words.
+fn look_lines(app: &App, look: &Look) -> Vec<Line<'static>> {
+    let why: Vec<String> = look_reasons(app, look).into_iter().flatten().collect();
     let mut lines = vec![Line::from(vec![
         Span::styled(format!("{:<8}", "looks"), dim()),
-        Span::styled(glyph.repeat(2), style),
+        look_swatch(app, look),
         Span::raw(format!(" {}", legend::hue_label(app, &look.hue))),
     ])];
     if !why.is_empty() {
@@ -415,9 +431,7 @@ fn block_lines(app: &App, start: u64, end: u64, width: usize, room: usize, limit
         format!("{} in {blocks}, {} known free", format_size_short(s.allocated), format_size_short(s.known_free)),
     ));
     if end - start > BLOCK_LIST_MAX_CELL {
-        if s.allocated > 0 {
-            lines.push(kv("mostly", clip(&mostly(app, start, end), width.saturating_sub(8))));
-        }
+        lines.extend(mostly(app, start, end).map(|who| kv("mostly", clip(&who, width.saturating_sub(8)))));
         return lines;
     }
     let now = app.view().last_ts_ns();
@@ -487,12 +501,15 @@ fn block_lines(app: &App, start: u64, end: u64, width: usize, room: usize, limit
 
 /// Who holds the most live bytes of `[start, end)`, as the map colors its
 /// cell (the thread in the thread mode, the site otherwise), with the share
-/// of the live bytes there that it holds.
-fn mostly(app: &App, start: u64, end: u64) -> String {
+/// of the live bytes there that it holds. No core file tells who.
+pub(super) fn mostly(app: &App, start: u64, end: u64) -> Option<String> {
+    if app.core.is_some() {
+        return None;
+    }
     let by = if app.color_mode == ColorMode::Thread { CountBy::Thread } else { CountBy::Site };
     let mut holders = Holders::new(app.view().heap(), by, None);
     let held = holders.count(start, end);
-    let Some((holder, bytes)) = held.top else { return String::new() };
+    let (holder, bytes) = held.top?;
     let who = match holder {
         Holder::Site(i) => short_name(holders.name(i)).to_string(),
         Holder::Thread(tid) => format!("thread {}", thread_label(app, tid)),
@@ -500,7 +517,7 @@ fn mostly(app: &App, start: u64, end: u64) -> String {
     };
     // Rounded down, so that 100% means all of them.
     let percent = bytes * 100 / held.bytes.max(1);
-    if percent == 0 { format!("{who} (<1%)") } else { format!("{who} ({percent}%)") }
+    Some(if percent == 0 { format!("{who} (<1%)") } else { format!("{who} ({percent}%)") })
 }
 
 /// The call stack of a block, innermost first, a row for each function of
@@ -692,6 +709,29 @@ fn held_lines(app: &App, v: &mlv_core::Vma) -> Vec<Line<'static>> {
     lines
 }
 
+/// Where the page at `page` is, in words.
+pub(super) fn page_state(app: &App, page: u64) -> String {
+    let Some(f) = app.view().residency().page(page) else { return "not scanned yet".to_string() };
+    let mut parts = Vec::new();
+    if f.has(PageFlags::PRESENT) {
+        parts.push(if f.has(PageFlags::ZERO) { "zero page" } else { "in RAM" });
+    } else if f.has(PageFlags::SWAPPED) {
+        parts.push("swapped out");
+    } else {
+        parts.push("not resident");
+    }
+    if f.has(PageFlags::FILE) {
+        parts.push("file/shared");
+    }
+    if f.has(PageFlags::HUGE) {
+        parts.push("huge page");
+    }
+    if f.has(PageFlags::GUARD) {
+        parts.push("guard");
+    }
+    parts.join(", ")
+}
+
 /// Residency of the cursor's cell: its one mapped page, wherever in the
 /// cell it lies, described exactly, or counts.
 fn page_lines(app: &App, start: u64, end: u64) -> Vec<Line<'static>> {
@@ -712,30 +752,7 @@ fn page_lines(app: &App, start: u64, end: u64) -> Vec<Line<'static>> {
     let Some(first) = mapped().next().map(|v| v.start.max(page_start)) else { return Vec::new() };
     let mapped_pages = mapped().map(|v| v.end.min(page_end) - v.start.max(page_start)).sum::<u64>() / PAGE_SIZE;
     if mapped_pages == 1 {
-        let text = match app.view().residency().page(first) {
-            None => "not scanned yet".to_string(),
-            Some(f) => {
-                let mut parts = Vec::new();
-                if f.has(PageFlags::PRESENT) {
-                    parts.push(if f.has(PageFlags::ZERO) { "zero page" } else { "in RAM" });
-                } else if f.has(PageFlags::SWAPPED) {
-                    parts.push("swapped out");
-                } else {
-                    parts.push("not resident");
-                }
-                if f.has(PageFlags::FILE) {
-                    parts.push("file/shared");
-                }
-                if f.has(PageFlags::HUGE) {
-                    parts.push("huge page");
-                }
-                if f.has(PageFlags::GUARD) {
-                    parts.push("guard");
-                }
-                parts.join(", ")
-            }
-        };
-        return vec![kv("page", text)];
+        return vec![kv("page", page_state(app, first))];
     }
     let c = app.view().residency().counts(page_start, page_end);
     if c.known == 0 {
@@ -765,7 +782,6 @@ fn error_lines(app: &App, start: u64, end: u64, width: usize) -> Vec<Line<'stati
     let Some(e) = settled_errors(heap, app.errors_now()).filter(|e| (start..end).contains(&e.addr)).last() else {
         return Vec::new();
     };
-    let red = Style::new().fg(Color::Indexed(203)).bold();
     let n = 6;
     let wrap = |s: String| -> String {
         if s.chars().count() > width.saturating_sub(10) && width > 20 {
@@ -775,7 +791,7 @@ fn error_lines(app: &App, start: u64, end: u64, width: usize) -> Vec<Line<'stati
         }
     };
     let mut lines = vec![
-        Line::styled(error_summary(e), red),
+        Line::styled(error_summary(e), ERROR),
         kv("by", format!("thread {} at +{:.3}s", e.tid, app.timeline.rel(e.ts_ns))),
         kv("", wrap(stack_line(heap, e.stack, n))),
     ];

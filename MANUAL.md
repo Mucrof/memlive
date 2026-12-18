@@ -212,7 +212,13 @@ key.
 
 ### On a narrow terminal
 
-Below 90 columns the map has no inspector beside it: `e` shows it.
+Below 90 columns the map has no inspector beside it. Two lines under the map
+describe the cursor's cell instead: its address and its mapping, then what
+the cell looks like and what it holds. In the hex view they describe the byte
+under the cursor. The map's bottom border is a short legend, with the colors
+that cover the most of the map and the number of the others (`+4`), and with
+what `/` found while that is marked. `e` shows the whole inspector, and the
+whole legend with it.
 
 Where the screen has no room for every column of a table, the table leaves
 out whole columns, the least useful first. The border under it gives what

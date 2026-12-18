@@ -315,6 +315,49 @@ fn nothing_claims_what_a_core_file_does_not_say() {
     let s = render(&mut app, 180, 60);
     assert!(s.contains("0x555555570010 24B in use"), "{s}");
     check(&mut app, "the inspector");
+    // Zoomed out, it gives the totals of a cell.
+    app.grid.bytes_per_cell = 1 << 20;
+    app.jump_to(HEAP);
+    let s = render(&mut app, 180, 60);
+    assert!(s.contains("heap    112B in 2 blocks"), "{s}");
+    check(&mut app, "the totals of a cell");
+}
+
+/// On a narrow terminal, the two lines under the map say what the file tells of
+/// the cursor's cell, or of the byte under the hex view's cursor, and why
+/// contents are not known.
+#[test]
+fn the_lines_under_a_narrow_map_say_what_is_known() {
+    let mut app = session();
+    app.ingest(walk());
+    app.grid.bytes_per_cell = 4096;
+    app.grid.fit = false;
+    // `g` takes the cursor of the map, or of the hex view, to an address.
+    let lines = |app: &mut App, at: u64| -> [String; 2] {
+        press(app, KeyCode::Char('g'));
+        format!("{at:x}").chars().for_each(|c| press(app, KeyCode::Char(c)));
+        press(app, KeyCode::Enter);
+        let s = render(app, 80, 24);
+        [17, 18].map(|y| s.lines().nth(y).unwrap().trim().to_string())
+    };
+    let legend = |app: &mut App| render(app, 80, 24).lines().nth(16).unwrap().to_string();
+    let [place, contents] = lines(&mut app, LIBC + 0x4_0000);
+    assert!(legend(&mut app).starts_with("└ kind (c)  ███ code  ███ stack  ?? not known  ─"), "{}", legend(&mut app));
+    assert_eq!(place, "0x7f0010040000 · libc.so.6 · 1.5 MiB r-x · 1.5M not known · code");
+    assert_eq!(contents, "looks ?? code · contents not known");
+    let [place, contents] = lines(&mut app, HEAP);
+    assert_eq!(place, "0x555555570000 · [heap] · 132 KiB rw- · heap");
+    assert!(contents.ends_with(" · block 1 of 2 (i) 24B"), "{contents}");
+    press(&mut app, KeyCode::Char('x'));
+    let [place, contents] = lines(&mut app, LIBC + 0x4_0000);
+    assert_eq!(place, "0x7f0010040000 · libc.so.6 · 1.5 MiB r-x");
+    assert_eq!(contents, "page not known: left out; another file is at its path now");
+    assert!(!legend(&mut app).contains("??"), "the hex view draws no cells: {}", legend(&mut app));
+    for omits in [false, true] {
+        app.core.as_mut().unwrap().omits = omits;
+        let what = if omits { "listed" } else { "mapped" };
+        assert_eq!(lines(&mut app, LIBC - 1), [format!("0x7f000fffffff · nothing {what} here"), String::new()]);
+    }
 }
 
 /// A mapping shows what of it is known and why the rest is not; on the map a

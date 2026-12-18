@@ -2,6 +2,11 @@
 //! parts, the least useful first. Cut at the screen's edge instead, a
 //! number loses its last digits and reads as another number.
 
+use ratatui::style::{Color, Style};
+use ratatui::text::{Line, Span};
+
+use crate::ui::dim;
+
 /// Leaves out of `parts`, each with its rank, what has no room in `width`
 /// columns, as [`drop_until`] does. `wide` gives the columns the parts left
 /// take.
@@ -18,6 +23,30 @@ pub(super) fn drop_until<T>(parts: &mut Vec<(u8, T)>, mut fits: impl FnMut(&[(u8
         let Some(i) = droppable.max_by_key(|&i| (parts[i].0, i)) else { break };
         parts.remove(i);
     }
+}
+
+/// A part of a line: its rank, as in [`drop_until`], and its text.
+pub(super) type Part = (u8, Vec<Span<'static>>);
+
+/// The `parts` that fit in `width` columns, after `lead`, with " · " between
+/// two, and a space at the end. None if there are none.
+pub(super) fn joined(lead: &'static str, mut parts: Vec<Part>, width: usize) -> Option<Line<'static>> {
+    const BETWEEN: &str = " · ";
+    drop_to_fit(&mut parts, width, |parts| {
+        let text: usize = parts.iter().flat_map(|(_, spans)| spans).map(Span::width).sum();
+        Span::raw(lead).width() + text + Span::raw(BETWEEN).width() * parts.len().saturating_sub(1) + 1
+    });
+    if parts.is_empty() {
+        return None;
+    }
+    // On a border, the text would take its color, too dark to read.
+    let mut line = Line::styled("", Style::new().fg(Color::Reset));
+    for (i, (_, spans)) in parts.into_iter().enumerate() {
+        line.push_span(Span::styled(if i == 0 { lead } else { BETWEEN }, dim()));
+        line.extend(spans);
+    }
+    line.push_span(Span::raw(" "));
+    Some(line)
 }
 
 #[cfg(test)]

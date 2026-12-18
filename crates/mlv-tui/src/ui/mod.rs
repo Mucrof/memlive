@@ -11,7 +11,8 @@
 //! - `hints`: the keys on the status line, when no message takes it.
 //! - `map`, `hex` and `minimap`: the Map tab's grid, the hex view that can
 //!   take its place, and the minimap under the inspector.
-//! - `inspector`: the panel beside the map.
+//! - `inspector` and `strip`: the panel beside the map, and the lines under
+//!   it that stand in for the panel on a narrow terminal.
 //! - `corefile`: what a core file's session has in place of the timeline, and of
 //!   the mappings' and threads' tables.
 //! - `mappings`, `threads`, `sites`, `stats`, `malloc`, `events` and
@@ -30,6 +31,7 @@ use ratatui::widgets::{Block, Paragraph};
 
 use crate::app::{App, BodyPlan, PromptKind, Tab};
 use crate::history::Mode;
+use crate::legend;
 use crate::paint::Seen;
 use crate::palette::to_color;
 use crate::timeview;
@@ -43,6 +45,7 @@ use crate::ui::map::{draw_grid, gutter_and_cells};
 use crate::ui::mappings::draw_mappings;
 use crate::ui::sites::draw_sites;
 use crate::ui::stats::draw_stats;
+use crate::ui::strip::{draw_strip, strip_rows};
 use crate::ui::tabline::draw_tabs;
 use crate::ui::threads::draw_threads;
 
@@ -61,10 +64,12 @@ mod mappings;
 mod minimap;
 mod sites;
 mod stats;
+mod strip;
 mod table;
 mod tabline;
 mod threads;
 
+pub(crate) use hex::hit_style;
 pub use map::{GHOST, HIT, flash_rgb, ghost_rgb};
 
 /// Narrowest inspector; it also takes the columns the grid cannot use,
@@ -188,20 +193,38 @@ pub fn draw_in(f: &mut Frame, area: Rect, app: &mut App) {
     draw_status(f, status, app);
 }
 
+/// Where the map tab draws what.
+struct Panels {
+    /// The map, or the hex view in its place.
+    map: Rect,
+    /// The inspector beside it.
+    inspector: Option<Rect>,
+    /// The strip under it, on a terminal too narrow for an inspector. The
+    /// map's bottom border then holds the legend.
+    strip: Option<Rect>,
+}
+
+impl Panels {
+    fn of(app: &App, body: Rect) -> Panels {
+        if body.width >= MIN_WIDTH_FOR_INSPECTOR {
+            let side_width = inspector_width(app, body.width);
+            let [map, side] = Layout::horizontal([Constraint::Min(20), Constraint::Length(side_width)]).areas(body);
+            return Panels { map, inspector: Some(side), strip: None };
+        }
+        let rows = strip_rows(body.height);
+        let [map, strip] = Layout::vertical([Constraint::Min(0), Constraint::Length(rows)]).areas(body);
+        Panels { map, inspector: None, strip: Some(strip) }
+    }
+}
+
 /// The map tab: the map, or the hex view in its place, and the inspector
-/// beside it when there is room, or whole over `all`, which the timeline is
-/// part of. The map is copied from the frame that kept it when the loop
-/// planned so and the room for it is the same; the inspector is drawn anew,
-/// with what that map showed. It needs that under the whole inspector too,
-/// where the map is drawn and then covered.
+/// beside it or the strip under it, or the whole inspector over `all`, which
+/// the timeline is part of. The map is copied from the frame that kept it
+/// when the loop planned so and the room for it is the same; the rest is
+/// drawn anew, with what that map showed. The whole inspector needs that
+/// too: the map is drawn, and then covered.
 fn draw_map_tab(f: &mut Frame, body: Rect, all: Rect, app: &mut App, plan: BodyPlan) {
-    let (map, side) = if body.width >= MIN_WIDTH_FOR_INSPECTOR {
-        let side_width = inspector_width(app, body.width);
-        let [map, side] = Layout::horizontal([Constraint::Min(20), Constraint::Length(side_width)]).areas(body);
-        (map, Some(side))
-    } else {
-        (body, None)
-    };
+    let Panels { map, inspector, strip } = Panels::of(app, body);
     let kept = app.kept_body.take().filter(|(kept, _)| plan == BodyPlan::Reuse && kept.area == map);
     let (kept, seen) = match kept {
         // A map reused still goes stale when it said it would.
@@ -221,8 +244,16 @@ fn draw_map_tab(f: &mut Frame, body: Rect, all: Rect, app: &mut App, plan: BodyP
         draw_whole(f, all, app, &seen);
         // The cells it covers take no clicks.
         app.grid_hits = None;
-    } else if let Some(side) = side {
+    } else if let Some(side) = inspector {
         draw_inspector(f, side, app, &seen);
+    } else if let Some(strip) = strip {
+        // The legend on the map's bottom border, where the map has one.
+        let width = map.width.saturating_sub(2);
+        if map.height > 2 {
+            let line = legend::line(app, &seen, width as usize, std::time::Instant::now());
+            f.buffer_mut().set_line(map.x + 1, map.bottom() - 1, &line, width);
+        }
+        draw_strip(f, strip, app, &seen);
     }
     *app.kept_body.borrow_mut() = kept.map(|kept| (kept, seen));
 }

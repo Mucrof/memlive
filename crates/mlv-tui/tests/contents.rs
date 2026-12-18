@@ -307,6 +307,30 @@ fn the_map_marks_the_cells_that_held_it() {
     assert_eq!(cell(&mut app, ARENA + 0x1000).1, legend);
 }
 
+/// On a terminal too narrow for the inspector, the legend on the map's border
+/// names the mark, and in the hex view what is black on gray.
+#[test]
+fn a_narrow_terminal_names_what_is_marked() {
+    let (mut app, _) = live();
+    find(&mut app, "\"user=");
+    let border = |app: &mut App| -> (String, Buffer, u16) {
+        let buf = draw(app, 80, 24);
+        let rows = rows(&buf);
+        let y = rows.iter().position(|r| r.starts_with("└ kind (c)")).unwrap_or_else(|| panic!("{rows:#?}"));
+        (rows[y].clone(), buf, y as u16)
+    };
+    let map = border(&mut app).0;
+    assert!(map.contains(" anonymous  • \"user=\"  "), "{map}");
+    press(&mut app, KeyCode::Char('x'));
+    let (hex, buf, y) = border(&mut app);
+    let at = hex.find("\"user=\"").map(|at| hex[..at].chars().count() as u16).unwrap_or_else(|| panic!("{hex}"));
+    assert_eq!((buf[(at, y)].fg, buf[(at, y)].bg), (Color::Black, Color::Gray), "{hex}");
+    press(&mut app, KeyCode::Char('x'));
+    press(&mut app, KeyCode::Esc);
+    let map = border(&mut app).0;
+    assert!(!map.contains("user="), "no longer marked: {map}");
+}
+
 /// The hex view goes to each hit, and shows the bytes that hold it black on
 /// gray, in both columns: those on screen now, whatever the search found when.
 #[test]

@@ -24,8 +24,10 @@ use ratatui::text::{Line, Span};
 use crate::app::{App, ContentSearch, HexSource};
 use crate::heapview::{Solo, short_name};
 use crate::paint::{FillLevel, Seen, bars_shown, residency_shown};
-use crate::palette::{ColorMode, Hue, InRam, PageState, ShadeSet, kind_rgb, perms_label};
-use crate::ui::{GHOST, HIT, clip, dim, thread_label};
+use crate::palette::{
+    ColorMode, HeatAge, Hue, InRam, PageState, ShadeSet, Sharing, SizeClass, kind_rgb, perms_label, perms_letters,
+};
+use crate::ui::{GHOST, HIT, clip, dim, hit_style, thread_label};
 
 /// How long a color stays listed after it was last drawn, while the view
 /// stays where it is. The C++ testbed's phases each free and allocate
@@ -80,6 +82,10 @@ pub struct LegendMemory {
     /// The hues the last frame drew. A frame is drawn only when something
     /// changes, so they stayed on screen until the next one.
     drawn: HashSet<Hue>,
+    /// The most cells each hue listed covered while the view held still, and
+    /// the hues the legend of one line named when it had no room for all.
+    most: HashMap<Hue, u64>,
+    named: HashSet<Hue>,
 }
 
 impl LegendMemory {
@@ -92,15 +98,20 @@ impl LegendMemory {
             self.recent.clear();
             self.shown.clear();
             self.drawn.clear();
+            self.most.clear();
+            self.named.clear();
         }
         for hue in self.drawn.drain() {
             self.recent.insert(hue, now);
         }
-        for hue in seen.hues.keys() {
+        for (hue, &cells) in &seen.hues {
             self.recent.insert(hue.clone(), now);
             self.drawn.insert(hue.clone());
+            let most = self.most.entry(hue.clone()).or_default();
+            *most = cells.max(*most);
         }
         self.recent.retain(|_, drawn| now.saturating_duration_since(*drawn) <= LINGER);
+        self.most.retain(|hue, _| self.recent.contains_key(hue));
         self.recent.keys().map(|h| (h.clone(), seen.hues.get(h).copied().unwrap_or(0))).collect()
     }
 
@@ -179,23 +190,145 @@ pub fn swatch(hue: &Hue, shading: bool, truecolor: bool) -> Vec<Span<'static>> {
     }
 }
 
-/// The legend: at most `budget` lines of `width` characters.
-pub fn lines(app: &App, seen: &Seen, width: usize, budget: usize, now: Instant) -> Vec<Line<'static>> {
-    let truecolor = app.truecolor;
-    let shading = !seen.hex && residency_shown(app);
-    let dense = app.grid.dense && !seen.hex;
-    let title = match (&app.diff, app.color_mode) {
-        (Some(b), ColorMode::Diff) => format!("color: live bytes since +{:.1}s (d)", app.timeline.rel(b.ts_ns)),
-        _ => format!("color: {} (c)", app.color_mode.label()),
-    };
-    let header = vec![Line::styled(clip(&title, width), Style::new().fg(Color::White).bold())];
+/// What the colors stand for, with the key that changes it.
+fn title(app: &App) -> String {
+    match (&app.diff, app.color_mode) {
+        (Some(b), ColorMode::Diff) => format!("live bytes since +{:.1}s (d)", app.timeline.rel(b.ts_ns)),
+        _ => format!("{} (c)", app.color_mode.label()),
+    }
+}
 
-    let mut memory = app.legend.borrow_mut();
+/// The hues to list in their order, as [`LegendMemory::listed`] gives them,
+/// with a frame asked for when the first of them goes.
+fn listed(app: &App, memory: &mut LegendMemory, seen: &Seen, now: Instant) -> Vec<(Hue, u64)> {
     let mut listed = memory.listed(ViewKey::of(app), seen, now);
     if let Some(at) = memory.expires() {
         app.chrome_by(at);
     }
     listed.sort_by(|a, b| order(&a.0).cmp(&order(&b.0)));
+    listed
+}
+
+/// What a hue stands for in the legend of one line, in fewer words than
+/// [`hue_label`] takes: the line's title says what the colors tell.
+fn short_label(app: &App, hue: &Hue) -> String {
+    let age = |age: &HeatAge, older: &'static str| match age {
+        HeatAge::Second => "last second",
+        HeatAge::TenSeconds => "last 10 s",
+        HeatAge::Minute => "last minute",
+        HeatAge::Older => older,
+    };
+    let short = match hue {
+        Hue::Perms(key) => return perms_letters(*key),
+        Hue::Anonymous => "anonymous",
+        Hue::Bloat => "bloat",
+        Hue::UnknownHeap if app.core.is_some() => "not walked",
+        Hue::UnknownHeap => "before tracing",
+        Hue::Untraced => "found by a walk",
+        Hue::SoloOther => "other blocks",
+        Hue::Written(written) => age(written, "not in the last minute"),
+        Hue::Accessed(accessed) => age(accessed, "not in the last minute"),
+        Hue::Born(born) => age(born, "longer ago"),
+        Hue::NotTracked if app.color_mode == ColorMode::Sharing => "not in RAM",
+        Hue::NotTracked => "not tracked",
+        Hue::Shared(Sharing::Private) => "private",
+        Hue::Shared(Sharing::WithOne) => "with one other",
+        Hue::Shared(Sharing::WithMore) => "with more",
+        Hue::Shared(Sharing::Shared) => "shared",
+        Hue::Sized(SizeClass::Tiny) => "to 64 B",
+        Hue::Sized(SizeClass::Small) => "to 1 KiB",
+        Hue::Sized(SizeClass::Medium) => "to 128 KiB",
+        Hue::Sized(SizeClass::Large) => "larger",
+        _ => return clip(&hue_label(app, hue), 24),
+    };
+    short.to_string()
+}
+
+/// What the mark of a hit, or the look of its bytes in the hex view, stands
+/// for: the contents looked for. Nothing where no hit is in view.
+fn short_hits(app: &App, seen: &Seen) -> Vec<Span<'static>> {
+    const TEXT: usize = 16;
+    let Some(found) = app.marked_contents().filter(|_| seen.hits) else { return Vec::new() };
+    let text = clip(found.text(), TEXT);
+    match seen.hex {
+        true => vec![Span::styled(text, hit_style()), Span::raw("  ")],
+        false => vec![Span::raw(format!("{HIT} ")), Span::styled(format!("{text}  "), dim())],
+    }
+}
+
+/// The legend in one line of `width` characters, where there is no room for
+/// more: the colors that cover the most of the map, as many as fit, in their
+/// usual order, and how many others there are. What `/` found is named
+/// before any color: it is marked for as long as the user wants it.
+///
+/// Which colors it names holds still as well. From one frame to the next, a
+/// busy program's colors swap places by the cells they cover, so each counts
+/// with the most it covered since the view moved, and those named already
+/// count double.
+pub fn line(app: &App, seen: &Seen, width: usize, now: Instant) -> Line<'static> {
+    let shading = !seen.hex && residency_shown(app);
+    let mut memory = app.legend.borrow_mut();
+    let hues: Vec<Hue> = listed(app, &mut memory, seen, now).into_iter().map(|(hue, _)| hue).collect();
+    let title = match app.color_mode {
+        ColorMode::Object => " object (c)  ".to_string(),
+        ColorMode::Sharing => " sharing (c)  ".to_string(),
+        ColorMode::Site => " site (c)  ".to_string(),
+        ColorMode::Thread => " thread (c)  ".to_string(),
+        _ => format!(" {}  ", title(app)),
+    };
+    let labels: Vec<String> = hues.iter().map(|hue| format!(" {}  ", short_label(app, hue))).collect();
+    // Part of a core file's map stays `??`, while a live program's pages are
+    // scanned within moments.
+    let lacking = if app.core.is_some() && seen.unscanned && !seen.hex { "?? not known  " } else { "" };
+    let hits = short_hits(app, seen);
+    let always = title.chars().count() + lacking.len() + hits.iter().map(Span::width).sum::<usize>();
+    let others = |hidden: usize| if hidden > 0 { format!("+{hidden} (e) ") } else { String::new() };
+    let fits = |named: &[usize]| {
+        let entries: usize = named.iter().map(|&i| SWATCH + Span::raw(&labels[i]).width()).sum();
+        always + entries + others(hues.len() - named.len()).len() <= width
+    };
+    let weight = |hue: &Hue| {
+        let most = memory.most.get(hue).copied().unwrap_or(0);
+        if memory.named.contains(hue) { most.saturating_mul(2) } else { most }
+    };
+    let mut named: Vec<usize> = (0..hues.len()).collect();
+    if !fits(&named) {
+        let by_weight = std::mem::take(&mut named);
+        let mut by_weight: Vec<(u64, usize)> = by_weight.into_iter().map(|i| (weight(&hues[i]), i)).collect();
+        by_weight.sort_by_key(|&(weight, i)| (std::cmp::Reverse(weight), i));
+        for (_, i) in by_weight {
+            named.push(i);
+            if !fits(&named) {
+                named.pop();
+            }
+        }
+        named.sort_unstable();
+    }
+    let cursor = seen.cursor.as_ref().map(|look| &look.hue);
+    let mut line = Line::styled(title, Style::new().fg(Color::White).bold());
+    for &i in &named {
+        let here = cursor == Some(&hues[i]);
+        line.extend(swatch(&hues[i], shading, app.truecolor));
+        let style = if here { Style::new().fg(Color::White).bold() } else { dim() };
+        line.push_span(Span::styled(labels[i].clone(), style));
+    }
+    line.extend(hits);
+    let hidden = hues.len() - named.len();
+    line.push_span(Span::styled(format!("{lacking}{}", others(hidden)), dim()));
+    memory.named = if hidden > 0 { named.iter().map(|&i| hues[i].clone()).collect() } else { HashSet::new() };
+    line
+}
+
+/// The legend: at most `budget` lines of `width` characters.
+pub fn lines(app: &App, seen: &Seen, width: usize, budget: usize, now: Instant) -> Vec<Line<'static>> {
+    let truecolor = app.truecolor;
+    let shading = !seen.hex && residency_shown(app);
+    let dense = app.grid.dense && !seen.hex;
+    let title = format!("color: {}", title(app));
+    let header = vec![Line::styled(clip(&title, width), Style::new().fg(Color::White).bold())];
+
+    let mut memory = app.legend.borrow_mut();
+    let listed = listed(app, &mut memory, seen, now);
     let hues: Vec<&Hue> = listed.iter().map(|(h, _)| h).collect();
 
     // The entry of the cursor's cell stands out.
@@ -462,6 +595,41 @@ mod tests {
         let mut sorted = listed.clone();
         sorted.sort();
         assert_eq!(listed, sorted, "in slot order");
+    }
+
+    /// The legend of one line names the colors that cover the most, fills its
+    /// width, and says how many others there are. While the view holds still
+    /// it names the same ones, though the cells they cover change with every
+    /// frame and their order by size with them.
+    #[test]
+    fn one_line_names_the_largest_and_holds_still() {
+        let mut app = App::new(TargetSummary::default());
+        app.color_mode = ColorMode::Site;
+        let now = Instant::now();
+        let frame = |n: u64| -> Seen {
+            // Ten sites of 60 to 119 cells, another order in each frame, and
+            // two that are much larger than the rest.
+            let count = |i: u64| if i % 5 == 2 { 400 } else { 60 + (i * 37 + n * 23) % 60 };
+            seen(&(0..10).map(|i| (site(&format!("site_{i}"), i as u32), count(i))).collect::<Vec<_>>())
+        };
+        let line = |app: &App, n: u64, width| text(&[line(app, &frame(n), width, now)]).remove(0);
+        let first = line(&app, 0, 78);
+        assert!(first.starts_with(" site (c)  ") && first.ends_with("+5 (e) "), "{first:?}");
+        assert!(first.contains("site_2") && first.contains("site_7"), "the largest: {first:?}");
+        assert!((66..=78).contains(&first.chars().count()), "{first:?}");
+        for n in 1..200 {
+            assert_eq!(line(&app, n, 78), first, "frame {n}");
+        }
+        // With room for all of them, none is left out, at any width.
+        assert!(line(&app, 0, 200).ends_with("site_9  "), "{:?}", line(&app, 0, 200));
+        for width in 0..120 {
+            let named = line(&app, 0, width);
+            assert!(named.chars().count() <= width.max(" site (c)  +10 (e) ".len()), "{width}: {named:?}");
+        }
+        // The view moved: what counts is what is on screen now.
+        app.grid.top_addr = Some(0x10000);
+        let moved = text(&[super::line(&app, &seen(&[(site("other", 11), 3)]), 78, now)]).remove(0);
+        assert_eq!(moved, " site (c)  ███ other  ");
     }
 
     #[test]

@@ -294,7 +294,7 @@ pub(super) fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
 
 /// Bytes that `/` looked for: as a pager shows them, in no color that a block
 /// has.
-fn hit_style() -> Style {
+pub(crate) fn hit_style() -> Style {
     Style::new().fg(Color::Black).bg(Color::Gray)
 }
 

@@ -10,7 +10,7 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Row, Table, TableState};
 
-use crate::ui::fit::{drop_to_fit, drop_until};
+use crate::ui::fit::{drop_until, joined};
 use crate::ui::{dim, table_block};
 
 /// A column of a table.
@@ -93,30 +93,14 @@ fn shown(columns: &[Column], width: u16) -> Vec<(usize, u16)> {
 /// the table, in `width` columns: "selected: frees 47233 · seen for 29.7s".
 fn left_out(columns: &[Column], shown: &[(usize, u16)], row: &ListRow, width: usize) -> Option<Line<'static>> {
     let is_shown = |i: usize| shown.iter().any(|&(s, _)| s == i);
-    let mut parts: Vec<(u8, Vec<Span>)> = (columns.iter().zip(&row.cells).enumerate())
+    let parts = (columns.iter().zip(&row.cells).enumerate())
         .filter(|&(i, (_, value))| !is_shown(i) && value.width() > 0)
         .map(|(_, (column, value))| {
             let title = Span::styled(format!("{} ", column.title), dim());
             (column.rank, std::iter::once(title).chain(value.spans.iter().cloned()).collect())
         })
         .collect();
-    const LEAD: &str = " selected: ";
-    let wide = |parts: &[(u8, Vec<Span>)]| {
-        let text: usize = parts.iter().flat_map(|(_, spans)| spans).map(Span::width).sum();
-        LEAD.len() + text + 3 * parts.len().saturating_sub(1) + 1
-    };
-    drop_to_fit(&mut parts, width, wide);
-    if parts.is_empty() || wide(&parts) > width {
-        return None;
-    }
-    // The border's own color would be too dark to read.
-    let mut line = Line::styled("", Style::new().fg(Color::Reset));
-    for (i, (_, spans)) in parts.into_iter().enumerate() {
-        line.push_span(Span::styled(if i == 0 { LEAD } else { " · " }, dim()));
-        line.extend(spans);
-    }
-    line.push_span(Span::raw(" "));
-    Some(line)
+    joined(" selected: ", parts, width)
 }
 
 pub(super) fn draw_listing(f: &mut Frame, area: Rect, listing: Listing) {
