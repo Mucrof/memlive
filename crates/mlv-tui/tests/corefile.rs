@@ -668,6 +668,33 @@ fn a_core_file_has_no_report() {
     assert_eq!(app.end().heap, None);
 }
 
+/// A core file keeps 80 bytes of the command, where a longer path ends before
+/// the program's name. A narrow header leaves directories out, and then names
+/// the process, never a directory.
+#[test]
+fn a_narrow_header_names_the_process_where_the_path_is_cut() {
+    let mut app = session();
+    let long = format!("/{}", "directory/".repeat(8));
+    for command in ["/home/someone/projects/build/demo --level 3", &long[..79], &long[..80]] {
+        app.target.cmdline = command.into();
+        let header = |app: &mut App, w| render(app, w, 24).lines().next().map(String::from).unwrap();
+        let narrow = header(&mut app, 80);
+        assert!(narrow.contains(" core file · demo "), "{narrow}");
+        assert!(header(&mut app, 160).contains(command), "a wide one has the command as it is");
+    }
+}
+
+/// The crash takes half of a narrow header's first line. The pid then goes, not
+/// the end of the program's name.
+#[test]
+fn a_narrow_header_has_room_for_the_name_beside_the_crash() {
+    let mut app = session();
+    app.target.pid = 4_194_000;
+    app.target.cmdline = "/home/someone/build/a-long-program --level 3".into();
+    let screen = render(&mut app, 80, 24);
+    assert!(screen.starts_with(" memlive · core file · a-long-program "), "{screen}");
+}
+
 /// Small terminals draw every tab, the hex view included.
 #[test]
 fn tiny_terminals_draw_a_core_file() {

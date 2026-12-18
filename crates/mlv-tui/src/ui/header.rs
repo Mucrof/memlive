@@ -11,7 +11,7 @@ use ratatui::widgets::Paragraph;
 
 use crate::app::{App, stop_name};
 use crate::history::Mode;
-use crate::ui::fit::drop_to_fit;
+use crate::ui::fit::{Part, drop_to_fit, numbers_whole};
 use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, dim, format_count, time_state};
 
 pub(super) fn exit_text(app: &App) -> Option<String> {
@@ -28,15 +28,17 @@ pub(super) fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         None if t.launched => "run".into(),
         None => "attach".into(),
     };
-    let mut left = Line::from(vec![
-        " memlive".bold(),
-        Span::styled(format!(" · pid {} · {mode} · ", t.pid), dim()),
-        Span::raw(what),
-    ]);
+    // Each part has its rank, as in the second line: a narrow terminal leaves
+    // out the highest first.
+    let mut left: Vec<Part> = vec![
+        (0, vec![" memlive".bold()]),
+        (2, vec![Span::styled(format!(" · pid {}", t.pid), dim())]),
+        (1, vec![Span::styled(format!(" · {mode}"), dim())]),
+        (0, vec![Span::styled(" · ", dim()), Span::raw(what)]),
+    ];
     // The program it runs now, if it executed another since it started.
     if let Some((_, name)) = app.view().execs().last() {
-        left.push_span(Span::styled("  ⇒ ", dim()));
-        left.push_span(Span::raw(name.to_string()).bold());
+        left.push((0, vec![Span::styled("  ⇒ ", dim()), Span::raw(name.to_string()).bold()]));
     }
     let ended = app.core.as_ref().map(|c| match &c.signal {
         Some(signal) => Span::styled(format!("■ {signal} "), Style::new().fg(Color::Red).bold()),
@@ -70,16 +72,29 @@ pub(super) fn draw_header(f: &mut Frame, area: Rect, app: &App) {
     let right_width = (right.width() as u16).min(line1.width);
     let [left_area, right_area] =
         Layout::horizontal([Constraint::Min(0), Constraint::Length(right_width)]).areas(line1);
-    if area.width < MIN_WIDTH_FOR_INSPECTOR && left.width() > left_area.width as usize {
+    let room = left_area.width as usize;
+    let columns = |parts: &[Part]| parts.iter().flat_map(|(_, spans)| spans).map(Span::width).sum::<usize>();
+    if area.width < MIN_WIDTH_FOR_INSPECTOR && columns(&left) > room {
         // The directories of the program could take all the columns there are
         // for it.
-        let command = &mut left.spans[2].content;
+        let command = &mut left[3].1[1].content;
         let program = command.split(' ').next().unwrap_or_default();
-        if let Some(slash) = program.rfind('/').filter(|slash| slash + 1 < program.len()) {
+        // A core file keeps 80 bytes of the command. A path that fills them
+        // has lost the program's name, which the file holds apart as well.
+        let cut = app.core.is_some() && program.len() == command.len() && program.len() >= 79;
+        if cut && !t.name.is_empty() {
+            *command = t.name.clone().into();
+        } else if let Some(slash) = program.rfind('/').filter(|slash| slash + 1 < program.len()) {
             *command = command[slash + 1..].to_string().into();
         }
+        // The name takes the place of other parts. What follows it may end at
+        // the edge.
+        let named = Span::raw(command.split(' ').next().unwrap_or_default()).width();
+        let after = columns(&left[3..]) - Span::raw(" · ").width() - named;
+        drop_to_fit(&mut left, room + after, columns);
     }
-    f.render_widget(Paragraph::new(left), left_area);
+    let left = Line::from(left.into_iter().flat_map(|(_, spans)| spans).collect::<Vec<_>>());
+    f.render_widget(Paragraph::new(numbers_whole(left, room)), left_area);
     f.render_widget(Paragraph::new(right).alignment(Alignment::Right), right_area);
 
     let (left, right) = second_line(app, line2.width);

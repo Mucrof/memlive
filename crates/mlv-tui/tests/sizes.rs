@@ -301,6 +301,20 @@ fn a_narrow_header_names_the_program() {
         assert!(first(&mut app, 80).contains(narrow), "{}", first(&mut app, 80));
         assert!(first(&mut app, 120).contains(&format!("run · {cmdline}")), "{}", first(&mut app, 120));
     }
+    // Where its name has no room beside the pid, that goes, and then how
+    // memlive came to the program. At every width an argument may be cut, but
+    // not to another number.
+    (app.target.pid, app.target.parent) = (4_194_001, Some(4_194_000));
+    app.target.cmdline = "/opt/a-program-of-many-letters 65536 98765".into();
+    for (w, shown) in [
+        (110, " memlive · pid 4194001 · child of 4194000 · /opt/a-program-of-many-letters 65536 9…  "),
+        (89, " memlive · child of 4194000 · a-program-of-many-letters 65536  "),
+        (80, " memlive · a-program-of-many-letters 65536 98765  "),
+        (74, " memlive · a-program-of-many-letters 65536 987…  "),
+    ] {
+        let line = first(&mut app, w);
+        assert!(line.starts_with(shown), "at {w}: {line}");
+    }
 }
 
 /// What the leak scan at the program's exit found: `bytes` of `make_buffer`'s.
