@@ -1,7 +1,9 @@
-//! A saved screen, of a session in which every text the program chooses
-//! tries to get out of the place it is put in.
+//! The files that show what memlive shows to others: a cast of a replay and
+//! a saved screen. Each is made of a session in which every text the program
+//! chooses tries to get out of the place it is put in, and says what the
+//! replay shows.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mlv_core::contents::Capture;
@@ -10,12 +12,16 @@ use mlv_core::walk::HeapWalk;
 use mlv_core::{
     Body, Collector, Counters, Event, ExitInfo, FrameName, Layers, Loss, Perms, Source, SourceLine, Vma, VmaKind,
 };
-use mlv_format::{Header, Origin, Player, Reader, Writer, WriterConfig};
+use mlv_format::{ChunkKind, Header, Origin, Player, Reader, Writer, WriterConfig};
 use mlv_tui::app::Tab;
-use mlv_tui::history::Moment;
+use mlv_tui::history::{Mode, Moment};
+use mlv_tui::share::cast::{self, CastOptions};
 use mlv_tui::share::screen::{Screen, off_screen};
-use mlv_tui::{App, Processes, TargetSummary};
+use mlv_tui::{App, Processes, TargetSummary, ui};
+use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier};
 
 const S: u64 = 1_000_000_000;
 const ARENA: u64 = 0x7f00_0000_0000;
@@ -60,7 +66,8 @@ fn vma(start: u64, len: u64, name: &str, inode: u64) -> Vma {
 
 /// Twenty seconds of a program that calls everything `text`: 200 blocks of
 /// 1 KiB from a site that only grows, as many of 64 bytes from one that
-/// frees them, a double free, marks, and losses at the end.
+/// frees them, a large mapping half way, a double free, marks, and losses at
+/// the end.
 fn session(text: &str) -> Vec<Event> {
     let text: Arc<str> = text.into();
     let source = |function: String| {
@@ -98,6 +105,8 @@ fn session(text: &str) -> Vec<Event> {
         out.push(Event::new(t + 3, Source::ProcPoll, Body::Counters(Box::new(counters))));
     }
     let end = S + 20 * S + 10;
+    let half_way = out.partition_point(|e| e.ts_ns < 11 * S);
+    out.insert(half_way, Event::new(11 * S, Source::ProcPoll, Body::map(vma(ARENA + (1 << 30), 1 << 28, "[heap]", 0))));
     out.extend([
         agent(end, Body::Free { addr: ARENA + 0x9_0000, size: None, stack: 3 }),
         agent(end + 1, Body::PoolAlloc { pool: text.clone(), addr: ARENA + 0x8_0000, size: 32, stack: 1 }),
@@ -136,6 +145,11 @@ fn recording(dir: &Dir, text: &str) -> PathBuf {
 }
 
 fn recorded(dir: &Dir, text: &str, cfg: WriterConfig) -> PathBuf {
+    written(dir, text, cfg, session(text))
+}
+
+/// A recording of `events`.
+fn written(dir: &Dir, text: &str, cfg: WriterConfig, events: Vec<Event>) -> PathBuf {
     let path = dir.0.join("s.mlvr");
     let origin = Origin { tool: "memlive 0".into(), collection: text.into(), page_size: 4096, ..Default::default() };
     let header = Header {
@@ -152,9 +166,22 @@ fn recorded(dir: &Dir, text: &str, cfg: WriterConfig) -> PathBuf {
     };
     let cfg = WriterConfig { summarizer: Some(mlv_tui::history::summarizer), ..cfg };
     let mut writer = Writer::create(&path, &header, cfg).unwrap();
-    session(text).into_iter().try_for_each(|e| writer.push(e)).unwrap();
+    events.into_iter().try_for_each(|e| writer.push(e)).unwrap();
     writer.finish().unwrap();
     path
+}
+
+/// Damages the events in the middle of the recording at `path`, which opens
+/// as before: its summary and its end are whole. Returns their first moment,
+/// which cannot be shown any more; a snapshot has the one after their last.
+fn damage(path: &Path) -> u64 {
+    let mut events = Reader::open(path).unwrap().chunks();
+    events.retain(|c| c.kind == ChunkKind::Events);
+    let middle = events[events.len() / 2];
+    let mut bytes = std::fs::read(path).unwrap();
+    bytes[middle.end() as usize - 1] ^= 1;
+    std::fs::write(path, bytes).unwrap();
+    middle.t_first
 }
 
 /// A replay of it, as `memlive replay` opens one.
@@ -190,6 +217,239 @@ fn only_has(markup: &str, allowed: &[&str]) {
     assert!(markup.contains("&lt;script&gt;alert(1)&lt;/script&gt;"), "the text is shown as it is");
     let acted_on: Vec<char> = markup.chars().filter(|&c| c != '\n' && mlv_core::text::is_unsafe(c)).collect();
     assert!(acted_on.is_empty(), "{acted_on:?}");
+}
+
+/// What a terminal shows after the frames of a cast: its cells, as far as a
+/// terminal's parser sees only the sequences a cast may hold.
+struct Shown {
+    cells: Buffer,
+    at: (u16, u16),
+    ink: Color,
+    behind: Color,
+    modifier: Modifier,
+    hidden: bool,
+}
+
+impl Shown {
+    fn new(width: u16, height: u16) -> Shown {
+        let cells = Buffer::empty(Rect::new(0, 0, width, height));
+        Shown { cells, at: (0, 0), ink: Color::Reset, behind: Color::Reset, modifier: Modifier::empty(), hidden: false }
+    }
+
+    fn play(&mut self, data: &str) {
+        let mut rest = data;
+        while let Some(c) = rest.chars().next() {
+            if let Some(sequence) = rest.strip_prefix("\u{1b}[") {
+                let end = sequence.find(|c: char| c.is_ascii_alphabetic()).expect("a whole sequence");
+                self.act(&sequence[..end], sequence.as_bytes()[end]);
+                rest = &sequence[end + 1..];
+                continue;
+            }
+            assert!(!mlv_core::text::is_unsafe(c), "{c:?} in {data:?}");
+            let (x, y) = self.at;
+            let wide = ratatui::text::Span::raw(c.to_string()).width() as u16;
+            if wide == 0 {
+                // Part of the character before it.
+                let before = &mut self.cells[(x - 1, y)];
+                let whole = format!("{}{c}", before.symbol());
+                before.set_symbol(&whole);
+            } else {
+                let cell = &mut self.cells[(x, y)];
+                cell.reset();
+                cell.set_char(c).set_fg(self.ink).set_bg(self.behind);
+                cell.modifier = self.modifier;
+                self.at = (x + wide, y);
+            }
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+
+    /// One sequence: of those a cast may hold, or the test fails.
+    fn act(&mut self, parameters: &str, what: u8) {
+        let numbers = || parameters.split(';').map(|n| n.parse().unwrap_or(0)).collect::<Vec<u16>>();
+        match (parameters, what) {
+            ("2", b'J') => self.cells.reset(),
+            ("?25", b'l') => self.hidden = true,
+            ("?25", b'h') => self.hidden = false,
+            (_, b'H') => self.at = (numbers()[1] - 1, numbers()[0] - 1),
+            (_, b'C') => self.at.0 += numbers()[0].max(1),
+            (_, b'm') => self.style(&numbers()),
+            other => panic!("a sequence of nobody's: {other:?}"),
+        }
+    }
+
+    fn style(&mut self, mut codes: &[u16]) {
+        let named = |n: u16| mlv_tui::share::theme::NAMED[n as usize].0;
+        while let Some((&code, rest)) = codes.split_first() {
+            codes = rest;
+            match code {
+                0 => (self.ink, self.behind, self.modifier) = (Color::Reset, Color::Reset, Modifier::empty()),
+                1 => self.modifier |= Modifier::BOLD,
+                2 => self.modifier |= Modifier::DIM,
+                3 => self.modifier |= Modifier::ITALIC,
+                4 => self.modifier |= Modifier::UNDERLINED,
+                7 => self.modifier |= Modifier::REVERSED,
+                9 => self.modifier |= Modifier::CROSSED_OUT,
+                30..=37 => self.ink = named(code - 30),
+                90..=97 => self.ink = named(code - 90 + 8),
+                40..=47 => self.behind = named(code - 40),
+                100..=107 => self.behind = named(code - 100 + 8),
+                39 => self.ink = Color::Reset,
+                49 => self.behind = Color::Reset,
+                38 | 48 => {
+                    let (color, used) = match rest {
+                        [5, n, ..] => (Color::Indexed(*n as u8), 2),
+                        [2, r, g, b, ..] => (Color::Rgb(*r as u8, *g as u8, *b as u8), 4),
+                        _ => panic!("a color of nobody's: {codes:?}"),
+                    };
+                    if code == 38 {
+                        self.ink = color
+                    } else {
+                        self.behind = color
+                    }
+                    codes = &rest[used..];
+                }
+                _ => panic!("a style of nobody's: {code}"),
+            }
+        }
+    }
+}
+
+/// The frames of a cast: when each comes, and what it has a terminal do.
+fn frames(cast: &str) -> Vec<(f64, String)> {
+    let frame = |line: &str| {
+        let (at, _, data): (f64, String, String) = serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}"));
+        (at, data)
+    };
+    cast.lines().skip(1).map(frame).collect()
+}
+
+fn cast_of(path: &Path, tab: Tab, options: &CastOptions) -> (String, cast::CastSummary) {
+    let mut app = replay(Reader::open(path).unwrap());
+    app.tab = tab;
+    let mut out = Vec::new();
+    let summary = cast::write(&mut app, options, 1_000_000_000, &mut out).unwrap();
+    (String::from_utf8(out).unwrap(), summary)
+}
+
+/// Played into a terminal, a cast of each tab, and of the map on a small and
+/// on a large one, ends with the screen the interface shows there at the
+/// recording's end, cell by cell, and holds nothing on the way that a
+/// terminal would act on but colors and places, though the program has
+/// sequences for a name.
+#[test]
+fn a_cast_ends_with_what_the_interface_shows() {
+    let dir = Dir::new("cast");
+    let path = recording(&dir, HOSTILE);
+    let (from_ns, to_ns) = Player::new(Reader::open(&path).unwrap()).time_range().unwrap();
+    let tabs = [Tab::Map, Tab::Mappings, Tab::Sites, Tab::Threads, Tab::Events, Tab::Stats, Tab::Malloc];
+    let sizes = tabs.map(|tab| (tab, (120, 40))).into_iter().chain([(Tab::Map, (80, 24)), (Tab::Map, (250, 70))]);
+    for (tab, size) in sizes {
+        let (width, height) = size;
+        let options = CastOptions { size, from_ns, to_ns, speed: Some(4.0) };
+        let (cast, summary) = cast_of(&path, tab, &options);
+        let header: serde_json::Value = serde_json::from_str(cast.lines().next().unwrap()).unwrap();
+        assert_eq!(
+            (&header["version"], &header["width"], &header["height"]),
+            (&2.into(), &width.into(), &height.into())
+        );
+        let title = header["title"].as_str().unwrap();
+        assert!(!title.chars().any(mlv_core::text::is_unsafe), "{title:?}");
+        let frames = frames(&cast);
+        assert!(frames.windows(2).all(|w| w[0].0 < w[1].0), "{tab:?}: one after the other");
+        assert!((summary.seconds - (to_ns - from_ns) as f64 / 4e9).abs() < 1e-6, "{summary:?}");
+        assert!((frames.last().unwrap().0 - summary.seconds).abs() < 1e-3, "{tab:?}");
+        let mut shown = Shown::new(width, height);
+        frames.iter().for_each(|(_, data)| shown.play(data));
+        assert!(!shown.hidden && shown.at == (0, height - 1), "{tab:?}: the cursor is left below");
+        // It opens on the map, at the end.
+        let mut app = replay(Reader::open(&path).unwrap());
+        off_screen(size, |f| ui::draw(f, &mut app));
+        app.tab = tab;
+        app.mode = Mode::History { playing: false, speed: 4.0 };
+        app.clear_status();
+        let expected = off_screen(size, |f| ui::draw(f, &mut app));
+        for y in 0..height {
+            for x in 0..width {
+                let (a, b) = (&shown.cells[(x, y)], &expected[(x, y)]);
+                assert_eq!((a.symbol(), a.bg), (b.symbol(), b.bg), "{tab:?} at {x},{y}");
+                assert!(
+                    a.symbol() == " " || (a.fg, a.modifier) == (b.fg, b.modifier),
+                    "{tab:?} at {x},{y}: {a:?} {b:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The legend goes on listing a color for some seconds once it is gone, so
+/// that it holds still: seconds of the cast, however fast a machine draws it.
+/// And it lists none that comes only later, though the end is drawn first.
+#[test]
+fn a_casts_legend_is_of_the_casts_own_time() {
+    let dir = Dir::new("legend");
+    // Beside the heap, shared memory for two seconds and generated code for
+    // the last six. Both are small: where the size of a cell changes, the
+    // legend starts anew.
+    let beside = ARENA + (1 << 19);
+    let events = [
+        (0, Body::map(vma(ARENA, 1 << 19, "[heap]", 0))),
+        (0, Body::map(Vma { kind: VmaKind::Shared, ..vma(beside, 1 << 16, "/dev/shm/early", 10) })),
+        (2, Body::unmap(beside, 1 << 16)),
+        (14, Body::map(Vma { kind: VmaKind::Jit, ..vma(beside, 1 << 16, "", 0) })),
+        (20, Body::Exit(ExitInfo { code: Some(0), ..Default::default() })),
+    ];
+    let events = events.map(|(at, body)| Event::new(S + at * S, Source::ProcPoll, body)).to_vec();
+    let path = written(&dir, "demo", WriterConfig::default(), events);
+    for size in [(80, 24), (120, 40), (250, 70)] {
+        let options = CastOptions { size, from_ns: S, to_ns: S + 20 * S, speed: Some(1.0) };
+        let (cast, _) = cast_of(&path, Tab::Map, &options);
+        let mut shown = Shown::new(size.0, size.1);
+        let mut listed = Vec::new();
+        for (at, data) in frames(&cast) {
+            shown.play(&data);
+            let text = Screen { cells: shown.cells.clone(), title: String::new() }.text();
+            listed.push((at, ["█ shared", "█ jit"].map(|entry| text.contains(entry))));
+        }
+        let then = |at: f64| listed.iter().rfind(|(t, _)| *t <= at).unwrap().1;
+        assert_eq!([then(1.0), then(9.0)], [[true, false]; 2], "{size:?}: there, and gone for seven seconds");
+        assert_eq!([then(13.0), then(15.0)], [[false, false], [false, true]], "{size:?}: gone for eleven");
+    }
+}
+
+/// A window of the recording is played alone, at its own pace, and a long
+/// one takes a minute.
+#[test]
+fn a_cast_plays_a_window() {
+    let dir = Dir::new("window");
+    let path = recording(&dir, "demo");
+    let options = CastOptions { size: (100, 30), from_ns: S + 5 * S, to_ns: S + 7 * S, speed: None };
+    let (cast, summary) = cast_of(&path, Tab::Sites, &options);
+    assert_eq!((summary.seconds, summary.speed), (2.0, 1.0));
+    let mut shown = Shown::new(100, 30);
+    let frames = frames(&cast);
+    shown.play(&frames[0].1);
+    let text = |s: &Shown| Screen { cells: s.cells.clone(), title: String::new() }.text();
+    assert!(text(&shown).contains("REPLAY ×1 +5.0s"), "{}", text(&shown));
+    assert!(text(&shown).contains("50K live in 50 blocks"), "{}", text(&shown));
+    frames[1..].iter().for_each(|(_, data)| shown.play(data));
+    assert!(text(&shown).contains("70K live in 70 blocks"), "{}", text(&shown));
+}
+
+/// A cast ends where the recording cannot be read, with an error: without
+/// one it would pass for the whole, whose screen it goes on showing.
+#[test]
+fn a_cast_of_what_cannot_be_read_is_not_made() {
+    let dir = Dir::new("cast-damaged");
+    let path = recording(&dir, "demo");
+    let lost = damage(&path);
+    let play = |from_ns, to_ns| {
+        let options = CastOptions { size: (100, 30), from_ns, to_ns, speed: Some(4.0) };
+        cast::write(&mut replay(Reader::open(&path).unwrap()), &options, 0, &mut std::io::sink())
+    };
+    let refused = format!("{:#}", play(S, S + 21 * S).unwrap_err());
+    assert!(refused.contains("is damaged"), "{refused}");
+    play(lost + 5 * S, S + 21 * S).unwrap();
 }
 
 fn press(procs: &mut Processes, code: KeyCode) {

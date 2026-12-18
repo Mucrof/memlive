@@ -1,5 +1,6 @@
 //! Files that show what memlive shows to people who have no memlive at
-//! hand: the screen as a picture ([`screen`]).
+//! hand: the screen as a picture ([`screen`]), and a replay as a cast that
+//! plays in a terminal ([`cast`]).
 //!
 //! # Text from the program
 //!
@@ -7,21 +8,26 @@
 //! name and command line, paths, the names of its threads and functions,
 //! the labels of its marks. Any of it can be hostile.
 //!
-//! In SVG and HTML every such string goes through [`escaped`], and is put in
-//! two places only: the content of an element, or an attribute in quotes. It
-//! is never part of a style, a link or the name of anything. No file holds a
-//! script, and a page tells the browser so ([`POLICY`]), which then refuses
-//! to run one.
+//! - In SVG and HTML every such string goes through [`escaped`], and is put
+//!   in two places only: the content of an element, or an attribute in
+//!   quotes. It is never part of a style, a link or the name of anything.
+//!   No file holds a script, and a page tells the browser so ([`POLICY`]),
+//!   which then refuses to run one.
+//! - A cast is played into terminals. It holds the characters of the cells
+//!   the interface drew, colors and positions of the cursor, and nothing
+//!   else that a terminal acts on.
 //!
 //! # Memory contents
 //!
-//! A saved screen leaves out the contents of the program's memory that a
-//! recording kept with `X` (see [`crate::app::App::leave_out_kept`]).
+//! Contents of the program's memory kept with `X` go into none of them: a
+//! cast never shows any, and a saved screen leaves out the bytes a
+//! recording kept (see [`crate::app::App::leave_out_kept`]).
 
 use std::fmt::Write as _;
 
 use mlv_core::text::is_unsafe;
 
+pub mod cast;
 pub mod screen;
 pub mod theme;
 

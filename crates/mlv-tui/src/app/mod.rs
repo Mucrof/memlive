@@ -454,6 +454,11 @@ pub struct App {
     /// A frame is drawn for a file: the hex view leaves out the bytes a
     /// recording kept (see [`App::leave_out_kept`]).
     leaving_out_kept: bool,
+    /// When the next frame is shown, where that is not when it is drawn: in a
+    /// cast (see [`App::now`]).
+    pub(crate) shown_at: Option<Instant>,
+    /// Why the recording could not be read, the first time it could not.
+    unreadable: Option<String>,
     /// Access to memory contents, if this session has any.
     pub memory: Option<Box<dyn MemoryReader>>,
     /// Where to tell the residency scanner what is on screen.
@@ -565,6 +570,8 @@ impl App {
             help: HelpTab { scroll: 0, from: Tab::Map },
             hex: None,
             leaving_out_kept: false,
+            shown_at: None,
+            unreadable: None,
             memory: None,
             focus: None,
             fork_copies: None,
@@ -1024,6 +1031,13 @@ impl App {
     /// view is paused, such as the timeline's new data.
     pub fn live_generation(&self) -> u64 {
         self.live.generation()
+    }
+
+    /// The time, for what a frame shows that depends on how long ago another
+    /// was: the present, or in a cast, whose frames are drawn one after the
+    /// other, when the frame comes as it plays.
+    pub(crate) fn now(&self) -> Instant {
+        self.shown_at.unwrap_or_else(Instant::now)
     }
 
     /// Has the frame drawn last redrawn by `at`, when something in the tab

@@ -292,7 +292,7 @@ fn draw_map_tab(f: &mut Frame, body: Rect, all: Rect, app: &mut App, plan: BodyP
         // The legend on the map's bottom border, where the map has one.
         let width = map.width.saturating_sub(2);
         if map.height > 2 {
-            let line = legend::line(app, &seen, width as usize, std::time::Instant::now());
+            let line = legend::line(app, &seen, width as usize, app.now());
             f.buffer_mut().set_line(map.x + 1, map.bottom() - 1, &line, width);
         }
         draw_strip(f, strip, app, &seen);

@@ -2,7 +2,8 @@
 //!
 //! The interface leaves some colors to the terminal: the default text and
 //! background, and the sixteen a program asks for by name. A file has no
-//! terminal to ask, so these are fixed: xterm's sixteen on a dark gray.
+//! terminal to ask, so these are fixed, for a picture and a cast alike:
+//! xterm's sixteen on a dark gray.
 
 use ratatui::style::Color;
 
@@ -70,7 +71,7 @@ pub fn mix(a: Rgb, b: Rgb, share: f64) -> Rgb {
     (part(a.0, b.0), part(a.1, b.1), part(a.2, b.2))
 }
 
-/// `color` as HTML and SVG write it: `#18181c`.
+/// `color` as HTML, SVG and casts write it: `#18181c`.
 pub fn hex((r, g, b): Rgb) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
 }

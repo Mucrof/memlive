@@ -8,6 +8,9 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 #[cfg(feature = "collect")]
 use mlv_proc::PollConfig;
+use mlv_tui::app::Tab;
+use mlv_tui::palette::ColorMode;
+use mlv_tui::share::cast::SIZES;
 
 use crate::monotonic_ns;
 use crate::rewind::invoking_user;
@@ -321,13 +324,16 @@ Examples:
         #[command(flatten)]
         site_rule: SiteArgs,
     },
-    /// Export a recording for other tools (pprof, Perfetto, CSV, JSON lines).
+    /// Export a recording: a cast to share, or data for other tools.
     ///
-    /// The live heap as a pprof profile, or with --range what a window of
-    /// time allocated; the whole session as a Chrome trace (Perfetto); the
-    /// mappings and live blocks as CSV; or the events as JSON lines.
+    /// To show to someone who has no memlive: the replay as an asciinema
+    /// cast. For other tools: the live heap as a pprof profile, or with
+    /// --range what a window of time allocated; the whole session as a Chrome
+    /// trace (Perfetto); the mappings and live blocks as CSV; or the events as
+    /// JSON lines.
     #[command(after_help = "\
 Examples:
+  memlive export s.mlvr --format cast --color site    the replay, for asciinema or agg, in s.cast
   memlive export s.mlvr --format pprof                the live heap at the end, in s.pb.gz
   memlive export s.mlvr --format pprof --range 10..20 what seconds 10 to 20 allocated
   memlive export s.mlvr --format jsonl -o - | less    the events, to another program")]
@@ -340,12 +346,15 @@ Examples:
         /// of the recording (default: its end).
         #[arg(long, conflicts_with = "range")]
         at: Option<f64>,
-        /// A window of time for pprof and JSON lines, in seconds from the
-        /// start: `T1..T2`, `..T2` or `T1..`. pprof then gives, per call
+        /// A window of time for pprof, JSON lines and a cast, in seconds from
+        /// the start: `T1..T2`, `..T2` or `T1..`. pprof then gives, per call
         /// stack, the blocks and bytes allocated after T1 up to T2, and those
-        /// of them still live at T2; JSON lines the events of the window.
+        /// of them still live at T2; JSON lines the events of the window; and
+        /// a cast plays it alone.
         #[arg(long, value_parser = parse_range)]
         range: Option<(Option<f64>, Option<f64>)>,
+        #[command(flatten)]
+        cast: CastArgs,
         /// Where to write (default: the recording's name with the format's
         /// extension), or `-` for standard output.
         #[arg(long, short)]
@@ -465,6 +474,9 @@ pub(super) enum Level {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(super) enum ExportFormat {
+    /// The replay as the interface draws it, in asciinema's format, which agg
+    /// makes a GIF of (.cast).
+    Cast,
     /// The live heap per call stack, gzipped protocol buffers (.pb.gz).
     Pprof,
     /// Counters, threads and marks over time, JSON (.json).
@@ -474,6 +486,131 @@ pub(super) enum ExportFormat {
     /// The events, one JSON object per line, after the call stacks known at
     /// the start (.jsonl).
     Jsonl,
+}
+
+/// What a cast shows of a replay: options of `--format cast` alone.
+#[derive(Args, Default)]
+pub(super) struct CastArgs {
+    /// The terminal a cast is drawn for, in columns and rows (default:
+    /// 120x44).
+    #[arg(long, value_name = "COLSxROWS", value_parser = parse_terminal_size, help_heading = CAST)]
+    pub(super) size: Option<(u16, u16)>,
+    /// How many times faster than it was recorded a cast plays (default: as it
+    /// was recorded, or as fast as it takes to play in a minute).
+    #[arg(long, value_name = "N", value_parser = parse_speed, help_heading = CAST)]
+    pub(super) speed: Option<f64>,
+    /// The tab a cast shows (default: the map).
+    #[arg(long, value_enum, help_heading = CAST)]
+    pub(super) tab: Option<CastTab>,
+    /// What the map's colors mean in a cast, as `c` changes it (default: the
+    /// kind of memory).
+    #[arg(long, value_enum, help_heading = CAST)]
+    pub(super) color: Option<CastColor>,
+}
+
+/// Above a cast's options in the help.
+const CAST: &str = "Options of --format cast";
+
+impl CastArgs {
+    /// Whether one of them was given.
+    pub(super) fn any(&self) -> bool {
+        self.size.is_some() || self.speed.is_some() || self.tab.is_some() || self.color.is_some()
+    }
+}
+
+/// A tab of the interface, for a cast.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(super) enum CastTab {
+    Map,
+    Mappings,
+    Sites,
+    Threads,
+    Events,
+    Stats,
+    Malloc,
+}
+
+impl CastTab {
+    pub(super) fn tab(self) -> Tab {
+        match self {
+            CastTab::Map => Tab::Map,
+            CastTab::Mappings => Tab::Mappings,
+            CastTab::Sites => Tab::Sites,
+            CastTab::Threads => Tab::Threads,
+            CastTab::Events => Tab::Events,
+            CastTab::Stats => Tab::Stats,
+            CastTab::Malloc => Tab::Malloc,
+        }
+    }
+}
+
+/// A color mode of the map, for a cast.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(super) enum CastColor {
+    /// Heap, stack, anonymous memory, files.
+    Kind,
+    /// What may be done with the memory.
+    Permissions,
+    /// The file or the area behind it.
+    Object,
+    /// In RAM, swapped out, huge pages.
+    Pages,
+    /// Pages written lately, where the recording knows.
+    Writes,
+    /// Pages used lately, where the recording knows.
+    Accesses,
+    /// Pages shared by copy on write, where the recording knows.
+    Sharing,
+    /// The allocation site of the blocks.
+    Site,
+    /// The thread that allocated them.
+    Thread,
+    /// glibc's arenas.
+    Arena,
+    /// The age of the blocks.
+    Age,
+    /// The size of the blocks.
+    Size,
+}
+
+impl CastColor {
+    pub(super) fn mode(self) -> ColorMode {
+        match self {
+            CastColor::Kind => ColorMode::Kind,
+            CastColor::Permissions => ColorMode::Perms,
+            CastColor::Object => ColorMode::Object,
+            CastColor::Pages => ColorMode::Pages,
+            CastColor::Writes => ColorMode::Writes,
+            CastColor::Accesses => ColorMode::Accesses,
+            CastColor::Sharing => ColorMode::Sharing,
+            CastColor::Site => ColorMode::Site,
+            CastColor::Thread => ColorMode::Thread,
+            CastColor::Arena => ColorMode::Arena,
+            CastColor::Age => ColorMode::Age,
+            CastColor::Size => ColorMode::Size,
+        }
+    }
+}
+
+/// A terminal's size, `120x44`, within what the interface can be drawn in.
+fn parse_terminal_size(s: &str) -> Result<(u16, u16), String> {
+    let (columns, rows) = s.split_once(['x', 'X']).ok_or("a terminal's size is COLSxROWS, such as 120x44")?;
+    let side = |x: &str| x.trim().parse::<u16>().map_err(|_| format!("not a number of columns or rows: {x}"));
+    let (columns, rows) = (side(columns)?, side(rows)?);
+    let (least, most) = SIZES;
+    if !(least.0..=most.0).contains(&columns) || !(least.1..=most.1).contains(&rows) {
+        return Err(format!("a cast takes a terminal from {}x{} to {}x{}", least.0, least.1, most.0, most.1));
+    }
+    Ok((columns, rows))
+}
+
+/// How many times faster a cast plays.
+fn parse_speed(s: &str) -> Result<f64, String> {
+    let speed: f64 = s.trim().trim_start_matches(['x', '×']).parse().map_err(|_| format!("not a number: {s}"))?;
+    if !(0.01..=1e6).contains(&speed) {
+        return Err("a cast plays from 0.01 to 1000000 times as fast as it was recorded".into());
+    }
+    Ok(speed)
 }
 
 /// `T1..T2` in seconds, either end left out.
@@ -962,6 +1099,31 @@ mod tests {
         if cfg!(feature = "collect") {
             let text = skip(&["serve", "--site-skip", "xmalloc", "sleep", "1"]).unwrap_err();
             assert!(text.contains("tip: serve's viewers tell the sites"), "{text}");
+        }
+    }
+
+    /// A cast's options are read as its terminal, its speed, its tab and its
+    /// colors, and what no terminal could show is refused.
+    #[test]
+    fn a_cast_takes_a_terminal_and_a_speed() {
+        let cast = |args: &[&str]| {
+            let args: Vec<&str> = ["export", "r.mlvr", "--format", "cast"].iter().chain(args).copied().collect();
+            parsed(&args).map(|c| match c {
+                Command::Export { cast, .. } => cast,
+                _ => unreachable!(),
+            })
+        };
+        let Ok(given) = cast(&["--size", "100x30", "--speed", "2.5", "--tab", "sites", "--color", "site"]) else {
+            panic!("a cast's options")
+        };
+        assert_eq!((given.size, given.speed), (Some((100, 30)), Some(2.5)));
+        assert_eq!(given.tab.map(CastTab::tab), Some(Tab::Sites));
+        assert_eq!(given.color.map(CastColor::mode), Some(ColorMode::Site));
+        assert!(given.any() && !cast(&[]).is_ok_and(|c| c.any()));
+        for refused in
+            [["--size", "100"], ["--size", "10x5"], ["--size", "9999x50"], ["--speed", "0"], ["--speed", "nan"]]
+        {
+            assert!(cast(&refused).is_err(), "{refused:?}");
         }
     }
 

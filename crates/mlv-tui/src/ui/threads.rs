@@ -73,8 +73,9 @@ pub(super) fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
         let mut cache = app.threads.arenas.borrow_mut();
         let every = std::time::Duration::from_millis(500);
         let state = (view.generation(), view.last_ts_ns());
-        if cache.as_ref().is_none_or(|(at, _, of)| *of != state && at.elapsed() >= every) {
-            *cache = Some((std::time::Instant::now(), crate::heapview::thread_arenas(view), state));
+        let now = app.now();
+        if cache.as_ref().is_none_or(|(at, _, of)| *of != state && now.saturating_duration_since(*at) >= every) {
+            *cache = Some((now, crate::heapview::thread_arenas(view), state));
         }
         if let Some((at, _, of)) = cache.as_ref()
             && *of != state

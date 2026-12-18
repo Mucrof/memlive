@@ -96,7 +96,7 @@ pub(super) fn draw_inspector(f: &mut Frame, area: Rect, beside: Option<Rect>, ap
         return;
     }
     let budget = inner.height.saturating_sub(INSPECTOR_MIN_LINES).max(6) as usize;
-    let legend = legend::lines(app, seen, inner.width as usize, budget, std::time::Instant::now());
+    let legend = legend::lines(app, seen, inner.width as usize, budget, app.now());
     let minimap_rows: u16 = if app.minimap && inner.height >= 30 { MINIMAP_ROWS } else { 0 };
     let [top, map_area, bottom] = Layout::vertical([
         Constraint::Min(4),
@@ -128,7 +128,7 @@ fn draw_minimap(f: &mut Frame, area: Rect, app: &App) {
 fn draw_legend(f: &mut Frame, area: Rect, app: &App, seen: &Seen) {
     let minimap_rows = if app.minimap && area.height >= 30 { MINIMAP_ROWS + 2 } else { 0 };
     let [top, map_area] = Layout::vertical([Constraint::Min(0), Constraint::Length(minimap_rows)]).areas(area);
-    let lines = legend::lines(app, seen, top.width as usize, top.height as usize, std::time::Instant::now());
+    let lines = legend::lines(app, seen, top.width as usize, top.height as usize, app.now());
     f.render_widget(Paragraph::new(lines), top);
     if minimap_rows > 0 {
         draw_minimap(f, map_area, app);
@@ -152,7 +152,7 @@ pub(super) fn draw_whole(f: &mut Frame, area: Rect, app: &mut App, seen: &Seen) 
         draw_legend(f, side, app, seen);
     } else {
         lines.push(Line::raw(""));
-        lines.extend(legend::lines(app, seen, about.width as usize, usize::MAX, std::time::Instant::now()));
+        lines.extend(legend::lines(app, seen, about.width as usize, usize::MAX, app.now()));
     }
     let total = rows(&lines, about.width as usize) as u16;
     let last = total.saturating_sub(about.height);

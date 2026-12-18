@@ -29,7 +29,7 @@ impl App {
         let summarized = summary.is_some();
         let mut timeline = summary.unwrap_or_default();
         if !summarized && let Err(e) = player.for_each_event(|e| timeline.observe(e)) {
-            self.set_status(format!("reading the recording: {e:#}"));
+            self.reading_failed(&e);
         }
         if summarized {
             // The heap curve and the threads' rates are in it too.
@@ -44,7 +44,7 @@ impl App {
                 let heap = m.heap().since_ns.map(|_| m.heap().total().live_bytes);
                 taken.push((t, m.counters().rss, heap, Sample::of(m, t)))
             }) {
-                self.set_status(format!("reading the recording: {e:#}"));
+                self.reading_failed(&e);
             }
             for (t, rss, heap, sample) in taken {
                 timeline.rss_at(t, rss);
@@ -80,7 +80,7 @@ impl App {
         }
         let end = player.total_events();
         if let Err(e) = player.seek_index(end) {
-            self.set_status(format!("reading the recording: {e:#}"));
+            self.reading_failed(&e);
         }
         self.end_ledger = Some(player.model().ledger().clone());
         let scan = player.model().exit_scan().map(Arc::as_ref);
@@ -90,6 +90,21 @@ impl App {
         self.replay = true;
         self.mode = Mode::History { playing: false, speed: 1.0 };
         self
+    }
+
+    /// Says in the status line that the recording could not be read, and
+    /// keeps the first reason (see [`App::read_whole`]).
+    fn reading_failed(&mut self, e: &anyhow::Error) {
+        let why = format!("reading the recording: {e:#}");
+        self.unreadable.get_or_insert_with(|| why.clone());
+        self.set_status(why);
+    }
+
+    /// An error if any of what was shown of the recording could not be read.
+    /// On the screen the status line says so; a file made of what was shown
+    /// would pass for the whole.
+    pub(crate) fn read_whole(&self) -> anyhow::Result<()> {
+        self.unreadable.as_ref().map_or(Ok(()), |why| Err(anyhow::anyhow!("{why}")))
     }
 
     /// The present moment, where the timeline ends. It follows the clock
@@ -235,7 +250,7 @@ impl App {
             _ => 0,
         };
         if let Err(e) = player.seek_index(end).and_then(|_| player.seek_time(now.max(player.playhead()))) {
-            self.set_status(format!("reading the recording: {e:#}"));
+            self.reading_failed(&e);
             return false;
         }
         // The hex view read the live process, which no longer matches: it
@@ -300,7 +315,7 @@ impl App {
         p.refresh();
         let forgotten = p.position() < p.earliest_index();
         if let Err(e) = f(p) {
-            self.set_status(format!("reading the recording: {e:#}"));
+            self.reading_failed(&e);
         }
         forgotten
     }
@@ -552,12 +567,12 @@ impl App {
         if at_end && self.replay && hit.is_none() && player.playhead() < self.shared_end {
             let t = target.min(self.shared_end);
             if let Err(e) = player.seek_time(t) {
-                self.set_status(format!("reading the recording: {e:#}"));
+                self.reading_failed(&e);
             }
             return true;
         }
         match result {
-            Err(e) => self.set_status(format!("reading the recording: {e:#}")),
+            Err(e) => self.reading_failed(&e),
             Ok(_) if hit.is_some() => {
                 self.mode = Mode::History { playing: false, speed };
                 let t = self.timeline.rel(self.playhead());

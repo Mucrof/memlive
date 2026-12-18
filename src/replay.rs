@@ -7,9 +7,10 @@ use std::sync::{Arc, mpsc};
 use anyhow::{Context, Result, bail};
 use mlv_core::Message;
 use mlv_format::{Header, Player, Reader};
+use mlv_tui::share::cast::{self, CastOptions, CastSummary};
 use mlv_tui::{App, TargetSummary};
 
-use crate::cli::ExportFormat;
+use crate::cli::{CastArgs, ExportFormat};
 use crate::rewind::invoking_user;
 
 pub(super) fn export(
@@ -17,6 +18,7 @@ pub(super) fn export(
     format: ExportFormat,
     at: Option<f64>,
     range: Option<(Option<f64>, Option<f64>)>,
+    drawn: &CastArgs,
     output: Option<PathBuf>,
 ) -> Result<()> {
     use std::io::Write as _;
@@ -27,10 +29,17 @@ pub(super) fn export(
     // A window is (from, to]: from the first event on when it starts at the
     // start of the recording.
     let window = range.map(|(a, b)| (a.map_or(first.saturating_sub(1), moment), b.map_or(last, moment)));
-    if window.is_some() && matches!(format, ExportFormat::Chrome | ExportFormat::Csv) {
-        bail!("--range applies to pprof and jsonl: chrome exports the whole session, csv one moment (--at)");
+    if window.is_some() && !matches!(format, ExportFormat::Pprof | ExportFormat::Jsonl | ExportFormat::Cast) {
+        bail!("--range applies to pprof, jsonl and cast: chrome exports the whole session, csv one moment (--at)");
+    }
+    if drawn.any() && format != ExportFormat::Cast {
+        bail!("--size, --speed, --tab and --color say how a cast is drawn: give them with --format cast");
+    }
+    if at.is_some() && format == ExportFormat::Cast {
+        bail!("a cast shows a stretch of time, not a moment: give it with --range T1..T2");
     }
     let ext = match format {
+        ExportFormat::Cast => "cast",
         ExportFormat::Pprof => "pb.gz",
         ExportFormat::Chrome => "json",
         ExportFormat::Csv => "csv",
@@ -88,9 +97,21 @@ pub(super) fn export(
     };
     let mut writer = std::io::BufWriter::with_capacity(1 << 20, Counted { inner: sink, bytes: 0 });
     let mut events = None;
+    let mut played: Option<CastSummary> = None;
     let written = (|| -> Result<()> {
         match (format, window) {
             (ExportFormat::Pprof, _) => writer.write_all(profile.as_deref().unwrap_or_default())?,
+            (ExportFormat::Cast, w) => {
+                let reader = player.reader();
+                let mut app = replaying(reader.reopen()?);
+                app.tab = drawn.tab.map_or(app.tab, |t| t.tab());
+                app.color_mode = drawn.color.map_or(app.color_mode, |c| c.mode());
+                let (from_ns, to_ns) = w.unwrap_or((first, last));
+                let size = drawn.size.unwrap_or(cast::DEFAULT_SIZE);
+                let options = CastOptions { size, from_ns: from_ns.max(first), to_ns, speed: drawn.speed };
+                let recorded_at = unix_ns(options.from_ns) / 1_000_000_000;
+                played = Some(cast::write(&mut app, &options, recorded_at, &mut writer)?);
+            }
             (ExportFormat::Csv, _) => mlv_format::export::csv(player.model(), &mut writer)?,
             (ExportFormat::Chrome, _) => mlv_format::export::chrome_trace(&mut player, 100_000_000, &mut writer)?,
             (ExportFormat::Jsonl, w) => {
@@ -118,6 +139,9 @@ pub(super) fn export(
     let rel = |t: u64| t.saturating_sub(first) as f64 / 1e9;
     let when = match (format, window) {
         (ExportFormat::Chrome, _) => String::new(),
+        (ExportFormat::Cast, _) => played.map_or(String::new(), |p| {
+            format!(", {:.1} s at ×{} (asciinema plays it, agg makes a GIF of it)", p.seconds, p.speed)
+        }),
         (_, Some((from, to))) => format!(" for the window after +{:.3}s up to +{:.3}s", rel(from), rel(to)),
         (ExportFormat::Jsonl, None) => " for the whole recording".to_string(),
         _ => format!(" at +{:.1}s", rel(t)),
@@ -163,6 +187,31 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// A replay of the recording `reader` opened, standing at its end.
+fn replaying(reader: Reader) -> App {
+    let h = reader.header();
+    // How changes were collected, from the header.
+    let recorded = match h.origin.collection.as_str() {
+        "" => "recorded".to_string(),
+        how => format!("recorded with {how}"),
+    };
+    let target = TargetSummary {
+        pid: h.target_pid,
+        name: h.target_name.clone(),
+        cmdline: h.target_cmdline.clone(),
+        launched: h.launched,
+        residency: format!("recorded with {}", h.residency),
+        events: match &h.filter {
+            Some(kept) => format!("{recorded}, filtered: heap {kept} only"),
+            None => recorded,
+        },
+        parent: h.parent_pid,
+        arch: h.origin.arch.clone(),
+        page_size: h.origin.page_size,
+    };
+    App::new(target).replaying(Player::new(reader))
+}
+
 /// Replays recordings, each shown as a process of its own (`P` switches):
 /// a program's and those of the children it was followed with, on one
 /// clock when they were made on the same boot of the machine.
@@ -172,34 +221,13 @@ pub(super) fn replay(files: &[PathBuf]) -> Result<()> {
     for file in files {
         let reader = Reader::open(file).with_context(|| format!("opening {}", file.display()))?;
         let (recovered, unread) = (reader.was_recovered(), reader.unread_bytes());
-        let h = reader.header().clone();
-        boots.push(boot_time_ns(&h));
-        // How changes were collected, from the header.
-        let recorded = match h.origin.collection.as_str() {
-            "" => "recorded".to_string(),
-            how => format!("recorded with {how}"),
-        };
-        let target = TargetSummary {
-            pid: h.target_pid,
-            name: h.target_name.clone(),
-            cmdline: h.target_cmdline.clone(),
-            launched: h.launched,
-            residency: format!("recorded with {}", h.residency),
-            events: match &h.filter {
-                Some(kept) => format!("{recorded}, filtered: heap {kept} only"),
-                None => recorded,
-            },
-            parent: h.parent_pid,
-            arch: h.origin.arch.clone(),
-            page_size: h.origin.page_size,
-        };
-        // The program's files are read where the recording says they were.
-        let app = App::new(target);
+        boots.push(boot_time_ns(reader.header()));
+        let app = replaying(reader);
         // `g` finds functions by name in the program's files, read where
         // the recording says they were: only where they were recorded.
         #[cfg(feature = "collect")]
         let app = app.with_symbols(Arc::new(mlv_trace::inspect::ElfSymbols::new(None)));
-        let mut app = app.replaying(Player::new(reader));
+        let mut app = app;
         if recovered {
             let status = match unread {
                 0 => format!("{} was not closed properly; every chunk was recovered", file.display()),
@@ -236,7 +264,6 @@ pub(super) fn replay(files: &[PathBuf]) -> Result<()> {
     // What the programs left in their heaps, as after the run itself. What
     // collection said then is in Help.
     eprint!("{}", mlv_tui::messages::heap_reports(&ends));
-    // The screens saved with `S`.
     for line in ends.iter().flat_map(|e| &e.saved) {
         eprintln!("{line}");
     }

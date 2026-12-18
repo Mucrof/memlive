@@ -285,6 +285,15 @@ impl App {
         any
     }
 
+    /// Waits for the samples of a replay that are still being read, for what
+    /// shows its curves without coming back to them.
+    pub(crate) fn finish_samples(&mut self) {
+        while let Some(sample) = self.samples.as_ref().and_then(|rx| rx.recv().ok()) {
+            self.timeline.add(sample);
+        }
+        self.samples = None;
+    }
+
     /// Takes the result of a pointer scan, once it is there.
     pub(super) fn poll_findings(&mut self) -> bool {
         let Some(view) = self.findings.as_mut() else { return false };

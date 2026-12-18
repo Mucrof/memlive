@@ -1321,6 +1321,7 @@ dependencies = [
  "ratatui",
  "ratatui-image",
  "serde",
+ "serde_json",
  "signal-hook",
 ]
 

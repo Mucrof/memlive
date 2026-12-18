@@ -138,7 +138,7 @@ there the full build stops at once with a message that says so.
 | `serve PID`, `serve CMD ARGS` | Collect for a viewer in another terminal (below). |
 | `view SOCKET` | Show what `serve` collects. |
 | `replay FILE...` | Replay recordings. |
-| `export FILE --format FORMAT` | Export a recording for other tools. |
+| `export FILE --format FORMAT` | Make a cast of a recording, for someone without memlive, or export it for other tools (see [Export](#export)). |
 | `core FILE` | Look at a core file, a program's memory as a crash left it (see [Core files](#core-files)). |
 | `doctor [PID]` | Report what this machine allows, and with a PID whether that process can be watched, and how attaching as root would trace its allocations (the agent, uprobes or nothing) and why: a static program, a malloc of its own, a Rust allocator crate, musl, a seccomp filter, a stop by job control, a debugger. As root it also loads the eBPF programs and measures what tracing an allocation costs. |
 
@@ -761,6 +761,7 @@ memlive record -p PID -o out.mlvr --level snapshots --every 30s
 memlive record -p PID -o out.mlvr --level filtered --site make_buffer --thread TID --min-alloc 4K
 memlive record -o leak.mlvr --keep-last 10m --save-on 'rss>2G' --save-on crash -- cmd
 memlive replay out.mlvr [child.mlvr ...]
+memlive export out.mlvr --format cast
 memlive export out.mlvr --format pprof|chrome|csv|jsonl [--at SECONDS | --range T1..T2]
 ```
 
@@ -840,7 +841,13 @@ you share a recording.
 
 ### Export
 
-`memlive export` writes for other tools:
+`memlive export` writes a recording for someone who has no memlive:
+
+| Format | What it writes |
+|---|---|
+| `cast` | the replay, drawn as the interface draws it, for a terminal |
+
+and for other tools:
 
 | Format | What it writes |
 |---|---|
@@ -850,12 +857,24 @@ you share a recording.
 | `jsonl` | the events, one JSON object per line, for scripts |
 
 `--at` gives the moment for `pprof` and `csv` (the end by default), and
-`--range` the window for `pprof` and `jsonl`, in seconds from the start
-(`T1..T2`, `..T2` or `T1..`). An export is written next to the recording,
-under its name with the format's extension (`.pb.gz`, `.json`, `.csv`,
-`.jsonl`), unless `-o` names a file. `-o -` writes to standard output, for
-another program to read (`pprof`, which is binary, only to a pipe or a
-file).
+`--range` the window for `pprof`, `jsonl` and `cast`, in seconds from the
+start (`T1..T2`, `..T2` or `T1..`). An export is written next to the
+recording, under its name with the format's extension (`.cast`, `.pb.gz`,
+`.json`, `.csv`, `.jsonl`), unless `-o` names a file. `-o -` writes to
+standard output, for another program to read (`pprof`, which is binary, only
+to a pipe or a file).
+
+**A cast** is in asciinema's format: `asciinema play out.cast` shows it in a
+terminal, and `agg out.cast out.gif` makes a picture that moves. It plays as
+fast as it was recorded, or faster if that would take more than a minute.
+
+| Option | |
+|---|---|
+| `--size 120x44` | the terminal it is drawn for, in columns and rows |
+| `--speed N` | how many times faster than recorded it plays |
+| `--range T1..T2` | the part of the recording it plays |
+| `--tab sites` | the tab it shows (the map by default) |
+| `--color site` | what the map's colors mean, as `c` changes it |
 
 ### Ending
 
