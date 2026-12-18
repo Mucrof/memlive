@@ -26,8 +26,14 @@ __attribute__((noinline)) long split_work(long n)
 	return n * 3 + 1;
 }
 
+/* A function of C with the name of a type in C++'s mangled names: float. */
+__attribute__((noinline)) long f(long n)
+{
+	return n - 1;
+}
+
 int main(int argc, char **argv)
 {
 	(void)argv;
-	return (int)split_work(argc);
+	return (int)(split_work(argc) + f(argc));
 }

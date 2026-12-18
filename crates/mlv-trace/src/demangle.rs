@@ -1,8 +1,12 @@
 //! C++ and Rust names made readable, as `c++filt` writes them.
 //!
-//! blazesym demangles C++ with `cpp_demangle`, and so does [`demangle`]. Two
-//! things in its answers are mended here ([`readable`]):
+//! [`demangle`] reads C++'s names with `cpp_demangle`, as blazesym does, whose
+//! own demangling memlive leaves off. Three things in the answers are mended
+//! here:
 //!
+//! - It reads what is no mangled name too, as a type: a C function `f` is a
+//!   `float` to it, and `i` an `int`. Only names that begin as C++'s do are
+//!   given to it.
 //! - It gives up on a whole name when it cannot read one part of it. The
 //!   conditions GCC writes into signatures are such parts: those of
 //!   `std::make_shared`, `std::swap` and `std::__relocate_a_1` hold
@@ -28,9 +32,9 @@ pub fn demangle(raw: &str) -> String {
     readable(whole.as_deref().unwrap_or(raw)).into_owned()
 }
 
-/// `name`, a function's as blazesym gives it: demangled, or mangled still
-/// where its demangler failed. See the module's documentation.
-pub fn readable(name: &str) -> Cow<'_, str> {
+/// `name`, a function's as `cpp_demangle` gives it: demangled, or mangled still
+/// where that failed. See the module's documentation.
+fn readable(name: &str) -> Cow<'_, str> {
     if is_cpp(name)
         && let Some(alone) = name_alone(name)
     {
@@ -98,19 +102,18 @@ mod tests {
         for (raw, name) in UNREADABLE {
             assert!(Symbol::new(raw).is_err(), "cpp_demangle reads {raw} now: this name tests nothing");
             assert_eq!(demangle(raw), name);
-            // As blazesym hands it on.
-            assert_eq!(readable(raw), name);
         }
     }
 
     #[test]
     fn what_is_no_cpp_name_stays_as_it_is() {
-        for name in ["_Z", "_Zebra", "_ZN4Node", "_start", "main.cold", "0x7f12deadbeef", ""] {
+        // The last four are types where they stand in a mangled name.
+        let names = ["_Z", "_Zebra", "_ZN4Node", "_start", "main.cold", "0x7f12deadbeef", "", "f", "i", "Pc", "St"];
+        for name in names {
             assert_eq!(demangle(name), name);
-            assert_eq!(readable(name), name);
         }
-        // Read by blazesym already.
-        assert!(matches!(readable("Cache::grow() const"), Cow::Borrowed("Cache::grow() const")));
+        // As the debug information has some names.
+        assert_eq!(demangle("Cache::grow() const"), "Cache::grow() const");
     }
 
     #[test]

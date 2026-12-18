@@ -71,7 +71,7 @@ use mlv_core::{Body, Collector, Event, FrameName, Layer, Layers, Message, Source
 use mlv_proc::mapped::{self, Mapping};
 use mlv_proc::target::Pin;
 
-use crate::demangle::readable;
+use crate::demangle::demangle;
 
 /// What the symbolizer is told, in the order the process did it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -291,7 +291,7 @@ pub fn names(symbolizer: &Symbolizer, src: &Source, frames: &[u64]) -> Vec<Frame
 /// a frame's; `None` where the file names none. The offsets are those of the
 /// instructions themselves, not of return addresses.
 pub fn names_in_file(file: &mapped::MappedFile, offsets: &[u64]) -> Vec<Option<FrameName>> {
-    let symbolizer = Symbolizer::new();
+    let symbolizer = symbolizer();
     let path = file.path();
     offsets.iter().map(|&at| name_at(&symbolizer, &path, at)).collect()
 }
@@ -299,6 +299,12 @@ pub fn names_in_file(file: &mapped::MappedFile, offsets: &[u64]) -> Vec<Option<F
 /// How a frame that nothing names reads: as its return address.
 fn address(a: u64) -> FrameName {
     format!("{a:#x}").into()
+}
+
+/// blazesym as memlive asks it: for names as the files have them, which
+/// [`demangle`] then makes readable.
+pub(crate) fn symbolizer() -> Symbolizer {
+    Symbolizer::builder().enable_demangling(false).build()
 }
 
 /// A frame's source from blazesym's answer for its address: the functions
@@ -309,13 +315,13 @@ fn address(a: u64) -> FrameName {
 /// call to the first inlined one.
 fn source_of(sym: &Sym<'_>) -> FrameName {
     let line = |function: &str, code: Option<&CodeInfo<'_>>| SourceLine {
-        function: (&*readable(function)).into(),
+        function: demangle(function).into(),
         file: code.map(|c| c.to_path().to_string_lossy().into()),
         line: code.and_then(|c| c.line).unwrap_or(0),
     };
     let mut lines: Vec<SourceLine> = sym.inlined.iter().rev().map(|f| line(&f.name, f.code_info.as_ref())).collect();
     lines.push(line(&sym.name, sym.code_info.as_deref()));
-    FrameName::new(lines).unwrap_or_else(|| FrameName::from(&*readable(&sym.name)))
+    FrameName::new(lines).unwrap_or_else(|| demangle(&sym.name).into())
 }
 
 /// The most files kept open to name frames; past it, all are closed.
@@ -508,7 +514,7 @@ fn run(
     clock: fn() -> u64,
     source: EventSource,
 ) {
-    let symbolizer = Symbolizer::new();
+    let symbolizer = symbolizer();
     let mut process = Process::new(Pid::from(pid));
     // Files through /proc/<pid>/map_files only (the default), which needs
     // CAP_SYS_ADMIN: without it, blazesym fails rather than read a path.
@@ -663,7 +669,7 @@ mod tests {
     fn functions_of_this_test_binary_are_named_from_its_file() {
         let maps = mapped::read(std::process::id()).unwrap();
         let here = functions_of_this_test_binary_are_named_from_its_file as fn() as usize as u64;
-        let symbolizer = Symbolizer::new();
+        let symbolizer = symbolizer();
         let mut n = vec![None];
         // As a return address: one byte past the start of the function.
         names_from_files(&symbolizer, Some(std::process::id()), &maps, &mut Files::default(), &[here + 1], &mut n);
@@ -684,7 +690,7 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         let header = maps.iter().find(|m| m.path() == exe && m.offset == 0).expect("the binary's header mapped");
         let frames = [here + 1, header.start + 0x11];
-        let (symbolizer, mut files) = (Symbolizer::new(), Files::default());
+        let (symbolizer, mut files) = (symbolizer(), Files::default());
         let (mut first, mut second) = (vec![None; 2], vec![None; 2]);
         names_from_files(&symbolizer, Some(std::process::id()), &maps, &mut files, &frames, &mut first);
         names_from_files(&symbolizer, Some(std::process::id()), &maps, &mut files, &frames, &mut second);
@@ -713,7 +719,7 @@ mod tests {
         let file = object::File::parse(&*data).unwrap();
         let start = file.symbols().find(|s| s.name() == Ok("_start")).expect("_start").address();
         let start = crate::frameless::file_offset(&file, start).expect("_start loaded") + 4;
-        let symbolizer = Symbolizer::new();
+        let symbolizer = symbolizer();
         // What the debug information alone says of both.
         for offset in [0x10, start] {
             let said = symbol_at(&symbolizer, path, offset, true);
@@ -738,13 +744,27 @@ mod tests {
         assert!(file.symbols().any(|s| s.name() == Ok("split_work.cold")), "the rarely run part moved away");
         let work = file.symbols().find(|s| s.name() == Ok("split_work")).expect("split_work").address();
         let offset = crate::frameless::file_offset(&file, work).expect("split_work loaded") + 4;
-        let symbolizer = Symbolizer::new();
+        let symbolizer = symbolizer();
         let said = symbol_at(&symbolizer, path, offset, true).map(|(at, _)| at);
         assert_eq!(said, Some(0), "blazesym gives a function in two ranges no start");
         let named = name_at(&symbolizer, path, offset).expect("named");
         let own = named.lines().last().unwrap();
         assert_eq!(&*own.function, "split_work");
         assert!(own.file.as_deref().is_some_and(|f| f.ends_with("split_code.c")) && own.line > 0, "{named:?}");
+    }
+
+    /// A C function has its own name, also one that stands for a type in C++'s
+    /// mangled names, where `f` is `float`.
+    #[test]
+    fn a_c_function_is_not_taken_for_a_type() {
+        use object::{Object, ObjectSymbol};
+        let Some(path) = mlv_testkit::programs::split_code() else { return };
+        let path = Path::new(path);
+        let data = std::fs::read(path).unwrap();
+        let file = object::File::parse(&*data).unwrap();
+        let f = file.symbols().find(|s| s.name() == Ok("f")).expect("f").address();
+        let offset = crate::frameless::file_offset(&file, f).expect("f loaded");
+        assert_eq!(&**name_at(&symbolizer(), path, offset).expect("named").function(), "f");
     }
 
     #[test]
@@ -767,7 +787,7 @@ mod tests {
         let gone = 1 << 23;
         for pid in [Some(gone), None] {
             let mut n = vec![None];
-            names_from_files(&Symbolizer::new(), pid, &maps, &mut Files::default(), &[here + 1], &mut n);
+            names_from_files(&symbolizer(), pid, &maps, &mut Files::default(), &[here + 1], &mut n);
             let name = n[0].as_ref().map_or("(none)", |n| &**n.function());
             assert!(name.contains("named_from_the_paths_of_its_files"), "{pid:?}: {name}");
         }
@@ -912,7 +932,7 @@ mod tests {
         let here = a_file_that_is_not_the_mapped_one_names_nothing as fn() as usize as u64;
         for pid in [Some(std::process::id()), None] {
             let mut n = vec![None];
-            names_from_files(&Symbolizer::new(), pid, &maps, &mut Files::default(), &[here + 1], &mut n);
+            names_from_files(&symbolizer(), pid, &maps, &mut Files::default(), &[here + 1], &mut n);
             assert_eq!(n[0], None, "{pid:?}");
         }
     }
