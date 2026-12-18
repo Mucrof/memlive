@@ -148,10 +148,9 @@ impl SiteRule {
     /// [`crate::stacks::FrameName`]): by its name (see [`SiteRule::skips`]),
     /// or, inlined, by its file, where the C++ or Rust standard library's
     /// code lies (see [`is_library_source`]). The debug information names
-    /// an inlined function as it can: unqualified for some of the library's
-    /// function templates (`__invoke_impl`), or still mangled where the
-    /// demangler fails (`std::make_shared`'s `_ZSt11make_sharedI4NodeJE…`).
-    /// Its file then tells what its name does not.
+    /// an inlined function as it can, some of the library's function
+    /// templates without their namespace (`__invoke_impl`). Its file then
+    /// tells what its name does not.
     pub fn skips_line(&self, l: &SourceRef<'_>) -> bool {
         self.skips(l.function) || (l.inlined && l.file.is_some_and(|f| is_library_source(f)))
     }
@@ -236,15 +235,15 @@ mod tests {
         };
         let leak = |s: &str| -> &'static Arc<str> { Box::leak(Box::new(Arc::from(s))) };
         let shared = leak("/usr/include/c++/15/bits/shared_ptr.h");
-        let mangled =
-            leak("_ZSt11make_sharedI4NodeJEESt10shared_ptrINSt9enable_ifIXntsrSt8is_arrayIT_E5valueES4_E4typeEEDpOT0_");
+        let unqualified = leak("__invoke_impl<void, main()::<lambda()> >");
         let raw_vec = leak("/rustc/0123456789abcdef/library/alloc/src/raw_vec/mod.rs");
         let own = leak("/home/someone/src/node.h");
-        assert!(rule.skips_line(&line(mangled, shared, true)));
+        assert!(rule.skips_line(&line(unqualified, shared, true)));
         assert!(rule.skips_line(&line(leak("grow_one"), raw_vec, true)));
         assert!(!rule.skips_line(&line(leak("make_node"), own, true)));
-        assert!(!rule.skips_line(&line(mangled, shared, false)), "not inlined: its name alone");
-        let lines = [line(mangled, shared, true), line(leak("make_node"), own, true), line(leak("build"), own, false)];
+        assert!(!rule.skips_line(&line(unqualified, shared, false)), "not inlined: its name alone");
+        let lines =
+            [line(unqualified, shared, true), line(leak("make_node"), own, true), line(leak("build"), own, false)];
         assert_eq!(rule.site_line(lines), Some(1));
     }
 

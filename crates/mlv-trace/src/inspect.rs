@@ -13,6 +13,8 @@ use blazesym::inspect::Inspector;
 use blazesym::inspect::source::{Elf, Source};
 use mlv_core::symbols::{FoundSymbol, MappedFile, SymbolFinder, SymbolKind, SymbolSearch, bare_name, named};
 
+use crate::demangle::demangle;
+
 /// At most this many matches are kept.
 const MAX_FOUND: usize = 200;
 
@@ -119,20 +121,6 @@ impl SymbolFinder for ElfSymbols {
     }
 }
 
-/// A raw symbol name demangled: Rust's (without the hash), then C++'s.
-pub fn demangle(raw: &str) -> String {
-    if let Ok(d) = rustc_demangle::try_demangle(raw) {
-        return format!("{d:#}");
-    }
-    if raw.starts_with("_Z")
-        && let Ok(symbol) = cpp_demangle::Symbol::new(raw)
-        && let Ok(d) = symbol.demangle()
-    {
-        return d;
-    }
-    raw.to_string()
-}
-
 /// What to add to an address of `file` to find it in the program: where
 /// the program mapped the file's first loaded segment, less where the file
 /// says that segment goes. Reads the ELF header and the program headers
@@ -221,7 +209,7 @@ mod tests {
         let bss = finder.find("MLV_INSPECT_TEST_BSS", &files);
         assert_eq!(bss.found[0].addr, &raw const MLV_INSPECT_TEST_BSS as u64);
         // A Rust function by its path, demangled.
-        let rust = finder.find("inspect::demangle", &files);
+        let rust = finder.find("demangle::demangle", &files);
         assert!(rust.exact, "{rust:?}");
         assert_eq!(rust.found[0].addr, demangle as *const () as u64);
         // Part of a name finds what contains it, when nothing is named so.
@@ -237,12 +225,5 @@ mod tests {
         let f = ElfSymbols::new(None).find("mlv_inspect_test_function", &files);
         assert!(f.found.is_empty());
         assert!(f.skipped.iter().any(|(_, why)| why.contains("not the file")), "{f:?}");
-    }
-
-    #[test]
-    fn names_are_demangled() {
-        assert_eq!(demangle("_Z9make_nodei"), "make_node(int)");
-        assert_eq!(demangle("_ZN5Cache4growEv"), "Cache::grow()");
-        assert_eq!(demangle("malloc"), "malloc");
     }
 }

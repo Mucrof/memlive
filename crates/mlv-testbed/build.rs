@@ -224,6 +224,12 @@ fn main() {
         c("MLV_WRAPPERS", "wrappers", &["-O2", "-fno-omit-frame-pointer"], "cpp/wrappers.c"),
         // Blocks that only source lines tell apart: debug information.
         c("MLV_LINES", "lines", &["-O2", "-g", "-fno-omit-frame-pointer"], "cpp/lines.c"),
+        // Blocks the standard library makes for the program, through
+        // functions of its own that are not inlined at -O0.
+        Program {
+            cxx: true,
+            ..c("MLV_SHARED_NODES", "shared-nodes", &["-O0", "-g", "-fno-omit-frame-pointer"], "cpp/shared_nodes.cpp")
+        },
         // A program that turns against memlive. With frame pointers: the
         // agent is loaded into it at a safe point, which a walk of its frame
         // pointers tells.

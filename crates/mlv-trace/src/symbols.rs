@@ -71,6 +71,8 @@ use mlv_core::{Body, Collector, Event, FrameName, Layer, Layers, Message, Source
 use mlv_proc::mapped::{self, Mapping};
 use mlv_proc::target::Pin;
 
+use crate::demangle::readable;
+
 /// What the symbolizer is told, in the order the process did it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ask {
@@ -298,13 +300,13 @@ fn address(a: u64) -> FrameName {
 /// call to the first inlined one.
 fn source_of(sym: &Sym<'_>) -> FrameName {
     let line = |function: &str, code: Option<&CodeInfo<'_>>| SourceLine {
-        function: function.into(),
+        function: (&*readable(function)).into(),
         file: code.map(|c| c.to_path().to_string_lossy().into()),
         line: code.and_then(|c| c.line).unwrap_or(0),
     };
     let mut lines: Vec<SourceLine> = sym.inlined.iter().rev().map(|f| line(&f.name, f.code_info.as_ref())).collect();
     lines.push(line(&sym.name, sym.code_info.as_deref()));
-    FrameName::new(lines).unwrap_or_else(|| FrameName::from(&*sym.name))
+    FrameName::new(lines).unwrap_or_else(|| FrameName::from(&*readable(&sym.name)))
 }
 
 /// The most files kept open to name frames; past it, all are closed.
