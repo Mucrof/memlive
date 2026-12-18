@@ -110,8 +110,12 @@ impl App {
         }
     }
 
-    /// Moves the hex cursor to the byte at `addr`, scrolling as needed.
+    /// Moves the hex cursor to the byte at `addr`, scrolling as needed, and
+    /// shows the tab the hex view is on.
     pub(super) fn hex_jump(&mut self, addr: u64, remember: bool) {
+        if self.hex.is_some() {
+            self.show_map();
+        }
         let Some(hex) = self.hex.as_mut() else { return };
         if remember {
             hex.back.push(hex.cursor);
@@ -282,7 +286,11 @@ impl App {
                     None => self.set_status("no earlier position"),
                 }
             }
-            _ => return false,
+            _ => {
+                // The map's keys go on from here.
+                (self.grid.cursor, self.grid.aim) = (Some(self.geometry().cell_base(cursor)), Some(cursor));
+                return false;
+            }
         }
         true
     }

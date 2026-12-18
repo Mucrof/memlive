@@ -508,6 +508,21 @@ fn a_core_file_is_searched() {
     assert!(none.starts_with("nothing holds \"nobody\" in the 24 KiB of the core file; 72 MiB"), "{none}");
 }
 
+/// From another tab, `n` shows the map, or the hex view if that is open there.
+#[test]
+fn n_on_another_tab_shows_the_match() {
+    let (mut app, _) = live();
+    find(&mut app, "\"user=");
+    press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Char('n'));
+    assert_eq!((app.tab, app.cursor_cell()), (Tab::Map, Some((STACK + 0x20000, STACK + 0x21000))));
+    for tab in ['x', '4'] {
+        press(&mut app, KeyCode::Char(tab));
+    }
+    press(&mut app, KeyCode::Char('n'));
+    assert_eq!((app.tab, app.hex.as_ref().map(|h| h.cursor)), (Tab::Map, Some(NAME + 8)));
+}
+
 fn core_view() -> CoreView {
     CoreView {
         file: "core".into(),

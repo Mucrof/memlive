@@ -915,7 +915,8 @@ impl App {
         self.tab = Tab::Map;
     }
 
-    /// Puts the cursor on `addr` and shows the Map tab.
+    /// Puts the cursor on `addr` and shows the Map tab. The hex view, if it is
+    /// open there, shows `addr` too, and Backspace what it showed.
     pub fn jump_to(&mut self, addr: u64) {
         self.show_map();
         self.grid.cursor = Some(self.geometry().cell_base(addr));
@@ -924,6 +925,7 @@ impl App {
         self.picked = None;
         let layout = self.layout();
         self.scroll_to_cursor(&layout);
+        self.hex_jump(addr, true);
     }
 
     /// The `g` prompt: a hex address, or else part of a mapping's name

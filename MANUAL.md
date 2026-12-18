@@ -320,6 +320,9 @@ is.
 | `X` | keep the lines on screen in the recording, at a new mark |
 | `x` or Esc | close |
 
+The view stays open while you look at another tab. An address you go to from
+there, as that of a mapping, a thread's stack or a match, is shown in it.
+
 Each byte of a live block has the block's color behind it, as the map
 colors it in the mode chosen with `c` (by site, thread, age, …), darker so
 that the digits read. glibc's chunk headers, the size words between

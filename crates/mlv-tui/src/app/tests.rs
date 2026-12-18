@@ -890,6 +890,32 @@ fn the_hex_cursor_moves_by_bytes_and_lands_on_the_byte_a_pointer_names() {
     assert_eq!(app.hex.as_ref().unwrap().cursor, 0x10009, "back on the byte it left");
 }
 
+/// What another tab goes to, with Enter, `g` or `n`, is shown in the hex view
+/// if that is open on the map, and Backspace goes back. The map's keys go on
+/// from the byte under its cursor.
+#[test]
+fn the_hex_view_goes_where_other_tabs_and_the_maps_keys_go() {
+    let mut app = app_with(&[(0x10000, 0x12000, "a"), (0x50000, 0x51000, "b"), (0x90000, 0x91000, "c")]);
+    app.memory = Some(Box::new(FakeMemory([].into())));
+    fixed_grid(&mut app);
+    let keys = |app: &mut App, text: &str| {
+        for c in text.chars() {
+            app.handle_key(key(if c == '\n' { KeyCode::Enter } else { KeyCode::Char(c) }));
+        }
+    };
+    let at = |app: &App| (app.tab, app.hex.as_ref().unwrap().cursor);
+    keys(&mut app, "x2j\n");
+    assert_eq!(at(&app), (Tab::Map, 0x50000), "Enter on the second mapping");
+    app.handle_key(key(KeyCode::Backspace));
+    assert_eq!(at(&app), (Tab::Map, 0x10000));
+    keys(&mut app, "4g90010\n");
+    assert_eq!(at(&app), (Tab::Map, 0x90010), "g on the Threads tab");
+    keys(&mut app, "[");
+    assert_eq!(at(&app), (Tab::Map, 0x50000), "the mapping before that byte's");
+    keys(&mut app, "x");
+    assert_eq!((app.hex.is_some(), app.grid.cursor), (false, Some(0x50000)));
+}
+
 #[test]
 fn focus_follows_the_visible_rows() {
     let mut app = app_with(&[(0x10000, 0x30000, "")]);
