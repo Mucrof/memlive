@@ -185,7 +185,7 @@ struct ThreadState {
     busy: Cell<bool>,
     /// Upper bound of the thread's stack for walking frames (0: unknown).
     stack_top: Cell<usize>,
-    /// Calls left until the next cost measurement.
+    /// Calls left until the next cost measurement; 0 before the first call.
     countdown: Cell<u32>,
     /// When the thread was about to fork, for the child's first record.
     fork_ns: Cell<u64>,
@@ -211,7 +211,7 @@ thread_local! {
             tid: Cell::new(0),
             busy: Cell::new(false),
             stack_top: Cell::new(0),
-            countdown: Cell::new(1),
+            countdown: Cell::new(0),
             fork_ns: Cell::new(0),
             tail_seen: Cell::new(0),
             head_seen: Cell::new(0),
@@ -565,7 +565,7 @@ unsafe fn with_name(rec: &mut Local, frames: usize) {
 /// exiting) from thread `t`, outside any call of the program.
 unsafe fn write_now(t: &ThreadState, rec: &mut Local) {
     t.busy.set(true);
-    let call = Call { t, sample_start: 0 };
+    let call = Call { t, sample_start: 0, first: false };
     let ts = rec.h.ts_ns;
     call.finish(rec, ts, ts, 1);
 }
@@ -1138,6 +1138,8 @@ struct Call<'a> {
     t: &'a ThreadState,
     /// Whether this call's cost is measured, and when it started.
     sample_start: u64,
+    /// Whether it is its thread's first.
+    first: bool,
 }
 
 /// Starts recording a call on this thread, or returns `None` if it is not
@@ -1156,7 +1158,7 @@ fn begin(t: &ThreadState) -> Option<Call<'_>> {
         t.countdown.set(c - 1);
         0
     };
-    Some(Call { t, sample_start })
+    Some(Call { t, sample_start, first: c == 0 })
 }
 
 impl Call<'_> {
@@ -1215,12 +1217,34 @@ impl Call<'_> {
             let spent = (before.max(self.sample_start) - self.sample_start) + (end - after.min(end));
             let spent = spent.saturating_sub(waited);
             let cost = (spent + clocks * clock).saturating_sub(2 * clock);
-            r.sampled.fetch_add(1, Ordering::Relaxed);
+            let (sampled, cost) = measured(cost, self.first, SAMPLE_EVERY.load(Ordering::Relaxed));
+            r.sampled.fetch_add(sampled, Ordering::Relaxed);
             r.sampled_ns.fetch_add(cost, Ordering::Relaxed);
             check_heartbeat(beat, end);
         }
         t.busy.set(false);
         after_writing();
+    }
+}
+
+/// A call measured at this much was interrupted: nothing that the agent does
+/// takes as long, and another thread that the kernel lets run does.
+const INTERRUPTED_NS: u64 = 500_000;
+
+/// What a call measured at `cost` adds to the calls that the mean cost is of,
+/// and to their total.
+///
+/// It stands for the `every` calls of its thread up to it. A thread's first
+/// stands for itself alone, and costs far more than those after it, which find
+/// ready what it sets up: it adds its share to the total, and is not counted. One
+/// that was interrupted tells the other thread's time, and adds nothing.
+fn measured(cost: u64, first: bool, every: u32) -> (u64, u64) {
+    if cost >= INTERRUPTED_NS {
+        (0, 0)
+    } else if first {
+        (0, cost / u64::from(every.max(1)))
+    } else {
+        (1, cost)
     }
 }
 
@@ -2163,6 +2187,21 @@ pub(crate) fn set_foreign_slots(n: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The mean of the calls measured is that of all calls, the thread's first
+    /// among them, which costs many times as much; and no other thread's time
+    /// comes into it.
+    #[test]
+    fn the_calls_measured_tell_what_all_of_them_cost() {
+        let (first, calls, each) = (8000, 640, 250);
+        let mut counted = measured(first, true, 64);
+        for cost in [each; 10].into_iter().chain([3_000_000]) {
+            let (sampled, ns) = measured(cost, false, 64);
+            counted = (counted.0 + sampled, counted.1 + ns);
+        }
+        assert_eq!(counted.0, calls / 64);
+        assert_eq!(counted.1 / counted.0, (first + calls * each) / (1 + calls));
+    }
 
     #[test]
     fn a_thread_is_gone_when_it_does_not_exist_or_waits_to_be_reaped() {

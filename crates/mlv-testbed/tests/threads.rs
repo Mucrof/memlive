@@ -94,7 +94,8 @@ fn every_thread_is_reported_when_it_starts_and_when_it_exits() {
 /// holds a ring of its own, those after the large ones a small one, and none
 /// writes into the fallback ring, where they would wait for each other at
 /// its lock. Each thread's records take several times the room of a small
-/// ring, and every block is read, none lost.
+/// ring, and every block is read, none lost. What a call costs is the mean of
+/// one in 64, and not of each thread's first call as well, which costs far more.
 #[test]
 fn a_program_of_many_threads_has_a_ring_for_each() {
     let Some(program) = built!("MLV_MANY_THREADS") else { return };
@@ -123,13 +124,14 @@ fn a_program_of_many_threads_has_a_ring_for_each() {
             let _ = line_tx.send(line);
         }
     });
-    let (mut rings, mut done, mut allocated, mut lost) = (None, false, 0u64, 0u64);
-    let take = |rx: &mpsc::Receiver<Message>, allocated: &mut u64, lost: &mut u64| {
+    let (mut rings, mut done, mut allocated, mut lost, mut cost) = (None, false, 0u64, 0u64, (0, 0));
+    let mut take = |rx: &mpsc::Receiver<Message>, allocated: &mut u64, lost: &mut u64| {
         if let Ok(Message::Events(events)) = rx.recv_timeout(Duration::from_millis(20)) {
             for e in events.into_iter().filter(|e| e.src == Source::Agent) {
                 match e.body {
                     Body::Alloc { size: 4244, .. } => *allocated += 1,
                     Body::Lost { count, .. } => *lost += count,
+                    Body::TracerCost { calls, sampled, .. } => cost = (calls, sampled),
                     _ => {}
                 }
             }
@@ -164,6 +166,10 @@ fn a_program_of_many_threads_has_a_ring_for_each() {
     assert_eq!((own, fallback), (threads, 0), "threads with a ring of their own, and without");
     assert!(small > 0 && small < threads, "threads with a small ring: {small}");
     assert_eq!((allocated, lost), (threads * blocks, 0), "blocks read, records lost");
+    let (calls, measured) = cost;
+    let measured_for = measured * u64::from(cfg.sample_every);
+    assert!(calls >= 2 * threads * blocks, "{calls} calls counted");
+    assert!(measured_for < calls && measured_for > calls - calls / 10, "{measured} of {calls} calls measured");
 }
 
 /// A program with more threads than the agent has rings (`crowded`), which

@@ -869,7 +869,9 @@ pub mod agent {
         pub calls: AtomicU64,
         /// Records that could not be written (full ring with the drop policy).
         pub lost: AtomicU64,
-        /// Calls whose cost was measured, and their total cost.
+        /// Calls measured, one in `sample_every`, and their total cost. Left
+        /// out are those that were interrupted, and each thread's first, which
+        /// adds only its share to the total.
         pub sampled: AtomicU64,
         pub sampled_ns: AtomicU64,
         /// Time spent waiting for room.
