@@ -21,6 +21,7 @@ mod budget;
 mod caches;
 mod damage;
 mod records;
+mod stills;
 mod walks;
 
 const L: Layout = GLIBC_2_43;

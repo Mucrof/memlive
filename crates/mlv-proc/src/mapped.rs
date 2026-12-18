@@ -24,6 +24,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 /// One line of `/proc/PID/maps`.
@@ -197,6 +198,12 @@ impl MappedFile {
         PathBuf::from(format!("/proc/self/fd/{}", self.file.as_raw_fd()))
     }
 
+    /// Reads into `buf` from `offset` on, and returns how many bytes there
+    /// were: fewer than asked at the file's end.
+    pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        read_at(&self.file, offset, buf)
+    }
+
     /// The whole file, at most its size when it was opened.
     pub fn read(&self) -> io::Result<Vec<u8>> {
         let mut out = Vec::with_capacity(self.size as usize);
@@ -205,6 +212,23 @@ impl MappedFile {
         f.take(self.size).read_to_end(&mut out)?;
         Ok(out)
     }
+}
+
+/// Reads into `buf` from `offset` of `file` on, and returns how many bytes
+/// there were: fewer than asked at the file's end. The descriptor's own
+/// position is neither used nor moved.
+pub(crate) fn read_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        let Some(from) = offset.checked_add(n as u64).filter(|&f| i64::try_from(f).is_ok()) else { break };
+        match file.read_at(&mut buf[n..], from) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(n)
 }
 
 /// A file refused, and why; the callers name it.

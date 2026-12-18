@@ -15,7 +15,7 @@ use crate::heapwalk::chunks::{
 use crate::heapwalk::layout::GLIBC_2_30;
 use crate::heapwalk::memory::{Window, read_bytes, word};
 use crate::heapwalk::trim::{DEFAULT_TRIM_THRESHOLD, MAPPED_RESYNC_PAGES, MAPPED_SCAN_PAGES, Trim, mapped_block};
-use crate::heapwalk::{CHUNK_HDR, HEAP_MAX, Layout, MINSIZE, PAGE, SIZE_BITS, Unfinished, WINDOW};
+use crate::heapwalk::{CHUNK_HDR, Glibc, HEAP_MAX, Layout, MINSIZE, PAGE, SIZE_BITS, Unfinished, WINDOW};
 use crate::stop::StoppedThread;
 
 /// How many words of threads' storage that point outside the memory a
@@ -72,10 +72,10 @@ pub(super) fn walk_arenas(
     threads: &[StoppedThread],
     mut l: Layout,
     arenas: Arenas,
-    is_static: bool,
+    glibc: &Glibc,
 ) -> Unfinished {
     let mut out = HeapWalk::default();
-    let Arenas { heaps, states, par } = arenas;
+    let Arenas { heaps, states, par, left_out } = arenas;
     let heap_vma = brk_heap(maps);
     let sbrk_base = par.map(|p| p.sbrk_base).filter(|&b| b != 0);
     // The heaps to walk, as the arenas' records give them: walked once all
@@ -94,10 +94,7 @@ pub(super) fn walk_arenas(
             arena.top_size = s.top.checked_add(8).and_then(|h| w.u64(h)).map_or(0, |f| f & !SIZE_BITS);
         }
         if s.mutex != 0 {
-            out.skipped.push(format!(
-                "arena at {:#x}: a thread held its lock at every try the walk had time for; not walked",
-                s.addr
-            ));
+            out.skipped.push(format!("arena at {:#x}: {left_out}; not walked", s.addr));
             out.arenas.push(arena);
             continue;
         }
@@ -145,7 +142,7 @@ pub(super) fn walk_arenas(
                     // walk's budget).
                     let start = match sbrk_base.filter(|b| v.contains(b)) {
                         Some(b) => Some(b.next_multiple_of(16)),
-                        None if !is_static => Some(v.start),
+                        None if !glibc.is_static() => Some(v.start),
                         None => None,
                     };
                     plan.push(Planned {
@@ -501,10 +498,10 @@ pub(super) fn walk_arenas(
         a.threads.sort_unstable();
     }
     let key = keys.into_iter().max_by_key(|&(_, n)| n).map(|(k, _)| k);
-    if is_static && l.versions == GLIBC_2_30.versions {
+    if glibc.is_guessed() && l.versions == GLIBC_2_30.versions {
         // glibc 2.30 to 2.34 do not all mask their links or use a random
-        // key, and a static program does not say which it is: its caches
-        // do.
+        // key, and a program whose glibc is not known does not say which it
+        // is: its caches do.
         l.key_is_struct = key.is_some_and(|k| structs.contains_key(&k));
         if let Some(masked) = masked_links(&structs, &by_addr) {
             l.safe_linking = masked;

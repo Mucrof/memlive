@@ -14,8 +14,8 @@ use mlv_core::walk::MallocParams;
 use crate::heapwalk::chunks::Chunks;
 use crate::heapwalk::memory::{Window, read_bytes, word};
 use crate::heapwalk::{
-    BINS, Busy, CHUNK_HDR, FASTBINS, HEAP_MAX, IS_MMAPPED, Layout, MINSIZE, NON_MAIN_ARENA, NONCONTIGUOUS, PAGE,
-    PREV_INUSE, SIZE_BITS, TCACHE_SMALL_BINS, TLS_WINDOW, WINDOW,
+    BINS, Busy, CHUNK_HDR, FASTBINS, HEAP_MAX, IS_MMAPPED, Layout, Locked, MINSIZE, NON_MAIN_ARENA, NONCONTIGUOUS,
+    PAGE, PREV_INUSE, SIZE_BITS, TCACHE_SMALL_BINS, TLS_WINDOW, WINDOW,
 };
 use crate::stop::StoppedThread;
 
@@ -435,25 +435,13 @@ pub(super) struct Arenas {
     pub(super) states: Vec<State>,
     /// malloc's parameters (`mp_`), when found.
     pub(super) par: Option<MallocParams>,
+    /// Why an arena whose lock a thread held is left out.
+    pub(super) left_out: &'static str,
 }
 
-/// Finds a program's arenas with layout `l`: thread arenas by their heaps,
-/// the ring of arena states from one of them or, without, from the main
-/// arena found by its shape in `data` (the writable data of the file that
-/// holds glibc's malloc), and malloc's parameters in `data`. An arena whose
-/// lock is held makes this return `Busy` when `may_wait` says so; otherwise
-/// it is taken as it is (and not walked).
-pub(super) fn find_arenas(
-    mem: &dyn MemoryReader,
-    w: &mut Window,
-    maps: &[Vma],
-    data: &[(u64, u64)],
-    found: &HeapRecords,
-    l: &Layout,
-    may_wait: &dyn Fn() -> bool,
-) -> Result<Result<Arenas, Busy>> {
-    // Thread arenas: heaps at 64 MiB boundaries starting with a heap_info
-    // (see `heap_records`).
+/// The heaps of thread arenas among the records found, with layout `l`: start
+/// -> (arena, previous heap, size).
+fn thread_heaps(found: &HeapRecords, l: &Layout) -> BTreeMap<u64, (u64, u64, u64)> {
     let mut heaps: BTreeMap<u64, (u64, u64, u64)> = BTreeMap::new();
     for &(at, [ar_ptr, prev, size, mprotect_size, pagesize]) in &found.records {
         let sane = size <= HEAP_MAX
@@ -464,14 +452,44 @@ pub(super) fn find_arenas(
             heaps.insert(at, (ar_ptr, prev, size));
         }
     }
+    heaps
+}
+
+/// The arena whose state starts the first heap made for it, of any of `heaps`:
+/// a way into the ring of arena states.
+fn thread_arena(heaps: &BTreeMap<u64, (u64, u64, u64)>, l: &Layout) -> Option<u64> {
+    heaps.values().map(|&(a, _, _)| a).find(|&a| heaps.contains_key(&a.wrapping_sub(l.heap_info)))
+}
+
+/// Arenas in a ring at most, above what glibc makes: eight for each processor.
+const MAX_ARENAS: usize = 4096;
+
+/// Finds a program's arenas with layout `l`: thread arenas by their heaps,
+/// the ring of arena states from one of them or, without, from the main
+/// arena found by its shape in `data` (the writable data of the file that
+/// holds glibc's malloc), and malloc's parameters in `data`. What becomes of
+/// an arena whose lock is held is `locked`'s to say: it makes this return
+/// `Busy`, or is taken as it is (and not walked), or is taken as if no one held
+/// it.
+pub(super) fn find_arenas(
+    mem: &dyn MemoryReader,
+    w: &mut Window,
+    maps: &[Vma],
+    data: &[(u64, u64)],
+    found: &HeapRecords,
+    l: &Layout,
+    locked: &Locked,
+) -> Result<Result<Arenas, Busy>> {
+    // Thread arenas: heaps at 64 MiB boundaries starting with a heap_info
+    // (see `heap_records`).
+    let heaps = thread_heaps(found, l);
     // Where chunks can be: the thread arenas' heaps and the brk heap.
     let mut heap_ranges: Vec<(u64, u64)> = heaps.keys().map(|&h| (h, h + HEAP_MAX)).collect();
     heap_ranges.extend(maps.iter().filter(|v| v.name.as_deref() == Some("[heap]")).map(|v| (v.start, v.end)));
     let anon = anonymous_areas(maps);
     // The ring of arena states, from any thread arena or, without one, the
     // main arena found in glibc's data.
-    let first = heaps.values().map(|&(a, _, _)| a).find(|&a| heaps.contains_key(&(a - l.heap_info)));
-    let first = match first {
+    let first = match thread_arena(&heaps, l) {
         Some(a) => a,
         None => match find_main_arena(mem, data, &heap_ranges, &anon, l, w.budget.steps_until) {
             Scan::Found(a) => a,
@@ -485,27 +503,82 @@ pub(super) fn find_arenas(
     let mut states: Vec<State> = Vec::new();
     let mut at = first;
     while !states.iter().any(|s| s.addr == at) {
-        let s = State::read(mem, at, l).with_context(|| format!("no arena state at {at:#x}"))?;
+        let mut s = State::read(mem, at, l).with_context(|| format!("no arena state at {at:#x}"))?;
         // A thread stopped while holding the arena's lock may have left it
         // half changed; only an unlocked arena must look right. Its `next`
         // is changed under another lock, only when arenas are created.
-        if s.mutex != 0 && may_wait() {
-            return Ok(Err(Busy::Arena(s.addr)));
-        }
-        if s.mutex == 0
-            && let Err(why) = s.check(&heap_ranges, &anon)
-        {
+        if s.mutex != 0 {
+            match locked {
+                Locked::Wait(may_wait) if may_wait() => return Ok(Err(Busy::Arena(s.addr))),
+                Locked::Wait(_) => {}
+                Locked::Walk if s.check(&heap_ranges, &anon).is_ok() => s.mutex = 0,
+                Locked::Walk => {}
+            }
+        } else if let Err(why) = s.check(&heap_ranges, &anon) {
             bail!("the arena state at {at:#x} does not look like one: {why}");
         }
         at = s.next;
         states.push(s);
-        if states.len() > 4096 {
+        if states.len() > MAX_ARENAS {
             bail!("the ring of arenas does not close");
         }
     }
     let main = states.iter().find(|s| is_main(s.addr, &heaps, data));
     let par = main.and_then(|m| find_par(w, data, l, m));
-    Ok(Ok(Arenas { heaps, states, par }))
+    let left_out = match locked {
+        Locked::Wait(_) => "a thread held its lock at every try the walk had time for",
+        Locked::Walk => "a thread held its lock and had half changed its records",
+    };
+    Ok(Ok(Arenas { heaps, states, par, left_out }))
+}
+
+/// Where the brk heap is in a program whose memory map does not name it, a core
+/// file's, `[start, end)`: the mappings from where the main arena's memory
+/// starts, which malloc's parameters keep, to its top chunk, if they touch.
+/// `None` when the main arena is not found, has no memory, or took some of it
+/// from elsewhere since brk could not grow: then its parts cannot be told
+/// apart.
+pub(super) fn find_brk_heap(
+    mem: &dyn MemoryReader,
+    w: &mut Window,
+    maps: &[Vma],
+    data: &[(u64, u64)],
+    found: &HeapRecords,
+    l: &Layout,
+) -> Option<(u64, u64)> {
+    let heaps = thread_heaps(found, l);
+    // Not knowing which of them is the heap, any private memory may hold a
+    // chunk.
+    let anon = anonymous_areas(maps);
+    let first = match thread_arena(&heaps, l) {
+        Some(a) => a,
+        None => match find_main_arena(mem, data, &anon, &anon, l, w.budget.steps_until) {
+            Scan::Found(a) => a,
+            _ => return None,
+        },
+    };
+    let mut at = first;
+    let main = (0..MAX_ARENAS).find_map(|i| {
+        if i > 0 && at == first {
+            return None;
+        }
+        let s = State::read(mem, at, l)?;
+        at = s.next;
+        is_main(s.addr, &heaps, data).then_some(s)
+    })?;
+    if main.unused() || !main.contiguous() || main.mutex == 0 && main.check(&anon, &anon).is_err() {
+        return None;
+    }
+    let start = find_par(w, data, l, &main).map(|p| p.sbrk_base).filter(|&b| b != 0).unwrap_or(main.top);
+    let i = anon.partition_point(|&(_, e)| e <= start);
+    let &(from, mut to) = anon.get(i).filter(|&&(s, _)| s <= start)?;
+    for &(s, e) in &anon[i + 1..] {
+        if to > main.top || s != to {
+            break;
+        }
+        to = e;
+    }
+    (from..to).contains(&main.top).then_some((from, to))
 }
 
 /// Whether the arena state at `addr` is the main arena's: it lies in

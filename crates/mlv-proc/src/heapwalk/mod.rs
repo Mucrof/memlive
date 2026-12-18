@@ -84,7 +84,9 @@ pub use mlv_core::walk::{ATTACH_BUDGET, WALK_BUDGET};
 use mlv_core::walk::{Chunk, ChunkState, DOES_NOT_FIT, HeapWalk, WalkBound};
 use mlv_core::{Body, Event, Message, Source};
 
-use crate::heapwalk::arenas::{Arenas, anonymous_areas, find_arenas, heap_records, struct_sized, writable_data};
+use crate::heapwalk::arenas::{
+    Arenas, anonymous_areas, find_arenas, find_brk_heap, heap_records, struct_sized, writable_data,
+};
 use crate::heapwalk::chunks::{ChunkSet, Raw};
 use crate::heapwalk::classify::walk_arenas;
 use crate::heapwalk::layout::{FIT_ALL, fit};
@@ -244,7 +246,8 @@ pub fn walk_process_within(
         let may_wait = || {
             tried < retries && budget.is_none_or(|b| spent + (stopped.elapsed() + stopped.let_go_time()) * 2 <= b / 2)
         };
-        let mut result = walk_unfinished(&mem, &maps, stopped.threads(), glibc, &may_wait, deadline, budget);
+        let locked = Locked::Wait(&may_wait);
+        let mut result = walk_unfinished(&mem, &maps, stopped.threads(), glibc, &locked, deadline, budget);
         if let Ok(Ok(unfinished)) = &mut result {
             measure_trim(pid, &mut unfinished.walk, deadline);
         }
@@ -498,7 +501,62 @@ pub fn walk(
     force: bool,
     deadline: Instant,
 ) -> Result<Result<HeapWalk, Busy>> {
-    Ok(walk_unfinished(mem, maps, threads, glibc, &|| !force, deadline, None)?.map(Unfinished::finish))
+    let locked = Locked::Wait(&|| !force);
+    Ok(walk_unfinished(mem, maps, threads, glibc, &locked, deadline, None)?.map(Unfinished::finish))
+}
+
+/// [`walk`] over memory that nothing changes any more, a core file's, for as
+/// long as it takes but over at most `chunks` chunks: an arena whose lock is
+/// held is walked too, since it stays as it is, which is where a program that
+/// ended within malloc left it.
+pub fn walk_for_good(
+    mem: &dyn MemoryReader,
+    maps: &[Vma],
+    threads: &[StoppedThread],
+    glibc: &Glibc,
+    chunks: u64,
+) -> Result<HeapWalk> {
+    let room = steps(maps).min(chunks);
+    let budget = Budget::new(Instant::now() + UNBOUNDED, room);
+    match walk_within(mem, maps, threads, glibc, &Locked::Walk, budget)? {
+        Ok(unfinished) => Ok(unfinished.finish()),
+        Err(Busy::Arena(at)) => bail!("the arena at {at:#x} is locked"),
+    }
+}
+
+/// Where the brk heap of a program is whose memory map does not name it, as a
+/// core file's does not: `[start, end)`, from glibc's records, looked for until
+/// `deadline`. `None` when they do not say.
+pub fn brk_heap_by_records(
+    mem: &dyn MemoryReader,
+    maps: &[Vma],
+    glibc: &Glibc,
+    deadline: Instant,
+) -> Option<(u64, u64)> {
+    let data = writable_data(maps, &glibc.file);
+    let mut w = Window::new(mem, Budget::new(deadline, steps(maps)));
+    let found = heap_records(mem, maps, w.budget.steps_until);
+    match found.cut {
+        Some(_) => None,
+        None => glibc.layouts.iter().find_map(|l| find_brk_heap(mem, &mut w, maps, &data, &found, l)),
+    }
+}
+
+/// What a walk does with an arena whose lock a stopped thread holds, which
+/// may have been changing it.
+enum Locked<'a> {
+    /// Ends as [`Busy`] when this says so, to try again once the thread has
+    /// gone on; otherwise the arena is left out.
+    Wait(&'a dyn Fn() -> bool),
+    /// Walks it, if its records look whole.
+    Walk,
+}
+
+/// The steps a walk may take: two passes over the memory chunks can be in, and
+/// [`SEARCH_STEPS`] more.
+fn steps(maps: &[Vma]) -> u64 {
+    let room = anonymous_areas(maps).iter().fold(0u64, |n, &(s, e)| n.saturating_add((e - s) / MINSIZE));
+    room.saturating_mul(2).saturating_add(SEARCH_STEPS)
 }
 
 /// [`walk`], all of it that reads the program's memory: the walk is made
@@ -510,13 +568,12 @@ fn walk_unfinished(
     maps: &[Vma],
     threads: &[StoppedThread],
     glibc: &Glibc,
-    may_wait: &dyn Fn() -> bool,
+    locked: &Locked,
     deadline: Instant,
     limit: Option<Duration>,
 ) -> Result<Result<Unfinished, Busy>> {
-    let room = anonymous_areas(maps).iter().fold(0u64, |n, &(s, e)| n.saturating_add((e - s) / MINSIZE));
-    let budget = Budget { limit, ..Budget::new(deadline, room.saturating_mul(2).saturating_add(SEARCH_STEPS)) };
-    walk_within(mem, maps, threads, glibc, may_wait, budget)
+    let budget = Budget { limit, ..Budget::new(deadline, steps(maps)) };
+    walk_within(mem, maps, threads, glibc, locked, budget)
 }
 
 /// [`walk_unfinished`] within `budget`.
@@ -525,7 +582,7 @@ fn walk_within(
     maps: &[Vma],
     threads: &[StoppedThread],
     glibc: &Glibc,
-    may_wait: &dyn Fn() -> bool,
+    locked: &Locked,
     budget: Budget,
 ) -> Result<Result<Unfinished, Busy>> {
     let data = writable_data(maps, &glibc.file);
@@ -549,10 +606,10 @@ fn walk_within(
         }
     }
     for l in &glibc.layouts {
-        match find_arenas(mem, &mut w, maps, &data, &found, l, may_wait) {
+        match find_arenas(mem, &mut w, maps, &data, &found, l, locked) {
             Ok(Err(busy)) => return Ok(Err(busy)),
             Ok(Ok(arenas)) => {
-                let fit = if glibc.is_static() { fit(&mut w, l, &arenas) } else { FIT_ALL };
+                let fit = if glibc.is_guessed() { fit(&mut w, l, &arenas) } else { FIT_ALL };
                 if chosen.as_ref().is_none_or(|c| fit > c.0) {
                     chosen = Some((fit, *l, arenas));
                 }
@@ -568,10 +625,11 @@ fn walk_within(
     let Some((_, l, arenas)) = chosen else {
         return Err(first_error.unwrap_or_else(|| anyhow!("no glibc arena found in the program's memory")));
     };
-    let mut unfinished = walk_arenas(&mut w, maps, &data, threads, l, arenas, glibc.is_static());
+    let mut unfinished = walk_arenas(&mut w, maps, &data, threads, l, arenas, glibc);
     unfinished.walk.glibc = match &glibc.version {
         Some(v) => v.clone(),
         None if glibc.is_static() => format!("linked statically, {}", l.versions),
+        None if glibc.is_guessed() => format!("{} by its records", l.versions),
         None => l.versions.to_string(),
     };
     Ok(Ok(unfinished))

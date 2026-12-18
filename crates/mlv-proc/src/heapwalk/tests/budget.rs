@@ -80,7 +80,10 @@ fn a_walk_past_its_deadline_before_classifying_names_every_heap() {
         let whole = walk(&img.mem, &img.maps, &img.threads, &glibc, false, far()).unwrap().unwrap();
         // Time to spare for the steps; the deadline passed already.
         let budget = Budget { deadline: Instant::now(), ..Budget::new(far(), u64::MAX) };
-        let cut = walk_within(&img.mem, &img.maps, &img.threads, &glibc, &|| true, budget).unwrap().unwrap().finish();
+        let cut = walk_within(&img.mem, &img.maps, &img.threads, &glibc, &Locked::Wait(&|| true), budget)
+            .unwrap()
+            .unwrap()
+            .finish();
         let mapped: Vec<Chunk> = whole.chunks.iter().filter(|c| c.state == ChunkState::Mapped).copied().collect();
         assert!(!mapped.is_empty());
         assert_eq!(cut.chunks, mapped, "scattered {scattered}");
@@ -112,7 +115,10 @@ fn a_walk_out_of_steps_names_each_part_it_had_not_reached() {
         let img = heap_image(&L, 6, scattered);
         let glibc = Glibc::with_layout("libc.so.6", L);
         let budget = Budget::new(far(), 10);
-        let cut = walk_within(&img.mem, &img.maps, &img.threads, &glibc, &|| true, budget).unwrap().unwrap().finish();
+        let cut = walk_within(&img.mem, &img.maps, &img.threads, &glibc, &Locked::Wait(&|| true), budget)
+            .unwrap()
+            .unwrap()
+            .finish();
         let said: Vec<String> = cut.left_out().collect();
         // The steps run out at the tenth chunk of the first heap walked:
         // the main arena's, or the thread arena's when the main arena's

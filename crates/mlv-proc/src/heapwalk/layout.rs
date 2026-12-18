@@ -2,14 +2,13 @@
 //! which glibc a program has: its C library's version, or, for a program
 //! linked statically, the layout its records fit.
 
-use std::io::Read;
-
 use anyhow::{Context, Result, bail};
 use mlv_core::vma::Vma;
 
 use crate::heapwalk::SIZE_BITS;
 use crate::heapwalk::arenas::{Arenas, struct_sized};
 use crate::heapwalk::memory::Window;
+use crate::mapped::{self, MappedFile};
 
 /// Where glibc keeps what the walker reads, in one version of its malloc.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,26 +151,79 @@ pub struct Glibc {
     pub file: String,
     /// The version the C library says it is. A program linked statically
     /// does not carry glibc's version: each layout the walker knows is
-    /// tried, and the one its records fit is taken.
+    /// tried, and the one its records fit is taken. So it is for a C library
+    /// that could not be read.
     pub version: Option<String>,
+    is_static: bool,
     pub(super) layouts: Vec<Layout>,
 }
 
 impl Glibc {
     /// A C library of a known layout (tests and tools).
     pub fn with_layout(file: &str, layout: Layout) -> Glibc {
-        Glibc { file: file.to_string(), version: None, layouts: vec![layout] }
+        Glibc { file: file.to_string(), version: None, is_static: false, layouts: vec![layout] }
     }
 
     /// A program linked statically with glibc, whose layout is not known.
     pub fn statically_linked(file: &str) -> Glibc {
-        Glibc { file: file.to_string(), version: None, layouts: STATIC_LAYOUTS.to_vec() }
+        Glibc { file: file.to_string(), version: None, is_static: true, layouts: STATIC_LAYOUTS.to_vec() }
     }
 
+    /// A shared C library whose version is not known, since its file could
+    /// not be read.
+    pub fn of_unknown_version(file: &str) -> Glibc {
+        Glibc { is_static: false, ..Glibc::statically_linked(file) }
+    }
+
+    /// The C library `name`, whose file holds `contents`, if it is a glibc
+    /// the walker knows.
+    fn of_library(name: &str, contents: &[u8]) -> Result<Glibc> {
+        let Some(v) = glibc_version(contents) else { bail!("{name} does not say which glibc it is") };
+        match layout_for(&v) {
+            Some(layout) => {
+                Ok(Glibc { file: name.to_string(), version: Some(v), is_static: false, layouts: vec![layout] })
+            }
+            None => bail!("the heap walker knows the malloc of glibc {GLIBC}; this program's C library is glibc {v}"),
+        }
+    }
+
+    /// The program `name` that maps no C library, whose file is `file`, if
+    /// it carries glibc's malloc.
+    fn of_program(name: &str, file: &MappedFile) -> Result<Glibc> {
+        let mut at = 0;
+        // Up to the size it had when it was opened, should it grow.
+        let read = |buf: &mut [u8]| {
+            let left = file.size().saturating_sub(at).min(buf.len() as u64) as usize;
+            let n = file.read_at(at, &mut buf[..left])?;
+            at += n as u64;
+            Ok(n)
+        };
+        if !holds(read, MALLOC_MESSAGE).with_context(|| format!("reading {name}"))? {
+            bail!("the program is linked statically without glibc's malloc; the heap walker reads glibc's malloc");
+        }
+        Ok(Glibc::statically_linked(name))
+    }
+
+    /// Whether glibc is linked into the program itself.
     pub(super) fn is_static(&self) -> bool {
+        self.is_static
+    }
+
+    /// Whether the version is not known, so that its layout is the one the
+    /// records in the program's memory fit best.
+    pub(super) fn is_guessed(&self) -> bool {
         self.layouts.len() > 1
     }
 }
+
+/// Why a program that uses musl's C library cannot be walked.
+fn uses_musl(name: &str) -> String {
+    format!("the program's C library is musl ({name}); the heap walker reads glibc's malloc")
+}
+
+/// Why a program that maps a dynamic loader but no C library known cannot be
+/// walked.
+const OTHER_C_LIBRARY: &str = "the program does not use glibc's C library; the heap walker reads glibc's malloc";
 
 /// How well the records of a program linked statically fit layout `l`
 /// (its arenas were found with it): 2 for finding malloc's parameters, 1
@@ -209,12 +261,12 @@ pub fn glibc_version(file: &[u8]) -> Option<String> {
 /// that links glibc's malloc statically carries.
 const MALLOC_MESSAGE: &[u8] = b"malloc(): corrupted top size";
 
-/// Whether `reader` holds `needle`, read in pieces.
-fn holds(mut reader: impl Read, needle: &[u8]) -> std::io::Result<bool> {
+/// Whether `needle` is in what `read` gives, a piece at a time.
+fn holds(mut read: impl FnMut(&mut [u8]) -> std::io::Result<usize>, needle: &[u8]) -> std::io::Result<bool> {
     let mut buf = vec![0u8; 1 << 20];
     let mut kept = 0;
     loop {
-        let n = reader.read(&mut buf[kept..])?;
+        let n = read(&mut buf[kept..])?;
         if n == 0 {
             return Ok(false);
         }
@@ -233,26 +285,17 @@ fn holds(mut reader: impl Read, needle: &[u8]) -> std::io::Result<bool> {
 /// read as the very file the program maps (in a container, its own), through
 /// `crate::mapped`.
 pub fn check_glibc(pid: u32, maps: &[Vma]) -> Result<Glibc> {
-    use crate::mapped;
     // Read again as bytes: a path need not be UTF-8.
     let files = mapped::read(pid).with_context(|| format!("reading the mappings of process {pid}"))?;
     if let Some(m) = files.iter().find(|m| m.is_file() && mapped::is_libc(m.file_name())) {
         let libc = m.name();
         if mapped::is_musl(m.file_name()) {
-            bail!("the program's C library is musl ({libc}); the heap walker reads glibc's malloc");
+            bail!(uses_musl(&libc));
         }
         let file = mapped::open(pid, m, mapped::MAX_FILE_BYTES)
             .and_then(|f| f.read())
             .with_context(|| format!("reading {libc}, the program's C library"))?;
-        return match glibc_version(&file) {
-            Some(v) => match layout_for(&v) {
-                Some(layout) => Ok(Glibc { file: libc.into_owned(), version: Some(v), layouts: vec![layout] }),
-                None => {
-                    bail!("the heap walker knows the malloc of glibc {GLIBC}; this program's C library is glibc {v}")
-                }
-            },
-            None => bail!("{libc} does not say which glibc it is"),
-        };
+        return Glibc::of_library(&libc, &file);
     }
     // No shared C library: a program linked statically carries glibc's
     // malloc itself (a dynamic loader mapped means another C library).
@@ -261,7 +304,7 @@ pub fn check_glibc(pid: u32, maps: &[Vma]) -> Result<Glibc> {
         .filter_map(|v| v.name.as_deref())
         .any(|n| n.rsplit('/').next().is_some_and(|f| f.starts_with("ld-")));
     if loader {
-        bail!("the program does not use glibc's C library; the heap walker reads glibc's malloc");
+        bail!(OTHER_C_LIBRARY);
     }
     let exe = mapped::open_exe(pid, mapped::MAX_FILE_BYTES)
         .with_context(|| format!("reading the executable of process {pid}"))?;
@@ -271,8 +314,5 @@ pub fn check_glibc(pid: u32, maps: &[Vma]) -> Result<Glibc> {
         .find(|v| v.inode == inode && v.name.is_some())
         .and_then(|v| v.name.as_deref())
         .context("the program's own file is not in its memory map")?;
-    if !holds(exe.file().take(exe.size()), MALLOC_MESSAGE).with_context(|| format!("reading {name}"))? {
-        bail!("the program is linked statically without glibc's malloc; the heap walker reads glibc's malloc");
-    }
-    Ok(Glibc::statically_linked(name))
+    Glibc::of_program(name, &exe)
 }

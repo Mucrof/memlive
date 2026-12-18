@@ -113,7 +113,8 @@ fn glibc_data_is_searched_a_window_at_a_time() {
     // The time for the steps spent, the search gives up at once.
     img.mem.1.set(0);
     let budget = Budget { steps_until: Instant::now(), ..Budget::new(far(), u64::MAX) };
-    let late = walk_within(&img.mem, &maps, &img.threads, &glibc, &|| true, budget).unwrap().unwrap().finish();
+    let late =
+        walk_within(&img.mem, &maps, &img.threads, &glibc, &Locked::Wait(&|| true), budget).unwrap().unwrap().finish();
     assert!(late.params.is_none(), "malloc's parameters found after the time for steps");
     assert!(img.mem.1.get() <= piece, "{} bytes read at once", img.mem.1.get());
 }
