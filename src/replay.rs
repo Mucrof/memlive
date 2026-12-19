@@ -13,6 +13,7 @@ use mlv_tui::{App, TargetSummary};
 
 use crate::cli::{CastArgs, ExportFormat};
 use crate::record::written_anew;
+use crate::repair::written_still;
 use crate::rewind::invoking_user;
 
 pub(super) fn export(
@@ -26,7 +27,7 @@ pub(super) fn export(
 ) -> Result<()> {
     use std::io::Write as _;
     let reader = Reader::open(file)?;
-    let damage = damage(&reader);
+    let damage = damage(file, &reader);
     // All that is read from here on is: no format has to leave anything out.
     let mut player = Player::new(if redact { reader.redacted() } else { reader });
     let (first, last) = player.time_range().context("the recording is empty")?;
@@ -229,7 +230,7 @@ fn broken_pipe(e: &anyhow::Error) -> bool {
 }
 
 /// Whether `a` and `b` name the same file (both exist, and are one).
-fn same_file(a: &Path, b: &Path) -> bool {
+pub(super) fn same_file(a: &Path, b: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     match (std::fs::metadata(a), std::fs::metadata(b)) {
         (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
@@ -270,7 +271,7 @@ pub(super) fn replay(files: &[PathBuf]) -> Result<()> {
     let mut boots = Vec::new();
     for file in files {
         let reader = Reader::open(file).with_context(|| format!("opening {}", file.display()))?;
-        let damage = damage(&reader);
+        let damage = damage(file, &reader);
         boots.push(boot_time_ns(reader.header()));
         let app = replaying(reader);
         // `g` finds functions by name in the program's files, read where
@@ -311,21 +312,25 @@ pub(super) fn replay(files: &[PathBuf]) -> Result<()> {
     result
 }
 
-/// What is wrong with the recording, if it had to be recovered: what is
+/// What is wrong with the recording `file`, if it had to be recovered: what is
 /// missing first, for the status line of a narrow terminal.
-fn damage(reader: &Reader) -> Option<String> {
+fn damage(file: &Path, reader: &Reader) -> Option<String> {
     if !reader.was_recovered() {
         return None;
+    }
+    if written_still(file) {
+        return Some("the recording is still being written: this is what it holds so far".into());
     }
     let gaps = reader.gaps().filter(|g| g.events > 0);
     let (places, events) = gaps.fold((0, 0u64), |(n, events), g| (n + 1, events.saturating_add(g.events)));
     let (unread, events) = (mlv_core::units::format_size(reader.unread_bytes()), mlv_core::Gap::count_of(events));
-    Some(match (places, reader.unread_bytes()) {
+    let what = match (places, reader.unread_bytes()) {
         (0, 0) => "the recording was not closed properly, but all that was written is here".to_string(),
         (0, _) => format!("the recording was not closed properly, and {unread} of it could not be read"),
         (1, _) => format!("the recording is damaged: {events} missing in one place"),
         (n, _) => format!("the recording is damaged: {events} missing in {n} places"),
-    })
+    };
+    Some(format!("{what}; `memlive repair {}` makes a whole one of it", file.display()))
 }
 
 /// When the machine that made a recording booted, in nanoseconds since

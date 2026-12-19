@@ -188,6 +188,7 @@ memlive run --record out.mlvr -- cmd args                    # record while you 
 memlive record -o out.mlvr --duration 10m -- cmd args        # record without the interface
 memlive record -o leak.mlvr --keep-last 10m --save-on 'rss>2G' --save-on crash -- cmd
 memlive replay out.mlvr
+memlive repair out.mlvr                                      # make a cut or damaged recording whole
 memlive export out.mlvr --format html                        # a report for any browser
 memlive export out.mlvr --format pprof                       # or cast, chrome, csv, jsonl
 ```

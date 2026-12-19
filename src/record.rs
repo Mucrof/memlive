@@ -648,9 +648,11 @@ fn finish_recording_and_model(
                     ),
                 },
                 Some(s) => format!(
-                    "; it holds its first {} events, without the {} recorded after them, and has no index: opening it \
-                     recovers what it holds",
-                    s.events, s.after
+                    "; it holds its first {} events, without the {} recorded after them, and has no index: `memlive \
+                     repair {}` makes a whole one of it",
+                    s.events,
+                    s.after,
+                    path.display()
                 ),
                 None => String::new(),
             };

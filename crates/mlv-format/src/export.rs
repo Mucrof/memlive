@@ -12,18 +12,19 @@
 //!   per thread and the marks, for the Perfetto UI or chrome://tracing.
 //! - CSV: the mappings and the live blocks at a moment, one per line.
 //! - A recording: what a reader reads of another, written anew, for one that
-//!   is redacted.
+//!   is redacted, or damaged (see [`mod@crate::repair`]).
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use mlv_core::heap::{StackId, TCACHE_STRUCT, WALKED};
-use mlv_core::{Body, Event, Model};
+use mlv_core::{Body, Collector, Event, Model};
 
 use crate::file::{ChunkKind, ChunkMeta, Header, Reader, Writer, WriterConfig};
 use crate::player::Player;
@@ -39,6 +40,18 @@ use crate::{codec, output};
 /// left of what a redacted reader leaves out, nor of what is damaged. The part
 /// written is removed if not all of it could be: it would pass for the whole.
 pub fn recording(reader: &mut Reader, header: &Header, path: &Path, cfg: WriterConfig) -> Result<u64> {
+    recording_with(reader, header, path, cfg, None)
+}
+
+/// [`recording`], and at its end the recorder's warning `last`, if there is
+/// one. A recording of snapshots holds no events, and none is added.
+pub(crate) fn recording_with(
+    reader: &mut Reader,
+    header: &Header,
+    path: &Path,
+    cfg: WriterConfig,
+    last: Option<String>,
+) -> Result<u64> {
     let chunks = reader.chunks();
     let first = chunks.first().context("the recording is empty")?;
     let events = chunks.iter().any(|c| c.kind == ChunkKind::Events);
@@ -53,14 +66,24 @@ pub fn recording(reader: &mut Reader, header: &Header, path: &Path, cfg: WriterC
         (true, _) => cfg,
     };
     let mut writer = Writer::create(path, header, cfg)?;
-    let copied =
-        if events { copy_events(reader, &chunks, &mut writer) } else { copy_snapshots(reader, &chunks, &mut writer) };
+    let copied = if events {
+        copy_events(reader, &chunks, &mut writer).and_then(|n| match last {
+            Some(text) => {
+                let at = writer.model().last_ts_ns();
+                writer.push(Event::warning(at, Collector::Recorder, text)).map(|()| n + 1)
+            }
+            None => Ok(n),
+        })
+    } else {
+        copy_snapshots(reader, &chunks, &mut writer)
+    };
     copied.and_then(|n| writer.finish().map(|()| n)).inspect_err(|_| {
         let _ = output::as_owner(cfg.owner, || std::fs::remove_file(path));
     })
 }
 
-/// Records the events of `chunks` from where the first of them begins.
+/// Records the events of `chunks` from where the first of them begins, with
+/// the memory contents kept at marks.
 ///
 /// Where events are missing, the model the writer keeps does not know what
 /// they did. It goes on from the next snapshot read, which was made with them,
@@ -73,6 +96,8 @@ fn copy_events(reader: &mut Reader, chunks: &[ChunkMeta], writer: &mut Writer) -
         model.restart_count();
         writer.start_from(model)?;
     }
+    let contents: HashMap<u64, ChunkMeta> =
+        chunks.iter().filter(|c| c.kind == ChunkKind::Contents).map(|c| (c.t_first, *c)).collect();
     // Before the event at `at`, and after the last one.
     let mut set_right = |reader: &mut Reader, writer: &mut Writer, at: u64| -> Result<()> {
         let mut made_here = None;
@@ -93,7 +118,7 @@ fn copy_events(reader: &mut Reader, chunks: &[ChunkMeta], writer: &mut Writer) -
         at = c.first_index;
         for e in reader.read_events(c)? {
             set_right(reader, writer, at)?;
-            writer.push(e)?;
+            writer.push(with_contents(reader, &contents, e))?;
             at += 1;
         }
     }
@@ -101,14 +126,35 @@ fn copy_events(reader: &mut Reader, chunks: &[ChunkMeta], writer: &mut Writer) -
     Ok(writer.events_written())
 }
 
-/// Writes the snapshots of `chunks`, which no events tell between.
+/// `event`, with the bytes of the memory it describes if it is of contents
+/// kept at a mark and a chunk of `held`, by its time, still holds them.
+fn with_contents(reader: &mut Reader, held: &HashMap<u64, ChunkMeta>, event: Event) -> Event {
+    if !matches!(event.body, Body::Contents(_)) {
+        return event;
+    }
+    match held.get(&event.ts_ns).and_then(|c| reader.read_contents(c).ok()) {
+        Some(capture) => Event { body: Body::Contents(Arc::new(capture)), ..event },
+        None => event,
+    }
+}
+
+/// Writes the snapshots of `chunks`, which no events tell between, and the
+/// memory contents kept at marks.
 fn copy_snapshots(reader: &mut Reader, chunks: &[ChunkMeta], writer: &mut Writer) -> Result<u64> {
     let mut snapshots = 0;
-    for c in chunks.iter().filter(|c| c.kind == ChunkKind::Keyframe) {
-        let model = reader.read_keyframe(c)?;
-        let (blocks, frames) = (model.heap().len() as u64, model.heap().stack_frames());
-        writer.add_keyframe(codec::encode_model(&model)?, c.first_index, c.t_last, blocks, frames)?;
-        snapshots += 1;
+    for c in chunks {
+        match c.kind {
+            ChunkKind::Keyframe => {
+                let model = reader.read_keyframe(c)?;
+                let (blocks, frames) = (model.heap().len() as u64, model.heap().stack_frames());
+                writer.add_keyframe(codec::encode_model(&model)?, c.first_index, c.t_last, blocks, frames)?;
+                snapshots += 1;
+            }
+            ChunkKind::Contents => {
+                writer.add_contents(Arc::new(reader.read_contents(c)?), c.t_first, c.first_index)?;
+            }
+            _ => {}
+        }
     }
     Ok(snapshots)
 }

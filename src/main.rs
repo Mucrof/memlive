@@ -55,6 +55,7 @@ mod family;
 mod follow;
 mod record;
 mod remote;
+mod repair;
 mod replay;
 mod rewind;
 #[cfg(feature = "collect")]
@@ -254,6 +255,7 @@ fn run_command() -> Result<()> {
         #[cfg(feature = "collect")]
         Command::Demo { scenario } => demo::demo(scenario.as_deref()),
         Command::Replay { files, site_rule: _ } => replay(&files),
+        Command::Repair { file, output, in_place } => repair::repair(&file, output, in_place),
         Command::Export { file, format, at, range, redact, cast, output, site_rule: _ } => {
             export(&file, format, at, range, redact, &cast, output)
         }

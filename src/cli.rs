@@ -27,6 +27,7 @@ Examples:
   memlive view -- ssh HOST memlive serve --stdio 1234
                                           watch a process on another machine
   memlive replay s.mlvr                   replay a recording
+  memlive repair s.mlvr                   make a damaged or cut recording whole
   memlive core core.1234                  look at a program's memory as a crash left it
   memlive export s.mlvr --format html     a report of it that any browser opens
   memlive export s.mlvr --format pprof    the live heap per call stack, for pprof
@@ -350,14 +351,40 @@ Examples:
     /// Replay recordings made with --record or `memlive record`.
     ///
     /// A recording cut short by a crash, or damaged, is shown with what is
-    /// left of it. Several recordings are shown as processes side by side (P
-    /// switches), as when their children were followed with -f.
+    /// left of it (`repair` makes a whole one of that). Several recordings are
+    /// shown as processes side by side (P switches), as when their children
+    /// were followed with -f.
     Replay {
         /// The .mlvr files.
         #[arg(required = true)]
         files: Vec<PathBuf>,
         #[command(flatten)]
         site_rule: SiteArgs,
+    },
+    /// Make a whole recording of what a damaged one still holds.
+    ///
+    /// For a recording whose memlive was killed, or whose file was cut short
+    /// or damaged. It opens without this, with what is left of it, but slowly:
+    /// every event is read again. The new one opens as any does, in this
+    /// memlive's format. Where events are missing, it says from when to when:
+    /// what they did is unknown until the next snapshot after them (a block
+    /// freed there looks live). A whole recording is left as it is, and nothing
+    /// written.
+    #[command(after_help = "\
+Examples:
+  memlive repair s.mlvr                   writes s-repaired.mlvr beside it
+  memlive repair s.mlvr -o whole.mlvr     writes it there
+  memlive repair s.mlvr --in-place        in place of s.mlvr, whose damaged chunks are then gone")]
+    Repair {
+        /// The .mlvr file.
+        file: PathBuf,
+        /// Where to write (default: beside the recording, its name followed by
+        /// `-repaired`).
+        #[arg(long, short, value_name = "FILE")]
+        output: Option<PathBuf>,
+        /// Put the repaired recording in place of the damaged one.
+        #[arg(long, conflicts_with = "output")]
+        in_place: bool,
     },
     /// Export a recording: a report to share, or data for other tools.
     ///
@@ -868,6 +895,7 @@ impl Command {
             // The demo's program names itself.
             Command::View { .. }
             | Command::Replay { .. }
+            | Command::Repair { .. }
             | Command::Export { .. }
             | Command::Doctor { .. }
             | Command::Demo { .. } => None,
@@ -885,6 +913,7 @@ impl Command {
             Command::View { site_rule, .. } | Command::Replay { site_rule, .. } | Command::Export { site_rule, .. } => {
                 &site_rule.site_skip
             }
+            Command::Repair { .. } => &[],
             #[cfg(feature = "collect")]
             Command::Serve { .. } | Command::Doctor { .. } | Command::Core { .. } | Command::Demo { .. } => &[],
         }

@@ -1183,6 +1183,12 @@ impl Writer {
         self.write_keyframe(self.model.last_ts_ns())
     }
 
+    /// Writes the bytes of a capture of memory contents taken at `ts`, in a
+    /// recording of snapshots written anew, which describe it themselves.
+    pub(crate) fn add_contents(&mut self, capture: Arc<Capture>, ts: u64, first_index: u64) -> Result<()> {
+        self.send(Job::Contents { capture, ts, first_index })
+    }
+
     fn sink(&self) -> &Sink {
         self.sink.as_ref().expect("present until finished")
     }
@@ -1635,6 +1641,7 @@ pub struct Reader {
     header: Header,
     index: IndexSource,
     recovered: bool,
+    closed: bool,
     /// What of the file could not be read, and the events missing for it from
     /// the chunks listed (see `crate::damage`).
     holes: Arc<[Hole]>,
@@ -1709,6 +1716,33 @@ impl Reader {
         Ok(reader)
     }
 
+    /// Opens a recording to write what is left of it anew: as
+    /// [`Reader::open`], but every chunk is read, whether an index lists it or
+    /// not, and one that cannot be is left out. So all that is listed can be
+    /// read, and a recording without holes that was not recovered is whole.
+    pub fn open_to_repair(path: &Path) -> Result<Reader> {
+        let (mut reader, data_start) = Reader::start(path)?;
+        let mut found = match reader.read_footer_index(data_start) {
+            Ok(Some(chunks)) => Survey { chunks, holes: Vec::new(), closed: true },
+            _ => {
+                reader.recovered = true;
+                damage::survey(&reader.file, reader.version(), data_start)?
+            }
+        };
+        for c in std::mem::take(&mut found.chunks) {
+            match reader.read_any(&c) {
+                Ok(()) => found.chunks.push(c),
+                Err(e) => {
+                    let why = e.downcast_ref::<Damaged>().map_or_else(|| format!("{e:#}"), |d| d.why.clone());
+                    found.holes.push(Hole { bytes: c.offset..c.end(), kind: Some(c.kind), why });
+                }
+            }
+        }
+        found.holes.sort_by_key(|h| h.bytes.start);
+        reader.mend(found, data_start);
+        Ok(reader)
+    }
+
     /// Opens a recording that a writer in this process is still writing,
     /// using the writer's live chunk list.
     pub fn open_live(path: &Path, index: SharedIndex) -> Result<Reader> {
@@ -1727,6 +1761,7 @@ impl Reader {
             header,
             index: IndexSource::Fixed(Vec::new()),
             recovered: false,
+            closed: true,
             holes: Arc::default(),
             missing: Arc::default(),
             redaction: None,
@@ -1738,9 +1773,20 @@ impl Reader {
     /// between them.
     fn mend(&mut self, mut found: Survey, start: u64) {
         let mended = damage::mend(&mut found, start, self.header.monotonic_at_creation_ns);
+        self.closed = found.closed;
         self.holes = found.holes.into();
         self.missing = mended.missing.into();
         self.index = IndexSource::Fixed(mended.chunks);
+    }
+
+    /// Reads a chunk of whatever kind, for whether it can be.
+    fn read_any(&mut self, meta: &ChunkMeta) -> Result<()> {
+        match meta.kind {
+            ChunkKind::Events => self.read_events(meta).map(drop),
+            ChunkKind::Keyframe => self.read_keyframe(meta).map(drop),
+            ChunkKind::Contents => self.read_contents(meta).map(drop),
+            ChunkKind::Summary | ChunkKind::Touches | ChunkKind::Index => self.read_payload(meta).map(drop),
+        }
     }
 
     /// Another reader of the same recording, with a position of its own,
@@ -1757,6 +1803,7 @@ impl Reader {
             header: self.header.clone(),
             index,
             recovered: self.recovered,
+            closed: self.closed,
             holes: self.holes.clone(),
             missing: self.missing.clone(),
             redaction: self.redaction.clone(),
@@ -1784,6 +1831,12 @@ impl Reader {
         &self.header
     }
 
+    /// Whose file it is, on which file system and with which mode: of the file
+    /// read, whatever is at its path by now.
+    pub fn metadata(&self) -> std::io::Result<std::fs::Metadata> {
+        self.file.metadata()
+    }
+
     /// The version the file is in, which decides how what it holds is
     /// decoded.
     fn version(&self) -> u32 {
@@ -1793,6 +1846,12 @@ impl Reader {
     /// True when the file had no valid index and was reconstructed.
     pub fn was_recovered(&self) -> bool {
         self.recovered
+    }
+
+    /// Whether its recorder came to the end, as far as the file says: it has
+    /// something of what is written then, if not all of it.
+    pub fn was_closed(&self) -> bool {
+        self.closed
     }
 
     /// What of the file could not be read: a chunk cut short by a crash, or
@@ -2022,9 +2081,29 @@ impl Reader {
     }
 }
 
+/// A chunk that cannot be read. The rest of its recording can be, once
+/// `repair` has left this one out, so the words of the error say so wherever
+/// they are shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Damaged {
+    /// Where the chunk is in the file.
+    pub offset: u64,
+    /// What is wrong with it.
+    pub why: String,
+}
+
+impl std::fmt::Display for Damaged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Damaged { offset, why } = self;
+        write!(f, "chunk at {offset} is damaged ({why}); `memlive repair` makes a recording of the rest")
+    }
+}
+
+impl std::error::Error for Damaged {}
+
 /// That the chunk `meta` is damaged, and why.
 fn damaged(meta: &ChunkMeta, why: impl std::fmt::Display) -> anyhow::Error {
-    anyhow::anyhow!("chunk at {} is damaged ({why:#})", meta.offset)
+    Damaged { offset: meta.offset, why: format!("{why:#}") }.into()
 }
 
 /// The compressed bytes of the chunk `meta` in `file`, which is `len` bytes

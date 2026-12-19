@@ -139,6 +139,7 @@ there the full build stops at once with a message that says so.
 | `view SOCKET` | Show what `serve` collects. |
 | `view -- COMMAND` | Show a program on another machine or in a container, through ssh or the like (see [A program on another machine](#a-program-on-another-machine)). |
 | `replay FILE...` | Replay recordings. |
+| `repair FILE` | Make a whole recording of what a damaged one still holds (see [A damaged recording](#a-damaged-recording)). |
 | `export FILE --format FORMAT` | Make a report or a cast of a recording, for someone without memlive, or export it for other tools (see [Export](#export)). |
 | `core FILE` | Look at a core file, a program's memory as a crash left it (see [Core files](#core-files)). |
 | `doctor [PID]` | Report what this machine allows, and with a PID whether that process can be watched, and how attaching as root would trace its allocations (the agent, uprobes or nothing) and why: a static program, a malloc of its own, a Rust allocator crate, musl, a seccomp filter, a stop by job control, a debugger. As root it also loads the eBPF programs and measures what tracing an allocation costs. |
@@ -976,6 +977,7 @@ memlive record -p PID -o out.mlvr --level snapshots --every 30s
 memlive record -p PID -o out.mlvr --level filtered --site make_buffer --thread TID --min-alloc 4K
 memlive record -o leak.mlvr --keep-last 10m --save-on 'rss>2G' --save-on crash -- cmd
 memlive replay out.mlvr [child.mlvr ...]
+memlive repair out.mlvr
 memlive export out.mlvr --format html|cast
 memlive export out.mlvr --format pprof|chrome|csv|jsonl [--at SECONDS | --range T1..T2]
 ```
@@ -1057,11 +1059,23 @@ that is still whole is found, and a replay shows it:
   damaged, nothing can be read.
 
 Such a recording takes longer to open, as every event is read again for the
-timeline.
+timeline. `memlive repair` makes a whole one of it, which opens at once:
+
+```
+memlive repair out.mlvr                 # writes out-repaired.mlvr
+memlive repair out.mlvr -o whole.mlvr
+memlive repair out.mlvr --in-place      # in place of out.mlvr
+```
+
+It prints what was damaged and what is missing, from when to when; the new
+recording says so too. The damaged one stays as it is, unless you ask for
+`--in-place`. Nothing is written for a recording that is whole. One that a
+memlive is still writing can be repaired into a new file, which then holds
+what was there so far, but not in place.
 
 A recording closed properly has an index, and opening it does not look at
 every chunk. If one is damaged all the same, the replay says so when it comes
-to it.
+to it: `repair` leaves that chunk out and keeps the rest.
 
 ### What a recording holds
 

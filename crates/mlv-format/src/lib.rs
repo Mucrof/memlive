@@ -2,7 +2,7 @@
 //!
 //! - [`mod@file`]: the on-disk layout, the [`Writer`] and the [`Reader`];
 //! - [`damage`]: what is left of a recording whose writer crashed, or that was
-//!   damaged, and what it lacks;
+//!   damaged, and what it lacks, and [`mod@repair`]: writing that anew;
 //! - [`codec`]: how events and keyframes are encoded and compressed;
 //! - [`origin`]: who wrote a recording, which every build reads whatever
 //!   the format version;
@@ -29,11 +29,12 @@ pub mod output;
 pub mod player;
 pub mod recorder;
 mod redact;
+pub mod repair;
 pub mod wire;
 
 pub use file::{
-    ChunkKind, ChunkMeta, Header, Index, Reader, SavedCopy, SharedIndex, Stopped, Summarizer, SummarizerFactory,
-    Writer, WriterConfig,
+    ChunkKind, ChunkMeta, Damaged, Header, Index, Reader, SavedCopy, SharedIndex, Stopped, Summarizer,
+    SummarizerFactory, Writer, WriterConfig,
 };
 pub use origin::Origin;
 pub use player::{Player, Stop};

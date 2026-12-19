@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use mlv_core::{Body, Event, Source};
 use mlv_format::file::VERSION;
+use mlv_format::repair::repair;
 use mlv_format::{ChunkKind, ChunkMeta, Header, Origin, Player, Reader, Writer, WriterConfig, codec};
 
 /// The time of the chunks made here.
@@ -186,6 +187,7 @@ fn a_payload_decompresses_to_what_its_chunk_claims() {
     // lie about their blocks only when they are read.
     assert_eq!(reader.chunks(), metas[3..]);
     assert_eq!(reader.unread_bytes(), metas[3].offset - metas[0].offset);
+    assert_eq!(Reader::open_to_repair(&path).unwrap().chunks(), metas[5..]);
     std::fs::remove_file(&path).unwrap();
 }
 
@@ -332,10 +334,10 @@ fn an_index_that_does_not_hold_together_is_passed_over() {
 /// Contents changed by someone who made the checksums right again, in a
 /// recording that has everything its version can store: a chunk then decodes
 /// into something else, or is refused. Whatever it is, opening the recording,
-/// and replaying it come to an end, without a panic.
+/// replaying it and repairing it come to an end, without a panic.
 #[test]
 fn contents_that_were_changed_are_read_or_refused() {
-    let path = temp_path("changed");
+    let (path, anew) = (temp_path("changed"), temp_path("changed-repaired"));
     let golden = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/types/v{VERSION}.mlvr"));
     let (bytes, chunks) = (std::fs::read(&golden).unwrap(), Reader::open(&golden).unwrap().chunks());
     let mut rng = 0x9e37_79b9_7f4a_7c15u64;
@@ -345,9 +347,8 @@ fn contents_that_were_changed_are_read_or_refused() {
         rng ^= rng << 17;
         (rng % n as u64) as usize
     };
-    let began = std::time::Instant::now();
     let (mut read, mut refused) = (0, 0);
-    for _ in 0..1500 {
+    for round in 0..1500 {
         // Up to the index, so that each chunk is looked for.
         let mut changed = bytes[..chunks[0].offset as usize].to_vec();
         let which = below(chunks.len());
@@ -363,6 +364,7 @@ fn contents_that_were_changed_are_read_or_refused() {
             changed.extend(chunk(&summed(m, &payload), &payload));
         }
         std::fs::write(&path, &changed).unwrap();
+        let began = std::time::Instant::now();
         let replayed = |path: &Path| -> anyhow::Result<()> {
             let mut player = Player::new(Reader::open(path)?);
             let total = player.total_events();
@@ -371,8 +373,14 @@ fn contents_that_were_changed_are_read_or_refused() {
             player.step_back().map(drop)
         };
         *if replayed(&path).is_ok() { &mut read } else { &mut refused } += 1;
+        let mut left = Reader::open_to_repair(&path).unwrap();
+        let header = left.header().clone();
+        if repair(&mut left, &header, &anew, WriterConfig::default()).is_ok() {
+            replayed(&anew).unwrap_or_else(|e| panic!("round {round}: what `repair` wrote is not read: {e:#}"));
+        }
+        assert!(began.elapsed() < std::time::Duration::from_secs(10), "round {round}: {:?}", began.elapsed());
     }
     assert!(read > 100 && refused > 100, "{read} read, {refused} refused");
-    assert!(began.elapsed() < std::time::Duration::from_secs(60), "{:?}", began.elapsed());
     std::fs::remove_file(&path).unwrap();
+    let _ = std::fs::remove_file(&anew);
 }

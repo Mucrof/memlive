@@ -1,13 +1,16 @@
 //! Damaged recordings: one opens with every whole chunk it still holds, says
-//! where events are missing and when its model is right again.
+//! where events are missing and when its model is right again, and `repair`
+//! makes a recording of that which opens as any other.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use mlv_core::contents::Capture;
 use mlv_core::ledger::NoteKind;
-use mlv_core::{Body, Event, Gap, Model, Source};
+use mlv_core::{Body, Collector, Event, Gap, Model, Source};
 use mlv_format::damage::Hole;
 use mlv_format::file::VERSION;
+use mlv_format::repair::repair;
 use mlv_format::{ChunkKind, ChunkMeta, Player, Reader, Summarizer, Writer, WriterConfig, export};
 use serde_json::Value;
 
@@ -157,6 +160,19 @@ fn holes(reader: &Reader) -> Vec<(u64, u64)> {
     reader.holes().iter().map(|h| (h.bytes.start, h.bytes.end)).collect()
 }
 
+/// What `repair` makes of the recording `bytes`, opened again.
+fn repaired(name: &str, bytes: &[u8]) -> Reader {
+    let (from, to) = (temp_path(name), temp_path(&format!("{name}-repaired")));
+    std::fs::write(&from, bytes).unwrap();
+    let mut reader = Reader::open_to_repair(&from).unwrap();
+    let header = reader.header().clone();
+    repair(&mut reader, &header, &to, config()).unwrap();
+    let reader = Reader::open(&to).unwrap();
+    std::fs::remove_file(&from).unwrap();
+    std::fs::remove_file(&to).unwrap();
+    reader
+}
+
 /// A chunk of events with a byte of it changed, wherever that byte is, loses
 /// its own events and no others. Their place is taken by one that says how
 /// many are missing and until when. The model does not know what they did, says
@@ -176,7 +192,7 @@ fn a_damaged_chunk_loses_its_own_events_alone() {
         let mut bytes = recorded.unclosed();
         bytes[(damaged.offset + at) as usize] ^= 0x41;
         let mut reader = open("flip-damaged", &bytes);
-        assert!(reader.was_recovered());
+        assert!(reader.was_recovered() && !reader.was_closed());
         assert_eq!(holes(&reader), [(damaged.offset, damaged.end())], "{at}");
         let gap = Gap {
             from_ns: events[from - 1].ts_ns,
@@ -329,6 +345,81 @@ fn whatever_is_damaged_the_rest_is_found() {
     assert!(reader.holes().iter().all(|h| h.why.contains("does not fit its place")), "{:?}", reader.holes());
 }
 
+/// A repaired recording opens by its index, in this version. It holds the
+/// events that were left, says where others are missing, and its model is at
+/// every position what the damaged one's was, the ledger included.
+#[test]
+fn a_repaired_recording_replays_what_was_left() {
+    let events = heap_session(9000, 11);
+    let recorded = record("repair", &events);
+    let chunks = recorded.of(ChunkKind::Events);
+    let mut bytes = recorded.unclosed();
+    for c in [&chunks[3], &chunks[4], &recorded.of(ChunkKind::Keyframe)[5], &chunks[22]] {
+        bytes[c.offset as usize + 70] ^= 0x80;
+    }
+    bytes.truncate(chunks.last().unwrap().offset as usize + 99);
+    let mut damaged = open("repair-damaged", &bytes);
+    let mut whole = repaired("repair-me", &bytes);
+    assert!(!whole.was_recovered() && whole.holes().is_empty() && whole.gaps().count() == 0);
+    assert_eq!(whole.header().version, VERSION);
+    let (left, mut kept) = (events_of(&mut damaged), events_of(&mut whole));
+    let cut = kept.pop().unwrap();
+    let Body::Warning { from: Collector::Recorder, text } = &cut.body else { panic!("{cut:?}") };
+    assert_eq!(&**text, "the recording was cut short here: what came after is lost");
+    assert!(kept == left);
+    assert_eq!(kept.iter().filter(|e| matches!(e.body, Body::Gap { .. })).count(), 2);
+    assert_eq!(whole.summary(), Some(format!("{} events", kept.len() + 1).into_bytes()));
+    assert!(!whole.touches().is_empty());
+    let (mut one, mut other) = (Player::new(damaged), Player::new(whole));
+    for n in (0..left.len() as u64).step_by(211).chain([left.len() as u64]) {
+        one.seek_index(n).unwrap();
+        other.seek_index(n).unwrap();
+        assert_same(&state(other.model()), &state(one.model()), &format!("position {n}"));
+        assert_eq!(other.model().ledger(), one.model().ledger(), "position {n}");
+    }
+}
+
+/// A recording that is whole has nothing to repair. One with an index is read
+/// by it, whatever is damaged: `repair` looks at every chunk and finds what an
+/// open does not, and reading the damaged chunk says what is wrong.
+#[test]
+fn a_damaged_chunk_behind_a_whole_index_is_found_by_repair() {
+    let events = heap_session(3000, 3);
+    let recorded = record("index", &events);
+    let path = temp_path("index-file");
+    std::fs::write(&path, &recorded.bytes).unwrap();
+    let reader = Reader::open_to_repair(&path).unwrap();
+    assert!(!reader.was_recovered() && reader.was_closed() && reader.holes().is_empty());
+    assert_eq!(reader.chunks(), recorded.chunks);
+    let damaged = recorded.of(ChunkKind::Events)[5];
+    let mut bytes = recorded.bytes.clone();
+    bytes[damaged.offset as usize + 64] ^= 2;
+    std::fs::write(&path, &bytes).unwrap();
+    let mut reader = Reader::open(&path).unwrap();
+    assert!(!reader.was_recovered() && reader.holes().is_empty());
+    let refused = format!("{:#}", reader.read_events(&damaged).unwrap_err());
+    assert_eq!(
+        refused,
+        format!(
+            "chunk at {} is damaged (checksum mismatch); `memlive repair` makes a recording of the rest",
+            damaged.offset
+        )
+    );
+    let reader = Reader::open_to_repair(&path).unwrap();
+    assert_eq!(holes(&reader), [(damaged.offset, damaged.end())]);
+    assert_eq!(reader.gaps().map(|g| g.events).collect::<Vec<_>>(), [300]);
+    std::fs::remove_file(&path).unwrap();
+    // With the index damaged, its chunks are found without it, and nothing was
+    // cut short.
+    let mut bytes = recorded.bytes.clone();
+    bytes[recorded.chunks.last().unwrap().end() as usize + 50] ^= 2;
+    let reader = open("index-damaged", &bytes);
+    assert!(reader.was_recovered() && reader.was_closed());
+    assert_eq!(reader.holes().iter().map(|h| h.kind).collect::<Vec<_>>(), [Some(ChunkKind::Index)]);
+    assert_eq!(reader.chunks(), recorded.chunks);
+    assert!(events_of(&mut repaired("index-repaired", &bytes)) == events, "no last words");
+}
+
 /// A recording of snapshots alone loses those that are damaged; the next one
 /// says that some may be missing.
 #[test]
@@ -350,21 +441,51 @@ fn snapshots_that_are_damaged_are_told_by_the_next() {
     let (from_ns, until_ns) = (header().monotonic_at_creation_ns, snapshots[1].t_last);
     assert_eq!(gaps, [Gap { from_ns, until_ns, events: 0, right_ns: Some(until_ns) }]);
     bytes[snapshots[2].offset as usize + 70] ^= 1;
-    let mut player = Player::new(open("snapshots-damaged", &bytes));
-    assert!(player.snapshots_only());
-    let mut seen = Vec::new();
-    player
-        .for_each_keyframe(usize::MAX, |t, m| seen.push((t, m.ledger().gaps().to_vec(), m.ledger().in_gap().is_some())))
-        .unwrap();
-    assert_eq!(seen.len(), snapshots.len() - 1);
-    let (from_ns, until_ns) = (snapshots[1].t_last, snapshots[3].t_last);
-    let gap = Gap { from_ns, until_ns, events: 0, right_ns: Some(until_ns) };
-    assert_eq!((&seen[1].1, &seen[2].1, &seen[3].1), (&vec![], &vec![gap], &vec![gap]));
-    assert!(seen.iter().all(|s| !s.2));
+    for reader in [open("snapshots-damaged", &bytes), repaired("snapshots-repaired", &bytes)] {
+        let mut player = Player::new(reader);
+        assert!(player.snapshots_only());
+        let mut seen = Vec::new();
+        player
+            .for_each_keyframe(usize::MAX, |t, m| {
+                seen.push((t, m.ledger().gaps().to_vec(), m.ledger().in_gap().is_some()))
+            })
+            .unwrap();
+        assert_eq!(seen.len(), snapshots.len() - 1);
+        let (from_ns, until_ns) = (snapshots[1].t_last, snapshots[3].t_last);
+        let gap = Gap { from_ns, until_ns, events: 0, right_ns: Some(until_ns) };
+        assert_eq!((&seen[1].1, &seen[2].1, &seen[3].1), (&vec![], &vec![gap], &vec![gap]));
+        assert!(seen.iter().all(|s| !s.2));
+    }
 }
 
-/// A recording of an older version, written anew, comes out in the newest one,
-/// whole: both replay to the same.
+/// Memory kept at marks stays with a recording that is repaired; what is
+/// damaged of it is said at the end.
+#[test]
+fn memory_contents_are_kept_by_a_repair() {
+    let mut events = heap_session(2000, 4);
+    let mut capture = |i: usize, fill: u8| {
+        let mut c = Capture::new(BASE, BASE + 2 * PAGE, format!("mark {i}").into());
+        c.push_copied(BASE, &vec![fill; PAGE as usize]);
+        events[i].body = Body::Contents(c.into());
+        events[i].ts_ns
+    };
+    let (first, second) = (capture(500, 7), capture(1500, 9));
+    let recorded = record("contents", &events);
+    let contents = recorded.of(ChunkKind::Contents);
+    let mut bytes = recorded.unclosed();
+    bytes[contents[1].offset as usize + 50] ^= 4;
+    let mut player = Player::new(repaired("contents-repaired", &bytes));
+    let kept = player.capture(first).unwrap().unwrap();
+    assert_eq!((&*kept.label, kept.bytes.len(), kept.bytes[0]), ("mark 500", PAGE as usize, 7));
+    assert_eq!(player.capture(second).unwrap(), None);
+    player.seek_index(player.total_events()).unwrap();
+    assert_eq!(player.model().captures().len(), 2, "both were taken");
+    let last = player.model().ledger().notes().last().unwrap().text.to_string();
+    assert!(last.ends_with("; the memory contents kept at a mark were damaged, and are lost"), "{last}");
+}
+
+/// A recording of an older version, written anew or repaired, comes out in the
+/// newest one, whole: both replay to the same.
 #[test]
 fn an_older_recording_written_anew_replays_the_same() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
@@ -376,25 +497,31 @@ fn an_older_recording_written_anew_replays_the_same() {
             let events = events_of(&mut reader);
             let header = reader.header().clone();
             export::recording(&mut reader, &header, &anew, config()).unwrap();
-            let (what, mut new) = (old.display(), Reader::open(&anew).unwrap());
-            assert!(!new.was_recovered() && new.holes().is_empty(), "{what}");
-            assert_eq!(new.header().version, VERSION, "{what}");
-            let read = events_of(&mut new);
-            assert!(read == events, "{what}");
-            let (mut one, mut other) = (Player::new(reader.reopen().unwrap()), Player::new(new));
-            // One that begins with a snapshot is numbered from there. Event
-            // by event from its start, and up to a gap: its other snapshots
-            // may lack what those of this version know.
-            let begins = one.earliest_index();
-            one.seek_index(begins).unwrap();
-            let gap = events.iter().position(|e| matches!(e.body, Body::Gap { .. }));
-            for n in (0..=gap.unwrap_or(events.len()) as u64).step_by(1 + events.len() / 40) {
-                while one.position() < begins + n {
-                    assert!(one.step_forward().unwrap());
+            // As if its recorder had been killed, and repaired.
+            let bytes = std::fs::read(&old).unwrap();
+            let again = repaired(&format!("mended-{tried}"), &bytes[..closing_begins(&reader.chunks())]);
+            for (what, mut new, more) in [("anew", Reader::open(&anew).unwrap(), 0), ("repaired", again, 1)] {
+                let what = format!("{what}, {}", old.display());
+                assert!(!new.was_recovered() && new.holes().is_empty(), "{what}");
+                assert_eq!(new.header().version, VERSION, "{what}");
+                let mut read = events_of(&mut new);
+                read.truncate(read.len() - more);
+                assert!(read == events, "{what}");
+                let (mut one, mut other) = (Player::new(reader.reopen().unwrap()), Player::new(new));
+                // One that begins with a snapshot is numbered from there. Event
+                // by event from its start, and up to a gap: its other snapshots
+                // may lack what those of this version know.
+                let begins = one.earliest_index();
+                one.seek_index(begins).unwrap();
+                let gap = events.iter().position(|e| matches!(e.body, Body::Gap { .. }));
+                for n in (0..=gap.unwrap_or(events.len()) as u64).step_by(1 + events.len() / 40) {
+                    while one.position() < begins + n {
+                        assert!(one.step_forward().unwrap());
+                    }
+                    other.seek_index(n).unwrap();
+                    assert_same(&state(other.model()), &state(one.model()), &format!("{what}, position {n}"));
+                    assert_eq!(other.model().ledger(), one.model().ledger(), "{what}, position {n}");
                 }
-                other.seek_index(n).unwrap();
-                assert_same(&state(other.model()), &state(one.model()), &format!("{what}, position {n}"));
-                assert_eq!(other.model().ledger(), one.model().ledger(), "{what}, position {n}");
             }
             std::fs::remove_file(anew).unwrap();
             tried += 1;
@@ -409,15 +536,17 @@ fn a_biography_tells_of_events_missing() {
     let recorded = record("biography", &events);
     let mut bytes = recorded.unclosed();
     bytes[recorded.of(ChunkKind::Events)[6].offset as usize + 60] ^= 1;
-    // Nothing was ever mapped there.
-    let found = mlv_format::biography::scan(&mut open("biography-damaged", &bytes), 0x1000, 0x2000, |_| true).unwrap();
-    assert_eq!(found.events.len(), 1);
-    assert!(matches!(found.events[0].1.body, Body::Gap { events: 300, .. }), "{:?}", found.events);
+    for reader in [&mut open("biography-damaged", &bytes), &mut repaired("biography-repaired", &bytes)] {
+        // Nothing was ever mapped there.
+        let found = mlv_format::biography::scan(reader, 0x1000, 0x2000, |_| true).unwrap();
+        assert_eq!(found.events.len(), 1);
+        assert!(matches!(found.events[0].1.body, Body::Gap { events: 300, .. }), "{:?}", found.events);
+    }
 }
 
 /// Damage of any kind, wherever it falls: a recording opens or is refused, in
 /// little time, and what it holds are events of the original in their order,
-/// with a gap for those that are not there.
+/// with a gap for those that are not there. A repaired one holds the same.
 #[test]
 fn damage_of_any_kind_leaves_events_as_they_were() {
     let events = heap_session(5000, 21);
@@ -426,7 +555,6 @@ fn damage_of_any_kind_leaves_events_as_they_were() {
         events.iter().enumerate().map(|(i, e)| (format!("{e:?}"), i)).collect();
     assert_eq!(places.len(), events.len(), "no two events are alike");
     let path = temp_path("any-file");
-    let began = Instant::now();
     for seed in 0..120 {
         let mut rng = Rng(seed * 7919 + 1);
         let mut bytes = if seed % 3 == 0 { recorded.bytes.clone() } else { recorded.unclosed() };
@@ -451,6 +579,7 @@ fn damage_of_any_kind_leaves_events_as_they_were() {
             }
         }
         std::fs::write(&path, &bytes).unwrap();
+        let began = Instant::now();
         let reads = |reader: &mut Reader, last_words: bool| {
             let mut read = Vec::new();
             for c in reader.chunks().iter().filter(|c| c.kind == ChunkKind::Events) {
@@ -482,14 +611,18 @@ fn damage_of_any_kind_leaves_events_as_they_were() {
             Ok(read) => told(&opened, &read),
             Err(why) => assert!(!opened.was_recovered() && why.contains("is damaged"), "seed {seed}: {why}"),
         }
-        if opened.was_recovered() {
-            let mut player = Player::new(opened);
-            let total = player.total_events();
-            player.seek_index(total).unwrap();
-            player.seek_index(rng.below(total + 1)).unwrap();
-        }
+        let mut found = Reader::open_to_repair(&path).unwrap();
+        let left = reads(&mut found, false).unwrap();
+        told(&found, &left);
+        let mut player = Player::new(found);
+        let total = player.total_events();
+        player.seek_index(total).unwrap();
+        player.seek_index(rng.below(total + 1)).unwrap();
+        let mut whole = repaired("any-repaired", &bytes);
+        assert!(!whole.was_recovered() && whole.holes().is_empty(), "seed {seed}");
+        assert!(reads(&mut whole, true).unwrap() == left, "seed {seed}");
+        assert!(began.elapsed() < Duration::from_secs(10), "seed {seed}: {:?}", began.elapsed());
     }
-    assert!(began.elapsed() < Duration::from_secs(60), "{:?}", began.elapsed());
     std::fs::remove_file(&path).unwrap();
 }
 

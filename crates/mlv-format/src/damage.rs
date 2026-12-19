@@ -13,8 +13,8 @@
 //! The chunks of events number their events one after the other, so the chunk
 //! after a hole says how many were lost in it. `mend` puts an event in their
 //! place ([`Body::Gap`]), and numbers the events on from there. So a position
-//! in a damaged recording is a number of events as in any other, and a replay or
-//! an export goes through it in the same way.
+//! in a damaged recording is a number of events as in any other, and a replay,
+//! an export or a repair goes through it in the same way.
 //!
 //! A snapshot made after missing events was made with them: it sets the model
 //! right, and a replay takes the next one it comes to (see [`Player`]). One
@@ -64,6 +64,9 @@ pub(crate) struct Survey {
     pub chunks: Vec<ChunkMeta>,
     /// What lies between them, in the same order.
     pub holes: Vec<Hole>,
+    /// The file has the footer, or one of the chunks before it that its recorder
+    /// writes last: it came to the end.
+    pub closed: bool,
 }
 
 /// Goes through `file`, a recording of `version` whose first chunk begins at
@@ -75,6 +78,7 @@ pub(crate) fn survey(file: &File, version: u32, start: u64) -> Result<Survey> {
     let mut at = start;
     while at < len {
         if look.footer_at(at) {
+            found.closed = true;
             at += FOOTER_LEN;
             continue;
         }
@@ -82,11 +86,13 @@ pub(crate) fn survey(file: &File, version: u32, start: u64) -> Result<Survey> {
             Ok(meta) => {
                 look.claims.take(&meta);
                 at = meta.end();
+                found.closed |= written_last(meta.kind);
                 if meta.kind != ChunkKind::Index {
                     found.chunks.push(meta);
                 }
             }
             Err(Broken { meta, why }) => {
+                found.closed |= meta.is_some_and(|m| written_last(m.kind));
                 let next = if look.effort == 0 { len } else { look.next_after(at, meta.as_ref()) };
                 found.holes.push(Hole { bytes: at..next, kind: meta.map(|m| m.kind), why });
                 at = next;
@@ -94,6 +100,11 @@ pub(crate) fn survey(file: &File, version: u32, start: u64) -> Result<Survey> {
         }
     }
     Ok(found)
+}
+
+/// Whether a recorder writes chunks of `kind` only when it closes the file.
+fn written_last(kind: ChunkKind) -> bool {
+    matches!(kind, ChunkKind::Summary | ChunkKind::Touches | ChunkKind::Index)
 }
 
 /// What is read at least of places that look like chunks and hold none,
