@@ -398,14 +398,28 @@ question says so, but bytes kept with `X` are left out.
 
 ### The mouse
 
-A click moves the cursor, a drag selects, and the wheel zooms the map and
-scrolls lists. The wheel zooms at the cell under the pointer. A zoom moves
-that cell to another column, so while the pointer stays still the wheel
-keeps zooming at that same cell, as Enter and `-` do at the cursor.
+A click does what the thing under the pointer is for:
+
+- The title of a tab shows that tab.
+- A row of a list selects it, and a double click does what Enter does
+  there: it shows a mapping, a site's blocks, a thread's stack or what a
+  scan found on the map. In a core file's Threads tab, a click on a
+  function goes into the call stack.
+- On the map, a click moves the cursor, a double click zooms in, and a
+  drag selects.
+- A message goes away.
+
+While a question stands on the last line, the mouse does nothing until it is
+answered.
+
+The wheel scrolls lists and zooms the map, at the cell under the pointer. A
+zoom moves that cell to another column, so while the pointer stays still the
+wheel keeps zooming at that same cell, as Enter and `-` do at the cursor.
 Zooming in, the cursor lands inside the cell where `z` says, as with `+`.
 
-`MEMLIVE_NO_MOUSE=1` leaves the mouse to the terminal. In tmux, mouse
-events reach memlive only with `set -g mouse on`.
+Most terminals select text while Shift is held. `MEMLIVE_NO_MOUSE=1` leaves
+the mouse to the terminal. In tmux, mouse events reach memlive only with
+`set -g mouse on`.
 
 ## What it shows
 

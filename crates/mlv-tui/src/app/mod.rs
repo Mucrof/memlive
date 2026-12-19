@@ -10,7 +10,8 @@
 //! - `grid`: the map's place and scale, selections, jumps and search.
 //! - `hex`: the hex view.
 //! - `jobs`: work done beside the interface, whose results it polls for.
-//! - `keys`: the keys and the mouse.
+//! - `keys`: the keys.
+//! - `mouse`: the mouse.
 //! - `tabs`: what the tables of the tabs list.
 
 use std::sync::Arc;
@@ -36,6 +37,7 @@ use crate::history::{Mode, RecordingInfo, Sample, Timeline, Watch, describe};
 use crate::legend::LegendMemory;
 use crate::lists::Lists;
 use crate::palette::{ColorMode, KeyedHues, detect_truecolor};
+use crate::spots::{Spot, Spots};
 use crate::timeview::TimeView;
 
 mod contents;
@@ -45,6 +47,7 @@ mod grid;
 mod hex;
 mod jobs;
 mod keys;
+mod mouse;
 mod playback;
 mod save;
 mod screen;
@@ -160,6 +163,11 @@ impl Tab {
 
     fn index(self) -> usize {
         Tab::ALL.iter().position(|t| *t == self).unwrap_or(0)
+    }
+
+    /// The digit that shows it, which its title begins with.
+    pub(crate) fn digit(self) -> char {
+        char::from(b'1' + self.index() as u8)
     }
 }
 
@@ -324,13 +332,10 @@ pub struct App {
     /// The map's layout and the overview's granularity, kept while what
     /// they come from stays the same.
     layouts: std::cell::RefCell<grid::LayoutMemo>,
-    /// The cell a press of the left button went to, while it is held: a
-    /// drag from there selects.
-    drag_from: Option<u64>,
-    /// The pointer's column and row at the wheel's last zoom of the map, and
-    /// the cursor that zoom left. The next turn there zooms at the cursor
-    /// again, unless something else moved it (`handle_mouse`).
-    wheel_at: Option<(u16, u16, u64)>,
+    /// Where the screen takes clicks, as drawn last.
+    pub(crate) spots: std::cell::RefCell<Spots>,
+    /// What the mouse did last.
+    pointer: mouse::Pointer,
     /// The address range the map shows, as last drawn.
     pub shown: std::cell::Cell<Option<(u64, u64)>>,
     /// Time of the latest heap walk the status line announced.
@@ -519,8 +524,8 @@ impl App {
             grid_hits: None,
             lists: Default::default(),
             layouts: Default::default(),
-            drag_from: None,
-            wheel_at: None,
+            spots: Default::default(),
+            pointer: Default::default(),
             shown: std::cell::Cell::new(None),
             walk_announced: None,
             replay: false,
@@ -1018,6 +1023,11 @@ impl App {
     pub fn end_stream(&mut self) {
         self.stream_ended = true;
         self.changes += 1;
+    }
+
+    /// Notes, as `area` is drawn, what a click there finds.
+    pub(crate) fn note(&self, area: ratatui::layout::Rect, spot: Spot) {
+        self.spots.borrow_mut().note(area, spot);
     }
 
     /// What the frame shows, in short: a frame is due when this differs from

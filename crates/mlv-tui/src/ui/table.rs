@@ -13,7 +13,7 @@ use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState};
 use crate::app::App;
 use crate::lists::List;
 use crate::ui::fit::{cut_marked, drop_until, joined, numbers_whole};
-use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, dim, table_block};
+use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, dim, note_rows, table_block};
 
 /// A column of a table.
 pub(super) struct Column {
@@ -65,9 +65,7 @@ pub(super) struct ListRow {
 /// A table of a tab.
 pub(super) struct Listing {
     pub title: String,
-    /// The list that the rows given are all of: it scrolls as [`Lists`] says.
-    ///
-    /// [`Lists`]: crate::lists::Lists
+    /// The list it shows, in which one can select a row.
     pub list: Option<List>,
     pub columns: Vec<Column>,
     pub rows: Vec<ListRow>,
@@ -80,6 +78,9 @@ pub(super) struct Listing {
 pub(super) struct Rest {
     /// Lines under the rows, inside the border.
     pub notes: Vec<Line<'static>>,
+    /// Where in the list the rows given begin, if they are only those that
+    /// there is room for.
+    pub from: Option<usize>,
     /// Rows that come after them, for the border to count.
     pub more: usize,
 }
@@ -158,7 +159,7 @@ pub(super) fn draw_listing(f: &mut Frame, area: Rect, app: &App, listing: Listin
 
 pub(super) fn draw_listing_with(f: &mut Frame, area: Rect, app: &App, listing: Listing, rest: Rest) {
     let Listing { title, list, mut columns, mut rows, selected } = listing;
-    let Rest { notes, more } = rest;
+    let Rest { notes, from, more } = rest;
     let width = area.width.saturating_sub(2);
     for (i, column) in columns.iter_mut().enumerate() {
         // Nothing in it can be cut, and nothing is lost without it.
@@ -196,15 +197,20 @@ pub(super) fn draw_listing_with(f: &mut Frame, area: Rect, app: &App, listing: L
     )
     .header(Row::new(shown.iter().map(|&(i, _)| columns[i].title)).style(dim().bold()))
     .row_highlight_style(Style::new().bg(Color::Indexed(237)).bold());
-    let first = match (list, selected) {
-        (Some(list), Some(selected)) => app.lists.borrow_mut().first_row(list, selected, visible, rows.len()),
+    let first = match (list, selected, from) {
+        (Some(list), Some(selected), None) => app.lists.borrow_mut().first_row(list, selected, visible, rows.len()),
         _ => 0,
     };
     let mut state = TableState::default().with_offset(first).with_selected(selected);
     let heights = [Constraint::Min(0), Constraint::Length(notes.len() as u16)];
-    let [list, under] = Layout::vertical(heights).areas(block.inner(area));
+    let [with_titles, under] = Layout::vertical(heights).areas(block.inner(area));
+    if let Some(list) = list {
+        let [_, below_titles] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(with_titles);
+        let from = from.unwrap_or(0);
+        note_rows(app, below_titles, list, from + first..from + rows.len());
+    }
     f.render_widget(block, area);
-    f.render_stateful_widget(table, list, &mut state);
+    f.render_stateful_widget(table, with_titles, &mut state);
     f.render_widget(Paragraph::new(notes), under);
 }
 

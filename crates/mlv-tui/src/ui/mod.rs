@@ -22,6 +22,8 @@
 //! - `fit` and `table`: what a line, and what a table, leaves out where it
 //!   has no room for all of it.
 
+use std::ops::Range;
+
 use mlv_core::units::{addr_width, format_size_short};
 use ratatui::Frame;
 use ratatui::buffer::{Buffer, CellDiffOption};
@@ -33,8 +35,10 @@ use ratatui::widgets::{Block, Clear, Paragraph};
 use crate::app::{App, BodyPlan, PromptKind, Tab};
 use crate::history::Mode;
 use crate::legend;
+use crate::lists::List;
 use crate::paint::Seen;
 use crate::palette::to_color;
+use crate::spots::Spot;
 use crate::timeview;
 use crate::ui::events::draw_events;
 use crate::ui::header::draw_header;
@@ -155,6 +159,7 @@ pub fn draw_in(f: &mut Frame, area: Rect, app: &mut App) {
     // What goes stale with time is found again as this frame draws it: what
     // lies around the body always, the body when it is drawn.
     app.forget_chrome();
+    app.spots.get_mut().clear();
     // The session drawn is the one shown: a collector of heat starts once
     // its mode has been shown long enough, which the frames tell.
     app.sync_focus(true);
@@ -288,8 +293,9 @@ fn draw_map_tab(f: &mut Frame, body: Rect, all: Rect, app: &mut App, plan: BodyP
     };
     if app.inspector.open {
         draw_whole(f, all, app, &seen);
-        // The cells it covers take no clicks.
+        // What it covers takes no clicks.
         app.grid_hits = None;
+        app.note(all, Spot::Cover);
     } else if let Some(side) = inspector {
         draw_inspector(f, side, legend_area, app, &seen);
     } else if let Some(strip) = strip {
@@ -432,6 +438,13 @@ fn draw_lines(f: &mut Frame, area: Rect, title: String, lines: Vec<Line<'static>
     f.render_widget(Paragraph::new(lines).block(table_block(title, area.width)), area);
 }
 
+/// Notes the `rows` of `list` drawn in `area`, as many as it has room for.
+fn note_rows(app: &App, area: Rect, list: List, rows: Range<usize>) {
+    for (y, row) in (area.top()..area.bottom()).zip(rows) {
+        app.note(Rect { y, height: 1, ..area }, Spot::Row(list, row));
+    }
+}
+
 /// `n` in full where that takes at most `digits` columns, else as
 /// [`format_count`] writes it: cut to them, it would read as another number.
 fn count_text(n: u64, digits: usize) -> String {
@@ -540,6 +553,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
         let area = Rect { y: area.y - more, height: area.height + more, ..area };
         f.render_widget(Clear, area);
         f.render_widget(Paragraph::new(rows), area);
+        app.note(area, Spot::Message);
         return;
     } else {
         let hints = hints::line(app, area.width);

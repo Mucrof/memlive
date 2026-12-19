@@ -134,7 +134,7 @@ impl App {
     }
 
     /// The selected row of `list`, while there is one.
-    fn selected_row(&mut self, list: List) -> Option<&mut usize> {
+    pub(super) fn selected_row(&mut self, list: List) -> Option<&mut usize> {
         match list {
             List::Mappings => Some(&mut self.mappings.selected),
             List::Sites => Some(&mut self.sites.selected),

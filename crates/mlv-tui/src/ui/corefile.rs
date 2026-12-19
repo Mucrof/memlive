@@ -16,7 +16,7 @@ use crate::coreview::{CoreThread, CoreView};
 use crate::lists::List;
 use crate::palette::{kind_rgb, to_color};
 use crate::ui::fit::wrapped;
-use crate::ui::table::{Column, ListRow, Listing, Rest, draw_listing, draw_listing_with, rows_shown, shows_all};
+use crate::ui::table::{Column, ListRow, Listing, Rest, draw_listing_with, rows_shown, shows_all};
 use crate::ui::{
     MIN_WIDTH_FOR_INSPECTOR, addr_text, address_digits, clip, dim, mapping_name, table_block, thread_label,
 };
@@ -147,7 +147,9 @@ pub(super) fn draw_mappings(f: &mut Frame, area: Rect, app: &mut App) {
         app.mappings.sort.label()
     );
     let columns = mapping_columns(digits);
-    draw_listing(f, area, app, Listing { title, list: None, columns, rows, selected: Some(selected - first) });
+    let (list, selected) = (Some(List::Mappings), Some(selected - first));
+    let rest = Rest { from: Some(first), ..Rest::default() };
+    draw_listing_with(f, area, app, Listing { title, list, columns, rows, selected }, rest);
 }
 
 /// The most registers side by side under a call stack, and the columns that the
@@ -259,8 +261,9 @@ pub(super) fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
         Column::rest(1, "called from", function).marked(),
     ];
     let title = format!(" threads · {total} · Enter shows the stack on the map ");
-    let listing = Listing { title, list: None, columns, rows, selected: (!in_stack).then_some(selected - first) };
-    draw_listing(f, panels.threads, app, listing);
+    let (list, row) = (Some(List::Threads), (!in_stack).then_some(selected - first));
+    let rest = Rest { from: Some(first), ..Rest::default() };
+    draw_listing_with(f, panels.threads, app, Listing { title, list, columns, rows, selected: row }, rest);
     if let Some(t) = core.threads.get(selected) {
         if let Some(area) = panels.stack {
             let rows = draw_stack(f, area, app, t, panels.registers.is_none());
@@ -318,7 +321,7 @@ fn draw_stack(f: &mut Frame, area: Rect, app: &App, t: &CoreThread, alone: bool)
     };
     let visible = rows_shown(area.height, notes.len()).max(1);
     let at = app.threads.in_stack.map(|row| row.min(rows.saturating_sub(1)));
-    let first = at.map_or(0, |row| app.lists.borrow_mut().first_row(List::Stack, row, visible, rows));
+    let first = app.lists.borrow_mut().first_row(List::Stack, at.unwrap_or(0), visible, rows);
     let own = app.own_row(t).map(|row| row.number);
     let shown: Vec<StackRow<'_>> = app.stack_rows(t).skip(first).take(visible).collect();
     // What is the frame's stands with the function whose frame it is.
@@ -363,8 +366,9 @@ fn draw_stack(f: &mut Frame, area: Rect, app: &App, t: &CoreThread, alone: bool)
         ListRow { cells: cells.map(Line::from).to_vec(), style }
     });
     let selected = at.map(|row| row - first);
-    let listing = Listing { title, list: None, columns, rows: list.collect(), selected };
-    draw_listing_with(f, area, app, listing, Rest { notes, more: rows.saturating_sub(first + shown.len()) });
+    let listing = Listing { title, list: Some(List::Stack), columns, rows: list.collect(), selected };
+    let more = rows.saturating_sub(first + shown.len());
+    draw_listing_with(f, area, app, listing, Rest { notes, from: Some(first), more });
     visible
 }
 

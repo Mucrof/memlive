@@ -989,6 +989,56 @@ fn a_long_stack_says_what_has_no_row() {
     assert_eq!((app.threads.in_stack, numbers.last()), (Some(39), Some(&39)), "{s}");
 }
 
+/// A click on a function goes into the stack shown, at that function, and one on
+/// a thread comes back out, to that thread. A double click on either shows on the
+/// map what Enter does. The rows of a stack longer than its panel hold still.
+#[test]
+fn clicks_go_into_a_stack_and_out() {
+    use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    let functions: Vec<(u64, u64, Functions)> = (0..60).map(|i| (LIBC + 0x1_0000 + 0x100 * i, 0x20, &[][..])).collect();
+    let name = |i: u64| format!(" libc.so.6+{:#x} ", 0x1_0000 + 0x100 * i);
+    for (w, h) in [(80, 24), (120, 44), (250, 70)] {
+        let mut app = session();
+        // What it says of the file lies over the last rows.
+        app.clear_status();
+        follow(&mut app, 0, &functions, None);
+        follow(&mut app, 1, &functions, None);
+        app.tab = Tab::Threads;
+        let mut now = Instant::now();
+        // A press on the line with `text` in the panel with `title`.
+        let mut press_on = |app: &mut App, title: &str, text: &str, later: u64| {
+            let s = render(app, w, h);
+            let lines: Vec<&str> = s.lines().collect();
+            let panel = lines.iter().position(|l| l.contains(title)).unwrap_or_else(|| panic!("{title}: {s}"));
+            let row = lines[panel..].iter().position(|l| l.contains(text)).unwrap_or_else(|| panic!("{text}: {s}"));
+            let (row, kind) = ((panel + row) as u16, MouseEventKind::Down(MouseButton::Left));
+            now += Duration::from_millis(later);
+            assert!(app.handle_mouse_at(MouseEvent { kind, column: 9, row, modifiers: KeyModifiers::NONE }, now));
+            row
+        };
+        let row = press_on(&mut app, " call stack of thread 4243", &name(2), 2000);
+        assert_eq!((app.threads.selected, app.threads.in_stack), (0, Some(2)), "at {w}×{h}");
+        // Its end, and back by as many rows as the panel shows: they stay.
+        press(&mut app, KeyCode::End);
+        let last = press_on(&mut app, " call stack of thread 4243", &name(59), 2000);
+        let up = press_on(&mut app, " call stack of thread 4243", &name(58), 2000);
+        assert_eq!((app.threads.in_stack, last - up), (Some(58), 1), "at {w}×{h}");
+        // Another thread's is shown from its first function on.
+        press_on(&mut app, " threads · 2", "│4242 ", 2000);
+        assert_eq!((app.threads.selected, app.threads.in_stack), (1, None), "at {w}×{h}");
+        assert_eq!(press_on(&mut app, " call stack of thread 4242", &name(2), 2000), row, "at {w}×{h}");
+        press_on(&mut app, " call stack of thread 4242", &name(2), 200);
+        assert_eq!(app.tab, Tab::Map, "at {w}×{h}");
+        assert!(app.status().unwrap().contains("the frame of libc.so.6+0x10200"), "{:?}", app.status());
+        app.tab = Tab::Threads;
+        for later in [2000, 200] {
+            press_on(&mut app, " threads · 2", "│4243 ", later);
+        }
+        let cell = app.cursor_cell().unwrap();
+        assert!(app.tab == Tab::Map && (cell.0..cell.1).contains(&SP), "at {w}×{h}: {cell:x?}");
+    }
+}
+
 /// `/` looks for contents from the Threads tab as from any other: what is typed
 /// there is no key of the tab, `n` goes to a match from inside a stack, which
 /// stays gone into, and `Esc` stops the search under way before it leaves one.

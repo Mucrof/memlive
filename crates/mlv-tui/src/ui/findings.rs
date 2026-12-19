@@ -5,7 +5,7 @@ use mlv_core::units::{addr_width, format_size_short};
 use mlv_core::walk::ChunkState;
 use mlv_core::{Body, Event};
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Margin, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
@@ -14,7 +14,7 @@ use crate::heapview::{short_name, site_name};
 use crate::lists::List;
 use crate::ui::events::{Places, event_line, filter_label, rel_secs};
 use crate::ui::inspector::free_chunk_place;
-use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, addr_text, address_digits, dim, draw_lines, thread_label};
+use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, addr_text, address_digits, dim, draw_lines, note_rows, thread_label};
 
 /// The result of a pointer scan: who points into a range, or the blocks a leak
 /// scan found unreachable.
@@ -122,6 +122,7 @@ pub(super) fn draw_findings(f: &mut Frame, area: Rect, app: &App) {
         }
     };
     let first = app.lists.borrow_mut().first_row(List::Findings, view.selected, height, view.len());
+    note_rows(app, area.inner(Margin::new(1, 1)), List::Findings, first..view.len());
     let lines: Vec<Line> = lines
         .into_iter()
         .enumerate()
@@ -171,6 +172,7 @@ pub(super) fn draw_biography(f: &mut Frame, area: Rect, app: &App) {
             );
             let selected = view.selected.min(shown.len().saturating_sub(1));
             let first = app.lists.borrow_mut().first_row(List::Biography, selected, height, shown.len());
+            note_rows(app, area.inner(Margin::new(1, 1)), List::Biography, first..shown.len());
             let mut lines: Vec<Line> = shown[first..(first + height).min(shown.len())]
                 .iter()
                 .enumerate()

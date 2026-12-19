@@ -1,0 +1,225 @@
+//! The mouse. A click goes to what is drawn under the pointer: the parts of the
+//! screen note where they take clicks (see [`crate::spots`]), and the map where
+//! its cells are ([`GridHits`]). A double click does what Enter does there.
+//!
+//! [`GridHits`]: crate::app::GridHits
+
+use std::time::{Duration, Instant};
+
+use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+
+use crate::app::{App, Tab};
+use crate::lists::List;
+use crate::spots::Spot;
+
+/// The longest time between the two presses of a double click, as long as most
+/// desktops have it.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
+/// What the mouse did last, which says what it does next.
+#[derive(Debug, Default)]
+pub(super) struct Pointer {
+    /// The cell a press of the left button went to, while it is held: a drag
+    /// from there selects.
+    drag_from: Option<u64>,
+    presses: Presses,
+    /// The pointer's column and row at the wheel's last zoom of the map, and
+    /// the cursor that zoom left. The next turn there zooms at the cursor
+    /// again, unless something else moved it.
+    wheel_at: Option<(u16, u16, u64)>,
+}
+
+/// When and where the left button was pressed last, while the next press there
+/// can be the second one of a double click.
+#[derive(Debug, Default)]
+pub(crate) struct Presses(Option<(Instant, (u16, u16))>);
+
+impl Presses {
+    /// The pointer is at `(x, y)`. Where it left the place of the last press, the
+    /// next one begins anew; a hand hardly holds it on one column.
+    pub(crate) fn pointer_at(&mut self, x: u16, y: u16) {
+        self.0 = self.0.filter(|&(_, (column, row))| row == y && column.abs_diff(x) <= 1);
+    }
+
+    /// The button is pressed at `(x, y)`: true for the second press of a double
+    /// click.
+    pub(crate) fn press(&mut self, x: u16, y: u16, now: Instant) -> bool {
+        self.pointer_at(x, y);
+        let again = self.0.take().is_some_and(|(at, _)| now.saturating_duration_since(at) <= DOUBLE_CLICK);
+        if !again {
+            self.0 = Some((now, (x, y)));
+        }
+        again
+    }
+}
+
+impl App {
+    /// The mouse: a click does what its place on the screen is for, a double
+    /// click what Enter does there. On the map, a click moves the cursor, onto
+    /// a fold too, a drag selects a range as `v` does, and the wheel zooms in or
+    /// out at the cell under the pointer. Elsewhere the wheel scrolls the rows
+    /// of a list, or a text as `k` and `j` do, and zooms in time in the
+    /// full-screen timeline. Returns whether anything changed.
+    pub fn handle_mouse(&mut self, ev: MouseEvent) -> bool {
+        self.handle_mouse_at(ev, Instant::now())
+    }
+
+    /// As [`App::handle_mouse`], for what happened at `now`.
+    pub fn handle_mouse_at(&mut self, ev: MouseEvent, now: Instant) -> bool {
+        let (x, y) = (ev.column, ev.row);
+        self.pointer.presses.pointer_at(x, y);
+        let acted = match ev.kind {
+            MouseEventKind::Moved => {
+                // A pointer moved to another cell points anew.
+                if self.pointer.wheel_at.is_some_and(|(column, row, _)| (column, row) != (x, y)) {
+                    self.pointer.wheel_at = None;
+                }
+                false
+            }
+            MouseEventKind::Up(_) => {
+                self.pointer.drag_from = None;
+                false
+            }
+            // Until it is answered, a question takes no other input.
+            _ if self.prompt.is_some() => false,
+            MouseEventKind::Down(MouseButton::Left) => self.press(x, y, now),
+            MouseEventKind::Drag(MouseButton::Left) => self.drag(x, y),
+            MouseEventKind::ScrollUp => self.wheel(x, y, true),
+            MouseEventKind::ScrollDown => self.wheel(x, y, false),
+            _ => false,
+        };
+        if acted {
+            self.touch_contents();
+            self.sync_focus(true);
+        }
+        acted
+    }
+
+    /// The left button was pressed.
+    fn press(&mut self, x: u16, y: u16, now: Instant) -> bool {
+        let again = self.pointer.presses.press(x, y, now);
+        let spot = self.spots.borrow().at(x, y);
+        match spot {
+            Some((_, spot)) => self.click(spot, again),
+            None => self.click_map(x, y, again),
+        }
+    }
+
+    /// A click on `spot`, or the second one of a double click (`again`).
+    fn click(&mut self, spot: Spot, again: bool) -> bool {
+        match spot {
+            // The titles may have moved as the first click showed its tab.
+            Spot::Tab(_) if again => return false,
+            Spot::Tab(tab) => self.press_key(KeyCode::Char(tab.digit())),
+            Spot::Row(list, row) => {
+                self.select_row(list, row);
+                if again {
+                    self.press_key(KeyCode::Enter);
+                }
+            }
+            Spot::Message => self.clear_status(),
+            Spot::Cover => return false,
+        }
+        true
+    }
+
+    fn press_key(&mut self, code: KeyCode) {
+        self.handle_key(KeyEvent::from(code));
+    }
+
+    /// Where the map itself is shown, rather than another tab or something over
+    /// it.
+    fn on_map(&self) -> bool {
+        self.tab == Tab::Map && self.hex.is_none() && self.time_view.is_none() && !self.inspector.open
+    }
+
+    /// The map's cell or fold drawn at `(x, y)`.
+    fn pointed(&self, x: u16, y: u16) -> Option<u64> {
+        if self.on_map() { self.cell_at(x, y).or_else(|| self.fold_at(x, y)) } else { None }
+    }
+
+    fn click_map(&mut self, x: u16, y: u16, again: bool) -> bool {
+        let Some(addr) = self.pointed(x, y) else { return false };
+        (self.selection, self.grid.cursor, self.grid.aim) = (None, Some(addr), None);
+        if again {
+            self.press_key(KeyCode::Enter);
+        } else {
+            self.pointer.drag_from = Some(addr);
+        }
+        true
+    }
+
+    /// The pointer moved with the left button held.
+    fn drag(&mut self, x: u16, y: u16) -> bool {
+        let cell = if self.on_map() { self.cell_at(x, y) } else { None };
+        let (Some(from), Some(addr)) = (self.pointer.drag_from, cell) else { return false };
+        if addr != from && self.selection.is_none() {
+            self.selection = Some(from);
+            self.set_status("selecting: Z fits it, B tells its biography, p who points into it; Esc ends it");
+        }
+        self.grid.cursor = Some(addr);
+        true
+    }
+
+    /// The wheel was turned, away from the user if `up`.
+    fn wheel(&mut self, x: u16, y: u16, up: bool) -> bool {
+        if self.on_map() {
+            return self.zoom_at(x, y, up);
+        }
+        let list = self.list().filter(|_| self.time_view.is_none());
+        match (list, self.time_view.is_some(), up) {
+            (Some(list), _, _) => self.scroll_list(list, if up { -1 } else { 1 }),
+            (None, true, true) => self.press_key(KeyCode::Char('+')),
+            (None, true, false) => self.press_key(KeyCode::Char('-')),
+            (None, false, true) => self.press_key(KeyCode::Char('k')),
+            (None, false, false) => self.press_key(KeyCode::Char('j')),
+        }
+        true
+    }
+
+    /// Zooms the map in (`up`) or out at the cell under the pointer.
+    ///
+    /// While the pointer stays still, the wheel keeps zooming at the cell it
+    /// zoomed at first, as Enter and `-` keep zooming at the cursor. A zoom
+    /// moves that cell to another column, since every row starts at a
+    /// multiple of its size. Without the hold, each turn would zoom at
+    /// whatever cell then lay under the pointer, and the view would drift
+    /// away from the place pointed at. Zooming in, the cursor lands inside
+    /// the cell where `z` says, as with `+`.
+    fn zoom_at(&mut self, x: u16, y: u16, up: bool) -> bool {
+        let held = self.grid.cursor.is_some_and(|c| self.pointer.wheel_at == Some((x, y, c)));
+        if !held {
+            // An address `g` went to in this cell stays the aim. Zooming out,
+            // the aim is the cell's start, so that zooming back in returns to
+            // this cell, not to where `z` would land in the larger cell that
+            // holds it. Zooming in, no other aim: the cursor lands where `z`
+            // says, as with `+`.
+            let Some(addr) = self.pointed(x, y) else { return false };
+            let end = addr.saturating_add(self.grid.bytes_per_cell);
+            let aim = self.grid.aim.filter(|a| (addr..end).contains(a));
+            self.grid.cursor = Some(addr);
+            self.grid.aim = if up { aim } else { aim.or(Some(addr)) };
+        }
+        if up {
+            self.zoom_in()
+        } else {
+            self.zoom_out()
+        }
+        self.pointer.wheel_at = self.grid.cursor.map(|c| (x, y, c));
+        true
+    }
+
+    /// Selects `row` of `list`. Of a thread's call stack in a core file's
+    /// session, that takes the cursor into the stack, and a thread takes it out.
+    fn select_row(&mut self, list: List, row: usize) {
+        match list {
+            List::Stack => self.threads.in_stack = Some(row),
+            List::Threads => (self.threads.in_stack, self.threads.selected) = (None, row),
+            _ => {
+                if let Some(selected) = self.selected_row(list) {
+                    *selected = row;
+                }
+            }
+        }
+    }
+}

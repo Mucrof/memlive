@@ -1,12 +1,9 @@
-//! The keys and the mouse: what each key does on each tab and in the
-//! prompt. The hex view's keys are in `hex`, the full-screen timeline's in
-//! `playback`.
+//! The keys: what each one does on each tab and in the prompt. The hex view's
+//! are in `hex`, the full-screen timeline's in `playback`.
 
 use mlv_core::site::SiteRule;
 use mlv_core::walk::WalkBound;
-use ratatui::crossterm::event::{
-    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::app::grid::LineTarget;
 use crate::app::{App, FindingsKind, InspectorView, Prompt, PromptKind, Tab};
@@ -20,96 +17,11 @@ pub const BIG_STEP: i64 = 8;
 
 impl App {
     pub fn handle_key(&mut self, key: KeyEvent) {
+        // What a key changes is drawn before a click can be meant for it.
+        self.spots.get_mut().clear();
         self.touch_contents();
         self.handle_key_inner(key);
         self.sync_focus(true);
-    }
-
-    /// The mouse: on the map, a click moves the cursor, onto a fold too, a
-    /// drag selects a range as `v` does, and the wheel zooms in or out at the
-    /// cell under the pointer; elsewhere the wheel scrolls the rows of a list,
-    /// or a text as `k` and `j` do, and zooms in time in the full-screen
-    /// timeline. Returns whether anything changed.
-    ///
-    /// While the pointer stays still, the wheel keeps zooming at the cell it
-    /// zoomed at first, as Enter and `-` keep zooming at the cursor. A zoom
-    /// moves that cell to another column, since every row starts at a
-    /// multiple of its size. Without the hold, each turn would zoom at
-    /// whatever cell then lay under the pointer, and the view would drift
-    /// away from the place pointed at. Zooming in, the cursor lands inside
-    /// the cell where `z` says, as with `+`.
-    pub fn handle_mouse(&mut self, ev: MouseEvent) -> bool {
-        if ev.kind == MouseEventKind::Moved {
-            // A pointer moved to another cell points anew.
-            if self.wheel_at.is_some_and(|(x, y, _)| (x, y) != (ev.column, ev.row)) {
-                self.wheel_at = None;
-            }
-            return false;
-        }
-        if self.prompt.is_some() {
-            return false;
-        }
-        let on_map = self.tab == Tab::Map && self.hex.is_none() && self.time_view.is_none() && !self.inspector.open;
-        let cell = if on_map { self.cell_at(ev.column, ev.row) } else { None };
-        let pointed = cell.or_else(|| if on_map { self.fold_at(ev.column, ev.row) } else { None });
-        match ev.kind {
-            MouseEventKind::Down(MouseButton::Left) => {
-                let Some(addr) = pointed else { return false };
-                (self.selection, self.grid.cursor, self.grid.aim) = (None, Some(addr), None);
-                self.drag_from = Some(addr);
-            }
-            MouseEventKind::Drag(MouseButton::Left) => {
-                let (Some(from), Some(addr)) = (self.drag_from, cell) else { return false };
-                if addr != from && self.selection.is_none() {
-                    self.selection = Some(from);
-                    self.set_status("selecting: Z fits it, B tells its biography, p who points into it; Esc ends it");
-                }
-                self.grid.cursor = Some(addr);
-            }
-            MouseEventKind::Up(_) => {
-                self.drag_from = None;
-                return false;
-            }
-            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                let up = ev.kind == MouseEventKind::ScrollUp;
-                if on_map {
-                    let held = self.grid.cursor.is_some_and(|c| self.wheel_at == Some((ev.column, ev.row, c)));
-                    if !held {
-                        // An address `g` went to in this cell stays the aim.
-                        // Zooming out, the aim is the cell's start, so that
-                        // zooming back in returns to this cell, not to where
-                        // `z` would land in the larger cell that holds it.
-                        // Zooming in, no other aim: the cursor lands where
-                        // `z` says, as with `+`.
-                        let Some(addr) = pointed else { return false };
-                        let end = addr.saturating_add(self.grid.bytes_per_cell);
-                        let aim = self.grid.aim.filter(|a| (addr..end).contains(a));
-                        self.grid.cursor = Some(addr);
-                        self.grid.aim = if up { aim } else { aim.or(Some(addr)) };
-                    }
-                    if up {
-                        self.zoom_in()
-                    } else {
-                        self.zoom_out()
-                    }
-                    self.wheel_at = self.grid.cursor.map(|c| (ev.column, ev.row, c));
-                } else if let Some(list) = self.list().filter(|_| self.time_view.is_none()) {
-                    self.scroll_list(list, if up { -1 } else { 1 });
-                } else {
-                    let key = match (self.time_view.is_some(), up) {
-                        (true, true) => '+',
-                        (true, false) => '-',
-                        (false, true) => 'k',
-                        (false, false) => 'j',
-                    };
-                    self.handle_key(KeyEvent::from(KeyCode::Char(key)));
-                }
-            }
-            _ => return false,
-        }
-        self.touch_contents();
-        self.sync_focus(true);
-        true
     }
 
     fn handle_key_inner(&mut self, key: KeyEvent) {

@@ -8,6 +8,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 
 use crate::app::{App, Tab};
+use crate::spots::Spot;
 use crate::ui::dim;
 
 /// How the line writes the tabs that are neither the one shown nor Help.
@@ -88,6 +89,8 @@ pub(super) fn draw_tabs(f: &mut Frame, area: Rect, app: &App) {
         }
         let shown = Style::new().fg(Color::White).bold().underlined();
         write(place.x, &place.text, if place.tab == app.tab { shown } else { dim() });
+        let title = Rect { x: area.x + place.x, width: place.end() - place.x, ..area };
+        app.note(title.intersection(area), Spot::Tab(place.tab));
     }
 }
 

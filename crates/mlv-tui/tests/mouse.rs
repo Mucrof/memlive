@@ -1,8 +1,10 @@
-//! The tabs' lists and the mouse, at the size of a small, of a common and of a
-//! large terminal. What a test looks for or points at is found on the screen
-//! drawn.
+//! The tabs' lists and the mouse on all of the screen, at the size of a small,
+//! of a common and of a large terminal. What a test points at is where the
+//! screen drawn has it.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use mlv_core::pointers::{Holder, PointerHit};
 use mlv_core::vma::classify;
@@ -10,11 +12,13 @@ use mlv_core::walk::{HeapWalk, WalkedArena};
 use mlv_core::{Body, Event, Message, Perms, Source, Vma};
 use mlv_format::biography::Biography;
 use mlv_tui::app::{BiographyState, BiographyView, FindingsKind, FindingsState, FindingsView, Found, Tab};
+use mlv_tui::heapview::Solo;
 use mlv_tui::{App, TargetSummary, ui};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::style::{Color, Modifier};
 
 const SIZES: [(u16, u16); 3] = [(80, 24), (120, 44), (250, 70)];
 
@@ -66,6 +70,8 @@ fn program() -> App {
     let walk = HeapWalk { arenas: arenas.collect(), glibc: "2.43".into(), ..HeapWalk::default() };
     events.push(Event::new(3 * S, Source::Walker, Body::HeapWalk(Arc::new(walk))));
     app.ingest(Message::Events(events));
+    // What the walk told covers the last line.
+    app.clear_status();
     app
 }
 
@@ -150,6 +156,13 @@ impl Screen {
         (0..self.0.area.height).map(|y| self.row(y)).collect()
     }
 
+    /// Where `text` begins.
+    fn at(&self, text: &str) -> (u16, u16) {
+        let y = self.rows().iter().position(|row| row.contains(text));
+        let y = y.unwrap_or_else(|| panic!("{text:?} is not on the screen:\n{}", self.rows().join("\n")));
+        self.within(y as u16, text)
+    }
+
     /// Where `text` begins in the screen's row `y`.
     fn within(&self, y: u16, text: &str) -> (u16, u16) {
         let row = self.row(y);
@@ -157,6 +170,75 @@ impl Screen {
         (row[..before].chars().count() as u16, y)
     }
 
+    /// The rows drawn as the selected one of a list is, as column `x` shows.
+    fn selected(&self, x: u16) -> Vec<u16> {
+        let is_selected = |y: &u16| {
+            let cell = &self.0[(x, *y)];
+            cell.bg == Color::Indexed(237) || cell.modifier.contains(Modifier::REVERSED)
+        };
+        (0..self.0.area.height).filter(is_selected).collect()
+    }
+}
+
+fn mouse(kind: MouseEventKind, (column, row): (u16, u16)) -> MouseEvent {
+    MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE }
+}
+
+fn press_key(app: &mut App, code: KeyCode) {
+    app.handle_key(KeyEvent::from(code));
+}
+
+/// A moment long after any given before.
+fn later() -> Instant {
+    static GIVEN: AtomicU64 = AtomicU64::new(0);
+    Instant::now() + Duration::from_secs(10 * GIVEN.fetch_add(1, Ordering::Relaxed))
+}
+
+/// A click that no other came shortly before.
+fn click(app: &mut App, at: (u16, u16)) -> bool {
+    press(app, at, later())
+}
+
+fn press(app: &mut App, at: (u16, u16), now: Instant) -> bool {
+    let acted = app.handle_mouse_at(mouse(MouseEventKind::Down(MouseButton::Left), at), now);
+    app.handle_mouse_at(mouse(MouseEventKind::Up(MouseButton::Left), at), now);
+    acted
+}
+
+/// A double click, with the frame that the loop draws between its two presses.
+fn double_click(app: &mut App, at: (u16, u16), size: (u16, u16)) {
+    let now = later();
+    press(app, at, now);
+    Screen::of(app, size);
+    press(app, at, now + Duration::from_millis(250));
+}
+
+#[test]
+fn a_click_on_a_title_shows_its_tab() {
+    for size in SIZES {
+        let mut app = program();
+        for (number, tab) in Tab::ALL.into_iter().enumerate().rev() {
+            let line = Screen::of(&mut app, size).row(2);
+            let at = line.find(&format!("{} ", number + 1)).or_else(|| line.find(&format!("{}", number + 1)));
+            let at = line[..at.expect("every tab is on the line")].chars().count() as u16;
+            assert!(click(&mut app, (at, 2)), "{tab:?} at {size:?}: {line}");
+            assert_eq!(app.tab, tab, "at {size:?}: {line}");
+        }
+        // Between two titles, and after the last.
+        for at in [0, size.0 - 1] {
+            assert!(!click(&mut app, (at, 2)));
+        }
+        assert_eq!(app.tab, Tab::Map);
+        // Help goes back to where a click opened it from, as with its key.
+        press_key(&mut app, KeyCode::Char('4'));
+        let help = Screen::of(&mut app, size).at("8 Help");
+        click(&mut app, (help.0 + 5, 2));
+        press_key(&mut app, KeyCode::Esc);
+        assert_eq!(app.tab, Tab::Threads);
+    }
+}
+
+impl Screen {
     /// The rows of `list` on the screen, each with a place in it.
     fn rows_of(&self, list: &List) -> Vec<(usize, (u16, u16))> {
         let rows = self.rows();
@@ -170,12 +252,107 @@ impl Screen {
     }
 }
 
-fn mouse(kind: MouseEventKind, (column, row): (u16, u16)) -> MouseEvent {
-    MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE }
+/// A click selects the row under the pointer. The rows hold still, those of a
+/// list scrolled to its end too: the next click finds them where they were.
+#[test]
+fn a_click_selects_the_row_under_it() {
+    for size in SIZES {
+        for list in &LISTS {
+            let mut app = program();
+            (list.show)(&mut app);
+            for key in [KeyCode::Home, KeyCode::End] {
+                press_key(&mut app, key);
+                let before = Screen::of(&mut app, size);
+                let rows = before.rows_of(list);
+                for (i, at) in [1, rows.len() / 2, 0, rows.len() - 1].map(|i| rows[i]) {
+                    let what = format!("{} at {size:?}", (list.says)(i as u64));
+                    assert!(click(&mut app, at), "{what}");
+                    assert_eq!((list.selected)(&app), i, "{what}");
+                    let after = Screen::of(&mut app, size);
+                    assert_eq!(after.selected(at.0), [at.1], "{what}:\n{}", after.rows().join("\n"));
+                    assert_eq!(after.row(at.1), before.row(at.1), "{what}");
+                }
+            }
+        }
+    }
 }
 
-fn press_key(app: &mut App, code: KeyCode) {
-    app.handle_key(KeyEvent::from(code));
+/// A double click on a row does what Enter does there. Two clicks with a while
+/// between them, or in two places, are two clicks.
+#[test]
+fn a_double_click_on_a_row_is_enter() {
+    type Seen = (Tab, Option<u64>, Option<Solo>, Option<String>);
+    let seen = |app: &App| -> Seen { (app.tab, app.grid.cursor, app.solo.clone(), app.status().map(String::from)) };
+    for size in SIZES {
+        for list in &LISTS {
+            let shown = |key| {
+                let mut app = program();
+                Screen::of(&mut app, size);
+                (list.show)(&mut app);
+                press_key(&mut app, key);
+                let rows = Screen::of(&mut app, size).rows_of(list);
+                (app, rows)
+            };
+            for key in [KeyCode::Home, KeyCode::End] {
+                let (mut app, rows) = shown(key);
+                let (row, at) = rows[rows.len() / 2];
+                double_click(&mut app, at, size);
+                let (mut by_keys, _) = shown(KeyCode::Home);
+                (0..row).for_each(|_| press_key(&mut by_keys, KeyCode::Down));
+                press_key(&mut by_keys, KeyCode::Enter);
+                assert_eq!(seen(&app), seen(&by_keys), "{} at {size:?}", (list.says)(row as u64));
+
+                let (mut app, rows) = shown(key);
+                let (one, other) = (rows[0], rows[1]);
+                let now = later();
+                press(&mut app, one.1, now);
+                press(&mut app, one.1, now + Duration::from_millis(600));
+                press(&mut app, other.1, now + Duration::from_millis(700));
+                assert_eq!((list.selected)(&app), other.0);
+                assert_eq!(seen(&app).0, shown(key).0.tab, "{} at {size:?}", (list.says)(other.0 as u64));
+            }
+        }
+    }
+}
+
+/// Where a list has no row, a click does nothing: on its titles, its borders,
+/// and the room under its last row.
+#[test]
+fn a_click_beside_the_rows_does_nothing() {
+    for size in SIZES {
+        let mut app = App::new(TargetSummary::default());
+        app.ingest(Message::Events(vec![map(lib(0), 0x1000, "r--p", None), map(lib(1), 0x1000, "r--p", None)]));
+        app.tab = Tab::Mappings;
+        app.mappings.selected = 1;
+        let screen = Screen::of(&mut app, size);
+        let (x, y) = screen.at(&format!("{:x}", lib(0)));
+        let title = screen.within(y - 1, "perm");
+        for at in [title, (x, y - 2), (0, y), (x, y + 2), (size.0 - 1, y + 1)] {
+            assert!(!click(&mut app, at), "{at:?} at {size:?}");
+        }
+        assert_eq!(app.mappings.selected, 1);
+        assert!(click(&mut app, (x, y)));
+        assert_eq!(app.mappings.selected, 0);
+    }
+}
+
+/// Until a question on the status line is answered, the mouse reaches nothing
+/// of the screen above it.
+#[test]
+fn a_question_takes_the_mouse() {
+    let mut app = program();
+    app.tab = Tab::Mappings;
+    press_key(&mut app, KeyCode::Char('/'));
+    let screen = Screen::of(&mut app, SIZES[0]);
+    for at in [screen.at("lib05.so"), screen.at("3 Site"), screen.at("look for")] {
+        assert!(!click(&mut app, at));
+        assert!(!app.handle_mouse(mouse(MouseEventKind::ScrollDown, at)));
+    }
+    assert_eq!((app.tab, app.mappings.selected), (Tab::Mappings, 0));
+    press_key(&mut app, KeyCode::Esc);
+    Screen::of(&mut app, SIZES[0]);
+    assert!(click(&mut app, screen.at("lib05.so")));
+    assert_eq!(app.mappings.selected, 7);
 }
 
 /// The rows of a list hold still while the selected one moves among them. The
