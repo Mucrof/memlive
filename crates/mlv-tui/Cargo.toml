@@ -23,6 +23,7 @@ signal-hook = "0.3"
 image = { version = "0.25", default-features = false }
 
 [dev-dependencies]
+mlv-testkit.workspace = true
 insta = "1"
 # Reads the casts the tests play.
 serde_json = "1"

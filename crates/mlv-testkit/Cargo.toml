@@ -8,3 +8,7 @@ publish = false
 
 [dependencies]
 libc.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+postcard = { version = "1", features = ["use-std"] }

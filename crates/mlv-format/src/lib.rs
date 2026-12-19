@@ -20,6 +20,8 @@ pub mod codec;
 pub mod export;
 pub mod file;
 pub mod flight;
+#[cfg(test)]
+mod forms;
 pub mod origin;
 pub mod output;
 pub mod player;

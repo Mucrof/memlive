@@ -3,22 +3,19 @@
 //! wherever the session had one.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
-use mlv_core::contents::Capture;
-use mlv_core::leaks::ExitScan;
-use mlv_core::walk::HeapWalk;
-use mlv_core::{Body, Collector, Event, FrameName, Layers, Model, Perms, Source, SourceLine, Vma, VmaKind};
+use mlv_core::{Body, Event, Model, Source};
 use mlv_format::{
     ChunkKind, Header, Origin, Player, Reader, Summarizer, SummarizerFactory, Writer, WriterConfig, export,
 };
 
+use crate::everything::HOME;
+
+mod everything;
+
 const S: u64 = 1_000_000_000;
 const ARENA: u64 = 0x7f00_0000_0000;
-
-/// A text that names a home directory.
-const HOME: &str = "/home/someone/work/secret-project";
 
 /// What must be nowhere.
 const GONE: [&str; 4] = ["/home/", "someone", "--token", "hunter2"];
@@ -41,61 +38,21 @@ fn header() -> Header {
     }
 }
 
-/// A session that has the text in every string of every event that has one.
+/// A session that has the text in every string a recording stores, and
+/// enough events for snapshots between.
 fn session() -> Vec<Event> {
-    let text: Arc<str> = HOME.into();
-    let vma = Vma {
-        start: 0x1000,
-        end: 0x2000,
-        perms: Perms { read: true, write: false, exec: true, shared: false },
-        offset: 0,
-        dev: (8, 1),
-        inode: 9,
-        name: Some(format!("{HOME}/lib.so").into()),
-        kind: VmaKind::Code,
-    };
-    let names = vec![
-        FrameName::from("malloc"),
-        FrameName::new(vec![SourceLine { function: text.clone(), file: Some(format!("{HOME}/a.c").into()), line: 3 }])
-            .unwrap(),
-    ];
-    let mut kept = Capture::new(ARENA, ARENA + 4096, "the password of someone, hunter2".into());
-    kept.push_copied(ARENA, &b"hunter2!".repeat(512));
-    let walk = HeapWalk { skipped: vec![HOME.into()], glibc: HOME.into(), ..Default::default() };
-    let mut bodies = vec![
-        Body::map(vma),
-        Body::ThreadStart { tid: 7, name: text.clone() },
-        Body::ThreadRename { tid: 7, name: format!("[{HOME}]").into() },
-        Body::HeapTraced { from_start: true },
-        Body::Stack { id: 1, frames: vec![0x1010, 0x1020], cut: false },
-        Body::StackNames { id: 1, names },
-        Body::Alloc { addr: ARENA, size: 100, stack: 1 },
-        Body::PoolAlloc { pool: text.clone(), addr: ARENA + 512, size: 32, stack: 1 },
-        Body::Mark { label: "before someone logs in with hunter2".into() },
-        Body::Mark { label: "mark 1".into() },
-        Body::Contents(Arc::new(kept)),
-        Body::Fork { child: 8, name: text.clone() },
-        Body::HeapWalk(Arc::new(walk)),
-        Body::Warning { from: Collector::Agent, text: format!("cannot open \"{HOME}/x\"").into() },
-        Body::Fault { from: Collector::Walker, stops: Layers::NONE, text: text.clone() },
-        Body::Collection { method: text.clone() },
-        Body::Collection { method: format!("{HOME} again").into() },
-        Body::ExitScan(Arc::new(ExitScan::nothing(text.clone()))),
-        Body::Exec { name: text.clone() },
-    ];
-    // Enough of them for snapshots between.
-    bodies.extend((0..300).map(|i| Body::PoolAlloc {
-        pool: text.clone(),
-        addr: ARENA + 0x1000 + i * 64,
-        size: 32,
-        stack: 1,
+    let mut events = everything::events(mlv_format::file::VERSION);
+    let last = events.last().expect("a session").ts_ns;
+    events.extend((1..300).map(|i| {
+        let body = Body::PoolAlloc { pool: HOME.into(), addr: ARENA + 0x1000 + i * 64, size: 32, stack: 1 };
+        Event::new(last + i * S / 100, Source::Agent, body)
     }));
-    bodies.into_iter().enumerate().map(|(i, b)| Event::new(S + i as u64 * S / 100, Source::Agent, b)).collect()
+    events
 }
 
 /// All that a recording says, in words: its header, its chunks decoded, and
 /// the bytes of the summary as they are.
-fn everything(reader: &mut Reader) -> String {
+fn all_it_says(reader: &mut Reader) -> String {
     let mut out = format!("{:?}", reader.header());
     for c in reader.chunks() {
         match c.kind {
@@ -135,8 +92,10 @@ fn holds_nothing(what: &str, said: &str) {
     }
 }
 
+/// Records the session of a child, which begins with its parent's model.
 fn write(path: &Path, cfg: WriterConfig) {
     let mut writer = Writer::create(path, &header(), cfg).unwrap();
+    writer.start_from(everything::at_the_fork(mlv_format::file::VERSION)).unwrap();
     session().into_iter().try_for_each(|e| writer.push(e)).unwrap();
     writer.finish().unwrap();
 }
@@ -149,14 +108,14 @@ fn a_redacted_reader_reads_no_name_and_no_argument() {
     let summarizer: Option<SummarizerFactory> = Some(|| Box::new(Labels(String::new())));
     write(&path, WriterConfig { keyframe_every_events: 40, summarizer, ..WriterConfig::default() });
     let mut plain = Reader::open(&path).unwrap();
-    let said = everything(&mut plain);
+    let said = all_it_says(&mut plain);
     for text in GONE.into_iter().chain(["hunter2!hunter2!", "summary: before someone logs in"]) {
         assert!(said.contains(text), "{text} is there to take out");
     }
     let mut reader = plain.reopen().unwrap().redacted();
-    let left = everything(&mut reader);
+    let left = all_it_says(&mut reader);
     holds_nothing("a redacted reader", &left);
-    holds_nothing("another one of it", &everything(&mut reader.reopen().unwrap()));
+    holds_nothing("another one of it", &all_it_says(&mut reader.reopen().unwrap()));
     // Nor does what is exported from it.
     let mut player = Player::new(reader.reopen().unwrap());
     let mut exported = Vec::new();
@@ -167,7 +126,7 @@ fn a_redacted_reader_reads_no_name_and_no_argument() {
     holds_nothing("an export", &String::from_utf8_lossy(&exported));
     // What is no secret stays.
     assert_eq!(reader.header().target_cmdline, "~/work/secret-project/server");
-    for stays in ["~/work/secret-project/lib.so", "~/work/secret-project/a.c", "mark 1", "malloc", "Linux 1.2"] {
+    for stays in ["~/work/secret-project/lib0.so", "~/work/secret-project/a.c", "mark 1", "malloc", "Linux 1.2"] {
         assert!(left.contains(stays), "{stays}");
     }
     assert!(reader.chunks().iter().any(|c| c.kind == ChunkKind::Keyframe), "snapshots were read");
@@ -187,7 +146,7 @@ fn a_redacted_recording_replays_as_the_one_it_is_made_from() {
     let cfg = WriterConfig { keyframe_every_events: 40, ..WriterConfig::default() };
     assert_eq!(export::recording(&mut reader, &out, cfg).unwrap(), session().len() as u64);
     let mut anew = Reader::open(&out).unwrap();
-    holds_nothing("the recording written anew", &everything(&mut anew));
+    holds_nothing("the recording written anew", &all_it_says(&mut anew));
     let raw = std::fs::read(&out).unwrap();
     GONE.iter().for_each(|g| assert!(!raw.windows(g.len()).any(|w| w == g.as_bytes()), "{g} in the file itself"));
     let end = |reader: Reader| {
@@ -223,7 +182,7 @@ fn recordings_that_begin_with_a_snapshot_are_written_anew_too() {
         assert_eq!(reader.chunks()[0].kind, ChunkKind::Keyframe);
         export::recording(&mut reader, &out, WriterConfig::default()).unwrap();
         let mut anew = Reader::open(&out).unwrap();
-        holds_nothing("a part written anew", &everything(&mut anew));
+        holds_nothing("a part written anew", &all_it_says(&mut anew));
         let (mut a, mut b) = (Player::new(anew), Player::new(reader));
         assert_eq!((a.time_range(), a.snapshots_only()), (b.time_range(), b.snapshots_only()));
         let (first, last) = b.time_range().unwrap();

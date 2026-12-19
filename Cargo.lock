@@ -1249,6 +1249,7 @@ dependencies = [
  "flate2",
  "libc",
  "mlv-core",
+ "mlv-testkit",
  "object 0.40.0",
  "postcard",
  "serde",
@@ -1287,6 +1288,8 @@ name = "mlv-testkit"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "postcard",
+ "serde",
 ]
 
 [[package]]
@@ -1322,6 +1325,7 @@ dependencies = [
  "libc",
  "mlv-core",
  "mlv-format",
+ "mlv-testkit",
  "postcard",
  "ratatui",
  "ratatui-image",

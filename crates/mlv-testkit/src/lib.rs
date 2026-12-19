@@ -50,6 +50,11 @@
 //! [`terminal`] runs a program in a terminal of its own, for the tests of what
 //! memlive's interface shows and does with keys.
 //!
+//! # Forms
+//!
+//! [`form`] reads the form in which serde decodes a type, for the tests that
+//! hold what recordings store to what they stored.
+//!
 //! # Expected needs
 //!
 //! `MLV_TEST_EXPECT` lists the needs the run expects to have, by
@@ -67,6 +72,7 @@ use std::io::Write;
 
 pub mod corefile;
 pub mod elf;
+pub mod form;
 pub mod terminal;
 
 /// What a test needs that a machine, or the way a run was started, may

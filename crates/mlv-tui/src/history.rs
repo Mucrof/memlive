@@ -960,6 +960,69 @@ mod tests {
         assert_eq!(timeline.sites.keys().collect::<Vec<_>>(), ["xmalloc"]);
     }
 
+    /// The form in which a summary is stored, as text. If this fails, a type
+    /// stored in it has changed: raise `SUMMARY_VERSION`, or a replay reads the
+    /// summaries written before as something else, and write the new form down.
+    #[test]
+    fn the_form_of_a_summary_is_the_one_of_its_version() {
+        let one = Extremes::point(1);
+        let timeline = Timeline {
+            events: vec![1],
+            rss: vec![one],
+            heap: vec![one],
+            threads: [(1, ThreadSeries { points: vec![(1, 2, 3)] })].into(),
+            sites: [("site".into(), SiteSeries { points: vec![(1, 2)] })].into(),
+            marks: vec![Mark { t: 1, label: "mark".into(), own: true, session: false }],
+            execs: vec![(1, "program".into())],
+            start: Some(1),
+            origin: Some(1),
+            ..Timeline::default()
+        };
+        let raw = postcard::to_stdvec(&Stored { site_skip: &["skipped".into()], timeline: &timeline }).unwrap();
+        let form = mlv_testkit::form::Form::default();
+        let _: StoredOwned = form.read("summary", &mut postcard::Deserializer::from_bytes(&raw)).unwrap();
+        assert_eq!(form.unseen(), [""; 0]);
+        let of_version_3 = "\
+summary: StoredOwned
+
+struct Extremes
+  min: u64
+  max: u64
+  last: u64
+
+struct Mark
+  t: u64
+  label: string
+  own: bool
+
+struct SiteSeries
+  points: [(u64, u64)]
+
+struct StoredOwned
+  site_skip: [string]
+  timeline: Timeline
+
+struct ThreadSeries
+  points: [(u64, u64, u64)]
+
+struct Timeline
+  events: [u32]
+  rss: [Extremes]
+  heap: [Extremes]
+  bucket_ns: u64
+  bucket: (u64, u64, u64)
+  threads: {u32 => ThreadSeries}
+  sites: {string => SiteSeries}
+  next_sample_ns: u64
+  marks: [Mark]
+  execs: [(u64, string)]
+  start: option u64
+  end: u64
+  origin: option u64
+";
+        assert_eq!((SUMMARY_VERSION, form.text().as_str()), (3, of_version_3));
+    }
+
     /// A summary is used only if it decodes within what reading it may
     /// take and holds together: a replay otherwise reads every event, as
     /// without one.

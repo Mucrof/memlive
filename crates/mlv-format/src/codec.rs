@@ -100,7 +100,7 @@ type StoredSource = Vec<(u32, u32, u32)>;
 /// A chunk's events as stored: the strings of the stack frames its events
 /// name, each once, then the frames' sources, each once, then the events.
 #[derive(Deserialize)]
-struct StoredEvents {
+pub(crate) struct StoredEvents {
     names: Vec<Arc<str>>,
     sources: Vec<StoredSource>,
     events: Vec<StoredEvent>,

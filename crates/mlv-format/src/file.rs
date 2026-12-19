@@ -1650,6 +1650,16 @@ fn write_header(out: &mut impl Write, header: &Header) -> Result<u64> {
 }
 
 fn read_header(file: &mut File) -> Result<(Header, u64)> {
+    let (origin, raw, data_start) = read_header_bytes(file)?;
+    let header: Header = crate::budget::decode(&raw, crate::budget::of_file(file.metadata()?.len()))
+        .map_err(anyhow::Error::msg)
+        .context("decoding the file header")?;
+    Ok((Header { origin, ..header }, data_start))
+}
+
+/// The start of a recording: who wrote it, the rest of its header as it is
+/// stored, and where the first chunk starts.
+fn read_header_bytes(file: &mut File) -> Result<(Origin, Vec<u8>, u64)> {
     // What every build reads, whatever the version: a version this build
     // does not read is refused, naming the build that wrote the file.
     let (version, origin, prefix) = origin::read_start(file)?;
@@ -1660,16 +1670,13 @@ fn read_header(file: &mut File) -> Result<(Header, u64)> {
     file.read_exact(&mut len).context("reading the file header")?;
     let len = u32::from_le_bytes(len);
     // Within the file, before anything is made for it.
-    let file_len = file.metadata()?.len();
-    if len > MAX_CHUNK_BYTES || 12 + prefix + 4 + len as u64 > file_len {
+    let data_start = 12 + prefix + 4 + len as u64;
+    if len > MAX_CHUNK_BYTES || data_start > file.metadata()?.len() {
         bail!("damaged file header");
     }
     let mut raw = vec![0u8; len as usize];
     file.read_exact(&mut raw).context("reading the file header")?;
-    let header: Header = crate::budget::decode(&raw, crate::budget::of_file(file_len))
-        .map_err(anyhow::Error::msg)
-        .context("decoding the file header")?;
-    Ok((Header { origin, ..header }, 12 + prefix + 4 + len as u64))
+    Ok((origin, raw, data_start))
 }
 
 impl Reader {
@@ -1783,29 +1790,33 @@ impl Reader {
     /// together (see [`Claims`]); none otherwise, and the chunks are then
     /// found by walking them, as in a recording whose writer crashed.
     fn read_footer_index(&mut self, data_start: u64) -> Result<Option<Vec<ChunkMeta>>> {
+        let Some(meta) = self.index_chunk()? else { return Ok(None) };
+        let (raw, budget) = self.read_payload(&meta)?;
+        let chunks: Vec<ChunkMeta> = crate::budget::decode(&raw, budget).map_err(|e| damaged(&meta, e))?;
+        let mut claims = Claims::new(self.file.metadata()?.len(), data_start);
+        for c in &chunks {
+            claims.admit(c, meta.offset).map_err(|e| damaged(&meta, format_args!("it lists a {e}")))?;
+        }
+        Ok(Some(chunks))
+    }
+
+    /// The chunk of the index, if the file ends with a footer that leads to
+    /// one.
+    fn index_chunk(&mut self) -> Result<Option<ChunkMeta>> {
         let len = self.file.metadata()?.len();
-        if len < 16 {
+        if len < FOOTER_LEN {
             return Ok(None);
         }
-        self.file.seek(SeekFrom::Start(len - 16))?;
-        let mut footer = [0u8; 16];
+        self.file.seek(SeekFrom::Start(len - FOOTER_LEN))?;
+        let mut footer = [0u8; FOOTER_LEN as usize];
         self.file.read_exact(&mut footer)?;
         if &footer[8..16] != FOOTER_MAGIC {
             return Ok(None);
         }
         let offset = u64::from_le_bytes(footer[0..8].try_into().expect("8 bytes"));
-        let Some(meta) = self.read_chunk_header(offset)? else { return Ok(None) };
+        let meta = self.read_chunk_header(offset)?;
         // The writer ends the index where the footer starts.
-        if meta.kind != ChunkKind::Index || meta.end() != len - 16 {
-            return Ok(None);
-        }
-        let (raw, budget) = self.read_payload(&meta)?;
-        let chunks: Vec<ChunkMeta> = crate::budget::decode(&raw, budget).map_err(|e| damaged(&meta, e))?;
-        let mut claims = Claims::new(len, data_start);
-        for c in &chunks {
-            claims.admit(c, offset).map_err(|e| damaged(&meta, format_args!("it lists a {e}")))?;
-        }
-        Ok(Some(chunks))
+        Ok(meta.filter(|m| m.kind == ChunkKind::Index && m.end() == len - FOOTER_LEN))
     }
 
     fn read_chunk_header(&mut self, offset: u64) -> Result<Option<ChunkMeta>> {
@@ -1962,6 +1973,23 @@ impl Reader {
         }
         let (raw, budget) = self.read_payload(meta)?;
         codec::decode_capture(&raw, budget).map_err(|e| damaged(meta, e))
+    }
+}
+
+/// What a recording holds undecoded, for the tests of its form.
+#[cfg(test)]
+impl Reader {
+    pub(crate) fn raw_header(path: &Path) -> Vec<u8> {
+        read_header_bytes(&mut File::open(path).unwrap()).unwrap().1
+    }
+
+    pub(crate) fn raw(&mut self, meta: &ChunkMeta) -> Vec<u8> {
+        self.read_payload(meta).unwrap().0
+    }
+
+    pub(crate) fn raw_index(&mut self) -> Vec<u8> {
+        let index = self.index_chunk().unwrap().expect("a recording closed properly");
+        self.raw(&index)
     }
 }
 
