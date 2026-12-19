@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use mlv_core::VmaKind;
 use mlv_core::cells::BLOCK_EDGE_MAX_BYTES;
+use ratatui::crossterm::event::KeyCode;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
@@ -27,6 +28,7 @@ use crate::paint::{FillLevel, Seen, bars_shown, residency_shown};
 use crate::palette::{
     ColorMode, HeatAge, Hue, InRam, PageState, ShadeSet, Sharing, SizeClass, kind_rgb, perms_label, perms_letters,
 };
+use crate::spots::Spot;
 use crate::ui::{GHOST, HIT, clip, dim, hit_style, thread_label};
 
 /// How long a color stays listed after it was last drawn, while the view
@@ -319,8 +321,23 @@ pub fn line(app: &App, seen: &Seen, width: usize, now: Instant) -> Line<'static>
     line
 }
 
+/// The legend's lines, and what a click on some of them finds, by their number.
+pub(crate) struct Legend {
+    pub lines: Vec<Line<'static>>,
+    pub spots: Vec<(usize, Spot)>,
+}
+
+/// What a click on the entry of `hue` keeps on the map alone.
+fn solo_of(hue: &Hue) -> Option<Solo> {
+    match hue {
+        Hue::Site { name, .. } => Some(Solo::Site(name.to_string())),
+        Hue::Thread { tid, .. } => Some(Solo::Thread(*tid)),
+        _ => None,
+    }
+}
+
 /// The legend: at most `budget` lines of `width` characters.
-pub fn lines(app: &App, seen: &Seen, width: usize, budget: usize, now: Instant) -> Vec<Line<'static>> {
+pub(crate) fn lines(app: &App, seen: &Seen, width: usize, budget: usize, now: Instant) -> Legend {
     let truecolor = app.truecolor;
     let shading = !seen.hex && residency_shown(app);
     let dense = app.grid.dense && !seen.hex;
@@ -395,13 +412,17 @@ pub fn lines(app: &App, seen: &Seen, width: usize, budget: usize, now: Instant) 
     }
     memory.shown = if hidden > 0 { shown.iter().map(|h| (*h).clone()).collect() } else { HashSet::new() };
 
+    // The sites and threads come first, a line each.
+    let mut spots = vec![(0, Spot::Key(KeyCode::Char('c')))];
+    let solos = shown.iter().filter(|hue| hue.slot().is_some()).enumerate();
+    spots.extend(solos.filter_map(|(i, hue)| Some((header.len() + i, Spot::Solo(solo_of(hue)?)))));
     let mut lines = header;
     lines.extend(entries);
     if hidden > 0 {
         lines.push(Line::styled(clip(&format!("… and {hidden} more colors"), width), dim()));
     }
     lines.extend(footer);
-    lines
+    Legend { lines, spots }
 }
 
 /// The notes under the entries: what shades and bars mean, and the glyphs
@@ -536,6 +557,10 @@ mod tests {
 
     fn site(name: &str, slot: u32) -> Hue {
         Hue::Site { name: Arc::from(name), slot }
+    }
+
+    fn lines(app: &App, seen: &Seen, width: usize, budget: usize, now: Instant) -> Vec<Line<'static>> {
+        super::lines(app, seen, width, budget, now).lines
     }
 
     fn text(lines: &[Line]) -> Vec<String> {

@@ -19,13 +19,13 @@ use crate::heapview::{
     BLOCK_LIST_MAX_CELL, CellBlock, CountBy, Holder, Holders, call_site_name, cell_blocks, error_summary, line_text,
     settled_errors, short_name, site_name, site_text, stack_line,
 };
-use crate::legend;
+use crate::legend::{self, Legend};
 use crate::paint::{FillOf, Look, Seen};
 use crate::palette::{ColorMode, to_color};
 use crate::ui::corefile;
 use crate::ui::fit::drop_to_fit;
 use crate::ui::map::cell_style;
-use crate::ui::minimap::{MINIMAP_ROWS, draw_minimap_image, minimap_lines};
+use crate::ui::minimap::{MINIMAP_ROWS, draw_minimap_braille, draw_minimap_image};
 use crate::ui::{CURSOR_RGB, clip, dim, faint, thread_label};
 
 /// Lines of the inspector kept for the description of the cursor's cell
@@ -101,7 +101,7 @@ pub(super) fn draw_inspector(f: &mut Frame, area: Rect, beside: Option<Rect>, ap
     let [top, map_area, bottom] = Layout::vertical([
         Constraint::Min(4),
         Constraint::Length(if minimap_rows > 0 { minimap_rows + 2 } else { 0 }),
-        Constraint::Length(legend.len() as u16 + 1),
+        Constraint::Length(legend.lines.len() as u16 + 1),
     ])
     .areas(inner);
     if minimap_rows > 0 {
@@ -109,7 +109,14 @@ pub(super) fn draw_inspector(f: &mut Frame, area: Rect, beside: Option<Rect>, ap
     }
     let lines = description(app, seen, inner.width as usize, top.height as usize, BESIDE);
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), top);
-    f.render_widget(Paragraph::new(legend), bottom);
+    draw_legend_lines(f, bottom, app, legend);
+}
+
+fn draw_legend_lines(f: &mut Frame, area: Rect, app: &App, legend: Legend) {
+    for (line, spot) in legend.spots {
+        app.note(Rect { y: area.y + line as u16, height: 1, ..area }.intersection(area), spot);
+    }
+    f.render_widget(Paragraph::new(legend.lines), area);
 }
 
 /// The minimap in `area`, under its title.
@@ -117,10 +124,7 @@ fn draw_minimap(f: &mut Frame, area: Rect, app: &App) {
     match crate::graphics::graphics() {
         // An image where the terminal shows images.
         Some(g) => draw_minimap_image(f, area, app, g),
-        None => {
-            let lines = minimap_lines(app, area.width as usize, MINIMAP_ROWS as usize);
-            f.render_widget(Paragraph::new(lines), area);
-        }
+        None => draw_minimap_braille(f, area, app),
     }
 }
 
@@ -128,8 +132,8 @@ fn draw_minimap(f: &mut Frame, area: Rect, app: &App) {
 fn draw_legend(f: &mut Frame, area: Rect, app: &App, seen: &Seen) {
     let minimap_rows = if app.minimap && area.height >= 30 { MINIMAP_ROWS + 2 } else { 0 };
     let [top, map_area] = Layout::vertical([Constraint::Min(0), Constraint::Length(minimap_rows)]).areas(area);
-    let lines = legend::lines(app, seen, top.width as usize, top.height as usize, app.now());
-    f.render_widget(Paragraph::new(lines), top);
+    let legend = legend::lines(app, seen, top.width as usize, top.height as usize, app.now());
+    draw_legend_lines(f, top, app, legend);
     if minimap_rows > 0 {
         draw_minimap(f, map_area, app);
     }
@@ -152,7 +156,7 @@ pub(super) fn draw_whole(f: &mut Frame, area: Rect, app: &mut App, seen: &Seen) 
         draw_legend(f, side, app, seen);
     } else {
         lines.push(Line::raw(""));
-        lines.extend(legend::lines(app, seen, about.width as usize, usize::MAX, app.now()));
+        lines.extend(legend::lines(app, seen, about.width as usize, usize::MAX, app.now()).lines);
     }
     let total = rows(&lines, about.width as usize) as u16;
     let last = total.saturating_sub(about.height);

@@ -1116,9 +1116,8 @@ impl App {
     /// `s` on the map: keep only the site or thread holding the most bytes
     /// under the cursor, as the cell is drawn, or end solo mode.
     pub(super) fn toggle_solo(&mut self) {
-        if self.solo.take().is_some() {
-            self.set_status("solo off");
-            return;
+        if self.solo.is_some() {
+            return self.set_solo(None);
         }
         let Some(cursor) = self.grid.cursor else { return };
         let by = if self.color_mode == ColorMode::Thread { CountBy::Thread } else { CountBy::Site };
@@ -1134,6 +1133,15 @@ impl App {
             }
             Some((Holder::Thread(tid), _)) => Solo::Thread(tid),
             Some((Holder::Site(i), _)) => Solo::Site(holders.name(i).to_string()),
+        };
+        self.set_solo(Some(solo));
+    }
+
+    /// Keeps only the blocks of `solo` on the map, or ends that.
+    pub(super) fn set_solo(&mut self, solo: Option<Solo>) {
+        let Some(solo) = solo else {
+            self.solo = None;
+            return self.set_status("solo off");
         };
         if !self.color_mode.is_heap() {
             self.color_mode = ColorMode::Site;

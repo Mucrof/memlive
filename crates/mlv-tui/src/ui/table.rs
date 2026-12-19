@@ -161,11 +161,29 @@ pub(super) fn rows_shown(height: u16, notes: usize) -> usize {
     (height.saturating_sub(3) as usize).saturating_sub(notes)
 }
 
-pub(super) fn draw_listing(f: &mut Frame, area: Rect, app: &App, listing: Listing) {
-    draw_listing_with(f, area, app, listing, Rest::default());
+/// Where a table was drawn, for what its caller notes of it.
+pub(super) struct Places {
+    /// The rows there is room for, and the first one drawn.
+    area: Rect,
+    first: usize,
+    /// The columns drawn, each with where it begins and its width.
+    columns: Vec<(usize, u16, u16)>,
 }
 
-pub(super) fn draw_listing_with(f: &mut Frame, area: Rect, app: &App, listing: Listing, rest: Rest) {
+impl Places {
+    /// Where `column` is in `row`, if both are drawn.
+    pub(super) fn cell(&self, row: usize, column: usize) -> Option<Rect> {
+        let &(_, x, width) = self.columns.iter().find(|&&(i, ..)| i == column)?;
+        let y = self.area.y + u16::try_from(row.checked_sub(self.first)?).ok()?;
+        Some(Rect { x, y, width, height: 1 }.intersection(self.area)).filter(|cell| !cell.is_empty())
+    }
+}
+
+pub(super) fn draw_listing(f: &mut Frame, area: Rect, app: &App, listing: Listing) -> Places {
+    draw_listing_with(f, area, app, listing, Rest::default())
+}
+
+pub(super) fn draw_listing_with(f: &mut Frame, area: Rect, app: &App, listing: Listing, rest: Rest) -> Places {
     let Listing { title, list, mut columns, mut rows, selected } = listing;
     let Rest { notes, from, more } = rest;
     let width = area.width.saturating_sub(2);
@@ -213,11 +231,13 @@ pub(super) fn draw_listing_with(f: &mut Frame, area: Rect, app: &App, listing: L
     let heights = [Constraint::Min(0), Constraint::Length(notes.len() as u16)];
     let [with_titles, under] = Layout::vertical(heights).areas(block.inner(area));
     let [titles, below_titles] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(with_titles);
+    let mut places = Places { area: below_titles, first, columns: Vec::new() };
     let mut x = titles.x;
     for &(i, width) in &shown {
         if let Some(order) = columns[i].order {
             app.note(Rect { x, width, ..titles }.intersection(titles), Spot::Order(order));
         }
+        places.columns.push((i, x, width));
         x += width + 1;
     }
     if let Some(list) = list {
@@ -227,6 +247,7 @@ pub(super) fn draw_listing_with(f: &mut Frame, area: Rect, app: &App, listing: L
     f.render_widget(block, area);
     f.render_stateful_widget(table, with_titles, &mut state);
     f.render_widget(Paragraph::new(notes), under);
+    places
 }
 
 #[cfg(test)]
@@ -258,7 +279,7 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
         let app = App::new(TargetSummary::default());
         let listing = Listing { title: String::new(), list: None, columns, rows, selected };
-        term.draw(|f| draw_listing(f, f.area(), &app, listing)).unwrap();
+        term.draw(|f| drop(draw_listing(f, f.area(), &app, listing))).unwrap();
         let buf = term.backend().buffer();
         let line = |y| (0..width).map(|x| buf[(x, y)].symbol()).collect::<String>();
         (line(1).trim_matches(['│', ' ']).to_string(), line(height - 1).trim_matches(['└', '─', '┘', ' ']).to_string())

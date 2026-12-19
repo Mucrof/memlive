@@ -3,13 +3,16 @@
 
 use mlv_core::pages::PAGE_SIZE;
 use mlv_core::units::format_size_short;
+use mlv_core::{Model, Vma};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
 
 use crate::app::App;
 use crate::palette::{kind_rgb, to_color};
+use crate::spots::Spot;
 
 /// Rows of braille the minimap takes.
 pub(super) const MINIMAP_ROWS: u16 = 8;
@@ -32,19 +35,17 @@ fn lit_by(app: &App) -> &'static str {
 /// shows has a lighter background. Where the terminal shows images, the minimap
 /// is one instead (`draw_minimap_image`); braille works in every terminal and
 /// through tmux.
-pub(super) fn minimap_lines(app: &App, width: usize, rows: usize) -> Vec<Line<'static>> {
+pub(super) fn draw_minimap_braille(f: &mut Frame, area: Rect, app: &App) {
     let view = app.view();
-    // Reservations without access hold no memory (glibc's arenas reserve 64
-    // MiB each), and the rings of memlive's own agent are not the
-    // program's: both would only crowd out its memory.
-    let vmas: Vec<&mlv_core::Vma> =
-        view.vmas().filter(|v| v.start < 1 << 63 && !v.perms.is_none() && !v.is_the_agents()).collect();
+    let (width, rows) = (area.width as usize, MINIMAP_ROWS as usize);
+    let vmas = end_to_end(view);
     let total: u64 = vmas.iter().map(|v| v.len()).sum();
     let (pw, ph) = (width * 2, rows * 4);
     if total == 0 || pw == 0 {
-        return Vec::new();
+        return;
     }
     let per_dot = total.div_ceil((pw * ph) as u64).next_multiple_of(PAGE_SIZE);
+    app.note(below_title(area), Spot::Minimap(per_dot * 4 * pw as u64, per_dot * 2));
     let scanned = !view.residency().is_empty();
     let mut lit = vec![false; pw * ph];
     let mut kinds = vec![[0u64; mlv_core::VmaKind::ALL.len()]; width * rows];
@@ -97,7 +98,33 @@ pub(super) fn minimap_lines(app: &App, width: usize, rows: usize) -> Vec<Line<'s
             .collect();
         lines.push(Line::from(spans));
     }
-    lines
+    f.render_widget(Paragraph::new(lines), area);
+}
+
+/// The minimap's rows, below its title.
+fn below_title(area: Rect) -> Rect {
+    Rect { y: area.y + 1, height: area.height.saturating_sub(1), ..area }
+}
+
+/// The mappings that the minimap shows, one after the other.
+///
+/// Reservations without access hold no memory (glibc's arenas reserve 64 MiB
+/// each), and the rings of memlive's own agent are not the program's: both
+/// would only crowd out its memory.
+fn end_to_end(view: &Model) -> Vec<&Vma> {
+    view.vmas().filter(|v| v.start < 1 << 63 && !v.perms.is_none() && !v.is_the_agents()).collect()
+}
+
+/// The address of the byte `at` of those mappings laid end to end, if they are
+/// that long.
+pub(crate) fn address_at(view: &Model, mut at: u64) -> Option<u64> {
+    for v in end_to_end(view) {
+        if at < v.len() {
+            return Some(v.start + at);
+        }
+        at -= v.len();
+    }
+    None
 }
 
 /// The minimap as an image, where the terminal shows images: a pixel per equal
@@ -109,12 +136,12 @@ pub(super) fn draw_minimap_image(f: &mut Frame, area: Rect, app: &App, g: crate:
         return;
     }
     let view = app.view();
-    let vmas: Vec<&mlv_core::Vma> =
-        view.vmas().filter(|v| v.start < 1 << 63 && !v.perms.is_none() && !v.is_the_agents()).collect();
+    let vmas = end_to_end(view);
     let total: u64 = vmas.iter().map(|v| v.len()).sum();
-    let image_area = Rect { y: area.y + 1, height: area.height - 1, ..area };
-    let (_, w, h) = crate::graphics::image_size(g, image_area);
+    let image_area = below_title(area);
+    let (cell, w, h) = crate::graphics::image_size(g, image_area);
     let per_pixel = total.div_ceil((w as u64 * h as u64).max(1)).next_multiple_of(PAGE_SIZE);
+    app.note(image_area, Spot::Minimap(per_pixel * w as u64 * cell.1 as u64, per_pixel * cell.0 as u64));
     let scanned = !view.residency().is_empty();
     f.render_widget(
         Line::styled(

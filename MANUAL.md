@@ -408,9 +408,14 @@ A click does what the thing under the pointer is for:
 - A row of a list selects it, and a double click does what Enter does
   there: it shows a mapping, a site's blocks, a thread's stack or what a
   scan found on the map. In a core file's Threads tab, a click on a
-  function goes into the call stack.
+  function goes into the call stack, and in the Sites tab, one on the ▸
+  by a site shows its call paths.
 - On the map, a click moves the cursor, a double click zooms in, and a
-  drag selects.
+  drag selects. In the hex view, a click moves the cursor to that byte, and a
+  double click follows the pointer there. A click on the minimap goes to what
+  it shows there.
+- In the legend, a site or a thread is soloed, as with `s`, and a second click
+  ends that. The legend's title goes to the next color mode, as `c` does.
 - On the timeline, a click shows that moment, paused, and a drag goes
   through time. The right end is the present again. A click on a mark or its
   name goes to the mark's very moment. In the full-screen timeline, a click or

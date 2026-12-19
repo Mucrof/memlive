@@ -28,6 +28,7 @@ use crate::app::{App, HEX_ROW_BYTES, HexSource};
 use crate::chunks;
 use crate::paint::{CURSOR_BYTES, Painter, Seen};
 use crate::palette::{Hue, darken, to_color};
+use crate::spots::Spot;
 use crate::ui::fit::{drop_to_fit, first_parts};
 use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, addr_text, clip, cursor_style, dim, faint};
 
@@ -61,6 +62,33 @@ const CLOSE: LineLayout = LineLayout { digits: 12, bytes: 13, text: 13 + BYTES_W
 /// laid out with room between their parts, and closed up.
 pub(super) const ROOMY_WIDTH: u16 = 2 + ROOMY.text + 16 + 1;
 pub(super) const CLOSE_WIDTH: u16 = 2 + CLOSE.text + 16;
+
+impl LineLayout {
+    /// That of a view `width` columns wide, its borders included.
+    fn of(width: u16) -> LineLayout {
+        if width >= ROOMY_WIDTH { ROOMY } else { CLOSE }
+    }
+
+    /// The column where the digits of byte `b` of a line begin.
+    fn digits_of(&self, b: u16) -> u16 {
+        self.bytes + b / 8 * 25 + b % 8 * 3
+    }
+}
+
+/// Has a click on a byte of the hex view in `area`, or on its character, find
+/// it. Not as the bytes are drawn: a frame can copy the view from the one
+/// before.
+pub(super) fn note_bytes(app: &App, area: Rect) {
+    let Some(hex) = &app.hex else { return };
+    let inner = Block::bordered().inner(area);
+    let (layout, lines) = (LineLayout::of(area.width), inner.height.saturating_sub(2));
+    for b in 0..HEX_ROW_BYTES as u16 {
+        for (x, width) in [(layout.digits_of(b), 2), (layout.text + b, 1)] {
+            let column = Rect { x: inner.x + x, y: inner.y, width, height: lines };
+            app.note(column.intersection(inner), Spot::Byte(hex.top.saturating_add(b.into())));
+        }
+    }
+}
 
 /// How often the bytes of the program are read again while the hex view
 /// shows them: four times a second.
@@ -175,7 +203,7 @@ pub(super) fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
     seen.hex_bytes = bytes_from(&pages, hex.cursor, CURSOR_BYTES);
     let mut colors = Colors { painter: Painter::with_cells_of(app, 1), cells: Vec::new(), behind: HashMap::new() };
     let truecolor = app.truecolor;
-    let layout = if area.width >= ROOMY_WIDTH { ROOMY } else { CLOSE };
+    let layout = LineLayout::of(area.width);
     let buf = f.buffer_mut();
     // Everything within the view: on a narrow screen, the text would run on
     // into the inspector.
@@ -236,7 +264,7 @@ pub(super) fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
                     };
                     for (j, byte) in bytes.iter().enumerate() {
                         let b = w * 8 + j;
-                        let x = x0 + w as u16 * 25 + j as u16 * 3;
+                        let x = inner.x + layout.digits_of(b as u16);
                         let style = match () {
                             _ if addr + b as u64 == hex.cursor => cursor_style(truecolor),
                             _ if hits[b] => text.patch(hit_style()),
@@ -283,7 +311,7 @@ pub(super) fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
                 }
                 if hex.cursor >= addr && hex.cursor < addr + HEX_ROW_BYTES {
                     let off = (hex.cursor - addr) as u16;
-                    put(x0 + off / 8 * 25 + off % 8 * 3, sy, "▒▒", Style::new().fg(Color::White));
+                    put(inner.x + layout.digits_of(off), sy, "▒▒", Style::new().fg(Color::White));
                 }
             }
         }

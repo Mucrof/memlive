@@ -27,6 +27,7 @@ use std::ops::Range;
 use mlv_core::units::{addr_width, format_size_short};
 use ratatui::Frame;
 use ratatui::buffer::{Buffer, CellDiffOption};
+use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
@@ -77,6 +78,7 @@ mod threads;
 pub(crate) use hex::hit_style;
 pub(crate) use hints::note_keys;
 pub use map::{GHOST, HIT, flash_rgb, ghost_rgb};
+pub(crate) use minimap::address_at;
 
 /// Narrowest inspector; it also takes the columns the grid cannot use,
 /// up to [`INSPECTOR_MAX_WIDTH`], which leaves room for long names in the
@@ -292,6 +294,7 @@ fn draw_map_tab(f: &mut Frame, body: Rect, all: Rect, app: &mut App, plan: BodyP
             ((plan != BodyPlan::Draw).then(|| copy_area(f.buffer_mut(), map)), seen)
         }
     };
+    hex::note_bytes(app, map);
     if app.inspector.open {
         draw_whole(f, all, app, &seen);
         // What it covers takes no clicks.
@@ -305,6 +308,9 @@ fn draw_map_tab(f: &mut Frame, body: Rect, all: Rect, app: &mut App, plan: BodyP
         if map.height > 2 {
             let line = legend::line(app, &seen, width as usize, app.now());
             f.buffer_mut().set_line(map.x + 1, map.bottom() - 1, &line, width);
+            let title = line.spans.first().map_or(0, Span::width) as u16;
+            let title = Rect { x: map.x + 1, y: map.bottom() - 1, width: title.min(width), height: 1 };
+            app.note(title, Spot::Key(KeyCode::Char('c')));
         }
         draw_strip(f, strip, app, &seen);
     }

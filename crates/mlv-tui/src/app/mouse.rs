@@ -8,10 +8,12 @@ use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 
-use crate::app::{App, Tab};
+use crate::app::{App, HEX_ROW_BYTES, Tab};
+use crate::heapview::SitesLine;
 use crate::lists::List;
 use crate::spots::Spot;
 use crate::timeview::Columns;
+use crate::ui::address_at;
 
 /// The longest time between the two presses of a double click, as long as most
 /// desktops have it.
@@ -116,14 +118,14 @@ impl App {
         let again = self.pointer.presses.press(x, y, now);
         let spot = self.spots.borrow().at(x, y);
         match spot {
-            Some((area, spot)) => self.click(spot, x - area.x, again),
+            Some((area, spot)) => self.click(spot, (x - area.x, y - area.y), again),
             None => self.click_map(x, y, again),
         }
     }
 
-    /// A click on `spot`, so many `columns` into it, or the second one of a
-    /// double click (`again`).
-    fn click(&mut self, spot: Spot, columns: u16, again: bool) -> bool {
+    /// A click on `spot`, so many `columns` and `rows` into it, or the second one
+    /// of a double click (`again`).
+    fn click(&mut self, spot: Spot, (columns, rows): (u16, u16), again: bool) -> bool {
         match spot {
             // The titles may have moved as the first click showed its tab.
             Spot::Tab(_) if again => return false,
@@ -134,8 +136,27 @@ impl App {
                     self.press_key(KeyCode::Enter);
                 }
             }
-            // Where the titles stand can have changed with the first click.
-            Spot::Order(_) if again => return false,
+            // The first click did all there is to do, and can have changed
+            // what stands where.
+            Spot::Order(_) | Spot::Paths(_) | Spot::Solo(_) if again => return false,
+            Spot::Paths(row) => {
+                self.select_row(List::Sites, row);
+                let open = self.sites.open.clone();
+                let is_open = matches!(self.sites_lines().get(row), Some(SitesLine::Site(site)) if open == Some(site.name.clone()));
+                self.press_key(KeyCode::Char(if is_open { 'h' } else { 'l' }));
+            }
+            Spot::Byte(first) => {
+                self.hex_jump(first.saturating_add(rows as u64 * HEX_ROW_BYTES), false);
+                if again {
+                    self.press_key(KeyCode::Enter);
+                }
+            }
+            Spot::Solo(solo) => self.set_solo(Some(solo).filter(|solo| self.solo.as_ref() != Some(solo))),
+            Spot::Minimap(per_row, per_column) => {
+                let at = rows as u64 * per_row + columns as u64 * per_column;
+                let Some(addr) = address_at(self.view(), at) else { return false };
+                self.jump_to(addr);
+            }
             Spot::Order(order) => self.sort_by(order),
             // A click that only meant to bring the terminal to the front must
             // not end the session.

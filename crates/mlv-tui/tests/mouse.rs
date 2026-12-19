@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use mlv_core::memory::MemoryReader;
+use mlv_core::pages::{PageFlags, PageRun};
 use mlv_core::pointers::{Holder, PointerHit};
 use mlv_core::vma::classify;
 use mlv_core::walk::{HeapWalk, WalkedArena};
@@ -13,6 +15,7 @@ use mlv_core::{Body, Event, Message, Perms, Source, Vma};
 use mlv_format::biography::Biography;
 use mlv_tui::app::{BiographyState, BiographyView, FindingsKind, FindingsState, FindingsView, Found, SortKey, Tab};
 use mlv_tui::heapview::{SiteSort, Solo};
+use mlv_tui::palette::ColorMode;
 use mlv_tui::{App, TargetSummary, ui};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -455,6 +458,130 @@ fn a_click_on_the_unread_messages_shows_them() {
     let at = Screen::of(&mut app, SIZES[1]).at("⚠ 1");
     assert!(click(&mut app, at));
     assert_eq!(app.tab, Tab::Help);
+}
+
+struct Bytes;
+
+impl MemoryReader for Bytes {
+    fn read(&self, addr: u64, buf: &mut [u8]) -> Result<usize, String> {
+        // Each word points a block further, and each byte is its address's.
+        for (i, b) in buf.iter_mut().enumerate() {
+            let at = addr + i as u64;
+            *b = ((at & !7) + 0x100).to_le_bytes()[at as usize % 8];
+        }
+        Ok(buf.len())
+    }
+}
+
+/// A click on a byte in the hex view, or on its character, puts the cursor on
+/// it, and a double click follows the pointer there, as Enter does.
+#[test]
+fn a_click_on_a_byte_puts_the_cursor_on_it() {
+    for size in SIZES {
+        let mut app = program().with_memory(Box::new(Bytes));
+        let runs = vec![PageRun { start: ARENA, end: ARENA + 0x10000, flags: PageFlags(PageFlags::PRESENT) }];
+        let scan = Body::PageRuns { start: ARENA, end: ARENA + 0x10000, runs };
+        app.ingest(Message::Events(vec![Event::new(3 * S, Source::PageScan, scan)]));
+        app.jump_to(block(0));
+        press_key(&mut app, KeyCode::Char('x'));
+        // A line of the first block: its first digits, and its characters.
+        let start = block(0) + 0x20;
+        let line = "20 11 00 00 00 7f 00 00  28 11 00 00 00 7f 00 00";
+        let (digits, y) = Screen::of(&mut app, size).at(line);
+        for (dx, byte) in [(0, 0), (1, 0), (3, 1), (21, 7), (25, 8), (46, 15)] {
+            assert!(click(&mut app, (digits + dx, y)), "{dx} at {size:?}");
+            assert_eq!(app.hex.as_ref().unwrap().cursor, start + byte, "{dx} at {size:?}");
+            assert_eq!(Screen::of(&mut app, size).at(line).1, y, "the lines hold still");
+        }
+        let shown = Screen::of(&mut app, size);
+        let cursor = (0..size.0).find(|&x| x > digits + 48 && shown.0[(x, y)].bg == shown.0[(digits + 46, y)].bg);
+        let text = cursor.expect("the cursor is on the character too") - 15;
+        for byte in [0, 9, 15] {
+            assert!(click(&mut app, (text + byte, y)));
+            assert_eq!(app.hex.as_ref().unwrap().cursor, start + u64::from(byte), "at {size:?}");
+        }
+        double_click(&mut app, (digits + 25, y), size);
+        assert_eq!(app.hex.as_ref().unwrap().cursor, block(1) + 0x28, "at {size:?}");
+        assert!(app.status().unwrap().starts_with("followed "), "{:?}", app.status());
+    }
+}
+
+/// A click on a site in the legend keeps its blocks alone on the map, another on
+/// it ends that, and the legend's title goes to the next color mode.
+#[test]
+fn a_click_in_the_legend_singles_out_a_site() {
+    for size in &SIZES[1..] {
+        let mut app = program();
+        app.grid.fit = false;
+        app.grid.bytes_per_cell = 256;
+        app.jump_to(block(0));
+        app.color_mode = ColorMode::Site;
+        let screen = Screen::of(&mut app, *size);
+        let legend = screen.at("color: allocation site (c)");
+        let rows = screen.rows();
+        let y = (legend.1..size.1).find(|&y| rows[y as usize].contains("site_03")).expect("the legend names it");
+        let at = screen.within(y, "site_03");
+        assert!(click(&mut app, at), "at {size:?}");
+        assert_eq!(app.solo, Some(Solo::Site("site_03".into())), "at {size:?}");
+        let at = {
+            let screen = Screen::of(&mut app, *size);
+            let legend = screen.at("color: allocation site (c)").1;
+            let y = (legend..size.1).find(|&y| screen.row(y).contains("site_03")).expect("still");
+            screen.within(y, "site_03")
+        };
+        assert!(click(&mut app, at));
+        assert_eq!(app.solo, None, "at {size:?}");
+        let title = Screen::of(&mut app, *size).at("color: allocation site (c)");
+        assert!(click(&mut app, title));
+        assert_eq!(app.color_mode, ColorMode::Thread);
+    }
+    // On a small terminal, its title on the map's border.
+    let mut app = program();
+    app.color_mode = ColorMode::Site;
+    let at = Screen::of(&mut app, SIZES[0]).at("site (c)");
+    assert!(click(&mut app, at));
+    assert_eq!(app.color_mode, ColorMode::Thread);
+}
+
+/// A click on the minimap goes to the memory it shows there.
+#[test]
+fn a_click_on_the_minimap_goes_there() {
+    for size in &SIZES[1..] {
+        let mut app = program();
+        press_key(&mut app, KeyCode::Char('M'));
+        app.clear_status();
+        app.grid.fit = false;
+        app.grid.bytes_per_cell = 4096;
+        let mut last = 0;
+        for (x, y) in [(0, 1), (9, 2), (3, 5)] {
+            // What the inspector says above it takes more or fewer lines.
+            let title = Screen::of(&mut app, *size).at("minimap · a dot is ");
+            assert!(click(&mut app, (title.0 + x, title.1 + y)), "{x}, {y} at {size:?}");
+            let cursor = app.grid.cursor.unwrap();
+            assert!(cursor >= last && app.view().vma_at(cursor).is_some(), "{cursor:#x} at {size:?}");
+            last = cursor + 1;
+            // The part of it that the map now shows is lighter.
+            let shown = Screen::of(&mut app, *size);
+            let title = shown.at("minimap · a dot is ");
+            assert_ne!(shown.0[(title.0 + x, title.1 + y)].bg, Color::Reset, "{x}, {y} at {size:?}");
+        }
+    }
+}
+
+/// The mark by a site shows its call paths, and hides them again.
+#[test]
+fn the_mark_by_a_site_opens_its_call_paths() {
+    for size in SIZES {
+        let mut app = program();
+        app.tab = Tab::Sites;
+        let (x, y) = Screen::of(&mut app, size).at("site_04");
+        assert!(click(&mut app, (x - 2, y)), "at {size:?}");
+        assert_eq!((app.sites.open.as_deref(), app.sites.selected), (Some("site_04"), 4));
+        let screen = Screen::of(&mut app, size);
+        assert!(screen.row(y).contains("▾ site_04") && screen.row(y + 1).contains("└ ← main"), "at {size:?}");
+        assert!(click(&mut app, (x - 2, y)));
+        assert_eq!((app.sites.open.as_deref(), app.sites.selected), (None, 4), "at {size:?}");
+    }
 }
 
 /// The rows of a list hold still while the selected one moves among them. The
