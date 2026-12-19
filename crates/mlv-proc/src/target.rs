@@ -679,6 +679,12 @@ pub fn thread_exiting(pid: u32, tid: u32) -> bool {
     read_text(thread_path(pid, tid, "stat")).ok().is_none_or(|s| exiting(&s))
 }
 
+/// Whether process `pid` has memory to look at. It has none once every thread
+/// of it has begun to exit.
+pub fn has_memory(pid: u32) -> bool {
+    !thread_exiting(pid, memory_thread(pid))
+}
+
 /// When thread `tid` of process `pid` started, in clock ticks since boot,
 /// if it has not exited. A thread's id names it while it runs, and may name
 /// another process once it has exited: if the thread has the same start

@@ -12,13 +12,15 @@ mod common;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{Pipeline, is_root, snapshot};
 use mlv_core::focus::Focus;
 use mlv_core::pages::{PAGE_SIZE, Sharers};
+use mlv_core::{Body, Message};
 use mlv_proc::residency::SharedMaps;
 use mlv_proc::sharing::{SharingScanner, SharingWatcher};
+use mlv_proc::target::{MapsRead, read_maps};
 
 const CHILD: &str = "MLV_SHARING_TARGET";
 const PAGES: u64 = 1024;
@@ -77,6 +79,9 @@ fn sharing_target() {
     std::io::stdin().read_line(&mut line).unwrap();
 }
 
+/// How this test binary runs as the target.
+const AS_TARGET: [&str; 4] = ["--exact", "sharing_target", "--nocapture", "--test-threads=1"];
+
 fn pages_with(runs: &[(u64, u64, u8)], code: impl Fn(u8) -> bool) -> u64 {
     runs.iter().filter(|r| code(r.2)).map(|r| (r.1 - r.0) / PAGE_SIZE).sum()
 }
@@ -85,7 +90,7 @@ fn pages_with(runs: &[(u64, u64, u8)], code: impl Fn(u8) -> bool) -> u64 {
 fn pages_copied_after_a_fork_become_private() {
     let mut child = Reap(
         Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "sharing_target", "--nocapture", "--test-threads=1"])
+            .args(AS_TARGET)
             .env(CHILD, "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -151,4 +156,55 @@ fn pages_copied_after_a_fork_become_private() {
     assert_eq!((c.total(), c_written.private), (PAGES, WRITTEN), "{c:?}");
     assert_eq!(if is_root() { c.with_one } else { c.shared }, PAGES - WRITTEN, "{c:?}");
     writeln!(child.0.stdin.as_mut().unwrap()).unwrap();
+}
+
+/// The view goes on when the program watched executes another, whose memory is
+/// not the one the watcher opened the page map of.
+#[test]
+fn the_program_executed_is_watched_too() {
+    let exe = std::env::current_exe().unwrap();
+    let shell = common::shell_to_execute(&exe, &AS_TARGET).env(CHILD, "1").spawn();
+    let mut child = Reap(shell.expect("starting the shell"));
+    let pid = child.0.id();
+    let (tx, rx) = mlv_core::pipeline();
+    let (maps, focus) = (Arc::new(SharedMaps::default()), Arc::new(Focus::default()));
+    let mappings = || {
+        let MapsRead::Live(vmas) = read_maps(pid).unwrap() else { panic!("gone") };
+        maps.publish(&vmas);
+        vmas
+    };
+    // What the watcher tells of `[start, end)` once it finds pages there.
+    let told = |start: u64, end: u64| {
+        focus.set(start, end);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Ok(message) = rx.recv_timeout(left) else { panic!("no page of {start:#x} to {end:#x} was told") };
+            let Message::Events(batch) = message else { continue };
+            let found = batch.into_iter().find_map(|e| match e.body {
+                Body::Sharing { start: s, end: e, runs } if (s, e) == (start, end) => Some(runs),
+                _ => None,
+            });
+            if let Some(runs) = found.filter(|runs| !runs.is_empty()) {
+                return runs;
+            }
+        }
+    };
+    focus.set_sharing(true);
+    let stack = mappings().into_iter().find(|v| v.name.as_deref() == Some("[stack]")).expect("the shell's stack");
+    let _watcher = SharingWatcher::spawn(pid, None, maps.clone(), focus.clone(), tx);
+    told(stack.start, stack.end);
+
+    writeln!(child.0.stdin.as_mut().unwrap()).unwrap();
+    let mut out = BufReader::new(child.0.stdout.take().unwrap());
+    let base = loop {
+        let mut line = String::new();
+        assert!(out.read_line(&mut line).unwrap() > 0, "the target said nothing");
+        if let Some(hex) = line.split_whitespace().find_map(|w| w.strip_prefix("0x")) {
+            break u64::from_str_radix(hex, 16).unwrap();
+        }
+    };
+    mappings();
+    let runs = told(base, base + PAGES * PAGE_SIZE);
+    assert_eq!(pages_with(&runs, |code| code != Sharers::PRIVATE), PAGES, "all shared with its child: {runs:x?}");
 }

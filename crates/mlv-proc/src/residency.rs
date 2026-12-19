@@ -401,6 +401,9 @@ enum Outcome {
     Continue,
     /// The process is gone or the viewer quit.
     Stop,
+    /// Nothing uses the memory scanned any more: the program executed
+    /// another, which has its own, or is about to end.
+    Released,
 }
 
 /// Write heat: clearing the target's soft-dirty bits, after which the kernel
@@ -540,12 +543,25 @@ fn run(
             cfg.whole_at_rest.is_some_and(|every| st.rest.rests(pid, &mappings, soft_dirty, !lost.is_empty(), every));
         if !rests && !targets.is_empty() {
             let view = focus.get();
-            if let Outcome::Stop = scan_focus(&mut scanner, &targets, view, tx, &mut st, pin) {
-                return;
-            }
             let budget = cfg.background_budget;
-            if let Outcome::Stop = scan_background(&mut scanner, &targets, &mappings, view, budget, tx, &mut st, pin) {
-                return;
+            let scanned = match scan_focus(&mut scanner, &targets, view, tx, &mut st, pin) {
+                Outcome::Continue => scan_background(&mut scanner, &targets, &mappings, view, budget, tx, &mut st, pin),
+                other => other,
+            };
+            match scanned {
+                Outcome::Continue => {}
+                Outcome::Stop => return,
+                Outcome::Released => match open_again(pid) {
+                    Some(Ok(new)) => (scanner, st) = (new, State::default()),
+                    Some(Err(e)) => {
+                        let text = format!("which pages of the program it executed are in RAM is not known: {e:#}");
+                        let _ = tx.send(Message::warning(monotonic_ns(), mlv_core::Collector::Pages, text));
+                        return;
+                    }
+                    // It ends, which its pin tells soon.
+                    None if pin.is_some() => {}
+                    None => return,
+                },
             }
         }
         let busy = started.elapsed();
@@ -553,6 +569,19 @@ fn run(
         // Woken early by the program's end, which the loop then sees.
         stop.sleep(pause, pin.and_then(Pin::fd));
     }
+}
+
+/// The page map of process `pid` as it is now, after the memory of the one
+/// before was let go, or why it cannot be opened. `None` if the program is
+/// ending. The process may be another by now, if the program has ended and its
+/// pid is in use again: nothing found there is sent (see [`send`]).
+fn open_again(pid: u32) -> Option<Result<PageScanner>> {
+    if !crate::target::has_memory(pid) {
+        return None;
+    }
+    let opened = PageScanner::open(pid);
+    // An error means nothing if the program has begun to end since.
+    (opened.is_ok() || crate::target::has_memory(pid)).then_some(opened)
 }
 
 /// Scans `[start, end)` piece by piece (see [`SharedMaps::pieces`]), in
@@ -574,7 +603,7 @@ fn scan_pieces(
             match scanner.scan(pos, end, MAX_PAGES_A_CALL, out) {
                 Ok(walked) if walked > pos => pos = walked,
                 Ok(_) => break,
-                Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Outcome::Stop,
+                Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Outcome::Released,
                 // The mapping may have disappeared since the poller saw it.
                 Err(_) => break,
             }
@@ -588,14 +617,21 @@ fn found(ts: u64, start: u64, end: u64, runs: Vec<PageRun>) -> Event {
     Event::new(ts, Source::PageScan, Body::PageRuns { start, end, runs })
 }
 
-/// Sends what a scan found, if the program had not ended when it was over:
-/// its page map, opened while it ran, reads as empty after its end, which no
-/// page of the program's is.
-fn send(tx: &SyncSender<Message>, pin: Option<&Pin>, found: Vec<Event>) -> Outcome {
-    if pin.is_some_and(Pin::ended) || tx.send(Message::Events(found)).is_err() {
+/// Sends what `scanner` found, if it is still true of the program: not if it
+/// had ended when the scan was over, nor if it had let go of the memory, which
+/// comes first (see `pagemap`). A program of a GiB is not told to have ended
+/// until its pages have been given back.
+fn send(tx: &SyncSender<Message>, pin: Option<&Pin>, scanner: &PageScanner, found: Vec<Event>) -> Outcome {
+    if pin.is_some_and(Pin::ended) {
         return Outcome::Stop;
     }
-    Outcome::Continue
+    if !scanner.in_use() {
+        return Outcome::Released;
+    }
+    match tx.send(Message::Events(found)) {
+        Ok(()) => Outcome::Continue,
+        Err(_) => Outcome::Stop,
+    }
 }
 
 /// What of `runs`, sorted and disjoint, lies in `[start, end)`.
@@ -618,21 +654,21 @@ fn scan_focus(
     let Some((start, end)) = view else { return Outcome::Continue };
     let ts = monotonic_ns();
     let mut runs = Vec::new();
-    if let Outcome::Stop = scan_pieces(scanner, targets, start, end, &mut runs) {
-        return Outcome::Stop;
+    if let Outcome::Released = scan_pieces(scanner, targets, start, end, &mut runs) {
+        return Outcome::Released;
     }
     let key = ((start, end), hash_runs(&runs));
     let lost = std::mem::take(&mut st.focus_lost);
     if st.last_focus == Some(key) {
         let again: Vec<Event> = lost.iter().map(|(s, e)| found(ts, s, e, clipped(&runs, s, e))).collect();
-        return if again.is_empty() { Outcome::Continue } else { send(tx, pin, again) };
+        return if again.is_empty() { Outcome::Continue } else { send(tx, pin, scanner, again) };
     }
     st.last_focus = Some(key);
     // The model holds this scan of the range now: what the background sent
     // of it before tells nothing of the model any more, and a page back as
     // it was then must be sent again once the view has moved on.
     st.background_sent.retain(|&(s, e), _| e <= start || s >= end);
-    send(tx, pin, vec![found(ts, start, end, runs)])
+    send(tx, pin, scanner, vec![found(ts, start, end, runs)])
 }
 
 /// Scans the rest of the address space, from where the last round stopped,
@@ -709,7 +745,7 @@ fn scan_background(
         let began = Instant::now();
         let walk_end = match scanner.scan(from, till, 0, &mut runs) {
             Ok(w) => w.max(from + mlv_core::pages::PAGE_SIZE).min(till),
-            Err(err) if err.raw_os_error() == Some(libc::ESRCH) => return Outcome::Stop,
+            Err(err) if err.raw_os_error() == Some(libc::ESRCH) => return Outcome::Released,
             Err(_) => e, // mapping vanished: skip it
         };
         called = true;
@@ -730,8 +766,9 @@ fn scan_background(
         if st.last_focus.is_some_and(|((start, end), _)| start < walk_end && from < end) {
             st.last_focus = None;
         }
-        if let Outcome::Stop = send(tx, pin, vec![found(ts, from, walk_end, runs)]) {
-            return Outcome::Stop;
+        match send(tx, pin, scanner, vec![found(ts, from, walk_end, runs)]) {
+            Outcome::Continue => {}
+            other => return other,
         }
     }
     Outcome::Continue

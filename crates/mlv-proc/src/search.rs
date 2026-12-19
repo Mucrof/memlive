@@ -133,6 +133,9 @@ impl Memory for Live {
             // The mapping has gone since the list of them was read.
             _ => end,
         };
+        if !self.pages.in_use() {
+            return Err(memory::explain(&std::io::Error::from_raw_os_error(libc::ESRCH)));
+        }
         let held = self.runs.iter().filter(|r| {
             r.flags.has(PageFlags::PRESENT) && !r.flags.has(PageFlags::ZERO) && !r.flags.has(PageFlags::GUARD)
         });

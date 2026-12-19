@@ -7,7 +7,9 @@
 //! has, where the C library changed one again in the moment after the program
 //! did. The program (`maps_anew.c` of mlv-testkit) does each a few times; its
 //! recording is replayed to the end. As root, eBPF follows the
-//! program; without, the agent in a program memlive starts, or polling.
+//! program; without, the agent in a program memlive starts, or polling. The
+//! same where a shell that memlive started executes the program, as a script
+//! that ends in `exec` does: the program's memory is then not the shell's.
 #![cfg(feature = "collect")]
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -122,5 +124,9 @@ fn pages_of_memory_mapped_anew_are_known() {
     let memlive = record(&out, &["--", exe]).output().unwrap();
     assert!(memlive.status.success(), "{}", String::from_utf8_lossy(&memlive.stderr));
     assert_eq!(lost(&out), none, "started by memlive");
+    let out = dir.join("executed.mlvr");
+    let memlive = record(&out, &["--", "sh", "-c", "sleep 0.2; exec \"$0\"", exe]).output().unwrap();
+    assert!(memlive.status.success(), "{}", String::from_utf8_lossy(&memlive.stderr));
+    assert_eq!(lost(&out), none, "executed by a shell");
     let _ = std::fs::remove_dir_all(&dir);
 }

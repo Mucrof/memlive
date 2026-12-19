@@ -11,6 +11,17 @@
 //! Opening pagemap needs only ptrace *read* access, so this works without
 //! root for processes of the same user. Without CAP_SYS_ADMIN the kernel hides
 //! physical frame numbers, which memlive does not need.
+//!
+//! # Memory nothing uses any more
+//!
+//! The kernel ties an open page map to the memory the process has at that
+//! moment. The program lets go of it as it ends, and as it executes another
+//! program, which gets memory of its own. The kernel then gives the pages
+//! back, which takes some 100 ms for a GiB on the development machine. Most
+//! kernels let a scan look on: it finds fewer and fewer pages and then none,
+//! without an error. Newer ones fail it with ESRCH. Reading the file tells on
+//! every kernel: it gives no bytes from the moment the memory is let go (see
+//! [`PageScanner::in_use`]).
 
 use std::fs::File;
 use std::io;
@@ -154,6 +165,16 @@ fn push_run(out: &mut Vec<PageRun>, run: PageRun) {
     out.push(run);
 }
 
+/// Reads the entries of `pagemap` from page `first` on, eight bytes each, of
+/// pages below the top of user space. Fails with ESRCH once nothing uses the
+/// memory it was opened for.
+pub(crate) fn read_entries(pagemap: &File, first: u64, out: &mut [u8]) -> io::Result<usize> {
+    match pagemap.read_at(out, first * 8) {
+        Ok(0) if !out.is_empty() => Err(io::Error::from_raw_os_error(libc::ESRCH)),
+        read => read,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
     /// The PAGEMAP_SCAN ioctl (Linux 6.7 and later).
@@ -209,6 +230,14 @@ impl PageScanner {
         self.method
     }
 
+    /// Whether the memory scanned is still in use: if it is, what the scans
+    /// until now found is true of it. Takes about 2 µs.
+    pub fn in_use(&self) -> bool {
+        // Every page below the top of user space has an entry, mapped or not.
+        let entry = read_entries(&self.file, 0, &mut [0; 8]);
+        !entry.is_err_and(|e| e.raw_os_error() == Some(libc::ESRCH))
+    }
+
     /// Uses a specific method, for tests and benchmarks of the fallback.
     pub fn set_method(&mut self, method: Method) {
         self.method = method;
@@ -228,7 +257,9 @@ impl PageScanner {
     /// `max_pages` pages with some state have been reported (0 means no
     /// limit) and returns the address where the scan stopped, which is `end`
     /// when the whole range was covered. Bounding the work this way bounds
-    /// how long the target's memory-map lock is held by one call.
+    /// how long the target's memory-map lock is held by one call. Where the
+    /// program may end or execute another meanwhile, [`PageScanner::in_use`]
+    /// tells whether what was found holds.
     pub fn scan(&mut self, start: u64, end: u64, max_pages: u64, out: &mut Vec<PageRun>) -> io::Result<u64> {
         match self.method {
             Method::Scan => self.scan_ioctl(start, end, max_pages, out),
@@ -281,7 +312,7 @@ impl PageScanner {
         while pos < end {
             let pages = ((end - pos) / PAGE_SIZE).min(RAW_ENTRIES_PER_READ as u64) as usize;
             self.entries.resize(pages * 8, 0);
-            let n = self.file.read_at(&mut self.entries, (pos / PAGE_SIZE) * 8)?;
+            let n = read_entries(&self.file, pos / PAGE_SIZE, &mut self.entries)?;
             let got = n / 8;
             if got == 0 {
                 return Ok(pos);

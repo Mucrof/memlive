@@ -23,6 +23,7 @@ use mlv_core::pages::{PAGE_SIZE, Sharers, page_ceil};
 use mlv_core::{Body, Event, Message, Source};
 
 use crate::clock::monotonic_ns;
+use crate::pagemap::read_entries;
 use crate::residency::SharedMaps;
 use crate::target::Pin;
 
@@ -80,7 +81,7 @@ impl SharingScanner {
             while pos < end {
                 let n = (((end - pos) / PAGE_SIZE) as usize).min(ENTRIES_PER_READ);
                 self.entries.resize(n * 8, 0);
-                let got = match self.pagemap.read_at(&mut self.entries, (pos / PAGE_SIZE) * 8) {
+                let got = match read_entries(&self.pagemap, pos / PAGE_SIZE, &mut self.entries) {
                     Ok(got) => got / 8,
                     Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Err(e),
                     // The mapping may be gone since the list was taken.
@@ -249,6 +250,11 @@ fn watch_sharing(
             continue;
         }
         if scanner.is_none() {
+            // Nothing to scan in a program that is ending.
+            if !crate::target::has_memory(pid) {
+                last = Some(Instant::now());
+                continue;
+            }
             match SharingScanner::open(pid) {
                 // Its page map is the program's if it had not ended once
                 // opened: no other process could have its pid until then.
@@ -279,7 +285,6 @@ fn watch_sharing(
         let scanned = sc.scan(&ranges, MAX_PAGES);
         wait = PERIOD.max(started.elapsed() * 5);
         match scanned {
-            // The page map reads as empty after the program's end.
             Ok(_) if ended() => return,
             Ok((runs, capped)) => {
                 if !said {
@@ -307,7 +312,9 @@ fn watch_sharing(
                 }
                 sent = Some(((start, end), runs, lost));
             }
-            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return,
+            // The program let go of that memory: it ends, or it executed
+            // another, whose memory the next scan looks at.
+            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => (scanner, sent) = (None, None),
             Err(e) => {
                 failed = true;
                 if !warn(format!("the copy-on-write view stopped: {e}")) {

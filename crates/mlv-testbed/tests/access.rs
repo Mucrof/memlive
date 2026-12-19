@@ -9,16 +9,18 @@
 
 mod common;
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{Pipeline, is_root, snapshot};
 use mlv_core::focus::Focus;
 use mlv_core::pages::PAGE_SIZE;
+use mlv_core::{Body, Message};
 use mlv_proc::idle::{AccessWatcher, IdlePages};
 use mlv_proc::residency::SharedMaps;
+use mlv_proc::target::{MapsRead, read_maps};
 use mlv_testkit::{Need, skip};
 
 const CHILD: &str = "MLV_ACCESS_TARGET";
@@ -68,26 +70,29 @@ fn access_target() {
     }
 }
 
+/// How this test binary runs as the target.
+const AS_TARGET: [&str; 4] = ["--exact", "access_target", "--nocapture", "--test-threads=1"];
+
 fn start_target() -> (Reap, u64) {
-    let mut child = Reap(
-        Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "access_target", "--nocapture", "--test-threads=1"])
-            .env(CHILD, "1")
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("starting the target"),
-    );
+    let exe = std::env::current_exe().unwrap();
+    let target = Command::new(exe).args(AS_TARGET).env(CHILD, "1").stdout(Stdio::piped()).spawn();
+    let mut child = Reap(target.expect("starting the target"));
+    let base = region_of(&mut child);
+    (child, base)
+}
+
+/// The address of the region that the target says it has.
+fn region_of(child: &mut Reap) -> u64 {
     let mut out = BufReader::new(child.0.stdout.take().unwrap());
     // The test harness writes "test access_target ... " before the
     // address, on the same line.
-    let base = loop {
+    loop {
         let mut line = String::new();
         assert!(out.read_line(&mut line).unwrap() > 0, "the target said nothing");
         if let Some(hex) = line.split_whitespace().find_map(|w| w.strip_prefix("0x")) {
-            break u64::from_str_radix(hex, 16).unwrap();
+            return u64::from_str_radix(hex, 16).unwrap();
         }
-    };
-    (child, base)
+    }
 }
 
 fn pages(runs: &[(u64, u64)]) -> u64 {
@@ -134,4 +139,50 @@ fn pages_in_use_and_pages_left_alone_are_told_apart() {
     assert!(now - hot < 2_000_000_000, "found used {} ms ago", (now - hot) / 1_000_000);
     assert_eq!(r.last_accessed(hot_end, end), None, "no page left alone was found used");
     assert!(r.access_tracked(base, end) >= (PAGES - 64) * PAGE_SIZE);
+}
+
+/// Access heat goes on when the program watched executes another, whose memory
+/// is not the one the watcher opened the page map of.
+#[test]
+fn the_program_executed_is_watched_too() {
+    if !is_root() {
+        return skip(Need::Root, "idle page tracking needs root (run the test binary with sudo)");
+    }
+    let exe = std::env::current_exe().unwrap();
+    let shell = common::shell_to_execute(&exe, &AS_TARGET).env(CHILD, "1").spawn();
+    let mut child = Reap(shell.expect("starting the shell"));
+    let pid = child.0.id();
+    let (tx, rx) = mlv_core::pipeline();
+    let (maps, focus) = (Arc::new(SharedMaps::default()), Arc::new(Focus::default()));
+    let mappings = || {
+        let MapsRead::Live(vmas) = read_maps(pid).unwrap() else { panic!("gone") };
+        maps.publish(&vmas);
+        vmas
+    };
+    // Waits until the watcher tells about `least` pages of `[start, end)`.
+    let told = |start: u64, end: u64, least: u64| {
+        focus.set(start, end);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let enough = |body: &Body| match body {
+            Body::Accesses(r) => (r.start, r.end) == (start, end) && pages(&r.tracked) >= least,
+            _ => false,
+        };
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left) {
+                Ok(Message::Events(batch)) if batch.iter().any(|e| enough(&e.body)) => break,
+                Ok(_) => {}
+                Err(_) => panic!("{least} pages of {start:#x} to {end:#x} were never told about"),
+            }
+        }
+    };
+    focus.set_access_heat(true);
+    let stack = mappings().into_iter().find(|v| v.name.as_deref() == Some("[stack]")).expect("the shell's stack");
+    let _watcher = AccessWatcher::spawn(pid, None, maps.clone(), focus.clone(), tx);
+    told(stack.start, stack.end, 0);
+
+    writeln!(child.0.stdin.as_mut().unwrap()).unwrap();
+    let base = region_of(&mut child);
+    mappings();
+    told(base, base + PAGES * PAGE_SIZE, PAGES - 64);
 }

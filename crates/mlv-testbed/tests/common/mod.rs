@@ -32,6 +32,16 @@ pub fn snapshot_beside(pid: u32, pending: Option<&dyn PendingCalls>) -> Event {
     Event::new(monotonic_ns(), Source::ProcPoll, Body::VmaSync(Box::new(VmaSnapshot { vmas, started_ns, calls })))
 }
 
+/// A shell that executes `program` with `args` once it reads a line: from then
+/// on the process has other memory. Its input and output are pipes.
+#[allow(dead_code)]
+pub fn shell_to_execute(program: &std::path::Path, args: &[&str]) -> std::process::Command {
+    let mut shell = std::process::Command::new("sh");
+    shell.args(["-c", "read line; exec \"$0\" \"$@\""]).arg(program).args(args);
+    shell.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped());
+    shell
+}
+
 /// Sequencer, reconciler and model, as in memlive.
 pub struct Pipeline {
     seq: Sequencer,

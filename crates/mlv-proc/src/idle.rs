@@ -112,7 +112,8 @@ pub struct Round {
 /// The source of frame numbers and the kernel's idle bits: the real files,
 /// or a simulation in the tests.
 trait Frames {
-    /// Reads pagemap entries, one `u64` per page from `first_page`.
+    /// Reads pagemap entries, one `u64` per page from `first_page`. Fails with
+    /// ESRCH once the program has let go of the memory.
     fn entries(&mut self, first_page: u64, out: &mut [u64]) -> io::Result<usize>;
     /// Reads `out.len()` words of the idle bitmap from word `word`.
     fn read_bits(&mut self, word: u64, out: &mut [u64]) -> io::Result<usize>;
@@ -150,7 +151,11 @@ impl Files {
 
 impl Frames for Files {
     fn entries(&mut self, first_page: u64, out: &mut [u64]) -> io::Result<usize> {
-        Files::read_words(&self.pagemap, &mut self.buf, first_page * 8, out)
+        match Files::read_words(&self.pagemap, &mut self.buf, first_page * 8, out)? {
+            // Nothing uses the memory any more (see `pagemap`).
+            0 if !out.is_empty() => Err(io::Error::from_raw_os_error(libc::ESRCH)),
+            words => Ok(words),
+        }
     }
 
     fn read_bits(&mut self, word: u64, out: &mut [u64]) -> io::Result<usize> {
@@ -574,6 +579,11 @@ fn watch_accesses(
             continue;
         }
         if idle.is_none() {
+            // Nothing to watch in a program that is ending.
+            if !crate::target::has_memory(pid) {
+                last = Some(Instant::now());
+                continue;
+            }
             match IdlePages::open(pid) {
                 // Its page map is the program's if it had not ended once
                 // opened: no other process could have its pid until then.
@@ -600,7 +610,6 @@ fn watch_accesses(
         last = Some(Instant::now());
         let ts = monotonic_ns();
         match i.round(&ranges, MAX_PAGES) {
-            // The page map reads as empty after the program's end.
             Ok(_) if ended() => return,
             Ok(r) => {
                 if r.capped && !said_capped {
@@ -619,7 +628,9 @@ fn watch_accesses(
                     return;
                 }
             }
-            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return,
+            // The program let go of that memory: it ends, or it executed
+            // another, whose memory the next round looks at.
+            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => idle = None,
             Err(e) => {
                 failed = true;
                 if !warn(format!("access heat stopped: {e}")) {

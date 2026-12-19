@@ -4,7 +4,7 @@ use std::io;
 use std::sync::Mutex;
 
 use mlv_core::memory::MemoryReader;
-use mlv_core::pages::{PAGE_SIZE, PageFlags};
+use mlv_core::pages::{PAGE_SIZE, PageFlags, PageRun};
 
 use crate::pagemap::{Method, PageScanner};
 use crate::target;
@@ -45,6 +45,34 @@ impl ProcessMemory {
             Err(e) if e.raw_os_error() == Some(libc::ESRCH) => self.read_by_thread(addr, buf),
             read => read,
         }
+    }
+
+    /// What [`PageScanner::scan`] finds in the program's page map, and where it
+    /// stopped, if the map can be read by a method that `will_do`. The map is
+    /// opened once and kept, until the program executes another and so has
+    /// other memory.
+    fn scan_pages(
+        &self,
+        start: u64,
+        end: u64,
+        max_pages: u64,
+        will_do: impl Fn(Method) -> bool,
+    ) -> Option<(u64, Vec<PageRun>)> {
+        let mut pages = self.pages.lock().unwrap_or_else(|e| e.into_inner());
+        for _ in 0..2 {
+            let scanner = pages.get_or_insert_with(|| PageScanner::open(self.pid).ok()).as_mut()?;
+            if !will_do(scanner.method()) {
+                return None;
+            }
+            let mut runs = Vec::new();
+            let stopped = scanner.scan(start, end, max_pages, &mut runs);
+            // Memory let go shows no pages, or fails.
+            if !runs.is_empty() || scanner.in_use() {
+                return stopped.ok().map(|at| (at, runs));
+            }
+            *pages = None;
+        }
+        None
     }
 
     /// Reads by the id of a thread that holds the memory, once the read by
@@ -114,13 +142,9 @@ impl MemoryReader for ProcessMemory {
     /// them. Through its slow fallback, a range of more than
     /// [`WRITTEN_READ_PAGES`] pages is not looked at (`None`).
     fn written(&self, start: u64, end: u64) -> Option<Vec<(u64, u64)>> {
-        let mut pages = self.pages.lock().unwrap_or_else(|e| e.into_inner());
-        let scanner = pages.get_or_insert_with(|| PageScanner::open(self.pid).ok()).as_mut()?;
-        if scanner.method() == Method::Read && end.saturating_sub(start) / PAGE_SIZE > WRITTEN_READ_PAGES {
-            return None;
-        }
-        let mut runs = Vec::new();
-        if scanner.scan(start, end, 0, &mut runs).ok()? < end {
+        let few = end.saturating_sub(start) / PAGE_SIZE <= WRITTEN_READ_PAGES;
+        let (stopped, runs) = self.scan_pages(start, end, 0, |method| method == Method::Scan || few)?;
+        if stopped < end {
             return None;
         }
         let mut out: Vec<(u64, u64)> = Vec::new();
@@ -137,13 +161,7 @@ impl MemoryReader for ProcessMemory {
     /// and later), told to stop at the first page it reports: its slow
     /// fallback reads eight bytes per page up to there.
     fn first_touched(&self, start: u64, end: u64) -> Option<Option<(u64, bool)>> {
-        let mut pages = self.pages.lock().unwrap_or_else(|e| e.into_inner());
-        let scanner = pages.get_or_insert_with(|| PageScanner::open(self.pid).ok()).as_mut()?;
-        if scanner.method() != Method::Scan {
-            return None;
-        }
-        let mut runs = Vec::new();
-        let stopped = scanner.scan(start, end, 1, &mut runs).ok()?;
+        let (stopped, runs) = self.scan_pages(start, end, 1, |method| method == Method::Scan)?;
         match runs.first() {
             Some(r) => Some(Some((r.start.max(start), written(r.flags)))),
             None if stopped >= end => Some(None),
