@@ -386,8 +386,15 @@ else the mapping.
 | `L` (Sites) | split every site by line, where the program has debug information, and join them again |
 | `f` (Events) | filter by kind, thread, address range or the cursor's cell; Esc clears it |
 | `P` | the next process, with `-f` |
+| `S` | save the screen as a picture |
 | Esc | cancel a prompt, clear the message |
 | `q`, Ctrl+C | quit (a program memlive started ends too) |
+
+`S` takes the screen as it is when you press it, in any tab, and asks for
+a name. `.svg` gives a picture, `.html` a page with the picture and its text
+to copy; any browser opens either, and neither loads anything. No file is
+overwritten. The hex view's bytes are saved as they are shown, and the
+question says so, but bytes kept with `X` are left out.
 
 ### The mouse
 
@@ -903,7 +910,8 @@ goes back there.
 - the heap: memlive walks it once, as it opens the file, for the blocks on
   the map and the Stats and Malloc tabs;
 - who points at a block (`p`) and the leak scan (`R`);
-- `g`, for addresses, mappings and functions.
+- `g`, for addresses, mappings and functions;
+- `S`, which saves the screen as a picture, to show the crash to others.
 
 **The Threads tab** lists every thread, the one that got the signal first,
 with the function it was in and the first of the program's own that had

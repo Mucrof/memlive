@@ -45,6 +45,7 @@ pub mod paint;
 pub mod palette;
 pub mod picker;
 pub mod sessions;
+pub mod share;
 pub mod timeview;
 pub mod tour;
 pub mod ui;

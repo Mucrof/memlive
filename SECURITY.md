@@ -52,6 +52,9 @@ functions and its marks are printed with anything a terminal would act on
 every frame of the interface. A CSV field that would start a spreadsheet
 formula is written as text.
 
+In a saved screen it is text too, never markup, and the page tells the
+browser to run and load nothing.
+
 ### The program's files
 
 The executable and the libraries it maps are parsed for symbols, call frame

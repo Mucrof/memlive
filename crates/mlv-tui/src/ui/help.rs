@@ -365,6 +365,8 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("1-8, Tab, Shift+Tab", &tabs),
         key("?", "this help; on it, ? or Esc goes back to the tab it was opened from"),
         key("space", "pause the display (data keeps being collected)"),
+        key("S", "save the screen as it is as a picture, .svg or .html, which any browser shows; memory"),
+        key("", "contents kept with X are left out of it"),
         key("Esc", "cancel a prompt, stop a search, clear the message"),
         key("q, Ctrl+C", "quit (a launched program is terminated)"),
         key("; :", "in `memlive demo`, a guided tour with programs of its own: go on, and the hint before"),

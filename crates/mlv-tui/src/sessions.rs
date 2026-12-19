@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use mlv_core::{Body, Message, Model};
 use ratatui::Frame;
+use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -30,6 +31,7 @@ use ratatui::widgets::Paragraph;
 use crate::app::App;
 use crate::history::{Mode, Moment};
 use crate::messages::{SessionEnd, keep_heap};
+use crate::share::screen::off_screen;
 use crate::tour::Tour;
 use crate::ui::{self, dim};
 
@@ -153,6 +155,8 @@ pub struct Processes {
     /// Counts the measures of the footprint that changed what the header
     /// shows of it: a frame then redraws the header alone.
     footprint_shown: u64,
+    /// The terminal's columns and rows, as drawn last.
+    size: (u16, u16),
 }
 
 /// What the screen shows, in short, as [`Processes::shown_key`] gives it.
@@ -202,6 +206,7 @@ impl Processes {
             relayed: false,
             footprint: Default::default(),
             footprint_shown: 0,
+            size: (0, 0),
         };
         p.sync_focus();
         p
@@ -648,6 +653,14 @@ impl Processes {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        // Before the tour takes the key, and is out of sight: its hint is on
+        // the screen too, as the process bar is.
+        let pressed = key.kind != KeyEventKind::Release && self.list[self.active].app.prompt.is_none();
+        if pressed && key.code == KeyCode::Char('S') {
+            let cells = self.screen();
+            self.list[self.active].app.ask_where_to_save_screen(cells);
+            return;
+        }
         if self.with_tour(|tour, procs| tour.handle_key(procs, key)).is_none() {
             self.press(key);
         }
@@ -672,6 +685,16 @@ impl Processes {
         self.list[self.active].app.handle_key(key);
     }
 
+    /// The screen as it is shown now, for a file: without the memory contents
+    /// a recording kept.
+    fn screen(&mut self) -> Buffer {
+        let active = self.active;
+        self.list[active].app.leave_out_kept(true);
+        let cells = off_screen(self.size, |f| self.draw(f));
+        self.list[active].app.leave_out_kept(false);
+        cells
+    }
+
     /// The mouse acts on the session shown.
     pub fn handle_mouse(&mut self, ev: ratatui::crossterm::event::MouseEvent) -> bool {
         self.list[self.active].app.handle_mouse(ev)
@@ -684,6 +707,7 @@ impl Processes {
     /// Draws the session shown, below a line listing the processes when
     /// there are several, and above the tour's hint.
     pub fn draw(&mut self, f: &mut Frame) {
+        self.size = (f.area().width, f.area().height);
         let area = match &self.tour {
             Some(tour) => tour.draw_below(f, self),
             None => f.area(),

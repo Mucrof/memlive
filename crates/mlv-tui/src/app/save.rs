@@ -39,7 +39,7 @@ impl App {
                 (false, Some(_)) => "this session's recording cannot be copied",
             });
         }
-        let input = free_name(Path::new(""), &self.target.name, self.target.pid).display().to_string();
+        let input = free_name(Path::new(""), &self.target.name, self.target.pid, "mlvr").display().to_string();
         self.prompt = Some(Prompt { kind: PromptKind::Save, input });
     }
 
@@ -144,20 +144,21 @@ impl App {
     }
 }
 
-/// The name offered for a copy, in `dir` (empty: the directory memlive
-/// started in): the program's name and its pid, numbered past the names
-/// taken (`NAME-PID-2.mlvr` and on). Characters a shell would treat
-/// specially become `_`, and the name never starts with `-` or `.`.
-fn free_name(dir: &Path, program: &str, pid: u32) -> PathBuf {
+/// The name offered for a copy or for a screen, in `dir` (empty: the
+/// directory memlive started in): the program's name and its pid, numbered
+/// past the names taken (`NAME-PID-2.mlvr` and on). Characters a shell
+/// would treat specially become `_`, and the name never starts with `-` or
+/// `.`.
+pub(super) fn free_name(dir: &Path, program: &str, pid: u32, extension: &str) -> PathBuf {
     let safe: String =
         program.chars().map(|c| if c.is_ascii_alphanumeric() || "._+-".contains(c) { c } else { '_' }).collect();
     let safe = safe.trim_start_matches(['-', '.']);
-    let first = dir.join(format!("{}-{pid}.mlvr", if safe.is_empty() { "memlive" } else { safe }));
+    let first = dir.join(format!("{}-{pid}.{extension}", if safe.is_empty() { "memlive" } else { safe }));
     (1..1000).map(|n| mlv_format::flight::save_path(&first, n)).find(|p| !p.exists()).unwrap_or(first)
 }
 
 /// `name`, with `~/` at its start standing for the home directory.
-fn home_expanded(name: &str) -> PathBuf {
+pub(super) fn home_expanded(name: &str) -> PathBuf {
     match (name.strip_prefix("~/"), std::env::var_os("HOME")) {
         (Some(rest), Some(home)) => Path::new(&home).join(rest),
         _ => PathBuf::from(name),
@@ -172,14 +173,15 @@ mod tests {
     fn the_name_offered_is_free_and_plain() {
         let dir = std::env::temp_dir().join(format!("memlive-free-name-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        assert_eq!(free_name(&dir, "heap-workers", 7), dir.join("heap-workers-7.mlvr"));
+        let free = |program: &str| free_name(&dir, program, 7, "mlvr");
+        assert_eq!(free("heap-workers"), dir.join("heap-workers-7.mlvr"));
         std::fs::write(dir.join("heap-workers-7.mlvr"), b"").unwrap();
-        assert_eq!(free_name(&dir, "heap-workers", 7), dir.join("heap-workers-7-2.mlvr"));
+        assert_eq!(free("heap-workers"), dir.join("heap-workers-7-2.mlvr"));
         std::fs::write(dir.join("heap-workers-7-2.mlvr"), b"").unwrap();
-        assert_eq!(free_name(&dir, "heap-workers", 7), dir.join("heap-workers-7-3.mlvr"));
-        assert_eq!(free_name(&dir, "-a b/c$", 7), dir.join("a_b_c_-7.mlvr"));
-        assert_eq!(free_name(&dir, ".", 7), dir.join("memlive-7.mlvr"));
-        assert_eq!(free_name(Path::new(""), "x", 7), PathBuf::from("x-7.mlvr"), "where memlive started");
+        assert_eq!(free("heap-workers"), dir.join("heap-workers-7-3.mlvr"));
+        assert_eq!(free("-a b/c$"), dir.join("a_b_c_-7.mlvr"));
+        assert_eq!(free("."), dir.join("memlive-7.mlvr"));
+        assert_eq!(free_name(Path::new(""), "x", 7, "svg"), PathBuf::from("x-7.svg"), "where memlive started");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

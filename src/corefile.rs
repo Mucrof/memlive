@@ -48,7 +48,14 @@ pub(super) fn open(path: &Path, named: &[PathBuf]) -> Result<()> {
         bail!("--files takes directories, and {} is none", other.display());
     }
     let core = CoreFile::open_with(path, named).with_context(|| format!("opening {}", path.display()))?;
-    mlv_tui::run_with(Processes::new(vec![session(Arc::new(core), path)]), None)
+    let mut stopping = mlv_tui::run_holding(Processes::new(vec![session(Arc::new(core), path)]), None)?;
+    let (result, ends) = (stopping.result.take().unwrap_or(Ok(())), std::mem::take(&mut stopping.ends));
+    drop(stopping);
+    // The screens saved with `S`.
+    for line in ends.iter().flat_map(|e| &e.saved) {
+        eprintln!("{line}");
+    }
+    result
 }
 
 /// The session of `core`: what the file says at once is in it, and what takes

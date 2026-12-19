@@ -16,7 +16,7 @@
 //! them only tmux's own sixel is used, and only when tmux says the terminal
 //! it draws to shows sixel.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::{IsTerminal, Write};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -57,10 +57,28 @@ pub fn detect() -> Option<Graphics> {
     *GRAPHICS.get_or_init(ask)
 }
 
+thread_local! {
+    /// What this thread draws goes into a file (see [`without_images`]).
+    static FOR_A_FILE: Cell<bool> = const { Cell::new(false) };
+}
+
 /// What [`detect`] found: `None` before it ran and where images cannot be
 /// shown.
 pub fn graphics() -> Option<Graphics> {
+    if FOR_A_FILE.get() {
+        return None;
+    }
     GRAPHICS.get().copied().flatten()
+}
+
+/// Runs `draw` as on a terminal that shows no images, whatever this one
+/// shows. The cells of an image hold the sequences that have a terminal draw
+/// it, which are no characters a file could show.
+pub fn without_images<T>(draw: impl FnOnce() -> T) -> T {
+    let before = FOR_A_FILE.replace(true);
+    let drawn = draw();
+    FOR_A_FILE.set(before);
+    drawn
 }
 
 fn set(var: &str) -> bool {

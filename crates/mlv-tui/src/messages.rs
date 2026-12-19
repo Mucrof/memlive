@@ -66,7 +66,8 @@ pub struct SessionEnd {
     /// its messages.
     pub start_ns: u64,
     /// What each copy of its recording saved with Ctrl+S holds, and where
-    /// it is, or why saving it failed: one line each.
+    /// it is, or why saving it failed, and where each screen saved with `S`
+    /// is: one line each.
     pub saved: Vec<String>,
     /// What the program's heap held as it ended, if it has ended and its
     /// allocations were traced.

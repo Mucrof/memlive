@@ -162,6 +162,26 @@ fn the_keys_a_hint_names_lead_to_the_next_one() {
     assert!(tour.procs.quit());
 }
 
+/// `S` saves the screen as it is seen, the hint below the session included.
+#[test]
+fn a_saved_screen_holds_the_hint() {
+    let mut tour = Played::new();
+    tour.acts();
+    let seen = tour.screen(80, 24);
+    assert!(seen[22].contains("shows the sites."), "{seen:#?}");
+    tour.press('S');
+    let path = std::env::temp_dir().join(format!("memlive-tour-{}.html", std::process::id()));
+    let offered = tour.procs.shown().prompt.as_ref().expect("a name is asked for").input.chars().count();
+    (0..offered).for_each(|_| tour.procs.handle_key(KeyEvent::from(KeyCode::Backspace)));
+    path.to_str().unwrap().chars().for_each(|c| tour.press(c));
+    tour.procs.handle_key(KeyEvent::from(KeyCode::Enter));
+    let html = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let text = html.split("<pre>\n").nth(1).unwrap().split("\n</pre>").next().unwrap();
+    let seen: Vec<String> = seen.iter().map(|line| mlv_tui::share::escaped(line.trim_end())).collect();
+    assert_eq!(text, seen.join("\n"));
+}
+
 /// Asked for the next step, the tour presses the keys of this one, so that the
 /// hints after it speak of what is shown; from elsewhere it first goes back to
 /// where the hint is true.

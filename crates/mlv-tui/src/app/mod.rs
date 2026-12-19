@@ -46,6 +46,7 @@ mod jobs;
 mod keys;
 mod playback;
 mod save;
+mod screen;
 mod tabs;
 #[cfg(test)]
 mod tests;
@@ -57,6 +58,7 @@ pub use grid::{
 pub use hex::{HEX_ROW_BYTES, HexSource, HexState, hex_top_limit, read_resident};
 pub use jobs::{BiographyNews, BiographyState, BiographyView, FindingsKind, FindingsState, FindingsView, Found};
 pub use keys::BIG_STEP;
+pub use screen::TakenScreen;
 pub use tabs::{EventsTab, HelpTab, InspectorView, MallocTab, MappingsTab, SitesTab, SortKey, ThreadsTab};
 
 const STATUS_TTL: Duration = Duration::from_secs(4);
@@ -160,7 +162,7 @@ impl Tab {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PromptKind {
     Goto,
     Granularity,
@@ -169,6 +171,8 @@ pub enum PromptKind {
     EventFilter,
     /// The name of a copy of the recording (Ctrl+S).
     Save,
+    /// The name of a file for this screen (`S`).
+    Screen(Box<TakenScreen>),
 }
 
 /// What `/` looks for.
@@ -447,6 +451,9 @@ pub struct App {
     pub help: HelpTab,
     /// The hex view, when open (it replaces the grid on the Map tab).
     pub hex: Option<HexState>,
+    /// A frame is drawn for a file: the hex view leaves out the bytes a
+    /// recording kept (see [`App::leave_out_kept`]).
+    leaving_out_kept: bool,
     /// Access to memory contents, if this session has any.
     pub memory: Option<Box<dyn MemoryReader>>,
     /// Where to tell the residency scanner what is on screen.
@@ -557,6 +564,7 @@ impl App {
             events: EventsTab { scroll: 0, filter: EventFilter::default() },
             help: HelpTab { scroll: 0, from: Tab::Map },
             hex: None,
+            leaving_out_kept: false,
             memory: None,
             focus: None,
             fork_copies: None,

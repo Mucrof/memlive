@@ -497,7 +497,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
     let line = if let Some(p) = &app.prompt {
         // A narrow terminal keeps its columns for what is typed.
         let narrow = area.width < MIN_WIDTH_FOR_INSPECTOR;
-        let mut label = match p.kind {
+        let mut label = match &p.kind {
             PromptKind::Goto if narrow => "go to (address or name): ".into(),
             PromptKind::Goto => "go to (hex address, mapping, function or variable): ".into(),
             PromptKind::Granularity if narrow => "bytes per cell: ".into(),
@@ -507,6 +507,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
             PromptKind::EventFilter => "show events: ".into(),
             PromptKind::Save if narrow => "save as: ".into(),
             PromptKind::Save => format!("save {} as (a new file; Esc: not saved): ", app.what_is_saved()),
+            PromptKind::Screen(taken) => taken.question(width),
         };
         // Where its examples leave too little, a label goes without them.
         const TYPED: usize = 20;

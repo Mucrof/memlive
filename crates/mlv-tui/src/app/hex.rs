@@ -180,6 +180,9 @@ impl App {
             }
             HexSource::Present => return read_resident(self.view(), self.memory.as_deref(), addr, len),
             HexSource::NotCaptured => return Err("not kept: no contents were kept here up to this moment".into()),
+            HexSource::Captured { .. } if self.leaving_out_kept => {
+                return Err("kept with X: left out of a saved screen".into());
+            }
             HexSource::Captured { ts, capture } => (ts, capture),
         };
         let at = &capture.label;

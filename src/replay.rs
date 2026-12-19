@@ -236,6 +236,10 @@ pub(super) fn replay(files: &[PathBuf]) -> Result<()> {
     // What the programs left in their heaps, as after the run itself. What
     // collection said then is in Help.
     eprint!("{}", mlv_tui::messages::heap_reports(&ends));
+    // The screens saved with `S`.
+    for line in ends.iter().flat_map(|e| &e.saved) {
+        eprintln!("{line}");
+    }
     result
 }
 

@@ -212,6 +212,46 @@ fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
+/// The user memlive works for when it runs as root through sudo, doas or
+/// pkexec: their user and group IDs, the owner [`open`] takes. The files
+/// memlive writes are handed to them, and the rewind buffer is kept in
+/// their runtime directory.
+pub fn invoking_user() -> Option<(u32, u32)> {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        return None;
+    }
+    let var = |k: &str| std::env::var(k).ok();
+    if let (Some(uid), Some(gid)) = (var("SUDO_UID"), var("SUDO_GID")) {
+        return Some((uid.parse().ok()?, gid.parse().ok()?));
+    }
+    if let Some(uid) = var("PKEXEC_UID") {
+        return user_ids(User::Id(uid.parse().ok()?));
+    }
+    user_ids(User::Name(&std::ffi::CString::new(var("DOAS_USER")?).ok()?))
+}
+
+enum User<'a> {
+    Id(u32),
+    Name(&'a std::ffi::CStr),
+}
+
+/// A user's user and group IDs, from the user database.
+fn user_ids(user: User) -> Option<(u32, u32)> {
+    // SAFETY: passwd is plain data, which the lookup fills.
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0 as libc::c_char; 16 << 10];
+    let mut found = std::ptr::null_mut();
+    // SAFETY: both lookups write only into the buffers they are given.
+    let status = unsafe {
+        match user {
+            User::Id(uid) => libc::getpwuid_r(uid, &mut pw, buf.as_mut_ptr(), buf.len(), &mut found),
+            User::Name(name) => libc::getpwnam_r(name.as_ptr(), &mut pw, buf.as_mut_ptr(), buf.len(), &mut found),
+        }
+    };
+    (status == 0 && !found.is_null()).then_some((pw.pw_uid, pw.pw_gid))
+}
+
 /// Runs `f` with the file-system identity of `owner` (user, group, and the
 /// user's supplementary groups) in the calling thread, when memlive runs
 /// as root for another user: what `f` opens, creates or removes, the

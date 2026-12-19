@@ -613,6 +613,7 @@ impl App {
                     PromptKind::Granularity => self.set_granularity(&input),
                     PromptKind::Search => self.start_search(&input),
                     PromptKind::Save => self.save_to(&input),
+                    PromptKind::Screen(taken) => self.save_screen(&input, &taken),
                     PromptKind::EventFilter => match EventFilter::parse(&input) {
                         Ok(f) => {
                             self.events.filter = f;
