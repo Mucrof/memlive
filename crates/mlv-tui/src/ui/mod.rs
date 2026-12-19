@@ -24,7 +24,7 @@
 
 use mlv_core::units::{addr_width, format_size_short};
 use ratatui::Frame;
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, CellDiffOption};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
@@ -136,9 +136,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 /// bidirectional-text controls have none: text from the program (its name, a
 /// path, a function, a mark) could reorder what follows it on screen. Run on
 /// each frame once it is drawn.
+///
+/// The sequence that has a terminal show an image stays: it is memlive's own,
+/// and the cells of an image are marked, as no cell with a text is.
 pub fn scrub(buf: &mut Buffer) {
     for cell in &mut buf.content {
-        if cell.symbol().chars().any(mlv_core::text::is_unsafe) {
+        let text = cell.diff_option == CellDiffOption::None;
+        if text && cell.symbol().chars().any(mlv_core::text::is_unsafe) {
             let kept: String = cell.symbol().chars().filter(|&c| !mlv_core::text::is_unsafe(c)).collect();
             cell.set_symbol(if kept.is_empty() { " " } else { &kept });
         }

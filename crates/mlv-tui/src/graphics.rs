@@ -366,6 +366,25 @@ mod tests {
         assert_eq!(choose(&tmux), Some((Images::Sixel, Some((16, 32)))));
     }
 
+    /// What takes out of each frame the characters that a terminal would act on
+    /// leaves an image as it was drawn.
+    #[test]
+    fn an_image_reaches_the_terminal_whole() {
+        use ratatui::buffer::Buffer;
+        use ratatui::widgets::Widget;
+        let area = Rect::new(0, 0, 62, 9);
+        for images in [Images::Sixel, Images::Kitty { compress: true }, Images::Kitty { compress: false }] {
+            let mut buf = Buffer::empty(area);
+            let draw = |image: &Protocol| ratatui_image::Image::new(image).render(area, &mut buf);
+            let black = |w, h| RgbImage::new(w, h);
+            MinimapImage::default().with(Graphics { images, cell: (10, 20) }, area, (1, 10), black, draw);
+            assert!(buf.content.iter().any(|cell| cell.symbol().contains('\x1b')), "{images:?}: none was drawn");
+            let drawn = buf.clone();
+            crate::ui::scrub(&mut buf);
+            assert!(buf == drawn, "{images:?}");
+        }
+    }
+
     #[test]
     fn the_minimap_image_is_made_again_only_when_it_must() {
         let area = Rect::new(0, 0, 62, 9);
