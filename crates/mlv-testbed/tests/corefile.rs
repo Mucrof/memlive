@@ -255,6 +255,14 @@ fn stacks_of_gdb(output: &[u8]) -> BTreeMap<u32, (Vec<GdbFrame>, String)> {
     stacks
 }
 
+/// Whether `theirs` is gdb's name for what memlive calls `ours`. The debug
+/// information of a function that no other file sees names it without what it
+/// is part of, which gdb adds.
+fn is_named(theirs: &str, ours: &str) -> bool {
+    let (theirs, ours) = (bare_name(theirs), bare_name(ours));
+    theirs == ours || theirs.ends_with(&format!("::{ours}"))
+}
+
 /// Checks the call stacks of the core file's threads against gdb's: the same
 /// instructions and stack pointers, frame by frame, to each thread's first
 /// function, and the same functions of the program.
@@ -274,7 +282,7 @@ fn same_stacks(core: &CoreFile, gdb: &BTreeMap<u32, (Vec<GdbFrame>, String)>, wh
                 let own = core.mapping(f.code()).is_some_and(|m| m.vma.name == core.program);
                 let name = names.name(f).function().to_string();
                 let name = match their {
-                    Some(their) if !own || bare_name(&their.3) == bare_name(&name) => their.3.clone(),
+                    Some(their) if !own || is_named(&their.3, &name) => their.3.clone(),
                     _ => name,
                 };
                 GdbFrame(f.ip, f.sp, f.kind == FrameKind::Signal, name)
@@ -407,12 +415,13 @@ fn a_core_file_says_what_the_live_program_says() {
     assert!(core.signal.is_none(), "{:?}", core.signal);
     assert!(core.missing.is_empty(), "{:?}", core.missing);
     same_mappings(&core, &maps);
-    // All of it is known but what the kernel keeps for itself and data files,
-    // of which this program maps none.
+    // All that can be read is known but what the kernel keeps for itself and
+    // data files, of which this program maps none.
+    let can_be_read = |m: &CoreMapping| maps.iter().any(|live| live.start == m.vma.start && live.perms[0] == b'r');
     let unknown: Vec<&str> = core
         .mappings
         .iter()
-        .filter(|m| m.missing.is_some())
+        .filter(|m| m.missing.is_some() && can_be_read(m))
         .map(|m| m.vma.name.as_deref().unwrap_or("anonymous"))
         .collect();
     assert!(unknown.iter().all(|name| name.starts_with("[v")), "{unknown:?}");
@@ -488,6 +497,9 @@ fn stacks_gdb_could_not_read_are_no_zeros() {
             "gdb read every stack: their guard pages are mappings of their own (glibc before 2.42, or Linux before 6.13)",
         );
     }
+    // The function a thread is in, and on 64-bit ARM its caller, whose address
+    // is in a register.
+    let known = if cfg!(target_arch = "aarch64") { 2 } else { 1 };
     // Every thread's stack but the main one's.
     for t in core.threads.iter().filter(|t| t.tid != core.pid) {
         let at = core.mapping(t.sp()).expect("a stack");
@@ -495,7 +507,11 @@ fn stacks_gdb_could_not_read_are_no_zeros() {
         assert!(core.memory().read(t.sp(), &mut [0; 8]).is_err(), "what is lost cannot be read");
         let stack = CoreUnwinder::new(&core).walk(t);
         let cut = stack.cut.expect("nothing is known of its callers");
-        assert!(stack.frames.len() == 1 && cut.contains("gdb could not read it"), "{cut}: {:?}", stack.frames);
+        assert!(
+            (1..=known).contains(&stack.frames.len()) && cut.contains("gdb could not read it"),
+            "{cut}: {:?}",
+            stack.frames
+        );
     }
     assert!(core.missing.iter().any(|m| m.contains("the stacks of 4 threads")), "{:?}", core.missing);
     // The blocks are in arenas, which gdb reads: the walk finds them all.

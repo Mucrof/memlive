@@ -144,6 +144,10 @@ stage() {
         echo '#!/bin/sh'
         # The tests were built in this checkout and name its paths.
         echo "mkdir -p '$root' && mount --bind /mnt/tests '$root' && cd '$root'"
+        # The loopback interface, for the tests that serve a file: it is down
+        # in a machine just started, which has no ip command.
+        echo "python3 -c 'import fcntl, socket, struct
+fcntl.ioctl(socket.socket(), 0x8914, struct.pack(\"16sH22x\", b\"lo\", 1))  # SIOCSIFFLAGS, IFF_UP'"
         # Snapshot tests find their files without cargo; limits made for a
         # real processor get the emulated one's time, and storms run six
         # times as long. The default reorder window does, despite the

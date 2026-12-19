@@ -186,8 +186,10 @@ fn the_interface_names_the_block() {
     core.look_for("\"user=demo\"");
     let place = format!("match 1 of 1 for \"user=demo\": {:#x} ", p.block + 16);
     let found = core.wait_for("the text", |screen| screen.contains(&place));
-    // glibc's chunk for it has room for 8 bytes more.
-    assert!(found.contains(&format!("{place}{} B block +0x10 (n, N: next, previous)", p.size + 8)), "{found}");
+    // glibc's chunk for it has room for 8 bytes more. What was left out is said
+    // behind it, as on 64-bit ARM: the libraries have gaps there that nobody can
+    // read, and gdb's file says only that it does not hold them.
+    assert!(found.contains(&format!("{place}{} B block +0x10", p.size + 8)), "{found}");
     core.leave();
 }
 
