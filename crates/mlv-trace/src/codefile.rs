@@ -18,6 +18,8 @@
 //! Where it names the same function (see [`same_function`]) or a copy of it, the
 //! debug information's answer stands, with its files, lines and inlined
 //! functions, under the table's name for the function, which can be the fuller.
+//! It stands too where the table has the function under several names, and gave
+//! another: glibc's `fclose` is `_IO_new_fclose` as well.
 //! Elsewhere the table's name is taken, or none. The table asked is that of the
 //! debug file where one was found: the stripped file's own lacks every function
 //! that is not exported.
@@ -26,6 +28,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use blazesym::inspect::Inspector;
 use blazesym::symbolize::Symbolizer;
 use mlv_core::FrameName;
 use mlv_core::symbols::bare_name;
@@ -49,6 +52,8 @@ pub(crate) struct CodeFile {
     /// its debug file, if there is one, then the file's own tables. Only the
     /// first can have debug information.
     sources: Vec<Readable>,
+    /// Finds a function in them by its name.
+    inspector: Inspector,
     origin: Origin,
 }
 
@@ -88,6 +93,7 @@ impl CodeFile {
             places: places.clone(),
             headers: headers.clone(),
             sources: Vec::new(),
+            inspector: Inspector::new(),
             origin: Origin::default(),
         };
         if headers.has_debug_information() {
@@ -174,12 +180,18 @@ impl CodeFile {
             {
                 debug.called(&table.original).name()
             }
+            (Some(debug), Some(table)) if !debug.sized && self.has(&debug.raw, table.start) => debug.name(),
             (_, Some(table)) => table.name(),
             // No table that would name it if it were there: a function without a
             // size has its code in two ranges, one that was removed has one.
             (Some(debug), None) if !debug.sized && !self.has_whole_table() => debug.name(),
             _ => None,
         }
+    }
+
+    /// Whether the tables have a function called `name` at `start`.
+    fn has(&self, name: &str, start: u64) -> bool {
+        self.sources.iter().any(|source| source.has(&self.inspector, name, start))
     }
 
     fn has_whole_table(&self) -> bool {
@@ -322,6 +334,13 @@ mod tests {
         crate::frameless::file_offset(&file, function.address()).expect("loaded")
     }
 
+    fn zlib(contents: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        std::io::Read::read_to_end(&mut flate2::read::ZlibEncoder::new(contents, Compression::default()), &mut out)
+            .unwrap();
+        out
+    }
+
     /// Wherever the debug file is, and however it is compressed, each address of
     /// a stripped program has the functions, files and lines it had before.
     #[test]
@@ -333,12 +352,6 @@ mod tests {
         let id: String = id.build_id().expect("a build ID").iter().map(|b| format!("{b:02x}")).collect();
         let by_id = format!("symbols/.build-id/{}/{}.debug", &id[..2], &id[2..]);
         let linked = "split-code-stripped.debug";
-        let zlib = |contents: &[u8]| {
-            let mut out = Vec::new();
-            std::io::Read::read_to_end(&mut flate2::read::ZlibEncoder::new(contents, Compression::default()), &mut out)
-                .unwrap();
-            out
-        };
         let old = |contents: &[u8]| [b"ZLIB", &(contents.len() as u64).to_be_bytes()[..], &zlib(contents)].concat();
         let packed = |name: &str, kind, contents: &[u8], stream: &[u8]| {
             (name.to_string(), COMPRESSED, compressed(kind, contents, stream))
@@ -555,6 +568,32 @@ mod tests {
                 let own = named.lines().last().unwrap();
                 assert_eq!(&*own.function, "split_work", "{case}");
                 assert!(own.file.as_deref().is_some_and(|f| f.ends_with("split_code.c")) && own.line > 0, "{named:?}");
+            }
+        }
+    }
+
+    /// A symbol table gives any name of a function that has several, and the
+    /// debug information another. The function keeps its lines, and has one name
+    /// in both of its parts; also where the debug information is compressed, which
+    /// is read from a copy.
+    #[test]
+    fn a_function_with_two_names_keeps_its_lines() {
+        let Some(path) = programs::two_names() else { return };
+        let path = Path::new(path);
+        let whole = fs::read(path).unwrap();
+        let information = section(&whole, ".debug_info");
+        let packed = compressed(1, information, &zlib(information));
+        let packed = with_sections(&whole, &[(".debug_info", Some((COMPRESSED, &packed)))]);
+        let dir = Dir::new("two");
+        for (case, file) in [("as built", path), ("compressed", &dir.write("program", &packed))] {
+            let mut file = open(file, &Places::default());
+            let address = file.headers.address_of(offset_of(path, "own_name") + 4).unwrap();
+            let table = file.sources[0].table(&symbolizer(), address).unwrap();
+            assert_eq!(table.original, "public_name", "{case}: the table's name was to be the other");
+            for part in ["own_name", "own_name.cold"] {
+                let named = file.name(&symbolizer(), offset_of(path, part) + 4).expect("named");
+                let own = named.lines().last().unwrap();
+                assert_eq!((&*own.function, own.line > 0), ("own_name", true), "{case}: {part}");
             }
         }
     }

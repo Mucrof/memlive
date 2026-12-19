@@ -75,6 +75,8 @@ pub(crate) struct Answer {
     pub start: u64,
     /// Whether its size is known: it is not for one in several parts.
     pub sized: bool,
+    /// Its name as the file has it.
+    pub raw: String,
     /// The functions inlined at the address, innermost first, then itself.
     lines: Vec<SourceLine>,
     /// Its name, or that of the function it is a copy of (see [`COPIED`]).
@@ -103,7 +105,7 @@ impl Answer {
         };
         let inner = inlined.iter().rev().map(|f| line(&f.name, f.code_info.as_ref()));
         let lines = inner.chain([line(name, code)]).collect();
-        Answer { start, sized: size.is_some(), lines, original: demangle(without(name, COPIED)) }
+        Answer { start, sized: size.is_some(), raw: name.into(), lines, original: demangle(without(name, COPIED)) }
     }
 
     /// Its name; empty where the file leaves it to another.
@@ -259,16 +261,28 @@ impl Readable {
         found.ok().flatten()
     }
 
+    /// Whether the symbol tables have one called `name` at `start`.
+    pub(crate) fn has(&self, inspector: &Inspector, name: &str, start: u64) -> bool {
+        let there = reading(|| {
+            let found = inspector.lookup(&self.to_inspect(), &[name]).ok()?;
+            Some(found.iter().flatten().any(|symbol| symbol.addr == start))
+        });
+        there == Ok(Some(true))
+    }
+
+    fn to_inspect(&self) -> inspect::source::Source {
+        let mut elf = inspect::source::Elf::new(self.file.file.path());
+        elf.debug_syms = false;
+        inspect::source::Source::Elf(elf)
+    }
+
     /// Gives `each` the symbols of the tables in turn.
     pub(crate) fn for_each_symbol(
         &self,
         inspector: &Inspector,
         each: &mut dyn FnMut(&SymInfo<'_>) -> ControlFlow<()>,
     ) -> Result<(), String> {
-        let mut elf = inspect::source::Elf::new(self.file.file.path());
-        elf.debug_syms = false;
-        let asked = inspect::source::Source::Elf(elf);
-        reading(|| inspector.for_each(&asked, each))?.map_err(|e| e.to_string())
+        reading(|| inspector.for_each(&self.to_inspect(), each))?.map_err(|e| e.to_string())
     }
 }
 

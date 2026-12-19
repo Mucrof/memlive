@@ -299,6 +299,12 @@ pub mod programs {
         crate::built!("MLV_SPLIT_CODE_STRIPPED")
     }
 
+    /// `two_names.c`: such a program whose function in two ranges has two names,
+    /// `own_name` and `public_name`.
+    pub fn two_names() -> Option<&'static str> {
+        crate::built!("MLV_TWO_NAMES")
+    }
+
     /// `shared_names.S`: a program whose debug information leaves the names of
     /// its functions to the file beside it, `shared_part.S`.
     pub fn shared_names() -> Option<&'static str> {

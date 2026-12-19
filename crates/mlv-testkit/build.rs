@@ -97,6 +97,7 @@ fn main() {
     let split: &[&str] = &["-g", "-O2", "-freorder-blocks-and-partition"];
     build("MLV_SPLIT_CODE", "split-code", "programs/split_code.c", &[split], &out);
     strip("MLV_SPLIT_CODE_STRIPPED", "split-code", "split-code-stripped", &out);
+    build("MLV_TWO_NAMES", "two-names", "programs/two_names.c", &[split], &out);
     // A program that has its functions' names in another file, as dwz leaves
     // them: where each is there, and the build ID both agree on.
     let places = ["-nostdlib", "-DSHARED_WORK=12", "-DSHARED_STEP=25"];
