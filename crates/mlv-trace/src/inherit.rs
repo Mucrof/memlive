@@ -94,7 +94,7 @@ const ROOTS: [&str; 2] = ["/sys/kernel/tracing", "/sys/kernel/debug/tracing"];
 /// these events need (`PERF_ATTR_SIZE_VER0`).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct PerfEventAttr {
+pub(crate) struct PerfEventAttr {
     kind: u32,
     size: u32,
     config: u64,
@@ -120,6 +120,14 @@ const PERF_FLAG_FD_CLOEXEC: libc::c_ulong = 1 << 3;
 const PERF_EVENT_IOC_SET_BPF: libc::c_ulong = 0x4004_2408;
 
 const _: () = assert!(size_of::<PerfEventAttr>() == 64);
+
+impl PerfEventAttr {
+    /// An event that counts the hits of the tracepoint perf knows as `id`.
+    pub(crate) fn counting(id: u64) -> PerfEventAttr {
+        let size = size_of::<PerfEventAttr>() as u32;
+        PerfEventAttr { kind: PERF_TYPE_TRACEPOINT, size, config: id, ..PerfEventAttr::default() }
+    }
+}
 
 /// Numbers the groups of this process's probes: each tracer has its own.
 static GROUPS: AtomicU32 = AtomicU32::new(0);
@@ -262,7 +270,7 @@ impl InheritedProbes {
             // zombie, and refuses it.
             let mut first = None;
             for &tid in tids {
-                match open(&attr, tid) {
+                match open(&attr, Whose::Thread(tid)) {
                     Ok(fd) => {
                         opened.push(fd);
                         first.get_or_insert(tid);
@@ -276,7 +284,8 @@ impl InheritedProbes {
             // The program goes to the tracefs event through a perf event of
             // its own, which no thread or process inherits.
             let carrier = PerfEventAttr { flags: FLAG_DISABLED, ..attr };
-            let carrier = open(&carrier, first).context("opening the uprobe event that holds the program")?;
+            let carrier =
+                open(&carrier, Whose::Thread(first)).context("opening the uprobe event that holds the program")?;
             // SAFETY: a plain ioctl on our own descriptors.
             if unsafe { libc::ioctl(carrier.as_raw_fd(), PERF_EVENT_IOC_SET_BPF, pending.program.as_raw_fd()) } != 0 {
                 return Err(std::io::Error::last_os_error()).context("giving the uprobe event its eBPF program");
@@ -300,7 +309,7 @@ impl InheritedProbes {
         let new: Vec<u32> = tids.iter().copied().filter(|t| !self.covered.contains(t)).collect();
         for &tid in &new {
             for attr in &self.attrs {
-                match open(attr, tid) {
+                match open(attr, Whose::Thread(tid)) {
                     Ok(fd) => self.fds.push(fd),
                     Err(e) if e.raw_os_error() == Some(libc::ESRCH) => break,
                     Err(e) => return Err(e).with_context(|| format!("opening the uprobe event for thread {tid}")),
@@ -323,22 +332,28 @@ fn passes_to_threads_alone() -> bool {
         flags: FLAG_DISABLED | FLAG_INHERIT | FLAG_INHERIT_THREAD,
         ..PerfEventAttr::default()
     };
-    open(&attr, 0).is_ok()
+    open(&attr, Whose::Thread(0)).is_ok()
 }
 
-/// Opens the perf event `attr` for thread `tid` (0: the calling thread).
-fn open(attr: &PerfEventAttr, tid: u32) -> std::io::Result<OwnedFd> {
+/// Whose hits a perf event counts.
+#[derive(Clone, Copy)]
+pub(crate) enum Whose {
+    /// Thread `0`'s, wherever it runs; 0 is the calling thread.
+    Thread(u32),
+    /// Those of every thread that runs on processor `cpu`.
+    Everyone { cpu: u32 },
+}
+
+/// Opens the perf event `attr`.
+pub(crate) fn open(attr: &PerfEventAttr, whose: Whose) -> std::io::Result<OwnedFd> {
+    let (tid, cpu) = match whose {
+        Whose::Thread(tid) => (tid as libc::pid_t, -1),
+        Whose::Everyone { cpu } => (-1, cpu as libc::c_int),
+    };
     // SAFETY: a valid attribute block of the size it says; the result is
     // checked.
     let fd = unsafe {
-        libc::syscall(
-            libc::SYS_perf_event_open,
-            attr as *const PerfEventAttr,
-            tid as libc::pid_t,
-            -1,
-            -1,
-            PERF_FLAG_FD_CLOEXEC,
-        )
+        libc::syscall(libc::SYS_perf_event_open, attr as *const PerfEventAttr, tid, cpu, -1, PERF_FLAG_FD_CLOEXEC)
     };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());

@@ -20,6 +20,7 @@ pub mod codefile;
 pub mod corestack;
 mod demangle;
 mod dwarf;
+mod each_processor;
 mod exits;
 pub mod fetch;
 pub mod frameless;
@@ -1403,6 +1404,10 @@ impl Tracer {
                 Err(e) => missing.push(format!("{prog}: {e:#}")),
             }
         }
+        let on_each_processor = each_processor::open("syscalls", "sys_enter_shmdt").unwrap_or_else(|e| {
+            missing.push(format!("enter_shmdt on every processor: {e:#}"));
+            Vec::new()
+        });
         if tracefs::exists("syscalls", "sys_enter_shmat") {
             let sizes = (|| -> Result<()> {
                 let p: &mut KProbe = ebpf.program_mut("segment_size").context("missing from the object")?.try_into()?;
@@ -1550,6 +1555,7 @@ impl Tracer {
         let skips = skips::Skips::new(&ebpf);
         let reader = Reader {
             ebpf,
+            _on_each_processor: on_each_processor,
             ring,
             rss,
             lost,
@@ -1829,6 +1835,8 @@ struct Reader {
     /// Kept alive: dropping it detaches the programs.
     #[allow(dead_code, reason = "owns the attached programs")]
     ebpf: Ebpf,
+    /// Kept open (see [`each_processor`]).
+    _on_each_processor: Vec<OwnedFd>,
     ring: Ring,
     /// Read in place, not by lookups (see `mapped_array`).
     rss: MappedArray,
