@@ -57,6 +57,13 @@ In a report and in a saved screen it is text too, never markup, and either
 tells the browser to run and load nothing. A cast holds nothing a terminal
 would act on but the colors and the places of the characters memlive draws.
 
+### tmux
+
+In tmux, memlive asks tmux through its `tmux` command whether the terminal
+shows images. A tmux server can have the command that asks it run a program.
+Under sudo the command therefore runs as the user memlive works for, and root
+without such a user asks only a server of root's own.
+
 ### The program's files
 
 The executable and the libraries it maps are parsed for symbols, call frame

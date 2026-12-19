@@ -18,7 +18,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::io::{IsTerminal, Write};
-use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -28,6 +27,8 @@ use ratatui_image::picker::cap_parser::{Parser, Response};
 use ratatui_image::protocol::Protocol;
 use ratatui_image::protocol::kitty::Kitty;
 use ratatui_image::protocol::sixel::Sixel;
+
+use crate::tmux;
 
 /// How the terminal shows images.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,13 +98,10 @@ fn ask() -> Option<Graphics> {
     if set("KONSOLE_VERSION") {
         return None;
     }
-    // A multiplexer between memlive and the terminal. TMUX names tmux, but
-    // a terminal started from inside tmux inherits it too, so the pane is
-    // checked; TMUX and STY are gone under sudo, where TERM stays.
-    let term = std::env::var("TERM").unwrap_or_default();
-    let multiplexer =
-        (set("TMUX") && in_tmux_pane()) || set("STY") || term.starts_with("tmux") || term.starts_with("screen");
-    if multiplexer && !tmux_shows_sixel() {
+    let multiplexer = tmux::is_between();
+    // Under sudo, which takes TMUX away, the minimap stays braille in tmux: an
+    // image is made anew twice a second, and flickers there.
+    if multiplexer && !(set("TMUX") && tmux_shows_sixel()) {
         return None;
     }
     // WezTerm takes kitty's images but does not draw its placeholders.
@@ -197,36 +195,17 @@ fn cell_from_window() -> Option<(u16, u16)> {
     Some((ws.ws_xpixel / ws.ws_col, ws.ws_ypixel / ws.ws_row))
 }
 
-/// Whether this terminal is a pane of the tmux that TMUX names.
-fn in_tmux_pane() -> bool {
-    let Ok(tty) = std::fs::read_link("/proc/self/fd/0") else {
-        return false;
-    };
-    Command::new("tmux")
-        .args(["list-panes", "-a", "-F", "#{pane_tty}"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .is_ok_and(|o| {
-            o.status.success() && String::from_utf8_lossy(&o.stdout).lines().any(|l| std::path::Path::new(l) == tty)
-        })
-}
-
 /// Whether tmux, which draws sixel images itself, was built with them and
 /// knows the terminal it draws to shows them. Only reads tmux's state.
 fn tmux_shows_sixel() -> bool {
-    Command::new("tmux")
-        .args(["display-message", "-p", "#{sixel_support} #{client_termfeatures}"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .is_ok_and(|o| {
-            let text = String::from_utf8_lossy(&o.stdout);
-            let mut words = text.split_whitespace();
-            o.status.success()
-                && words.next() == Some("1")
-                && words.next().is_some_and(|f| f.split(',').any(|f| f == "sixel"))
-        })
+    let Some(mut tmux) = tmux::command() else { return false };
+    tmux.args(["display-message", "-p", "#{sixel_support} #{client_termfeatures}"]).output().is_ok_and(|o| {
+        let text = String::from_utf8_lossy(&o.stdout);
+        let mut words = text.split_whitespace();
+        o.status.success()
+            && words.next() == Some("1")
+            && words.next().is_some_and(|f| f.split(',').any(|f| f == "sixel"))
+    })
 }
 
 /// The id of memlive's image in a kitty terminal: one per process, sent

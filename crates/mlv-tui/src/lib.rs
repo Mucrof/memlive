@@ -49,6 +49,7 @@ pub mod sessions;
 pub mod share;
 pub(crate) mod spots;
 pub mod timeview;
+mod tmux;
 pub mod tour;
 pub mod ui;
 
