@@ -511,15 +511,26 @@ fn fork_children(program: &str, n: usize, exit_scan: bool, children: Option<Arc<
 }
 
 /// A child memlive does not follow finds no one to wait for at its exit, and
-/// ends as it would without the scan.
+/// ends as it would without the scan. One that asked in vain would wait for a
+/// quarter of a second, one that was served for a millisecond or so. The other
+/// tests, which run beside this one, can slow either run of a round down, but
+/// not every time: the quickest of each count.
 #[test]
 fn a_child_that_is_not_followed_does_not_wait() {
     let Some(program) = program() else { return };
-    let [without, with] = [false, true].map(|scan| fork_children(program, 200, scan, None));
+    let (mut without, mut with) = (Duration::MAX, Duration::MAX);
+    let as_quick = |without: Duration, with: Duration| with < without * 3 / 2 + Duration::from_millis(50);
+    for _ in 0..8 {
+        without = without.min(fork_children(program, 200, false, None));
+        with = with.min(fork_children(program, 200, true, None));
+        // No test takes so much of the machine that this comes from it.
+        let waits = with > Duration::from_secs(5);
+        if waits || as_quick(without, with) {
+            break;
+        }
+    }
     eprintln!("200 children took {without:?}, {with:?} with the scan on");
-    // One that asked in vain would wait for a quarter of a second, one that
-    // was served for a millisecond or so.
-    assert!(with < without * 2 + Duration::from_millis(100), "{with:?} for {without:?}");
+    assert!(as_quick(without, with), "{with:?} for {without:?}");
 }
 
 /// A program that starts a thousand short children is held up by those memlive
