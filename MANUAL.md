@@ -423,7 +423,8 @@ A click does what the thing under the pointer is for:
 - A message goes away.
 
 While a question stands on the last line, the mouse does nothing until it is
-answered.
+answered. In the lists of `memlive top` and `memlive demo`, a click selects a
+row, and a double click does what Enter does.
 
 The wheel scrolls lists, and zooms the map and the full-screen timeline at
 what is under the pointer. A zoom of the map moves the cell there to another

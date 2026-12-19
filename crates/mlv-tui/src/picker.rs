@@ -11,13 +11,17 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use mlv_core::units::format_size_short;
-use ratatui::crossterm::event::{Event as TermEvent, KeyCode, KeyEventKind, KeyModifiers};
-use ratatui::layout::{Constraint, Layout};
+use ratatui::crossterm::event::{
+    DisableMouseCapture, Event as TermEvent, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
+};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState};
+use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState};
 use ratatui::{DefaultTerminal, Frame};
 
+use crate::app::mouse::Presses;
 use crate::input::{Next, TermInput};
 
 /// How far back growth is measured.
@@ -136,12 +140,14 @@ impl Growth {
 }
 
 /// Sorting of the list.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Order {
+    #[default]
     Memory,
     Growth,
 }
 
+#[derive(Default)]
 struct Picker {
     procs: Vec<Proc>,
     growth: Growth,
@@ -151,6 +157,9 @@ struct Picker {
     state: TableState,
     /// The pid selected, kept across refreshes, which reorder the rows.
     selected: Option<u32>,
+    /// Where the rows were drawn.
+    rows: Rect,
+    presses: Presses,
 }
 
 impl Picker {
@@ -189,6 +198,26 @@ impl Picker {
         self.state.select(Some(to));
     }
 
+    /// The mouse: the wheel and a click select a process, as the keys do. Returns
+    /// whether a double click chose it: one whose second press found another
+    /// process there, the rows having changed, chooses none.
+    fn handle_mouse(&mut self, ev: MouseEvent, now: Instant) -> bool {
+        match ev.kind {
+            MouseEventKind::ScrollUp => self.step(-1),
+            MouseEventKind::ScrollDown => self.step(1),
+            MouseEventKind::Down(MouseButton::Left) if self.rows.contains(Position { x: ev.column, y: ev.row }) => {
+                let again = self.presses.press(ev.column, ev.row, now);
+                let row = self.state.offset() + usize::from(ev.row - self.rows.y);
+                let Some(pid) = self.shown().get(row).map(|p| p.pid) else { return false };
+                let same = self.selected.replace(pid) == Some(pid);
+                self.state.select(Some(row));
+                return again && same;
+            }
+            _ => {}
+        }
+        false
+    }
+
     fn draw(&mut self, f: &mut Frame) {
         let [list, foot] = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(f.area());
         let shown = self.shown();
@@ -218,6 +247,8 @@ impl Picker {
             Order::Growth => "by growth",
         };
         let title = format!(" memlive top · {} processes · {order} ", shown.len());
+        let block = Block::bordered().title(title);
+        let [_, below_titles] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(block.inner(list));
         let table = Table::new(
             rows,
             [
@@ -229,8 +260,9 @@ impl Picker {
             ],
         )
         .header(header)
-        .block(ratatui::widgets::Block::bordered().title(title))
+        .block(block)
         .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED));
+        self.rows = below_titles;
         f.render_stateful_widget(table, list, &mut self.state);
         let help = if self.typing {
             Line::from(vec![Span::styled(" filter: ", bold), Span::raw(self.filter.clone()), Span::raw("▏")])
@@ -249,22 +281,18 @@ impl Picker {
 /// user left. `uid` is whose processes are listed (0: everyone's).
 pub fn pick(uid: u32) -> Result<Option<u32>> {
     let (mut terminal, hook) = crate::take_terminal()?;
+    let mouse = crate::take_mouse();
     let chosen = run(&mut terminal, uid);
+    if mouse {
+        let _ = ratatui::crossterm::execute!(std::io::stdout(), DisableMouseCapture);
+    }
     ratatui::restore();
     crate::give_back_hook(hook);
     chosen
 }
 
 fn run(terminal: &mut DefaultTerminal, uid: u32) -> Result<Option<u32>> {
-    let mut p = Picker {
-        procs: Vec::new(),
-        growth: Growth::default(),
-        order: Order::Memory,
-        filter: String::new(),
-        typing: false,
-        state: TableState::default(),
-        selected: None,
-    };
+    let mut p = Picker::default();
     p.refresh(uid);
     p.place();
     let mut last = Instant::now();
@@ -317,6 +345,11 @@ fn run(terminal: &mut DefaultTerminal, uid: u32) -> Result<Option<u32>> {
                     _ => {}
                 }
             }
+            Next::Event(TermEvent::Mouse(m)) => {
+                if p.handle_mouse(m, Instant::now()) {
+                    return Ok(p.selected);
+                }
+            }
             Next::Event(_) | Next::Idle => {}
         }
         if last.elapsed() >= REFRESH {
@@ -340,12 +373,7 @@ mod tests {
         let command = "./x \u{1b}]0;title\u{7} \u{1b}]52;c;cHduZWQ=\u{7} \u{202e}txt.exe \u{2067}y";
         let mut p = Picker {
             procs: vec![Proc { pid: 7, start: 1, uid: 1000, rss: 1 << 20, threads: 1, command: command.into() }],
-            growth: Growth::default(),
-            order: Order::Memory,
-            filter: String::new(),
-            typing: false,
-            state: TableState::default(),
-            selected: None,
+            ..Picker::default()
         };
         p.place();
         let mut term = Terminal::new(TestBackend::new(100, 6)).unwrap();
@@ -353,6 +381,59 @@ mod tests {
         let screen: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
         assert!(screen.contains("txt.exe"), "{screen}");
         assert!(!screen.chars().any(mlv_core::text::is_unsafe), "{screen:?}");
+    }
+
+    /// The wheel goes from process to process, a click selects the one under the
+    /// pointer, and a double click chooses it: not one that another process had
+    /// come under meanwhile, and not one beside the rows.
+    #[test]
+    fn a_click_selects_a_process_and_a_double_click_chooses_it() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let of = |pid: u32| Proc {
+            pid,
+            start: 1,
+            uid: 1000,
+            rss: u64::from(100 - pid) << 20,
+            threads: 1,
+            command: format!("worker{pid}"),
+        };
+        let mut p = Picker { procs: (10..50).map(of).collect(), ..Picker::default() };
+        p.place();
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let start = Instant::now();
+        let mut at = |p: &mut Picker, kind, row: u16, ms: u64| {
+            term.draw(|f| p.draw(f)).unwrap();
+            let buf = term.backend().buffer();
+            let text: String = (0..80).map(|x| buf[(x, row)].symbol()).collect();
+            let ev = MouseEvent { kind, column: 9, row, modifiers: KeyModifiers::NONE };
+            (p.handle_mouse(ev, start + Duration::from_millis(ms)), text)
+        };
+        let down = MouseEventKind::Down(MouseButton::Left);
+        let (chosen, row) = at(&mut p, down, 5, 0);
+        assert!(!chosen && row.contains("worker13"), "{row}");
+        assert_eq!(p.selected, Some(13));
+        assert!(at(&mut p, down, 5, 200).0);
+        // The rows the keys scrolled to are those under the pointer.
+        p.step(30);
+        let (_, row) = at(&mut p, down, 8, 5_000);
+        assert!(p.selected.is_some_and(|pid| pid > 20 && row.contains(&format!("worker{pid}"))), "{row}");
+        let selected = p.selected.unwrap();
+        at(&mut p, MouseEventKind::ScrollDown, 8, 6_000);
+        assert_eq!(p.selected, Some(selected + 1));
+        at(&mut p, MouseEventKind::ScrollUp, 8, 6_000);
+        assert_eq!(p.selected, Some(selected));
+        // Another process came to the top between the two presses.
+        at(&mut p, down, 8, 10_000);
+        p.procs.push(of(1));
+        p.place();
+        assert!(!at(&mut p, down, 8, 10_200).0);
+        assert_eq!(p.selected, Some(selected - 1), "the one there now");
+        for beside in [0, 1, 22, 23] {
+            let before = p.selected;
+            assert!(!at(&mut p, down, beside, 20_000).0 && !at(&mut p, down, beside, 20_100).0);
+            assert_eq!(p.selected, before, "{beside}");
+        }
     }
 
     #[test]

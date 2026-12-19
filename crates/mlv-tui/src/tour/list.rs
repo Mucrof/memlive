@@ -4,16 +4,20 @@
 //! ended, which the list would otherwise cover.
 
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use ratatui::crossterm::event::{Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::crossterm::event::{
+    DisableMouseCapture, Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
+};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
+use crate::app::mouse::Presses;
 use crate::input::{Next, TermInput};
 use crate::tour::Scenario;
 use crate::ui::dim;
@@ -37,9 +41,12 @@ pub struct List {
     report: Option<(&'static str, String)>,
     /// The first line of the report shown.
     scroll: u16,
+    /// Where the scenarios were drawn, and the first one drawn.
+    rows: (Rect, usize),
+    presses: Presses,
 }
 
-/// What a key in the list asks for.
+/// What a key or the mouse asks for in the list.
 enum Asked {
     Nothing,
     Leave,
@@ -48,7 +55,15 @@ enum Asked {
 
 impl List {
     pub fn new(scenarios: &'static [Scenario]) -> List {
-        List { scenarios, selected: 0, finished: vec![false; scenarios.len()], report: None, scroll: 0 }
+        List {
+            scenarios,
+            selected: 0,
+            finished: vec![false; scenarios.len()],
+            report: None,
+            scroll: 0,
+            rows: Default::default(),
+            presses: Presses::default(),
+        }
     }
 
     /// The scenario `name` ended, `finished` if it was led through to its last
@@ -64,7 +79,11 @@ impl List {
     /// Shows the list until the user chooses a scenario, or leaves (`None`).
     pub fn choose(&mut self) -> Result<Option<&'static Scenario>> {
         let (mut terminal, hook) = crate::take_terminal()?;
+        let mouse = crate::take_mouse();
         let chosen = self.run(&mut terminal);
+        if mouse {
+            let _ = ratatui::crossterm::execute!(std::io::stdout(), DisableMouseCapture);
+        }
         let _ = ratatui::try_restore();
         crate::give_back_hook(hook);
         chosen
@@ -81,20 +100,50 @@ impl List {
                 return if input.hung_up() { Ok(None) } else { Err(e.into()) };
             }
             dirty = true;
-            match input.next(LOOK)? {
+            let asked = match input.next(LOOK)? {
                 Next::HungUp => {
                     HUNG_UP.store(true, Ordering::Relaxed);
                     return Ok(None);
                 }
-                Next::Idle => dirty = false,
-                Next::Event(TermEvent::Key(key)) => match self.key(key) {
-                    Asked::Nothing => {}
-                    Asked::Leave => return Ok(None),
-                    Asked::Start => return Ok(self.scenarios.get(self.selected)),
-                },
-                Next::Event(_) => {}
+                Next::Idle => {
+                    dirty = false;
+                    Asked::Nothing
+                }
+                Next::Event(TermEvent::Key(key)) => self.key(key),
+                Next::Event(TermEvent::Mouse(ev)) => {
+                    dirty = ev.kind != MouseEventKind::Moved;
+                    self.mouse(ev, Instant::now())
+                }
+                Next::Event(_) => Asked::Nothing,
+            };
+            match asked {
+                Asked::Nothing => {}
+                Asked::Leave => return Ok(None),
+                Asked::Start => return Ok(self.scenarios.get(self.selected)),
             }
         }
+    }
+
+    /// A click selects a scenario, and a double click starts it. The wheel goes
+    /// through the scenarios, or through the report under them.
+    fn mouse(&mut self, ev: MouseEvent, now: Instant) -> Asked {
+        let (area, first) = self.rows;
+        let over_rows = area.contains(Position { x: ev.column, y: ev.row });
+        match ev.kind {
+            MouseEventKind::Down(MouseButton::Left) if over_rows => {
+                let again = self.presses.press(ev.column, ev.row, now);
+                self.selected = first + usize::from(ev.row - area.y);
+                if again {
+                    return Asked::Start;
+                }
+            }
+            MouseEventKind::ScrollUp if over_rows => return self.key(KeyCode::Up.into()),
+            MouseEventKind::ScrollDown if over_rows => return self.key(KeyCode::Down.into()),
+            MouseEventKind::ScrollUp => self.scroll = self.scroll.saturating_sub(1),
+            MouseEventKind::ScrollDown => self.scroll = self.scroll.saturating_add(1),
+            _ => {}
+        }
+        Asked::Nothing
     }
 
     fn key(&mut self, key: KeyEvent) -> Asked {
@@ -136,17 +185,21 @@ impl List {
         crate::ui::scrub(f.buffer_mut());
     }
 
-    fn draw_scenarios(&self, f: &mut Frame, area: Rect) {
+    fn draw_scenarios(&mut self, f: &mut Frame, area: Rect) {
         let names = self.scenarios.iter().map(|s| s.name.chars().count()).max().unwrap_or(0) as u16;
         let rows = self.scenarios.iter().zip(&self.finished).map(|(s, finished)| {
             let done = if *finished { "✓" } else { " " };
             Row::new([done, s.name, s.title])
         });
+        let block = Block::bordered().title(" memlive demo · a guided tour ");
+        let inner = block.inner(area);
         let table = Table::new(rows, [Constraint::Length(1), Constraint::Length(names + 1), Constraint::Min(10)])
-            .block(Block::bordered().title(" memlive demo · a guided tour "))
+            .block(block)
             .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED));
         let mut state = TableState::default().with_selected(Some(self.selected));
         f.render_stateful_widget(table, area, &mut state);
+        let drawn = (self.scenarios.len() - state.offset()).min(inner.height.into()) as u16;
+        self.rows = (Rect { height: drawn, ..inner }, state.offset());
     }
 }
 
@@ -214,6 +267,37 @@ mod tests {
         assert!(screen(&mut list, 80, 24).contains("line 40"));
         press(&mut list, KeyCode::PageUp);
         assert!(!screen(&mut list, 80, 24).contains("line 40"), "it scrolled no further than its end");
+    }
+
+    /// A click selects the scenario under the pointer, and a double click starts
+    /// it, also where the list has scrolled. Beside them it does nothing. The
+    /// wheel scrolls what it is turned over.
+    #[test]
+    fn the_mouse_chooses_a_scenario() {
+        let mut list = List::new(&SCENARIOS);
+        let mut now = Instant::now();
+        let mut at = |list: &mut List, kind, text: &str, height, later| {
+            let shown = screen(list, 80, height);
+            let row = shown.lines().position(|line| line.contains(text)).unwrap_or_else(|| panic!("{text}: {shown}"));
+            now += Duration::from_millis(later);
+            let ev = MouseEvent { kind, column: 9, row: row as u16, modifiers: KeyModifiers::NONE };
+            (matches!(list.mouse(ev, now), Asked::Start), list.selected)
+        };
+        let down = MouseEventKind::Down(MouseButton::Left);
+        assert_eq!(at(&mut list, down, "The second", 24, 1000), (false, 1));
+        assert_eq!(at(&mut list, down, "The second", 24, 1000), (false, 1), "too late for a double click");
+        assert_eq!(at(&mut list, down, "The second", 24, 200), (true, 1));
+        for beside in ["guided tour", "None needs root", "q quit"] {
+            assert_eq!(at(&mut list, down, beside, 24, 1000), (false, 1));
+            assert_eq!(at(&mut list, down, beside, 24, 100), (false, 1));
+        }
+        // Room for one row: the list has scrolled to the second.
+        assert_eq!(at(&mut list, down, "The second", 4, 1000), (false, 1));
+        assert_eq!(at(&mut list, MouseEventKind::ScrollUp, "The second", 24, 1000), (false, 0));
+        assert_eq!(at(&mut list, MouseEventKind::ScrollDown, "The first", 24, 1000), (false, 1));
+        list.ended("one", false, (1..=40).map(|i| format!("line {i}\n")).collect());
+        assert_eq!(at(&mut list, MouseEventKind::ScrollDown, "line 3", 24, 1000), (false, 0));
+        assert!(!screen(&mut list, 80, 24).contains("line 1 "));
     }
 
     /// The keys stay within the list, and no size of the terminal is too small

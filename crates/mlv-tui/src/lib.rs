@@ -156,10 +156,7 @@ pub fn run_holding(mut procs: Processes, follow: Option<&mut dyn Follow>) -> Res
     // meanwhile: it retries on the error the dead terminal gives, so that
     // memlive never left. The alternate screen has no cursor worth keeping.
     let _ = ratatui::backend::Backend::clear(terminal.backend_mut());
-    let mouse = std::env::var_os("MEMLIVE_NO_MOUSE").is_none();
-    if mouse {
-        let _ = ratatui::crossterm::execute!(std::io::stdout(), EnableMouseCapture);
-    }
+    let mouse = take_mouse();
     let result = event_loop(&mut terminal, &mut procs, follow);
     let mut stopping = Stopping { hook: Some(hook), mouse, result: Some(result), ends: Vec::new() };
     procs.stopping();
@@ -212,6 +209,16 @@ pub(crate) fn take_terminal() -> Result<(DefaultTerminal, Arc<Hook>)> {
             Err(anyhow::Error::new(e).context("taking the terminal"))
         }
     }
+}
+
+/// Has the terminal report what the mouse does, unless `MEMLIVE_NO_MOUSE` is
+/// set. Returns whether it was asked to.
+pub(crate) fn take_mouse() -> bool {
+    let mouse = std::env::var_os("MEMLIVE_NO_MOUSE").is_none();
+    if mouse {
+        let _ = ratatui::crossterm::execute!(std::io::stdout(), EnableMouseCapture);
+    }
+    mouse
 }
 
 /// Puts back the panic hook [`take_terminal`] replaced, unless this thread
