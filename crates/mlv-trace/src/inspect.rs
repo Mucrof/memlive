@@ -1,21 +1,27 @@
 //! Functions and variables by name, for `g`: the symbol tables of the ELF files
-//! a program maps, read with blazesym, the names demangled, and each address
-//! moved to where the program loaded its file.
+//! a program maps and of their debug files, read with blazesym, the names
+//! demangled, and each address moved to where the program loaded its file.
 
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::ControlFlow;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use blazesym::SymType;
-use blazesym::inspect::Inspector;
-use blazesym::inspect::source::{Elf, Source};
+use blazesym::inspect::{Inspector, SymInfo};
 use mlv_core::symbols::{FoundSymbol, MappedFile, SymbolFinder, SymbolKind, SymbolSearch, bare_name, named};
 use mlv_proc::corefile::{CoreFile, OnDisk};
+use mlv_proc::debugfile::Places;
+use mlv_proc::elffile::ElfHeaders;
+use mlv_proc::mapped;
 
+use crate::corestack::places_of_core;
 use crate::demangle::demangle;
+use crate::readable::Readable;
+use crate::symbols::places;
 
 /// At most this many matches are kept.
 const MAX_FOUND: usize = 200;
@@ -80,6 +86,10 @@ impl SymbolFinder for ElfSymbols {
         }
         let (mut exact, mut partial) = (Vec::new(), Vec::new());
         let inspector = Inspector::new();
+        let debug_files = match &self.core {
+            Some(core) => places_of_core(core),
+            None => places(self.pid),
+        };
         for (path, maps) in by_path {
             // A core file tells which files are data, with nothing to search.
             let info = self.core.as_ref().and_then(|core| core.file_info(maps[0].inode));
@@ -100,9 +110,7 @@ impl SymbolFinder for ElfSymbols {
             // Files that are not ELF (data the program maps) have no load
             // segment: nothing to search.
             let Some(bias) = load_bias(&file, &maps) else { continue };
-            let mut elf = Elf::new(&file);
-            elf.debug_syms = false;
-            let result = inspector.for_each(&Source::Elf(elf), |sym| {
+            let mut each = |sym: &SymInfo<'_>| {
                 if sym.addr == 0 || !sym.name.contains(key.as_str()) {
                     return ControlFlow::Continue(());
                 }
@@ -124,9 +132,12 @@ impl SymbolFinder for ElfSymbols {
                     partial.push(found);
                 }
                 ControlFlow::Continue(())
-            });
-            if let Err(e) = result {
-                search.skipped.push((path.to_string(), e.to_string()));
+            };
+            for table in tables(opened, Path::new(path), &debug_files) {
+                let result = table.and_then(|t| t.for_each_symbol(&inspector, &mut each));
+                if let Err(why) = result {
+                    search.skipped.push((path.to_string(), why));
+                }
             }
         }
         (search.found, search.exact) = if exact.is_empty() { (partial, false) } else { (exact, true) };
@@ -137,6 +148,20 @@ impl SymbolFinder for ElfSymbols {
         search.found.truncate(MAX_FOUND);
         search
     }
+}
+
+/// The symbol tables of `file`, which the program has at `path`: its own, and
+/// where that does not name all it has, its debug file's.
+fn tables(file: mapped::MappedFile, path: &Path, debug_files: &Places) -> Vec<Result<Readable, String>> {
+    let (headers, file) = (ElfHeaders::read(&file).unwrap_or_default(), Rc::new(file));
+    let readable = |file: &Rc<_>, headers| Readable::tables_of(file, headers).map_err(|e| e.to_string());
+    let mut tables = vec![readable(&file, &headers)];
+    if !headers.has_symbols()
+        && let Some(found) = debug_files.debug_file(&file, &headers, path).found
+    {
+        tables.push(readable(&Rc::new(found.file), &found.headers));
+    }
+    tables
 }
 
 /// What to add to an address of `file` to find it in the program: where
@@ -174,6 +199,10 @@ fn load_bias(file: &Path, maps: &[&MappedFile]) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    use mlv_testkit::elf::with_sections;
+    use mlv_testkit::programs;
+    use object::{Object, ObjectSymbol};
+
     use super::*;
 
     #[unsafe(no_mangle)]
@@ -234,6 +263,42 @@ mod tests {
         let part = finder.find("inspect_test_func", &files);
         assert!(!part.exact);
         assert_eq!(part.found.len(), 1);
+    }
+
+    /// The functions of a stripped program are found in its debug file, and in the
+    /// small symbol table that a distribution may leave it.
+    #[test]
+    fn functions_of_a_stripped_program_are_found() {
+        let (Some(whole), Some(stripped)) = (programs::split_code(), programs::split_code_stripped()) else { return };
+        let data = std::fs::read(whole).unwrap();
+        let work = object::File::parse(&*data).unwrap().symbol_by_name("split_work").unwrap().address();
+        let dir = std::env::temp_dir().join(format!("mlv-inspect-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Without the link, which leads to the debug file beside the other.
+        let bare = with_sections(&std::fs::read(stripped).unwrap(), &[(".gnu_debuglink", None)]);
+        let mut table = Vec::new();
+        std::io::Read::read_to_end(&mut xz2::read::XzEncoder::new(&data[..], 6), &mut table).unwrap();
+        let small = with_sections(&bare, &[(".gnu_debugdata", Some((0, &table)))]);
+        let write = |name: &str, contents: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, contents).unwrap();
+            path
+        };
+        // A program that has the first pages of the file mapped at `start`.
+        let start = 0x5500_0000_0000;
+        let find = |path: &Path| {
+            let inode = std::os::unix::fs::MetadataExt::ino(&path.metadata().unwrap());
+            let path = path.to_str().unwrap().to_string();
+            ElfSymbols::new(None)
+                .find("split_work", &[MappedFile { path, start, end: start + 0x1000, offset: 0, inode }])
+        };
+        for path in [Path::new(stripped), &write("small", &small)] {
+            let there = find(path);
+            let addresses: Vec<u64> = there.found.iter().map(|f| f.addr).collect();
+            assert_eq!((addresses, there.exact), (vec![start + work], true), "{}: {there:?}", path.display());
+        }
+        assert!(find(&write("bare", &bare)).found.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

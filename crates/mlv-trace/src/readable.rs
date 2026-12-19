@@ -19,12 +19,14 @@
 use std::cell::RefCell;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::ops::ControlFlow;
 use std::os::fd::FromRawFd;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use blazesym::helper::ElfResolver;
+use blazesym::inspect::{self, Inspector, SymInfo};
 use blazesym::symbolize::{CodeInfo, FindSymOpts, InlinedFn, Symbolize, Symbolizer};
 use blazesym::symbolize::{Input, Symbolized, source};
 use mlv_core::fault::contained;
@@ -255,6 +257,18 @@ impl Readable {
         });
         found.ok().flatten()
     }
+
+    /// Gives `each` the symbols of the tables in turn.
+    pub(crate) fn for_each_symbol(
+        &self,
+        inspector: &Inspector,
+        each: &mut dyn FnMut(&SymInfo<'_>) -> ControlFlow<()>,
+    ) -> Result<(), String> {
+        let mut elf = inspect::source::Elf::new(self.file.file.path());
+        elf.debug_syms = false;
+        let asked = inspect::source::Source::Elf(elf);
+        reading(|| inspector.for_each(&asked, each))?.map_err(|e| e.to_string())
+    }
 }
 
 /// Runs `f`, which reads a file nobody vouches for; the error says how it
@@ -376,6 +390,9 @@ impl Copy {
         let at = self.names.len();
         self.names.extend_from_slice(name.as_bytes());
         self.names.push(0);
+        if [".symtab", ".dynsym"].contains(&name) {
+            return self.add_named(at, kind, &mut InNoSection { table: from, at: 0, before: 0 }, left);
+        }
         self.add_named(at, kind, from, left)
     }
 
@@ -420,5 +437,32 @@ impl Copy {
         file.seek(SeekFrom::Start(0))?;
         file.write_all(&header)?;
         MappedFile::of(file)
+    }
+}
+
+/// A symbol table as a copy has it. A symbol says by its number which section it
+/// is in, and blazesym looks for that section as it looks a name up. A copy has
+/// other sections than the file, and fewer: the numbers become such as stand for
+/// none.
+struct InNoSection<'a> {
+    table: &'a mut dyn Read,
+    /// How far into a symbol the next byte is, and the byte before that.
+    at: usize,
+    before: u8,
+}
+
+impl Read for InNoSection<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        const SYMBOL: usize = 24;
+        let read = self.table.read(buf)?;
+        for byte in &mut buf[..read] {
+            // The second byte of the number: 0xff00 and more are no sections, and 0
+            // is for a symbol that the file does not define.
+            if self.at == 7 && (self.before, *byte) != (0, 0) {
+                *byte = 0xff;
+            }
+            (self.at, self.before) = ((self.at + 1) % SYMBOL, *byte);
+        }
+        Ok(read)
     }
 }
