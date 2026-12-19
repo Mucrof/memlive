@@ -46,6 +46,9 @@
 //! that refuses keeps its text: postcard keeps none of the text of an
 //! error a type makes, so each refusal is noted here on its way through.
 //!
+//! Every payload is decoded here, so it is here that the types are told
+//! which version of the format it was stored in (see `mlv_core::stored`).
+//!
 //! The meter costs every value a pass through it: all the events of a
 //! minute of the busy test program take a fifth longer to decode through
 //! it. A payload of at most a [`MOST_PER_BYTE`]th of its budget, which the
@@ -68,6 +71,7 @@ use std::fmt;
 use std::mem::size_of;
 
 use mlv_core::contents::MAX_CAPTURE_BYTES;
+use mlv_core::stored;
 use serde::Deserialize;
 use serde::de::{self, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor};
 
@@ -92,11 +96,11 @@ pub(crate) fn of_file(len: u64) -> u64 {
 /// What a string costs beyond its bytes: the counts of a shared one.
 const STRING: u64 = 16;
 
-/// Decodes `raw` as a `T`, which must take all of it and no more than
-/// `budget` bytes of memory (see the module's documentation). The error
-/// says what was wrong.
-pub(crate) fn decode<'de, T: Deserialize<'de>>(raw: &'de [u8], budget: u64) -> Result<T, String> {
-    decode_leaving(raw, budget).map(|(value, _)| value)
+/// Decodes `raw`, stored in `version` of the format, as a `T`, which must
+/// take all of it and no more than `budget` bytes of memory (see the
+/// module's documentation). The error says what was wrong.
+pub(crate) fn decode<'de, T: Deserialize<'de>>(raw: &'de [u8], version: u32, budget: u64) -> Result<T, String> {
+    decode_leaving(raw, version, budget).map(|(value, _)| value)
 }
 
 /// The most the meter charges a byte of a payload, with what is made of
@@ -108,40 +112,51 @@ pub(crate) const MOST_PER_BYTE: u64 = 64;
 
 /// [`decode`], and what is left of `budget`, for what is then made of the
 /// value: all of it when the payload is too small to need the meter.
-pub(crate) fn decode_leaving<'de, T: Deserialize<'de>>(raw: &'de [u8], budget: u64) -> Result<(T, u64), String> {
+pub(crate) fn decode_leaving<'de, T: Deserialize<'de>>(
+    raw: &'de [u8],
+    version: u32,
+    budget: u64,
+) -> Result<(T, u64), String> {
     if (raw.len() as u64).saturating_mul(MOST_PER_BYTE) <= budget {
         let mut de = postcard::Deserializer::from_bytes(raw);
-        if let Ok(value) = T::deserialize(&mut de)
+        if let Ok(value) = stored::reading(version, || T::deserialize(&mut de))
             && de.finalize().is_ok_and(|rest| rest.is_empty())
         {
             return Ok((value, budget));
         }
     }
-    metered(raw, budget)
+    metered(raw, version, budget)
 }
 
 /// [`decode_leaving`], each string as `redaction` leaves it, if there is one.
 pub(crate) fn decode_redacted<'de, T: Deserialize<'de>>(
     raw: &'de [u8],
+    version: u32,
     budget: u64,
     redaction: Option<&Redaction>,
 ) -> Result<(T, u64), String> {
-    if redaction.is_none() { decode_leaving(raw, budget) } else { through_meter(raw, budget, redaction) }
+    if redaction.is_none() {
+        decode_leaving(raw, version, budget)
+    } else {
+        through_meter(raw, version, budget, redaction)
+    }
 }
 
 /// [`decode_leaving`] through the meter.
-pub(crate) fn metered<'de, T: Deserialize<'de>>(raw: &'de [u8], budget: u64) -> Result<(T, u64), String> {
-    through_meter(raw, budget, None)
+pub(crate) fn metered<'de, T: Deserialize<'de>>(raw: &'de [u8], version: u32, budget: u64) -> Result<(T, u64), String> {
+    through_meter(raw, version, budget, None)
 }
 
 fn through_meter<'de, T: Deserialize<'de>>(
     raw: &'de [u8],
+    version: u32,
     budget: u64,
     redaction: Option<&Redaction>,
 ) -> Result<(T, u64), String> {
     let meter = Meter { budget, left: Cell::new(budget), why: RefCell::new(None), redaction, field: Cell::new(None) };
     let mut de = postcard::Deserializer::from_bytes(raw);
-    let value = T::deserialize(Metered { de: &mut de, meter: &meter }).map_err(|r| r.0.into_string())?;
+    let value = stored::reading(version, || T::deserialize(Metered { de: &mut de, meter: &meter }));
+    let value = value.map_err(|r| r.0.into_string())?;
     let rest = de.finalize().map_err(|e| e.to_string())?;
     if !rest.is_empty() {
         return Err(format!("{} bytes follow what it holds", rest.len()));
@@ -576,17 +591,17 @@ mod tests {
             Some((5, "longer than the rest".into())),
         );
         let raw = postcard::to_stdvec(&value).unwrap();
-        let (read, left) = metered::<Value>(&raw, 1 << 20).unwrap();
+        let (read, left) = metered::<Value>(&raw, 1, 1 << 20).unwrap();
         assert_eq!(read, value);
         let charged = (1 << 20) - left;
         assert!(charged > 100, "the strings, the lists and the map's entries: {charged}");
-        let refused = metered::<Value>(&raw, charged - 1).unwrap_err();
+        let refused = metered::<Value>(&raw, 1, charged - 1).unwrap_err();
         assert!(refused.starts_with("it decodes into more than the"), "{refused}");
         let mut longer = raw.clone();
         longer.push(0);
-        assert_eq!(metered::<Value>(&longer, 1 << 20).unwrap_err(), "1 bytes follow what it holds");
-        assert_eq!(decode_leaving::<Value>(&longer, u64::MAX).unwrap_err(), "1 bytes follow what it holds");
-        assert_eq!(decode_leaving::<Value>(&raw, u64::MAX).unwrap(), (value, u64::MAX));
+        assert_eq!(metered::<Value>(&longer, 1, 1 << 20).unwrap_err(), "1 bytes follow what it holds");
+        assert_eq!(decode_leaving::<Value>(&longer, 1, u64::MAX).unwrap_err(), "1 bytes follow what it holds");
+        assert_eq!(decode_leaving::<Value>(&raw, 1, u64::MAX).unwrap(), (value, u64::MAX));
     }
 
     /// A value a type refuses keeps the type's words, which postcard alone
@@ -604,8 +619,26 @@ mod tests {
             }
         }
         let raw = postcard::to_stdvec(&vec![1u8, 3, 4]).unwrap();
-        assert_eq!(decode::<Vec<Odd>>(&raw, u64::MAX).unwrap_err(), "4 is even");
-        assert_eq!(metered::<Vec<Odd>>(&raw, 1 << 20).unwrap_err(), "4 is even");
-        assert!(decode::<Vec<Odd>>(&postcard::to_stdvec(&vec![1u8, 3]).unwrap(), u64::MAX).is_ok());
+        assert_eq!(decode::<Vec<Odd>>(&raw, 1, u64::MAX).unwrap_err(), "4 is even");
+        assert_eq!(metered::<Vec<Odd>>(&raw, 1, 1 << 20).unwrap_err(), "4 is even");
+        assert!(decode::<Vec<Odd>>(&postcard::to_stdvec(&vec![1u8, 3]).unwrap(), 1, u64::MAX).is_ok());
+    }
+
+    /// A type decoded with or without the meter knows which version it is
+    /// of, and only while it is decoded.
+    #[test]
+    fn what_is_decoded_knows_its_version() {
+        #[derive(Debug, PartialEq, Deserialize)]
+        struct Held {
+            #[serde(deserialize_with = "stored::since::<5, _, _>")]
+            added: u8,
+            last: u8,
+        }
+        let held = |added, last| Ok((Held { added, last }, u64::MAX));
+        assert_eq!(decode_leaving(&[7], 4, u64::MAX), held(0, 7));
+        assert_eq!(metered(&[7], 4, u64::MAX).map(|(h, _)| (h, u64::MAX)), held(0, 7));
+        assert_eq!(decode_leaving(&[7, 8], 5, u64::MAX), held(7, 8));
+        assert_eq!(decode_leaving(&[7, 8], stored::NEWEST, u64::MAX), held(7, 8));
+        assert!(postcard::from_bytes::<Held>(&[7, 8]).is_err(), "nobody said");
     }
 }

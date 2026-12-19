@@ -22,8 +22,9 @@
 //! disk space kept for them from the start (see `Room`).
 //!
 //! The prefix says who wrote the file ([`Origin`]) in a form that never
-//! changes, so that every build reads it whatever the version; the header after
-//! it is read only by builds of the same version.
+//! changes, so that every build reads it whatever the version; what comes
+//! after it is read by builds of the same version and of later ones (see
+//! [`OLDEST`]).
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
@@ -49,7 +50,8 @@ use crate::redact::Redaction;
 pub(crate) const FILE_MAGIC: &[u8; 8] = b"MLVREC\0\0";
 const CHUNK_MAGIC: &[u8; 4] = b"MLVC";
 const FOOTER_MAGIC: &[u8; 8] = b"MLVINDEX";
-/// The format's version. Each version added to the one before:
+/// The format's version, in which recordings are written. Each version
+/// added to the one before:
 ///
 /// - 2: signed timestamp steps, and the model of the address space and its
 ///   threads.
@@ -114,11 +116,17 @@ const FOOTER_MAGIC: &[u8; 8] = b"MLVINDEX";
 ///   bytes live at once, what the process did itself since its fork, and what
 ///   the programs it ran before its last one left.
 ///
-/// Files of an older version cannot be read: neither their keyframes nor
-/// their events decode with the newer model. A build that cannot read a file
+/// The versions from [`OLDEST`] on are read. A build that cannot read a file
 /// still reads its prefix, and its refusal names the build that wrote the
 /// file.
 pub const VERSION: u32 = 32;
+/// The oldest version this build reads. The types stored say at each field
+/// which version it came with, and are told which one they read (see
+/// `mlv_core::stored`, which says how a stored type may change). From this
+/// version on, a recording of each is kept that has one of everything
+/// (`src/forms.rs`), and tests read it; nothing holds the types to the
+/// versions before.
+pub const OLDEST: u32 = 32;
 const CHUNK_HEADER_LEN: u64 = 48;
 /// Refuse chunks claiming to be larger than this: a damaged length field
 /// must not make the reader allocate gigabytes.
@@ -127,6 +135,8 @@ const MAX_CHUNK_BYTES: u32 = 1 << 30;
 /// Facts about the recorded session, stored at the start of the file.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Header {
+    /// The version of the format the file is in. A writer writes [`VERSION`],
+    /// whatever this says.
     pub version: u32,
     /// Who wrote the file, on which machine, and how changes were
     /// collected: stored apart, before the rest of the header, in the
@@ -1639,7 +1649,8 @@ pub struct Reader {
 /// wrote it (the prefix every build reads) and the rest of the header;
 /// returns where the first chunk starts.
 fn write_header(out: &mut impl Write, header: &Header) -> Result<u64> {
-    let rest = postcard::to_stdvec(header).context("encoding the header")?;
+    let header = Header { version: VERSION, ..header.clone() };
+    let rest = postcard::to_stdvec(&header).context("encoding the header")?;
     out.write_all(FILE_MAGIC)?;
     out.write_all(&VERSION.to_le_bytes())?;
     let prefix = origin::write(out, &header.origin)?;
@@ -1650,20 +1661,20 @@ fn write_header(out: &mut impl Write, header: &Header) -> Result<u64> {
 }
 
 fn read_header(file: &mut File) -> Result<(Header, u64)> {
-    let (origin, raw, data_start) = read_header_bytes(file)?;
-    let header: Header = crate::budget::decode(&raw, crate::budget::of_file(file.metadata()?.len()))
+    let (version, origin, raw, data_start) = read_header_bytes(file)?;
+    let header: Header = crate::budget::decode(&raw, version, crate::budget::of_file(file.metadata()?.len()))
         .map_err(anyhow::Error::msg)
         .context("decoding the file header")?;
-    Ok((Header { origin, ..header }, data_start))
+    Ok((Header { version, origin, ..header }, data_start))
 }
 
-/// The start of a recording: who wrote it, the rest of its header as it is
-/// stored, and where the first chunk starts.
-fn read_header_bytes(file: &mut File) -> Result<(Origin, Vec<u8>, u64)> {
+/// The start of a recording: its version, who wrote it, the rest of its
+/// header as it is stored, and where the first chunk starts.
+fn read_header_bytes(file: &mut File) -> Result<(u32, Origin, Vec<u8>, u64)> {
     // What every build reads, whatever the version: a version this build
     // does not read is refused, naming the build that wrote the file.
     let (version, origin, prefix) = origin::read_start(file)?;
-    if version != VERSION {
+    if !(OLDEST..=VERSION).contains(&version) {
         bail!(origin::refusal(version, &origin));
     }
     let mut len = [0u8; 4];
@@ -1676,7 +1687,7 @@ fn read_header_bytes(file: &mut File) -> Result<(Origin, Vec<u8>, u64)> {
     }
     let mut raw = vec![0u8; len as usize];
     file.read_exact(&mut raw).context("reading the file header")?;
-    Ok((origin, raw, data_start))
+    Ok((version, origin, raw, data_start))
 }
 
 impl Reader {
@@ -1755,8 +1766,15 @@ impl Reader {
         self.redaction.is_some()
     }
 
+    /// What the file says of the session, with the version it is in.
     pub fn header(&self) -> &Header {
         &self.header
+    }
+
+    /// The version the file is in, which decides how what it holds is
+    /// decoded.
+    fn version(&self) -> u32 {
+        self.header.version
     }
 
     /// True when the file had no valid index and was reconstructed.
@@ -1792,7 +1810,8 @@ impl Reader {
     fn read_footer_index(&mut self, data_start: u64) -> Result<Option<Vec<ChunkMeta>>> {
         let Some(meta) = self.index_chunk()? else { return Ok(None) };
         let (raw, budget) = self.read_payload(&meta)?;
-        let chunks: Vec<ChunkMeta> = crate::budget::decode(&raw, budget).map_err(|e| damaged(&meta, e))?;
+        let chunks: Vec<ChunkMeta> =
+            crate::budget::decode(&raw, self.version(), budget).map_err(|e| damaged(&meta, e))?;
         let mut claims = Claims::new(self.file.metadata()?.len(), data_start);
         for c in &chunks {
             claims.admit(c, meta.offset).map_err(|e| damaged(&meta, format_args!("it lists a {e}")))?;
@@ -1926,7 +1945,7 @@ impl Reader {
         let list: Vec<(u64, Touches)> = self
             .read_payload(&meta)
             .ok()
-            .and_then(|(raw, budget)| crate::budget::decode::<Vec<(u64, Touches)>>(&raw, budget).ok())
+            .and_then(|(raw, budget)| crate::budget::decode::<Vec<(u64, Touches)>>(&raw, self.version(), budget).ok())
             .filter(|list| list.iter().all(|(_, t)| t.is_whole()))
             .unwrap_or_default();
         list.into_iter().map(|(o, t)| (o, Arc::new(t))).collect()
@@ -1936,7 +1955,8 @@ impl Reader {
     /// gives: as many, the first at its first time and none after its last.
     pub fn read_events(&mut self, meta: &ChunkMeta) -> Result<Vec<Event>> {
         let (raw, budget) = self.read_payload(meta)?;
-        let events = codec::decode_events_redacted(&raw, meta.t_first, budget, self.redaction.as_deref())
+        let redaction = self.redaction.as_deref();
+        let events = codec::decode_events_redacted(&raw, self.version(), meta.t_first, budget, redaction)
             .map_err(|e| damaged(meta, e))?;
         if events.len() != meta.count as usize {
             return Err(damaged(meta, format_args!("it holds {} events, not {}", events.len(), meta.count)));
@@ -1952,8 +1972,8 @@ impl Reader {
     /// after as many events, at its time.
     pub fn read_keyframe(&mut self, meta: &ChunkMeta) -> Result<Model> {
         let (raw, budget) = self.read_payload(meta)?;
-        let model =
-            codec::decode_model_redacted(&raw, budget, self.redaction.as_deref()).map_err(|e| damaged(meta, e))?;
+        let model = codec::decode_model_redacted(&raw, self.version(), budget, self.redaction.as_deref())
+            .map_err(|e| damaged(meta, e))?;
         let (applied, ts) = (model.events_applied(), model.last_ts_ns());
         if (applied, ts) != (meta.first_index, meta.t_last) {
             let said = format!("{} events, at {}", meta.first_index, meta.t_last);
@@ -1972,7 +1992,7 @@ impl Reader {
             bail!("memory contents are left out of a recording read for others");
         }
         let (raw, budget) = self.read_payload(meta)?;
-        codec::decode_capture(&raw, budget).map_err(|e| damaged(meta, e))
+        codec::decode_capture(&raw, self.version(), budget).map_err(|e| damaged(meta, e))
     }
 }
 
@@ -1980,7 +2000,7 @@ impl Reader {
 #[cfg(test)]
 impl Reader {
     pub(crate) fn raw_header(path: &Path) -> Vec<u8> {
-        read_header_bytes(&mut File::open(path).unwrap()).unwrap().1
+        read_header_bytes(&mut File::open(path).unwrap()).unwrap().2
     }
 
     pub(crate) fn raw(&mut self, meta: &ChunkMeta) -> Vec<u8> {

@@ -4,13 +4,13 @@
 //! `tests/fixtures`, one per format version from 27 on, the first whose magic
 //! numbers this build recognizes: each is the testbed's `pools`
 //! (`cpp/pools.c`) recorded with `memlive record` without root, so through
-//! the agent and polling.
+//! the agent and polling. Those from `OLDEST` on replay what the program did.
 
 use std::path::{Path, PathBuf};
 
 use mlv_core::leaks::Outcome;
 use mlv_core::{Body, ExitInfo};
-use mlv_format::file::VERSION;
+use mlv_format::file::{OLDEST, VERSION};
 use mlv_format::{ChunkKind, Header, Origin, Player, Reader, Writer, WriterConfig, origin};
 
 fn temp_path(name: &str) -> PathBuf {
@@ -43,6 +43,11 @@ fn claim(path: &Path, version: u32) {
     std::fs::write(path, bytes).unwrap();
 }
 
+/// What a build says it reads.
+fn read_here() -> String {
+    if OLDEST == VERSION { format!("format {VERSION}") } else { format!("formats {OLDEST} to {VERSION}") }
+}
+
 #[test]
 fn a_recording_says_who_wrote_it() {
     let path = written("origin", author());
@@ -57,20 +62,20 @@ fn a_recording_says_who_wrote_it() {
     std::fs::remove_file(&path).unwrap();
 }
 
-/// A recording of another version: this build still reads who wrote it,
-/// and says so when it refuses it.
+/// A recording of a version this build does not read: it still reads who
+/// wrote it, and says so when it refuses it.
 #[test]
 fn another_version_is_refused_naming_the_build_that_wrote_it() {
     let path = written("other", author());
-    for version in [VERSION + 1, u32::MAX] {
+    for version in [OLDEST - 1, VERSION + 1, u32::MAX] {
         claim(&path, version);
         assert_eq!(origin::of_recording(&path).unwrap(), (version, author()));
         let refused = format!("{:#}", Reader::open(&path).err().expect("another version"));
         assert_eq!(
             refused,
             format!(
-                "written by memlive 0.1.0 (commit 0123456789ab, x86_64), format {version}; this build reads format \
-                 {VERSION}"
+                "written by memlive 0.1.0 (commit 0123456789ab, x86_64), format {version}; this build reads {}",
+                read_here()
             )
         );
     }
@@ -120,24 +125,32 @@ fn is_commit(commit: &str) -> bool {
     hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// The recording of this build's version opens whole, and replays to its
-/// end what the program did: `pools` (crates/mlv-testbed/cpp/pools.c)
-/// marks "start", takes 64 KiB from malloc in `main`, cuts blocks of 100,
-/// 200 and 300 bytes from it for its pool "bump", frees the second, marks
-/// "pool ready", and ends with status 1 when its input, empty under
-/// `record`, gives it no line.
+/// The recordings of every version this build reads open whole, and replay to
+/// their end what the program did.
 #[test]
-fn the_golden_recording_of_this_version_replays_what_the_program_did() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/v{VERSION}.mlvr"));
-    assert!(path.exists(), "no golden recording of format {VERSION}: the module's documentation says how to make one");
-    let mut reader = Reader::open(&path).unwrap();
+fn the_golden_recordings_replay_what_the_program_did() {
+    let read: Vec<_> = golden().into_iter().filter(|(_, v, _)| *v >= OLDEST).collect();
+    let versions: Vec<u32> = read.iter().map(|(_, v, _)| *v).collect();
+    let all: Vec<u32> = (OLDEST..=VERSION).collect();
+    assert_eq!(versions, all, "a golden recording of each: the module's documentation says how to make one");
+    for (path, version, _) in read {
+        replays_what_pools_did(&path, version);
+    }
+}
+
+/// `pools` (crates/mlv-testbed/cpp/pools.c) marks "start", takes 64 KiB from
+/// malloc in `main`, cuts blocks of 100, 200 and 300 bytes from it for its
+/// pool "bump", frees the second, marks "pool ready", and ends with status 1
+/// when its input, empty under `record`, gives it no line.
+fn replays_what_pools_did(path: &Path, version: u32) {
+    let mut reader = Reader::open(path).unwrap();
     assert!(!reader.was_recovered(), "closed properly");
     let h = reader.header().clone();
     assert!(h.origin.tool.starts_with("memlive "), "{:?}", h.origin);
     assert!(is_commit(&h.origin.commit), "{:?}", h.origin);
     assert_eq!((h.origin.arch.as_str(), h.origin.page_size), ("x86_64", 4096));
     assert!(h.origin.collection.contains("agent"), "{:?}", h.origin);
-    assert_eq!((h.target_name.as_str(), h.launched, h.version), ("pools", true, VERSION));
+    assert_eq!((h.target_name.as_str(), h.launched, h.version), ("pools", true, version));
     // Every chunk decodes.
     let chunks = reader.chunks();
     for c in &chunks {
@@ -187,20 +200,18 @@ fn the_golden_recording_of_this_version_replays_what_the_program_did() {
 }
 
 /// Every golden recording says who wrote it, which every build reads; this
-/// build refuses those of other versions, naming that build.
+/// build refuses those of the versions it does not read, naming that build.
 #[test]
-fn every_golden_recording_names_its_writer_and_other_versions_are_refused() {
+fn every_golden_recording_names_its_writer_and_the_versions_not_read_are_refused() {
     let golden = golden();
-    assert!(golden.iter().any(|(_, v, _)| *v == VERSION), "{golden:?}");
+    assert!(golden.iter().any(|(_, v, _)| *v < OLDEST), "{golden:?}");
     for (path, version, origin) in &golden {
         assert!(origin.tool.starts_with("memlive ") && is_commit(&origin.commit), "{path:?}: {origin:?}");
         assert!(!origin.arch.is_empty() && origin.page_size > 0 && !origin.collection.is_empty(), "{origin:?}");
-        if *version != VERSION {
+        if *version < OLDEST {
             let refused = format!("{:#}", Reader::open(path).err().expect("another version"));
-            assert_eq!(
-                refused,
-                format!("written by {}, format {version}; this build reads format {VERSION}", origin.build())
-            );
+            let said = format!("written by {}, format {version}; this build reads {}", origin.build(), read_here());
+            assert_eq!(refused, said);
         }
     }
 }

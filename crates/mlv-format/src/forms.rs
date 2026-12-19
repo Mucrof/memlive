@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use mlv_core::contents::Capture;
-use mlv_core::{Body, Event, Model};
+use mlv_core::{Body, Event, Model, stored};
 use mlv_testkit::form::Form;
 use postcard::Deserializer;
 use serde::Deserialize;
@@ -49,6 +49,16 @@ const NEVER_STORED: [&str; 4] = [
     // The index does not list itself.
     "ChunkKind.Index",
 ];
+
+/// Fields of the model that came with a later version than the first, each
+/// with that version and the end of its path (`.heap.peak.bytes`). An older
+/// recording's events make them, and its snapshots cannot tell them: they are
+/// read as the default, which must be true of such a snapshot.
+const NOT_KNOWN_BEFORE: &[(u32, &str)] = &[];
+
+/// What it means that a recording is no longer read as it was written.
+const CHANGED: &str = "A type that recordings store has changed, which is a new version of the format: the module \
+                       mlv_core::stored says how to make one";
 
 /// Stands for the interface's summary, which the format does not read.
 struct Summary;
@@ -98,30 +108,43 @@ fn write(path: &Path) {
 
 /// The form of everything the recording at `path` holds.
 fn form(path: &Path) -> Form {
-    fn read<'de, T: Deserialize<'de>>(form: &Form, what: &'static str, raw: &'de [u8]) {
-        let mut de = Deserializer::from_bytes(raw);
-        let _: T = form.read(what, &mut de).unwrap_or_else(|e| panic!("{what}: {e}"));
-        assert!(de.finalize().unwrap().is_empty(), "bytes after what is read of the {what}");
+    /// Reads what one kind of payload holds, as of a version.
+    struct Reading(Form, u32);
+
+    impl Reading {
+        fn read<'de, T: Deserialize<'de>>(&self, what: &'static str, raw: &'de [u8]) {
+            let mut de = Deserializer::from_bytes(raw);
+            let read: Result<T, _> = stored::reading(self.1, || self.0.read(what, &mut de));
+            let rest = read.map_err(|e| e.to_string()).and_then(|_| match de.finalize() {
+                Ok([]) => Ok(()),
+                Ok(rest) => Err(format!("{} bytes follow what is read", rest.len())),
+                Err(e) => Err(e.to_string()),
+            });
+            if let Err(why) = rest {
+                panic!("this build does not read the {what} of format {}: {why}. {CHANGED}", self.1);
+            }
+        }
     }
-    let form = Form::default();
-    read::<Header>(&form, "header", &Reader::raw_header(path));
+
     let mut reader = Reader::open(path).unwrap();
+    let form = Reading(Form::default(), reader.header().version);
+    form.read::<Header>("header", &Reader::raw_header(path));
     assert!(!reader.was_recovered(), "{}: closed properly", path.display());
     let chunks = reader.chunks();
     for c in &chunks {
         let raw = reader.raw(c);
         match c.kind {
-            ChunkKind::Events => read::<StoredEvents>(&form, "events", &raw),
-            ChunkKind::Keyframe => read::<Model>(&form, "keyframe", &raw),
-            ChunkKind::Contents => read::<Capture>(&form, "contents", &raw),
-            ChunkKind::Touches => read::<Vec<(u64, Touches)>>(&form, "touches", &raw),
+            ChunkKind::Events => form.read::<StoredEvents>("events", &raw),
+            ChunkKind::Keyframe => form.read::<Model>("keyframe", &raw),
+            ChunkKind::Contents => form.read::<Capture>("contents", &raw),
+            ChunkKind::Touches => form.read::<Vec<(u64, Touches)>>("touches", &raw),
             // The interface's own, with a version of its own.
             ChunkKind::Summary => {}
             ChunkKind::Index => unreachable!("the index does not list itself"),
         }
     }
-    read::<Vec<ChunkMeta>>(&form, "index", &reader.raw_index());
-    form
+    form.read::<Vec<ChunkMeta>>("index", &reader.raw_index());
+    form.0
 }
 
 /// The golden recordings of everything, with their versions and the forms
@@ -198,8 +221,8 @@ fn each_version_is_read_in_the_form_it_was_written_in() {
         let is = form(&path).text();
         assert!(
             is == was,
-            "this build reads format {version} otherwise than it was written:\n{}\nA stored type changed, which \
-             is a change of the format. If only a name changed, change it in {} too.",
+            "this build reads format {version} otherwise than it was written:\n{}{CHANGED}. If only a name changed, \
+             change it in {} too.",
             changes(&was, &is),
             path.with_extension("txt").display()
         );
@@ -214,8 +237,15 @@ fn what_this_build_writes_is_the_newest_version() {
     write(&path);
     let is = form(&path).text();
     let (_, was) = newest();
-    assert!(is == was, "what this build writes is not format {VERSION}:\n{}", changes(&was, &is));
+    assert!(is == was, "what this build writes is not format {VERSION}:\n{}{CHANGED}.", changes(&was, &is));
     std::fs::remove_file(&path).unwrap();
+}
+
+/// The wire sends the same types: the two ends of a connection must be of
+/// builds that have them alike, so its version is raised with the format's.
+#[test]
+fn a_new_version_is_one_of_the_wire_too() {
+    assert_eq!((VERSION, crate::wire::VERSION), (32, 22), "raise both, and write them here");
 }
 
 /// The newest recording has everything its version can store: a variant or a
@@ -283,28 +313,56 @@ fn each_version_holds_what_its_session_did() {
             }
             let read = reader.read_keyframe(k).unwrap();
             let (read, made) = (serde_json::to_value(&read).unwrap(), serde_json::to_value(&model).unwrap());
-            if let Some(what) = difference(&read, &made, "model") {
-                panic!("format {version}, the snapshot after {} events: {what}", k.first_index);
+            let unknown: Vec<&str> =
+                NOT_KNOWN_BEFORE.iter().filter(|(since, _)| version < *since).map(|(_, field)| *field).collect();
+            if let Some(what) = difference(&read, &made, "model", &unknown) {
+                panic!(
+                    "format {version}, the snapshot after {} events: {what}. If it is a field that came later, see \
+                     that its default is true of a snapshot that does not know it, and add it to NOT_KNOWN_BEFORE",
+                    k.first_index
+                );
             }
         }
     }
 }
 
-/// Where `read` first differs from `made`, and how.
-fn difference(read: &Value, made: &Value, at: &str) -> Option<String> {
+/// What a chunk holds decodes only where its version was told: a thread that
+/// decodes without saying which version it reads finds out, and takes no old
+/// recording for a new one.
+#[test]
+fn nothing_decodes_before_its_version_is_told() {
+    let (version, path, _) = golden().remove(0);
+    let mut reader = Reader::open(&path).unwrap();
+    let chunks = reader.chunks();
+    let mut raw = |kind| reader.raw(chunks.iter().find(|c| c.kind == kind).unwrap());
+    let (events, keyframe) = (raw(ChunkKind::Events), raw(ChunkKind::Keyframe));
+    let decode =
+        || (postcard::from_bytes::<StoredEvents>(&events).is_ok(), postcard::from_bytes::<Model>(&keyframe).is_ok());
+    assert_eq!(decode(), (false, false), "nobody said");
+    assert_eq!(stored::reading(version, decode), (true, true));
+    stored::reading(version, || {
+        std::thread::scope(|s| assert_eq!(s.spawn(decode).join().unwrap(), (false, false), "in another thread"));
+    });
+}
+
+/// Where `read` first differs from `made`, but in the fields `unknown`, and how.
+fn difference(read: &Value, made: &Value, at: &str, unknown: &[&str]) -> Option<String> {
     // What the ledger says of a loss is in the words of the build that wrote it.
-    if at.starts_with("model.ledger.notes[") && at.ends_with(".text") {
+    let worded = at.starts_with("model.ledger.notes[") && at.ends_with(".text");
+    if worded || unknown.iter().any(|field| at.ends_with(field)) {
         return None;
     }
     match (read, made) {
         (Value::Object(a), Value::Object(b)) => {
             let keys: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
             let none = Value::Null;
-            keys.into_iter()
-                .find_map(|k| difference(a.get(k).unwrap_or(&none), b.get(k).unwrap_or(&none), &format!("{at}.{k}")))
+            keys.into_iter().find_map(|k| {
+                let (a, b) = (a.get(k).unwrap_or(&none), b.get(k).unwrap_or(&none));
+                difference(a, b, &format!("{at}.{k}"), unknown)
+            })
         }
         (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
-            a.iter().zip(b).enumerate().find_map(|(i, (a, b))| difference(a, b, &format!("{at}[{i}]")))
+            a.iter().zip(b).enumerate().find_map(|(i, (a, b))| difference(a, b, &format!("{at}[{i}]"), unknown))
         }
         (a, b) => (a != b).then(|| format!("{at} is read as {a}, and the events make it {b}")),
     }

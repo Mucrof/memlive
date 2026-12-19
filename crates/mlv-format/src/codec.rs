@@ -33,7 +33,7 @@ use anyhow::{Context, Result, bail};
 use mlv_core::contents::Capture;
 use mlv_core::heap::{FastMap, StackId};
 use mlv_core::pages::{PAGE_SIZE, PageFlags, PageRun};
-use mlv_core::{Body, Event, FrameName, Model, Source, SourceLine};
+use mlv_core::{Body, Event, FrameName, Model, Source, SourceLine, stored};
 use serde::{Deserialize, Serialize};
 
 use crate::budget;
@@ -101,6 +101,7 @@ type StoredSource = Vec<(u32, u32, u32)>;
 /// name, each once, then the frames' sources, each once, then the events.
 #[derive(Deserialize)]
 pub(crate) struct StoredEvents {
+    #[serde(deserialize_with = "stored::told")]
     names: Vec<Arc<str>>,
     sources: Vec<StoredSource>,
     events: Vec<StoredEvent>,
@@ -476,22 +477,24 @@ impl EventEncoder {
     }
 }
 
-/// The events `raw` holds, the first at `t_first`, decoded in at most
-/// `budget` bytes of memory (see `crate::budget`), the events made from
-/// what is decoded included.
-pub fn decode_events(raw: &[u8], t_first: u64, budget: u64) -> Result<Vec<Event>> {
-    decode_events_redacted(raw, t_first, budget, None)
+/// The events `raw` holds, stored in `version` of the format, the first at
+/// `t_first`, decoded in at most `budget` bytes of memory (see
+/// `crate::budget`), the events made from what is decoded included.
+pub fn decode_events(raw: &[u8], version: u32, t_first: u64, budget: u64) -> Result<Vec<Event>> {
+    decode_events_redacted(raw, version, t_first, budget, None)
 }
 
 /// [`decode_events`], each string as `redaction` leaves it, if there is one.
 pub(crate) fn decode_events_redacted(
     raw: &[u8],
+    version: u32,
     t_first: u64,
     budget: u64,
     redaction: Option<&Redaction>,
 ) -> Result<Vec<Event>> {
-    let (stored, left): (StoredEvents, u64) =
-        budget::decode_redacted(raw, budget, redaction).map_err(anyhow::Error::msg).context("decoding events")?;
+    let (stored, left): (StoredEvents, u64) = budget::decode_redacted(raw, version, budget, redaction)
+        .map_err(anyhow::Error::msg)
+        .context("decoding events")?;
     // The events are made while what they are made from is still held.
     if restored_size(&stored) > left {
         return Err(anyhow::anyhow!("it decodes into more than the {budget} bytes it may take"))
@@ -541,17 +544,24 @@ pub fn encode_model(model: &Model) -> Result<Vec<u8>> {
     postcard::to_stdvec(model).context("encoding a keyframe")
 }
 
-/// The model a keyframe holds, decoded in at most `budget` bytes of memory
-/// (see `crate::budget`), if it holds together (`Model::check`): a damaged
-/// or crafted one would replay what no program did, or panic.
-pub fn decode_model(raw: &[u8], budget: u64) -> Result<Model> {
-    decode_model_redacted(raw, budget, None)
+/// The model a keyframe holds, stored in `version` of the format, decoded in
+/// at most `budget` bytes of memory (see `crate::budget`), if it holds
+/// together (`Model::check`): a damaged or crafted one would replay what no
+/// program did, or panic.
+pub fn decode_model(raw: &[u8], version: u32, budget: u64) -> Result<Model> {
+    decode_model_redacted(raw, version, budget, None)
 }
 
 /// [`decode_model`], each string as `redaction` leaves it, if there is one.
-pub(crate) fn decode_model_redacted(raw: &[u8], budget: u64, redaction: Option<&Redaction>) -> Result<Model> {
-    let (model, _): (Model, u64) =
-        budget::decode_redacted(raw, budget, redaction).map_err(anyhow::Error::msg).context("decoding a keyframe")?;
+pub(crate) fn decode_model_redacted(
+    raw: &[u8],
+    version: u32,
+    budget: u64,
+    redaction: Option<&Redaction>,
+) -> Result<Model> {
+    let (model, _): (Model, u64) = budget::decode_redacted(raw, version, budget, redaction)
+        .map_err(anyhow::Error::msg)
+        .context("decoding a keyframe")?;
     model.check().map_err(anyhow::Error::msg).context("decoding a keyframe")?;
     Ok(model)
 }
@@ -561,22 +571,24 @@ pub fn encode_capture(capture: &Capture) -> Result<Vec<u8>> {
     postcard::to_stdvec(capture).context("encoding a capture of memory contents")
 }
 
-/// The capture a chunk holds, decoded in at most `budget` bytes of memory,
-/// if it holds together (`Capture::check`).
-pub fn decode_capture(raw: &[u8], budget: u64) -> Result<Capture> {
+/// The capture a chunk holds, stored in `version` of the format, decoded in
+/// at most `budget` bytes of memory, if it holds together
+/// (`Capture::check`).
+pub fn decode_capture(raw: &[u8], version: u32, budget: u64) -> Result<Capture> {
     let what = "decoding a capture of memory contents";
-    let capture: Capture = budget::decode(raw, budget).map_err(anyhow::Error::msg).context(what)?;
+    let capture: Capture = budget::decode(raw, version, budget).map_err(anyhow::Error::msg).context(what)?;
     capture.check().map_err(anyhow::Error::msg).context(what)?;
     Ok(capture)
 }
 
 /// The `T` that is the whole of `raw`, decoded in at most `budget` bytes of
 /// memory (see `crate::budget`): for a payload the reader hands over
-/// undecoded, as a recording's summary (see [`Reader::budget`]).
+/// undecoded, as a recording's summary (see [`Reader::budget`]). It has a
+/// version of its own, which the caller has found to be today's.
 ///
 /// [`Reader::budget`]: crate::Reader::budget
 pub fn decode<'de, T: Deserialize<'de>>(raw: &'de [u8], budget: u64) -> Result<T> {
-    budget::decode(raw, budget).map_err(anyhow::Error::msg)
+    budget::decode(raw, stored::NEWEST, budget).map_err(anyhow::Error::msg)
 }
 
 pub fn compress(raw: &[u8]) -> Result<Vec<u8>> {
@@ -655,7 +667,7 @@ mod tests {
         ];
         let ev = Event::new(5, Source::PageScan, Body::PageRuns { start: 0x10000, end: 0x30000, runs });
         let raw = encode_events(std::slice::from_ref(&ev), 5).unwrap();
-        assert_eq!(decode_events(&raw, 5, u64::MAX).unwrap(), vec![ev]);
+        assert_eq!(decode_events(&raw, stored::NEWEST, 5, u64::MAX).unwrap(), vec![ev]);
     }
 
     /// A chunk holds each name of a stack frame once, whatever the number
@@ -674,7 +686,7 @@ mod tests {
         let raw = encode_events(&evs, 1).unwrap();
         let held = |text: &str| raw.windows(text.len()).filter(|w| *w == text.as_bytes()).count();
         assert_eq!((held(long.function()), held("main"), held("load_7(int)")), (1, 1, 1));
-        let back = decode_events(&raw, 1, u64::MAX).unwrap();
+        let back = decode_events(&raw, stored::NEWEST, 1, u64::MAX).unwrap();
         assert_eq!(back, evs);
         let name = |e: &Event, i: usize| match &e.body {
             Body::StackNames { names, .. } => names[i].clone(),
@@ -699,7 +711,7 @@ mod tests {
             .collect();
         let raw = encode_events(&evs, 1).unwrap();
         assert_eq!(raw.windows(file.len()).filter(|w| *w == file.as_bytes()).count(), 1);
-        let back = decode_events(&raw, 1, u64::MAX).unwrap();
+        let back = decode_events(&raw, stored::NEWEST, 1, u64::MAX).unwrap();
         assert_eq!(back, evs);
         let Body::StackNames { names, .. } = &back[9].body else { panic!() };
         let lines: Vec<(&str, u32)> = names[1].lines().iter().map(|l| (&*l.function, l.line)).collect();
@@ -722,15 +734,15 @@ mod tests {
             }],
         };
         let raw = |place| postcard::to_stdvec(&stored(place)).unwrap();
-        let read = decode_events(&raw(1), 5, u64::MAX).unwrap();
+        let read = decode_events(&raw(1), stored::NEWEST, 5, u64::MAX).unwrap();
         let names = vec![frame("malloc"), frame("main")];
         assert_eq!(read, [Event { ts_ns: 5, tid: 1, src: Source::Agent, body: Body::StackNames { id: 3, names } }]);
-        let refused = decode_events(&raw(2), 5, u64::MAX).unwrap_err();
+        let refused = decode_events(&raw(2), stored::NEWEST, 5, u64::MAX).unwrap_err();
         assert!(format!("{refused:#}").contains("outside the chunk's names"), "{refused:#}");
         // A source naming a string the chunk does not hold.
         let mut bad = stored(1);
         bad.sources[1] = vec![(1, 7, 3)];
-        let refused = decode_events(&postcard::to_stdvec(&bad).unwrap(), 5, u64::MAX).unwrap_err();
+        let refused = decode_events(&postcard::to_stdvec(&bad).unwrap(), stored::NEWEST, 5, u64::MAX).unwrap_err();
         assert!(format!("{refused:#}").contains("frame source 1"), "{refused:#}");
     }
 
@@ -796,7 +808,7 @@ mod tests {
             assert_eq!(got.count as usize, chunk.len());
             assert_eq!((got.t_first, got.t_last), (t_first, chunk.iter().map(|e| e.ts_ns).max().unwrap()));
             assert_eq!(got.touches, crate::biography::Touches::of(chunk));
-            assert_eq!(decode_events(&got.raw, t_first, u64::MAX).unwrap(), chunk);
+            assert_eq!(decode_events(&got.raw, stored::NEWEST, t_first, u64::MAX).unwrap(), chunk);
         }
     }
 
@@ -808,7 +820,7 @@ mod tests {
             .map(|&t| Event::new(t, Source::ProcPoll, Body::Mark { label: label("x") }))
             .collect();
         let raw = encode_events(&evs, 100).unwrap();
-        assert_eq!(decode_events(&raw, 100, u64::MAX).unwrap(), evs);
+        assert_eq!(decode_events(&raw, stored::NEWEST, 100, u64::MAX).unwrap(), evs);
     }
 
     /// The count of the stack table's frames, which spaces keyframes, is
@@ -821,7 +833,7 @@ mod tests {
         }
         model.apply(Event::new(2, Source::Agent, Body::StackNames { id: 2, names: vec![frame("f"), frame("main")] }));
         assert_eq!(model.heap().stack_frames(), 4);
-        let back = decode_model(&encode_model(&model).unwrap(), u64::MAX).unwrap();
+        let back = decode_model(&encode_model(&model).unwrap(), stored::NEWEST, u64::MAX).unwrap();
         assert_eq!((back.heap().stacks().len(), back.heap().stack_frames()), (2, 4));
     }
 
@@ -848,7 +860,7 @@ mod tests {
         {
             model.apply(Event::new(2 + i as u64, Source::Agent, body));
         }
-        let back = decode_model(&encode_model(&model).unwrap(), u64::MAX).unwrap();
+        let back = decode_model(&encode_model(&model).unwrap(), stored::NEWEST, u64::MAX).unwrap();
         back.heap().check_sums().unwrap();
         for (start, len) in [(base, 1 << 18), (base, 1 << 21), (base + 0x4_0000, 1 << 18)] {
             assert_eq!(back.heap().summary(start, start + len), model.heap().summary(start, start + len));
@@ -869,7 +881,7 @@ mod tests {
         let names = vec![frame("xmalloc"), frame("parse_config(char const*)")];
         model.apply(Event::new(2, Source::Agent, Body::StackNames { id: 1, names }));
         assert_eq!(model.heap().stack(1).and_then(|s| s.site()), Some("parse_config(char const*)"));
-        let back = decode_model(&encode_model(&model).unwrap(), u64::MAX).unwrap();
+        let back = decode_model(&encode_model(&model).unwrap(), stored::NEWEST, u64::MAX).unwrap();
         assert_eq!(back.site_rule(), &SiteRule::builtin());
         assert_eq!(back.heap().stack(1).and_then(|s| s.site()), Some("xmalloc"));
     }
@@ -898,7 +910,7 @@ mod tests {
     #[test]
     fn what_says_least_is_charged_within_the_most_per_byte() {
         let charged = |raw: &[u8]| {
-            let (stored, left) = budget::metered::<StoredEvents>(raw, u64::MAX).unwrap();
+            let (stored, left) = budget::metered::<StoredEvents>(raw, stored::NEWEST, u64::MAX).unwrap();
             (u64::MAX - left + restored_size(&stored)) as f64 / raw.len() as f64
         };
         let events: Vec<Event> =

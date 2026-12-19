@@ -25,19 +25,20 @@ use anyhow::{Context, Result};
 use mlv_core::heap::{StackId, TCACHE_STRUCT, WALKED};
 use mlv_core::{Body, Event, Model};
 
-use crate::file::{ChunkKind, ChunkMeta, Reader, Writer, WriterConfig};
+use crate::file::{ChunkKind, ChunkMeta, Header, Reader, Writer, WriterConfig};
 use crate::player::Player;
 use crate::{codec, output};
 
-/// Writes a recording to `path` from what `reader` reads, and returns how
-/// many events it holds, or snapshots if it holds nothing else.
+/// Writes a recording to `path` from what `reader` reads, in the newest
+/// version of the format, and returns how many events it holds, or snapshots
+/// if it holds nothing else. `header` says what it is of and who writes it.
 ///
 /// The events go through a writer as when they were recorded, which makes
 /// the snapshots between them, the list of what they touched, and the
 /// summary anew. Nothing of the file read is copied as it is, so nothing is
 /// left of what a redacted reader leaves out. The part written is removed if
 /// not all of it could be: it would pass for the whole.
-pub fn recording(reader: &mut Reader, path: &Path, cfg: WriterConfig) -> Result<u64> {
+pub fn recording(reader: &mut Reader, header: &Header, path: &Path, cfg: WriterConfig) -> Result<u64> {
     let chunks = reader.chunks();
     let first = chunks.first().context("the recording is empty")?;
     let events = chunks.iter().any(|c| c.kind == ChunkKind::Events);
@@ -51,7 +52,7 @@ pub fn recording(reader: &mut Reader, path: &Path, cfg: WriterConfig) -> Result<
         (true, ChunkKind::Keyframe) => WriterConfig { summarizer: None, ..cfg },
         (true, _) => cfg,
     };
-    let mut writer = Writer::create(path, reader.header(), cfg)?;
+    let mut writer = Writer::create(path, header, cfg)?;
     let copied =
         if events { copy_events(reader, &chunks, &mut writer) } else { copy_snapshots(reader, &chunks, &mut writer) };
     copied.and_then(|n| writer.finish().map(|()| n)).inspect_err(|_| {

@@ -447,20 +447,35 @@ pub(super) fn stopped_by(
     let _ = stream.send(Message::Events(vec![note]));
 }
 
+/// The header of a recording this build writes of another, which has
+/// `header`: this build wrote it, and the rest is as it was.
+pub(super) fn written_anew(header: &Header) -> Header {
+    let this = this_build();
+    let origin = mlv_format::Origin { tool: this.tool, commit: this.commit, ..header.origin.clone() };
+    Header { origin, ..header.clone() }
+}
+
+/// Who writes a recording: this build, with the commit build.rs found.
+fn this_build() -> mlv_format::Origin {
+    mlv_format::Origin {
+        tool: format!("memlive {}", env!("CARGO_PKG_VERSION")),
+        commit: env!("MEMLIVE_COMMIT").into(),
+        ..Default::default()
+    }
+}
+
 fn recording_header(target: &TargetSummary) -> Header {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
     Header {
         version: mlv_format::file::VERSION,
-        // Who wrote it, which every build reads: this build, with the commit
-        // build.rs found, the machine of the target, and how its changes were
-        // collected.
+        // Who wrote it, which every build reads: this build, the machine of
+        // the target, and how its changes were collected.
         origin: mlv_format::Origin {
-            tool: format!("memlive {}", env!("CARGO_PKG_VERSION")),
-            commit: env!("MEMLIVE_COMMIT").into(),
             arch: target.arch.clone(),
             page_size: target.page_size,
             collection: target.events.clone(),
+            ..this_build()
         },
         created_unix_ms: now.as_millis() as u64,
         monotonic_at_creation_ns: monotonic_ns(),

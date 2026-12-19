@@ -12,6 +12,7 @@ use mlv_tui::share::report::{self, About};
 use mlv_tui::{App, TargetSummary};
 
 use crate::cli::{CastArgs, ExportFormat};
+use crate::record::written_anew;
 use crate::rewind::invoking_user;
 
 pub(super) fn export(
@@ -191,7 +192,7 @@ pub(super) fn export(
 fn write_recording(reader: &Reader, out: &Path, owner: Option<(u32, u32)>) -> Result<()> {
     let summarizer = Some(mlv_tui::history::summarizer as mlv_format::SummarizerFactory);
     let cfg = WriterConfig { owner, summarizer, ..WriterConfig::default() };
-    let kept = mlv_format::export::recording(&mut reader.reopen()?, out, cfg)
+    let kept = mlv_format::export::recording(&mut reader.reopen()?, &written_anew(reader.header()), out, cfg)
         .with_context(|| format!("writing {}", out.display()))?;
     let size = mlv_core::units::format_size(std::fs::metadata(out)?.len());
     let what = if Player::new(reader.reopen()?).snapshots_only() { "snapshots" } else { "events" };

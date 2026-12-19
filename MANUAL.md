@@ -1032,9 +1032,10 @@ between them.
   touched, so that a replay opens at once and an address's history (`B`)
   reads only the parts that hold it.
 - Recordings survive a crash up to their last complete chunk.
-- A recording opens only in a memlive that reads its format version, which
-  changes when the format does. Another version refuses it, and names the
-  version and commit of memlive that wrote it.
+- A recording opens in the memlive that made it and in every later one, from
+  format version 32 on. An older memlive refuses it, and so does any for a
+  format before 32; they name the version and commit of memlive that wrote
+  it.
 
 ### What a recording holds
 
@@ -1424,9 +1425,10 @@ tab (`?`) of a session lists what it lost and why. Common cases:
   thread, and the kernel removes them once that thread ends, which memlive
   then says. Mount tracefs (`sudo mount -t tracefs nodev
   /sys/kernel/tracing`) to avoid it.
-- **A recording is refused.** It was written by a memlive of another
-  format version, which the message names (version and commit). Replay it
-  with that version.
+- **A recording is refused.** It was written by a memlive newer than this
+  one, or before format version 32, the oldest that is read. The message
+  names the one that wrote it (version and commit): replay it with that, or
+  with a later one if this one is older.
 - **Frames are addresses, or have no lines.** The file they are in was
   stripped: `memlive doctor PID` names it, with its build ID, and `--debuginfod`
   fetches its debug file (see [Names of functions](#names-of-functions)).

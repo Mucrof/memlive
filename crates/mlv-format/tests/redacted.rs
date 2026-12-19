@@ -144,7 +144,8 @@ fn a_redacted_recording_replays_as_the_one_it_is_made_from() {
     write(&path, WriterConfig { keyframe_every_events: 40, ..WriterConfig::default() });
     let mut reader = Reader::open(&path).unwrap().redacted();
     let cfg = WriterConfig { keyframe_every_events: 40, ..WriterConfig::default() };
-    assert_eq!(export::recording(&mut reader, &out, cfg).unwrap(), session().len() as u64);
+    let header = reader.header().clone();
+    assert_eq!(export::recording(&mut reader, &header, &out, cfg).unwrap(), session().len() as u64);
     let mut anew = Reader::open(&out).unwrap();
     holds_nothing("the recording written anew", &all_it_says(&mut anew));
     let raw = std::fs::read(&out).unwrap();
@@ -180,7 +181,8 @@ fn recordings_that_begin_with_a_snapshot_are_written_anew_too() {
     for from in [&part, &snapshots] {
         let mut reader = Reader::open(from).unwrap().redacted();
         assert_eq!(reader.chunks()[0].kind, ChunkKind::Keyframe);
-        export::recording(&mut reader, &out, WriterConfig::default()).unwrap();
+        let header = reader.header().clone();
+        export::recording(&mut reader, &header, &out, WriterConfig::default()).unwrap();
         let mut anew = Reader::open(&out).unwrap();
         holds_nothing("a part written anew", &all_it_says(&mut anew));
         let (mut a, mut b) = (Player::new(anew), Player::new(reader));

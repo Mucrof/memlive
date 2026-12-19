@@ -93,6 +93,33 @@ Two variables steer this, and the scripts here pass them through sudo:
   installs. On a machine set up for every test, `MLV_TEST_EXPECT=all
   run-tests.sh root` then fails when a test was left out.
 
+## Changing what a recording stores
+
+Recordings hold the events and the model as they are in memory: the types of
+`mlv-core` are the format. A recording made by one memlive must open in every
+later one, so a change of those types needs a new version of the format.
+`cargo test -p mlv-format forms` fails until it has one, and says what is
+missing. What to do:
+
+1. Raise `VERSION` in `crates/mlv-format/src/file.rs`, and say there what
+   the version adds. The wire shares the types: raise `VERSION` in
+   `crates/mlv-format/src/wire.rs` too.
+2. Say at the field which version it came with, as the module
+   `crates/mlv-core/src/stored.rs` describes. An older recording is read with
+   the field's default, so that must be true of it: `None` where an older one
+   cannot tell. A variant goes to the end of its enum.
+3. Give the session in `crates/mlv-format/tests/everything` what is new, for
+   recordings of the new version on. A text there names a home directory or
+   a secret, so that the tests of `export --redact` see whether it is taken
+   out.
+4. Run the tests again: they write a recording of the new version and its
+   form, and say where to keep them. Keep one of the testbed's `pools` too
+   (`tests/versions.rs`).
+
+A field that is not stored (`#[serde(skip)]`) needs none of this. What is
+stored can also stay as it is while the memory changes, with a `Serialize` and
+a `Deserialize` of its own, as the heap's page records have.
+
 ## Other machines
 
 Three scripts in `crates/mlv-testbed` run what a single machine cannot:

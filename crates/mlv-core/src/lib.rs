@@ -25,6 +25,7 @@ pub mod search;
 pub mod sequencer;
 pub mod site;
 pub mod stacks;
+pub mod stored;
 pub mod symbols;
 pub mod text;
 pub mod units;

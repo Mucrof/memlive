@@ -16,7 +16,7 @@ use std::io::{self, Read, Write};
 use mlv_core::contents::CaptureRequest;
 use mlv_core::pointers::{PointerHit, Reachability};
 use mlv_core::search::{Pattern, Step};
-use mlv_core::{Event, Model};
+use mlv_core::{Event, Model, stored};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -257,7 +257,7 @@ pub fn decode_model(bytes: &[u8]) -> io::Result<Model> {
     // well over ten times. What it decodes into is held to the same.
     let mut raw = Vec::new();
     zstd::stream::read::Decoder::new(bytes)?.take(16 * MAX_FRAME as u64).read_to_end(&mut raw)?;
-    crate::codec::decode_model(&raw, 16 * MAX_FRAME as u64).map_err(|e| invalid(format_args!("{e:#}")))
+    crate::codec::decode_model(&raw, stored::NEWEST, 16 * MAX_FRAME as u64).map_err(|e| invalid(format_args!("{e:#}")))
 }
 
 fn invalid(e: impl std::fmt::Display) -> io::Error {
@@ -285,7 +285,13 @@ pub fn encode_frame<T: Serialize>(value: &T) -> io::Result<Vec<u8>> {
 }
 
 pub fn read_frame<T: DeserializeOwned>(r: &mut impl Read) -> io::Result<T> {
-    postcard::from_bytes(&read_body(r, MAX_FRAME)?).map_err(invalid)
+    decode(&read_body(r, MAX_FRAME)?)
+}
+
+/// What the other end sent, which speaks the same version: its events are in
+/// the newest form stored.
+fn decode<T: DeserializeOwned>(body: &[u8]) -> io::Result<T> {
+    stored::reading(stored::NEWEST, || postcard::from_bytes(body)).map_err(invalid)
 }
 
 /// Why there is no greeting (see [`read_greeting`]).
@@ -349,7 +355,7 @@ pub fn read_request(r: &mut impl Read) -> io::Result<ToServer> {
         }
         _ => {}
     }
-    postcard::from_bytes(&body).map_err(invalid)
+    decode(&body)
 }
 
 /// The body of a frame of at most `max` bytes, read from its length on.

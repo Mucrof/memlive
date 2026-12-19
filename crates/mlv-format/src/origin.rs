@@ -17,7 +17,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
-use crate::file::{FILE_MAGIC, VERSION};
+use crate::file::{FILE_MAGIC, OLDEST, VERSION};
 
 /// Refuse a prefix claiming to be larger than this: a damaged length must
 /// not make a reader allocate much. The facts take a few hundred bytes.
@@ -159,9 +159,14 @@ pub fn of_recording(path: &Path) -> Result<(u32, Origin)> {
 }
 
 /// Why this build does not read a recording of `version`, which `origin`
-/// wrote: it names that build, which does.
+/// wrote: it names that build, which does, and the versions this one reads.
 pub(crate) fn refusal(version: u32, origin: &Origin) -> String {
-    format!("written by {}, format {version}; this build reads format {VERSION}", origin.build())
+    format!("written by {}, format {version}; this build reads {}", origin.build(), formats(OLDEST, VERSION))
+}
+
+/// The versions from `oldest` to `newest`, in words.
+fn formats(oldest: u32, newest: u32) -> String {
+    if oldest == newest { format!("format {newest}") } else { format!("formats {oldest} to {newest}") }
 }
 
 #[cfg(test)]
@@ -215,6 +220,11 @@ mod tests {
         );
         let o = Origin { collection: "polling /proc\n(eBPF: no)".into(), ..origin() };
         assert_eq!(Origin::decode(&o.encode()).collection, "polling /proc (eBPF: no)");
+    }
+
+    #[test]
+    fn the_versions_read_are_named_in_words() {
+        assert_eq!((formats(32, 32), formats(32, 34)), ("format 32".into(), "formats 32 to 34".into()));
     }
 
     #[test]

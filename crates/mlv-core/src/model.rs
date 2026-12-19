@@ -167,6 +167,7 @@ struct Displaced {
 /// because a keyframe is written every few seconds.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Model {
+    #[serde(deserialize_with = "crate::stored::told")]
     vmas: BTreeMap<u64, Vma>,
     /// Increases whenever `vmas` changes (see [`Model::vmas_generation`]).
     /// Not stored: only the reconciler reads it, live.
