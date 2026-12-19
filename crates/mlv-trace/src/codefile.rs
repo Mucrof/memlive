@@ -1,0 +1,558 @@
+//! A program's or library's file, and what names its code.
+//!
+//! The names, files and lines are the file's own, or, where it is stripped,
+//! those of its debug file (see [`mlv_proc::debugfile`]). What neither says, the
+//! file's table of the functions it exports may.
+//!
+//! The debug information gives a function no start, and blazesym then says 0,
+//! in two cases:
+//!
+//! - the linker removed it: GNU ld and LLD write 0 for the address of code
+//!   they discard. Its range then covers the start of the file, where the
+//!   ELF header lies, and in a small program the first functions too, such
+//!   as `_start`, which has no debug information of its own;
+//! - its code lies in two ranges, as GCC moves a function's rarely run part
+//!   to a section of its own at `-O2` (`main.cold`).
+//!
+//! A symbol table names only code that the file holds, and tells them apart.
+//! Where it names the same function (see [`same_function`]) or a copy of it, the
+//! debug information's answer stands, with its files, lines and inlined
+//! functions, under the table's name for the function, which can be the fuller.
+//! Elsewhere the table's name is taken, or none. The table asked is that of the
+//! debug file where one was found: the stripped file's own lacks every function
+//! that is not exported.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use blazesym::symbolize::Symbolizer;
+use mlv_core::FrameName;
+use mlv_core::symbols::bare_name;
+use mlv_proc::debugfile::Places;
+use mlv_proc::elffile::ElfHeaders;
+use mlv_proc::mapped::{self, MappedFile, Mapping};
+
+use crate::readable::{Answer, Plain, Readable};
+use crate::symbols::places;
+
+/// A file, open, with what names its code.
+pub(crate) struct CodeFile {
+    /// While it is open, no other file can take its identity.
+    _file: Rc<MappedFile>,
+    /// Where the program has it.
+    path: PathBuf,
+    headers: ElfHeaders,
+    /// What to ask for names: the file itself if it has debug information; else
+    /// its debug file, if there is one, then the file's own tables. Only the
+    /// first can have debug information.
+    sources: Vec<Readable>,
+    origin: Origin,
+}
+
+/// Where the names of a file's code come from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Origin {
+    /// The debug file, where the names are not the file's own.
+    pub debug_file: Option<PathBuf>,
+    /// Files, lines and inlined functions are known.
+    pub lines: bool,
+    /// All functions have names, not only those the file exports.
+    pub functions: bool,
+    /// The build ID of a file that would name more, and is not here: the
+    /// debug file's, or that of the file it shares parts with.
+    pub missing: Option<Vec<u8>>,
+    /// What is wrong with a debug file that is here.
+    pub trouble: Option<String>,
+}
+
+impl CodeFile {
+    /// `file`, which the program has at `path`, with the debug file that
+    /// `places` have of it.
+    pub(crate) fn open(file: MappedFile, path: &Path, places: &Places) -> CodeFile {
+        let file = Rc::new(file);
+        let headers = ElfHeaders::read(&file).unwrap_or_default();
+        let mut code = CodeFile {
+            _file: file.clone(),
+            path: path.to_path_buf(),
+            headers: headers.clone(),
+            sources: Vec::new(),
+            origin: Origin::default(),
+        };
+        if headers.has_debug_information() {
+            code.take(&file, &headers, path, places);
+            return code;
+        }
+        let looked = places.debug_file(&file, &headers, path);
+        if let Some(found) = looked.found {
+            code.origin.debug_file = Some(found.place.clone());
+            code.take(&Rc::new(found.file), &found.headers, &found.place, places);
+        } else {
+            // One that was not stripped is nobody's package, but built here.
+            code.origin.missing = headers.build_id().filter(|_| !headers.has_symbols()).map(<[u8]>::to_vec);
+            code.origin.trouble = looked
+                .refused
+                .map(|(place, why)| format!("{} is not the debug file of {}: {why}", place.display(), path.display()));
+        }
+        code.tables(&file, &headers);
+        code
+    }
+
+    /// Takes the names of `file`, found at `place`.
+    fn take(&mut self, file: &Rc<MappedFile>, headers: &ElfHeaders, place: &Path, places: &Places) {
+        let shared = match places.shared(file, headers) {
+            Ok(shared) => shared,
+            Err((build_id, why)) => {
+                self.origin.missing = Some(build_id);
+                self.origin.trouble = Some(format!("{} leaves out names: {why}", place.display()));
+                None
+            }
+        };
+        let shared = shared.and_then(|s| match Plain::of(&Rc::new(s.file), &s.headers, None) {
+            Ok(file) => Some(file),
+            Err(e) => {
+                self.origin.trouble = Some(format!("{} is left out: {e}", s.place.display()));
+                None
+            }
+        });
+        match Readable::new(file, headers, shared) {
+            Ok(readable) => {
+                self.origin.lines = headers.has_debug_information();
+                self.origin.functions |= headers.has_symbols() || self.origin.lines;
+                self.sources.push(readable);
+            }
+            Err(why) => {
+                self.origin.trouble = Some(format!("the debug information in {} is left out: {why}", place.display()));
+                self.tables(file, headers);
+            }
+        }
+    }
+
+    /// Takes the names of the symbol tables of `file` alone.
+    fn tables(&mut self, file: &Rc<MappedFile>, headers: &ElfHeaders) {
+        match Readable::tables_of(file, headers) {
+            Ok(readable) => {
+                self.origin.functions |= headers.has_symbols() || headers.has_small_table();
+                self.sources.push(readable);
+            }
+            Err(e) => drop(self.origin.trouble.get_or_insert_with(|| format!("a symbol table is left out: {e}"))),
+        }
+    }
+
+    /// The source at `offset` in the file; nothing where no function is known.
+    pub(crate) fn name(&mut self, symbolizer: &Symbolizer, offset: u64) -> Option<FrameName> {
+        let address = self.headers.address_of(offset)?;
+        let by_debug = match self.sources.first()?.debug(address) {
+            Ok(answer) => answer,
+            Err(why) => {
+                self.origin.lines = false;
+                let place = self.origin.debug_file.as_ref().unwrap_or(&self.path);
+                let place = place.display();
+                self.origin.trouble = Some(format!("the debug information in {place} is damaged: {why}"));
+                None
+            }
+        };
+        let complete = |a: &Answer| a.start != 0 && !a.function().is_empty();
+        if by_debug.as_ref().is_some_and(complete) {
+            return by_debug?.name();
+        }
+        let table = |source: &Readable| source.table(symbolizer, address).filter(|a| a.start != 0);
+        match (by_debug, self.sources.iter().find_map(table)) {
+            (Some(debug), Some(table))
+                if debug.function().is_empty() || same_function(debug.function(), &table.original) =>
+            {
+                debug.called(&table.original).name()
+            }
+            (_, Some(table)) => table.name(),
+            // No table that would name it if it were there: a function without a
+            // size has its code in two ranges, one that was removed has one.
+            (Some(debug), None) if !debug.sized && !self.has_whole_table() => debug.name(),
+            _ => None,
+        }
+    }
+
+    fn has_whole_table(&self) -> bool {
+        self.sources.iter().any(Readable::has_symbols)
+    }
+
+    /// What was wrong with a debug file, told once.
+    pub(crate) fn trouble(&mut self) -> Option<String> {
+        self.origin.trouble.take()
+    }
+}
+
+/// Where the names of the code come from in each file that process `pid` maps
+/// code of, in the order of their paths; or why a file could not be read.
+pub fn origins(pid: u32) -> io::Result<Vec<(PathBuf, Result<Origin, String>)>> {
+    let places = places(Some(pid));
+    let mut maps = mapped::read(pid)?;
+    maps.retain(|m| m.is_file() && m.perms[2] == b'x');
+    maps.sort_by(|a, b| (&a.path, a.dev, a.inode).cmp(&(&b.path, b.dev, b.inode)));
+    maps.dedup_by_key(|m| (m.dev, m.inode));
+    let origin = |m: &Mapping| {
+        let file = mapped::open(pid, m, mapped::MAX_FILE_BYTES).map_err(|e| format!("{e:#}"))?;
+        Ok(CodeFile::open(file, m.path(), &places).origin)
+    };
+    Ok(maps.iter().map(|m| (m.path().to_path_buf(), origin(m))).collect())
+}
+
+/// Whether `debug`, the name the debug information gives a function, and
+/// `table`, the symbol table's, name the same function: alike, or alike
+/// without parameters and template arguments, or the table's then ends with
+/// the other's, as for a member function the debug information names
+/// alone (`_M_run` for `std::thread::_State_impl<…>::_M_run()`).
+fn same_function(debug: &str, table: &str) -> bool {
+    let (debug, table) = (bare_name(debug), bare_name(table));
+    table == debug || table.strip_suffix(&debug).is_some_and(|scope| scope.ends_with("::"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::ops::Range;
+
+    use flate2::Compression;
+    use mlv_testkit::elf::{COMPRESSED, compressed, section, with_sections};
+    use mlv_testkit::programs;
+    use object::{Object, ObjectSection, ObjectSymbol};
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::symbols::symbolizer;
+
+    /// A directory for the files of one test, which goes with it.
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(name: &str) -> Dir {
+            let dir = std::env::temp_dir().join(format!("mlv-codefile-{name}-{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            Dir(dir)
+        }
+
+        fn write(&self, file: &str, contents: &[u8]) -> PathBuf {
+            let path = self.0.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, contents).unwrap();
+            path
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The program of `split_code.c` whole, and stripped, with its debug file.
+    struct Split {
+        whole: PathBuf,
+        stripped: Vec<u8>,
+        debug: Vec<u8>,
+    }
+
+    impl Split {
+        fn get() -> Option<Split> {
+            let (whole, stripped) = (programs::split_code()?, programs::split_code_stripped()?);
+            let read = |path: &str| fs::read(path).unwrap();
+            Some(Split { whole: whole.into(), stripped: read(stripped), debug: read(&format!("{stripped}.debug")) })
+        }
+
+        /// The offsets of its code.
+        fn code(&self) -> Range<u64> {
+            let data = fs::read(&self.whole).unwrap();
+            let file = object::File::parse(&*data).unwrap();
+            let (start, size) = file.section_by_name(".text").expect("code").file_range().unwrap();
+            start..start + size
+        }
+
+        /// The debug file with the sections of debug information changed by
+        /// `change`, which gives their names, flags and contents.
+        fn debug_with(&self, change: impl Fn(&str, &[u8]) -> (String, u64, Vec<u8>)) -> Vec<u8> {
+            let names = [".debug_info", ".debug_abbrev", ".debug_line", ".debug_str"];
+            names.iter().fold(self.debug.clone(), |file, name| {
+                let (new, flags, contents) = change(name, section(&file, name));
+                let gone = (*name != new).then_some((*name, None));
+                let changes: Vec<_> = gone.into_iter().chain([(&*new, Some((flags, &contents[..])))]).collect();
+                with_sections(&file, &changes)
+            })
+        }
+    }
+
+    fn open(path: &Path, places: &Places) -> CodeFile {
+        CodeFile::open(MappedFile::of(fs::File::open(path).unwrap()).unwrap(), path, places)
+    }
+
+    fn names(file: &mut CodeFile, code: Range<u64>) -> Vec<Option<FrameName>> {
+        let symbolizer = symbolizer();
+        code.map(|at| file.name(&symbolizer, at)).collect()
+    }
+
+    /// The functions alone.
+    fn functions(names: &[Option<FrameName>]) -> Vec<Option<String>> {
+        names.iter().map(|n| n.as_ref().map(|n| n.function().to_string())).collect()
+    }
+
+    /// Where the function `name` of the program at `path` starts in its file.
+    fn offset_of(path: &Path, name: &str) -> u64 {
+        let data = fs::read(path).unwrap();
+        let file = object::File::parse(&*data).unwrap();
+        let function = file.symbols().find(|s| s.name() == Ok(name)).unwrap_or_else(|| panic!("no {name}"));
+        crate::frameless::file_offset(&file, function.address()).expect("loaded")
+    }
+
+    /// Wherever the debug file is, and however it is compressed, each address of
+    /// a stripped program has the functions, files and lines it had before.
+    #[test]
+    fn a_stripped_program_has_the_names_it_had_before() {
+        let Some(split) = Split::get() else { return };
+        let before = names(&mut open(&split.whole, &Places::default()), split.code());
+        assert!(before.iter().flatten().any(|n| n.lines().last().is_some_and(|l| l.line > 0)), "lines before");
+        let id = ElfHeaders::read(&MappedFile::of(fs::File::open(&split.whole).unwrap()).unwrap()).unwrap();
+        let id: String = id.build_id().expect("a build ID").iter().map(|b| format!("{b:02x}")).collect();
+        let by_id = format!("symbols/.build-id/{}/{}.debug", &id[..2], &id[2..]);
+        let linked = "split-code-stripped.debug";
+        let zlib = |contents: &[u8]| {
+            let mut out = Vec::new();
+            std::io::Read::read_to_end(&mut flate2::read::ZlibEncoder::new(contents, Compression::default()), &mut out)
+                .unwrap();
+            out
+        };
+        let old = |contents: &[u8]| [b"ZLIB", &(contents.len() as u64).to_be_bytes()[..], &zlib(contents)].concat();
+        let packed = |name: &str, kind, contents: &[u8], stream: &[u8]| {
+            (name.to_string(), COMPRESSED, compressed(kind, contents, stream))
+        };
+        let cases = [
+            ("beside it", linked.to_string(), split.debug.clone()),
+            ("in .debug", format!(".debug/{linked}"), split.debug.clone()),
+            ("by its build ID", by_id, split.debug.clone()),
+            ("zlib", linked.into(), split.debug_with(|name, c| packed(name, 1, c, &zlib(c)))),
+            ("zstd", linked.into(), split.debug_with(|name, c| packed(name, 2, c, &zstd::encode_all(c, 0).unwrap()))),
+            ("zlib, the old way", linked.into(), split.debug_with(|name, c| (name.replace(".d", ".zd"), 0, old(c)))),
+        ];
+        for (case, place, debug) in cases {
+            let dir = Dir::new("places");
+            let program = dir.write("program", &split.stripped);
+            let at = dir.write(&place, &debug);
+            let mut file = open(&program, &Places { named: vec![dir.0.join("symbols")], ..Places::default() });
+            assert_eq!(file.origin.debug_file, Some(at), "{case}");
+            assert_eq!(file.trouble(), None, "{case}");
+            assert_eq!(names(&mut file, split.code()), before, "{case}");
+        }
+    }
+
+    /// The small symbol table in a stripped file names its functions.
+    #[test]
+    fn a_small_symbol_table_names_functions() {
+        let Some(split) = Split::get() else { return };
+        let before = names(&mut open(&split.whole, &Places::default()), split.code());
+        let mut small = Vec::new();
+        let whole = fs::read(&split.whole).unwrap();
+        std::io::Read::read_to_end(&mut xz2::read::XzEncoder::new(&whole[..], 6), &mut small).unwrap();
+        let dir = Dir::new("small");
+        let program = with_sections(&split.stripped, &[(".gnu_debugdata", Some((0, &small)))]);
+        let mut file = open(&dir.write("program", &program), &Places::default());
+        assert_eq!(functions(&names(&mut file, split.code())), functions(&before));
+    }
+
+    /// A debug file of another build, whose names would be wrong, is left alone,
+    /// and what is wrong with it told.
+    #[test]
+    fn a_debug_file_of_another_build_names_nothing() {
+        let Some(split) = Split::get() else { return };
+        let mut note = section(&split.debug, ".note.gnu.build-id").to_vec();
+        *note.last_mut().unwrap() ^= 1;
+        let dir = Dir::new("another");
+        let program = dir.write("program", &split.stripped);
+        let other = with_sections(&split.debug, &[(".note.gnu.build-id", Some((2, &note)))]);
+        let at = dir.write("split-code-stripped.debug", &other);
+        let mut file = open(&program, &Places::default());
+        let trouble = file.trouble().expect("told");
+        assert!(trouble.contains(at.to_str().unwrap()) && trouble.contains("another build"), "{trouble}");
+        assert_eq!(file.name(&symbolizer(), offset_of(&split.whole, "split_work")), None);
+        assert!(file.origin.missing.is_some(), "the build ID of the one that is missing");
+    }
+
+    /// Debug information that cannot be read costs the files and lines, not the
+    /// functions, which the symbol table beside it names: a stream that ends
+    /// early, one that claims to hold more than there is memory, and one
+    /// compressed in an unknown way.
+    #[test]
+    fn functions_keep_their_names_where_debug_information_is_damaged() {
+        let Some(split) = Split::get() else { return };
+        let before = names(&mut open(&split.whole, &Places::default()), split.code());
+        let cut = |contents: &[u8]| {
+            let stream = zstd::encode_all(contents, 0).unwrap();
+            compressed(2, contents, &stream[..stream.len() / 2])
+        };
+        let vast = |contents: &[u8]| {
+            let mut out = compressed(1, contents, b"not zlib");
+            out[8..16].copy_from_slice(&(1u64 << 62).to_le_bytes());
+            out
+        };
+        let unknown = |contents: &[u8]| compressed(77, contents, contents);
+        let damaged = |change: &dyn Fn(&[u8]) -> Vec<u8>| split.debug_with(|n, c| (n.into(), COMPRESSED, change(c)));
+        for (case, debug) in [("cut", damaged(&cut)), ("vast", damaged(&vast)), ("unknown", damaged(&unknown))] {
+            let dir = Dir::new("damaged");
+            let program = dir.write("program", &split.stripped);
+            dir.write("split-code-stripped.debug", &debug);
+            let mut file = open(&program, &Places::default());
+            assert!(file.trouble().is_some_and(|t| t.contains("split-code-stripped.debug")), "{case}");
+            let after = names(&mut file, split.code());
+            assert_eq!(functions(&after), functions(&before), "{case}");
+            assert!(after.iter().flatten().all(|n| n.lines().iter().all(|l| l.file.is_none())), "{case}");
+        }
+    }
+
+    /// Debug information can be made to nest without end, where a function
+    /// inlined in another is one more call of the code that reads it. It is left
+    /// alone, rather than memlive ending as its stack is full.
+    #[test]
+    fn debug_information_nested_without_end_is_left_alone() {
+        let Some(split) = Split::get() else { return };
+        let work = {
+            let data = fs::read(&split.whole).unwrap();
+            let file = object::File::parse(&*data).unwrap();
+            file.symbols().find(|s| s.name() == Ok("split_work")).unwrap().address()
+        };
+        // A unit with the line table there is, a function in it, and inlined
+        // ones without any attributes.
+        let abbreviations = [
+            &[1, 0x11, 1, 0x11, 0x01, 0x12, 0x07, 0x10, 0x17, 0, 0][..],
+            &[2, 0x2e, 1, 0x11, 0x01, 0x12, 0x07, 0x03, 0x08, 0, 0],
+            &[3, 0x1d, 1, 0, 0, 0],
+        ]
+        .concat();
+        let place = [&work.to_le_bytes()[..], &64u64.to_le_bytes()].concat();
+        let nested = [3; 1 << 20];
+        let entries = [&[4, 0, 0, 0, 0, 0, 8, 1][..], &place, &[0; 4], &[2], &place, b"work\0", &nested].concat();
+        let information = [&(entries.len() as u32).to_le_bytes()[..], &entries].concat();
+        let debug = split.debug_with(|name, contents| {
+            let contents = match name {
+                ".debug_info" => &information,
+                ".debug_abbrev" => &abbreviations,
+                _ => contents,
+            };
+            (name.into(), 0, contents.to_vec())
+        });
+        let dir = Dir::new("nested");
+        let program = dir.write("program", &split.stripped);
+        dir.write("split-code-stripped.debug", &debug);
+        let mut file = open(&program, &Places::default());
+        assert!(file.trouble().is_some_and(|t| t.contains("nest deeper")));
+        let name = file.name(&symbolizer(), offset_of(&split.whole, "split_work") + 4);
+        assert_eq!(name.map(|n| n.function().to_string()), Some("split_work".into()));
+    }
+
+    /// Names that the debug information leaves to another file are read there:
+    /// the function's, and that of the one inlined in it.
+    #[test]
+    fn names_shared_with_other_debug_files_are_found() {
+        let Some(path) = programs::shared_names() else { return };
+        let path = Path::new(path);
+        let mut file = open(path, &Places::default());
+        assert_eq!(file.trouble(), None);
+        let mut at = |offset: u64| -> Vec<(String, u32)> {
+            let name = file.name(&symbolizer(), offset_of(path, "_start") + offset).expect("named");
+            name.lines().iter().map(|l| (l.function.to_string(), l.line)).collect()
+        };
+        assert_eq!(at(0), [("_start".into(), 0)]);
+        assert_eq!(at(8), [("shared_work".into(), 10)]);
+        assert_eq!(at(16), [("shared_step".into(), 20), ("shared_work".into(), 11)]);
+        assert_eq!(at(24), [("shared_work".into(), 12)]);
+        // Without that file, as a debuginfod server may have it.
+        let dir = Dir::new("shared");
+        let mut alone = open(&dir.write("shared-names", &fs::read(path).unwrap()), &Places::default());
+        assert!(alone.trouble().is_some_and(|t| t.contains("shared-part")));
+        assert_eq!(alone.origin.missing.as_deref(), Some(&[0x11; 20][..]));
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+
+        /// Whatever a debug file holds, naming comes back, without a panic.
+        #[test]
+        fn a_damaged_debug_file_ends_nothing(
+            damage in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..24),
+            part in 0..5usize,
+        ) {
+            let Some(split) = Split::get() else { return Ok(()) };
+            let part = [".debug_info", ".debug_abbrev", ".debug_line", ".symtab", ".strtab"][part];
+            let mut contents = section(&split.debug, part).to_vec();
+            for (at, byte) in damage {
+                let at = at.index(contents.len());
+                contents[at] = byte;
+            }
+            let dir = Dir::new(&format!("random{part}"));
+            let program = dir.write("program", &split.stripped);
+            let changed = with_sections(&split.debug, &[(part, Some((0, &contents)))]);
+            dir.write("split-code-stripped.debug", &changed);
+            names(&mut open(&program, &Places::default()), split.code().start..split.code().end);
+        }
+    }
+
+    /// A function the linker removed, whose debug information says it
+    /// starts at address 0, names no frame: an address in the ELF header
+    /// has no name, and one in `_start`, which that function's range covers
+    /// too, is named `_start`. `_start` is the outermost frame of every
+    /// stack of a program's first thread.
+    #[test]
+    fn a_function_the_linker_removed_names_no_frame() {
+        let Some(path) = programs::removed_code() else { return };
+        let path = Path::new(path);
+        let mut file = open(path, &Places::default());
+        let start = offset_of(path, "_start") + 4;
+        // What the debug information alone says of both.
+        for offset in [0x10, start] {
+            let address = file.headers.address_of(offset).unwrap();
+            let said = file.sources[0].debug(address).unwrap().expect("a function");
+            assert_eq!((said.start, said.function()), (0, "never_called"), "at {offset:#x}");
+        }
+        assert_eq!(file.name(&symbolizer(), 0x10), None);
+        assert_eq!(file.name(&symbolizer(), start).as_ref().map(|n| &**n.function()), Some("_start"));
+    }
+
+    /// A function whose rarely run part the compiler moved away lies in two
+    /// ranges of code, and blazesym says it starts at address 0, as it says
+    /// of a function the linker removed. Its frames keep their file and
+    /// line: the symbol table names the same function there, or, where there is
+    /// none, the missing size says that it was not removed.
+    #[test]
+    fn a_function_in_two_ranges_keeps_its_lines() {
+        let Some(split) = Split::get() else { return };
+        let (work, cold) = (offset_of(&split.whole, "split_work"), offset_of(&split.whole, "split_work.cold"));
+        let mut file = open(&split.whole, &Places::default());
+        let address = file.headers.address_of(work + 4).unwrap();
+        let said = file.sources[0].debug(address).unwrap().map(|a| (a.start, a.sized));
+        assert_eq!(said, Some((0, false)), "blazesym gives a function in two ranges neither start nor size");
+        let dir = Dir::new("ranges");
+        let bare = with_sections(&fs::read(&split.whole).unwrap(), &[(".symtab", None)]);
+        let mut bare = open(&dir.write("program", &bare), &Places::default());
+        for (case, file) in [("with a table", &mut file), ("without", &mut bare)] {
+            for offset in [work + 4, cold] {
+                let named = file.name(&symbolizer(), offset).expect("named");
+                let own = named.lines().last().unwrap();
+                assert_eq!(&*own.function, "split_work", "{case}");
+                assert!(own.file.as_deref().is_some_and(|f| f.ends_with("split_code.c")) && own.line > 0, "{named:?}");
+            }
+        }
+    }
+
+    /// A C function has its own name, also one that stands for a type in C++'s
+    /// mangled names, where `f` is `float`.
+    #[test]
+    fn a_c_function_is_not_taken_for_a_type() {
+        let Some(path) = programs::split_code() else { return };
+        let path = Path::new(path);
+        let name = open(path, &Places::default()).name(&symbolizer(), offset_of(path, "f"));
+        assert_eq!(&**name.expect("named").function(), "f");
+    }
+
+    #[test]
+    fn functions_are_the_same_by_their_names_however_qualified() {
+        assert!(same_function("make_vector(unsigned long)", "make_vector(unsigned long)"));
+        let member = "std::thread::_State_impl<std::thread::_Invoker<std::tuple<main::{lambda()#1}> > >::_M_run()";
+        assert!(same_function("_M_run", member));
+        assert!(!same_function("never_called", "_start") && !same_function("run", member));
+    }
+}

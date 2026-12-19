@@ -83,6 +83,11 @@ pub struct FileInfo {
 }
 
 impl FileInfo {
+    /// The path the program had it at.
+    pub fn path(&self) -> PathBuf {
+        PathBuf::from(OsStr::from_bytes(path_of(self.name.as_bytes()).0))
+    }
+
     /// Why the file is not here; nothing if it is.
     pub fn why_not(&self) -> Option<String> {
         let why = self.on_disk.why_not()?;
@@ -160,6 +165,11 @@ impl Search<'_> {
             Some((file, place)) => self.opened(file, Some(place)),
             None => (None, on_disk, other),
         }
+    }
+
+    /// The directories looked through besides the paths the files had.
+    pub(super) fn directories(&self) -> Vec<PathBuf> {
+        self.named.iter().cloned().chain([self.beside.to_path_buf()]).collect()
     }
 
     fn opened(&mut self, file: MappedFile, place: Option<PathBuf>) -> (Option<MappedFile>, OnDisk, Option<PathBuf>) {

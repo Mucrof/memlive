@@ -204,6 +204,7 @@ pub struct CoreFile {
     /// address: some 64-bit ARM processors sign them (pointer authentication).
     pub signature: u64,
     memory: CoreMemory,
+    directories: Vec<PathBuf>,
 }
 
 impl CoreFile {
@@ -231,6 +232,12 @@ impl CoreFile {
             bail!("the program's pages have {size} bytes, and memlive reads programs with pages of 4096 bytes only");
         }
         Ok(build(Arc::new(src), &headers, notes, Search::new(named, path)))
+    }
+
+    /// The directories the program's files were looked for in, besides the
+    /// paths they had: those the user named, and the core file's own.
+    pub fn directories(&self) -> &[PathBuf] {
+        &self.directories
     }
 
     /// The program's memory, as far as it is known.
@@ -438,6 +445,7 @@ fn build(src: Arc<Source>, headers: &Headers, mut notes: Notes, mut search: Sear
         glibc,
         signature: notes.signature,
         memory,
+        directories: search.directories(),
     }
 }
 

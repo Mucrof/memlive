@@ -158,6 +158,7 @@ fn follow_stacks(
 ) {
     let (mut unwinder, mut names) = (CoreUnwinder::new(core), CoreNames::new(core));
     let event = |body| Event::new(MOMENT, Collector::Symbols.source(), body);
+    let warning = |text: String| Event::warning(MOMENT, Collector::Symbols, text);
     let crashed = core.threads.len().min(1);
     for threads in [0..crashed, crashed..core.threads.len()] {
         let is_crashed = threads.start == 0;
@@ -197,6 +198,10 @@ fn follow_stacks(
             if out.send(Message::Events(named)).is_err() {
                 return;
             }
+        }
+        let said: Vec<Event> = names.said().into_iter().map(warning).collect();
+        if !said.is_empty() && out.send(Message::Events(said)).is_err() {
+            return;
         }
     }
 }

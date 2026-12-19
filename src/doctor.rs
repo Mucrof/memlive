@@ -2,7 +2,9 @@
 //! for `memlive doctor PID`, of how attaching would trace the program's
 //! allocations.
 
-use mlv_proc::doctor;
+use mlv_core::text::printable;
+use mlv_proc::doctor::{self, Check, Status};
+use mlv_trace::codefile::Origin;
 
 use crate::collectors::{AttachPath, attach_path};
 
@@ -11,7 +13,6 @@ use crate::collectors::{AttachPath, attach_path};
 /// whether the program's code keeps the frame pointers their stacks follow;
 /// as anyone else, that attaching traces none.
 pub(super) fn target_checks(pid: u32) -> Vec<doctor::Check> {
-    use doctor::{Check, Status};
     let check = |label: &str, status, detail: String| Check { label: label.into(), status, detail };
     let mut checks = Vec::new();
     // SAFETY: geteuid has no preconditions.
@@ -65,7 +66,6 @@ pub(super) fn target_checks(pid: u32) -> Vec<doctor::Check> {
 /// The preload agent's part of `memlive doctor`: whether it is built in, and
 /// whether it starts inside a program.
 pub(super) fn agent_checks() -> (String, Vec<doctor::Check>) {
-    use doctor::{Check, Status};
     let title = "Preload agent for `memlive run`".to_string();
     if !mlv_trace::agent::built_in() {
         let detail = "built without it (its build failed; see the build warnings)".into();
@@ -81,7 +81,6 @@ pub(super) fn agent_checks() -> (String, Vec<doctor::Check>) {
 /// The eBPF part of `memlive doctor`: as root, it loads every program, so that
 /// the kernel's verifier has its say.
 pub(super) fn ebpf_checks() -> (String, Vec<doctor::Check>) {
-    use doctor::{Check, Status};
     let check = |label: &str, status, detail: String| Check { label: label.into(), status, detail };
     let mut checks = Vec::new();
     let built = mlv_trace::built_in();
@@ -145,4 +144,42 @@ pub(super) fn ebpf_checks() -> (String, Vec<doctor::Check>) {
         Err(e) => checks.push(check("uprobe cost", Status::Unknown, format!("not measured: {e:#}"))),
     }
     ("eBPF tracing".into(), checks)
+}
+
+/// What names the functions of the files that process `pid` maps code of, and
+/// where those names come from.
+pub(super) fn names_checks(pid: u32) -> Vec<Check> {
+    let files = match mlv_trace::codefile::origins(pid) {
+        Ok(files) => files,
+        Err(e) => vec![("its files".into(), Err(format!("not known: {e}")))],
+    };
+    let check = |(path, origin): (std::path::PathBuf, Result<Origin, String>)| {
+        let label = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+        let (status, detail) = match origin {
+            Ok(origin) => names_of(&origin),
+            Err(why) => (Status::Unknown, why),
+        };
+        // Names that the program's files and their debug files chose.
+        Check { label: printable(&label).into(), status, detail: printable(&detail).into() }
+    };
+    files.into_iter().map(check).collect()
+}
+
+fn names_of(origin: &Origin) -> (Status, String) {
+    let place = origin.debug_file.as_ref().map(|p| format!(", from {}", p.display())).unwrap_or_default();
+    let (status, names) = match (origin.lines, origin.functions) {
+        (true, _) => (Status::Yes, "functions, files and lines"),
+        (false, true) => (Status::Yes, "functions, without files and lines"),
+        (false, false) => (Status::No, "only the functions it exports"),
+    };
+    let more = match (&origin.trouble, &origin.missing) {
+        (Some(trouble), _) => format!("; {trouble}"),
+        (None, Some(id)) => {
+            let id: String = id.iter().map(|b| format!("{b:02x}")).collect();
+            format!("; its debug file is not here (build ID {id})")
+        }
+        (None, None) if !origin.functions => "; it has no build ID to find a debug file by".into(),
+        (None, None) => String::new(),
+    };
+    (status, format!("{names}{place}{more}"))
 }

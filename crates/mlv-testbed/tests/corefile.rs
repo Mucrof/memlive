@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use mlv_core::FrameName;
 use mlv_core::memory::MemoryReader;
 use mlv_core::pointers::{Holder, PointerHit, PointerScanner};
 use mlv_core::symbols::bare_name;
@@ -27,6 +28,7 @@ use mlv_proc::mapped::{self, Mapping};
 use mlv_proc::memory::ProcessMemory;
 use mlv_proc::pointers::ProcessPointers;
 use mlv_proc::stop::Stopped;
+use mlv_testkit::elf::with_sections;
 use mlv_testkit::{Need, built, skip, skip_part};
 use mlv_trace::corestack::{CoreNames, CoreUnwinder, FrameKind};
 use mlv_trace::lastwords::last_words;
@@ -348,6 +350,39 @@ fn walk(core: &CoreFile) -> HeapWalk {
 fn blocks(walk: &HeapWalk) -> Vec<(u64, u64)> {
     let in_use = walk.chunks.iter().filter(|c| !c.state.is_free());
     in_use.map(|c| (c.block(), c.block() + c.usable())).collect()
+}
+
+/// A core file's frames have the names, files and lines of the program's debug
+/// file where the program itself was stripped: here a stripped copy of it, in a
+/// directory given for `--files`, comes before the one that ran.
+#[test]
+fn a_debug_file_names_the_frames_of_a_stripped_program() {
+    let Some(program) = built!("MLV_HEAP_WORKERS") else { return };
+    let Some(stripped) = built!("MLV_HEAP_WORKERS_STRIPPED") else { return };
+    let (dir, other) = (Dir::new("stripped"), Dir::new("stripped-files"));
+    let held = Held::start(program, without_guards_in_place);
+    let Some(file) = gcore(held.pid(), &dir) else { return };
+    // Its own directory is searched too, and has nothing but the core file.
+    let names = |named: &[PathBuf]| -> Vec<FrameName> {
+        let core = CoreFile::open_with(&file, named).expect("opening the core file");
+        let (mut unwinder, mut names) = (CoreUnwinder::new(&core), CoreNames::new(&core));
+        let mut out = Vec::new();
+        for frame in core.threads.iter().flat_map(|t| unwinder.walk(t).frames) {
+            let own = core.mapping(frame.code()).is_some_and(|m| m.vma.name == core.program);
+            out.extend(own.then(|| names.name(&frame)));
+        }
+        assert!(names.said().is_empty());
+        out
+    };
+    let before = names(&[]);
+    assert!(before.iter().any(|n| n.lines().iter().any(|l| l.file.is_some() && l.line > 0)), "{before:?}");
+    // Without its link, which leads to the debug file where the build left it.
+    let copy = with_sections(&std::fs::read(stripped).unwrap(), &[(".gnu_debuglink", None)]);
+    std::fs::write(other.0.join("heap-workers"), copy).unwrap();
+    let named = [other.0.clone()];
+    assert!(names(&named).iter().all(|n| n.function().starts_with("0x") || n.lines()[0].file.is_none()));
+    std::fs::copy(format!("{stripped}.debug"), other.0.join("heap-workers.debug")).unwrap();
+    assert_eq!(names(&named), before);
 }
 
 /// The core file gcore writes of heap-workers says what the stopped program

@@ -23,6 +23,12 @@ cpp_demangle = "0.5"
 gimli = "0.34"
 object = { version = "0.40", default-features = false, features = ["elf", "read_core"] }
 rustc-demangle = "0.1"
+# What debug files are compressed with, and how they are read (src/readable.rs,
+# src/dwarf.rs): all are in the build already.
+flate2 = "1"
+memmap2 = "0.9"
+xz2 = "0.1"
+zstd = "0.13"
 
 [dev-dependencies]
 mlv-proc.workspace = true

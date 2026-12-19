@@ -1,0 +1,424 @@
+//! The files blazesym is given to read.
+//!
+//! It names an address from the symbol tables and the debug information of an
+//! ELF file, and takes the file at its word. It follows the file's links to
+//! others, wherever they lead: to a FIFO, which it would wait on for ever. It
+//! sets aside what a compressed section claims to hold, which ends memlive
+//! where the claim is absurd, and inflates as much as comes. A damaged table
+//! can end in a panic. And the files come from the program watched, from a
+//! package, or from a server: nobody vouches for them.
+//!
+//! So blazesym gets a file as it is only where that has no links and nothing
+//! compressed. Otherwise it gets a copy in memory, made here: the sections it
+//! reads, inflated within a limit, and no link but the one to the file of
+//! shared parts (see [`mlv_proc::debugfile`]), which leads to the very file that
+//! was found and checked. How deep the debug information nests is looked at first
+//! (see [`Information::nests_too_deep`]). A panic is caught, and costs the file its
+//! debug information, not the session its names.
+
+use std::cell::RefCell;
+use std::fs::File;
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::os::fd::FromRawFd;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use blazesym::helper::ElfResolver;
+use blazesym::symbolize::{CodeInfo, FindSymOpts, InlinedFn, Symbolize, Symbolizer};
+use blazesym::symbolize::{Input, Symbolized, source};
+use mlv_core::fault::contained;
+use mlv_core::{FrameName, SourceLine};
+use mlv_proc::elffile::{Contents, ElfHeaders, Section};
+use mlv_proc::mapped::{MAX_FILE_BYTES, MappedFile};
+
+use crate::demangle::{COPIED, SAME, demangle, without};
+use crate::dwarf::{Information, SharedNames};
+
+/// The symbol tables: of all functions, and of those that are exported.
+const TABLES: [&str; 4] = [".symtab", ".strtab", ".dynsym", ".dynstr"];
+
+/// The sections blazesym reads to name an address. It asks for more, about
+/// macros and the places of variables, and does without.
+const READ: [&str; 14] = [
+    ".symtab",
+    ".strtab",
+    ".dynsym",
+    ".dynstr",
+    ".debug_abbrev",
+    ".debug_addr",
+    ".debug_aranges",
+    ".debug_info",
+    ".debug_line",
+    ".debug_line_str",
+    ".debug_ranges",
+    ".debug_rnglists",
+    ".debug_str",
+    ".debug_str_offsets",
+];
+
+/// The build ID, by which blazesym knows the file of shared parts.
+const BUILD_ID: &str = ".note.gnu.build-id";
+
+/// The link to the file of shared parts.
+const SHARED: &str = ".gnu_debugaltlink";
+
+/// Memory that inflating a small symbol table (see [`ElfHeaders::small_table`])
+/// may take, besides what comes out: what `xz -9` needs, twice.
+const XZ_MEMORY: u64 = 128 << 20;
+
+/// A function at an address, as a file names it.
+pub(crate) struct Answer {
+    /// Where it starts; 0 where the debug information does not say.
+    pub start: u64,
+    /// Whether its size is known: it is not for one in several parts.
+    pub sized: bool,
+    /// The functions inlined at the address, innermost first, then itself.
+    lines: Vec<SourceLine>,
+    /// Its name, or that of the function it is a copy of (see [`COPIED`]).
+    pub original: String,
+}
+
+impl Answer {
+    /// blazesym's answer as memlive keeps it. It lists the inlined functions
+    /// outermost first, and gives each function the location of its own code at
+    /// the address: for an inlined one, the call to the next inlined one, or the
+    /// address itself for the innermost; for the function itself, the call to the
+    /// first inlined one. A part of a function that was moved away has the
+    /// function's name.
+    fn new(
+        start: u64,
+        size: Option<usize>,
+        name: &str,
+        code: Option<&CodeInfo<'_>>,
+        inlined: &[InlinedFn<'_>],
+    ) -> Answer {
+        let line = |function: &str, code: Option<&CodeInfo<'_>>| SourceLine {
+            function: demangle(without(function, SAME)).into(),
+            file: code.map(|c| c.to_path().to_string_lossy().into()),
+            line: code.and_then(|c| c.line).unwrap_or(0),
+        };
+        let inner = inlined.iter().rev().map(|f| line(&f.name, f.code_info.as_ref()));
+        let lines = inner.chain([line(name, code)]).collect();
+        Answer { start, sized: size.is_some(), lines, original: demangle(without(name, COPIED)) }
+    }
+
+    /// Its name; empty where the file leaves it to another.
+    pub(crate) fn function(&self) -> &str {
+        self.lines.last().map_or("", |l| &l.function)
+    }
+
+    /// The same, the function called `name`.
+    pub(crate) fn called(mut self, name: &str) -> Answer {
+        if let Some(own) = self.lines.last_mut() {
+            own.function = name.into();
+        }
+        self
+    }
+
+    /// The name of a frame there. An inlined function whose name is not known is
+    /// left out: the line of its call remains, in the function around it.
+    pub(crate) fn name(self) -> Option<FrameName> {
+        FrameName::new(self.lines.into_iter().filter(|l| !l.function.is_empty()).collect())
+    }
+}
+
+/// Bytes that the copies of files take now, all together.
+static TAKEN: AtomicU64 = AtomicU64::new(0);
+
+/// A file with nothing compressed, and no link that blazesym would follow but the
+/// one to a file of shared parts that was checked: one found, or a copy.
+pub(crate) struct Plain {
+    /// Its path leads there for as long as it is open.
+    file: Rc<MappedFile>,
+    /// Bytes of memory it takes as a copy.
+    copied: u64,
+}
+
+impl Plain {
+    /// `file` as blazesym can read it, with a link to `shared`.
+    pub(crate) fn of(file: &Rc<MappedFile>, headers: &ElfHeaders, shared: Option<&Plain>) -> io::Result<Plain> {
+        let links = [".gnu_debuglink", SHARED, ".debug_sup"];
+        let is_plain = !headers.has_small_table()
+            && !headers.sections().iter().any(is_packed)
+            && !links.iter().any(|l| headers.section(l).is_some());
+        if is_plain { Ok(Plain::as_it_is(file)) } else { Plain::copy(file, headers, &READ, shared) }
+    }
+
+    fn as_it_is(file: &Rc<MappedFile>) -> Plain {
+        Plain { file: file.clone(), copied: 0 }
+    }
+
+    fn copy(file: &MappedFile, headers: &ElfHeaders, wanted: &[&str], shared: Option<&Plain>) -> io::Result<Plain> {
+        let file = copy(file, headers, wanted, shared.map(|s| &*s.file))?;
+        let copied = file.size();
+        TAKEN.fetch_add(copied, Ordering::Relaxed);
+        Ok(Plain { file: Rc::new(file), copied })
+    }
+}
+
+impl Drop for Plain {
+    fn drop(&mut self) {
+        TAKEN.fetch_sub(self.copied, Ordering::Relaxed);
+    }
+}
+
+/// Whether blazesym would inflate the contents of the section.
+fn is_packed(section: &Section) -> bool {
+    section.size > 0 && (section.compressed || section.name.starts_with(".zdebug_"))
+}
+
+/// Bytes that one more copy may take: what blazesym reads of a file, and, of the
+/// memory there would be without any copies, a quarter for all of them.
+fn room() -> u64 {
+    let copied = TAKEN.load(Ordering::Relaxed);
+    let available = mlv_proc::exit_copy::memory_available();
+    available.map_or(MAX_FILE_BYTES, |a| ((a + copied) / 4).saturating_sub(copied).min(MAX_FILE_BYTES))
+}
+
+/// A file blazesym can read.
+pub(crate) struct Readable {
+    file: Plain,
+    /// Its debug information, parsed: none where it has none, or once reading it
+    /// has failed.
+    debug: RefCell<Option<ElfResolver>>,
+    /// The names that its debug information leaves to another file, and that
+    /// file.
+    shared: Option<(SharedNames, Plain)>,
+    /// It has the table that names all its functions.
+    symbols: bool,
+}
+
+impl Readable {
+    /// Makes `file` readable, with the file it shares parts with in `shared`. The
+    /// error says why its debug information cannot be read; its symbol tables may
+    /// still be ([`Readable::tables_of`]).
+    pub(crate) fn new(file: &Rc<MappedFile>, headers: &ElfHeaders, shared: Option<Plain>) -> Result<Readable, String> {
+        let file = Plain::of(file, headers, shared.as_ref()).map_err(|e| e.to_string())?;
+        let symbols = headers.has_symbols();
+        if !headers.has_debug_information() {
+            return Ok(Readable { file, debug: RefCell::new(None), shared: None, symbols });
+        }
+        let own = Information::of(&file.file).ok_or("it cannot be mapped")?;
+        if reading(|| own.nests_too_deep())? {
+            return Err("its entries nest deeper than those of any program".into());
+        }
+        // No directories to look for links in: there are no links.
+        let parsed = reading(|| ElfResolver::open_with_debug_dirs(file.file.path(), [] as [&Path; 0]))?;
+        let debug = RefCell::new(Some(parsed.map_err(|e| format!("{e:#}"))?));
+        let shared = shared.and_then(|s| Some((SharedNames::new(own, &s.file)?, s)));
+        Ok(Readable { file, debug, shared, symbols })
+    }
+
+    /// The symbol tables of `file` alone.
+    pub(crate) fn tables_of(file: &Rc<MappedFile>, headers: &ElfHeaders) -> io::Result<Readable> {
+        let small = headers.has_small_table();
+        let packed = TABLES.iter().any(|name| headers.section(name).is_some_and(is_packed));
+        let file = if small || packed { Plain::copy(file, headers, &TABLES, None)? } else { Plain::as_it_is(file) };
+        Ok(Readable { file, debug: RefCell::new(None), shared: None, symbols: small || headers.has_symbols() })
+    }
+
+    /// Whether it has the table that names all its functions.
+    pub(crate) fn has_symbols(&self) -> bool {
+        self.symbols
+    }
+
+    /// The function at `address` by the debug information, or by the symbol
+    /// table of the file where that has none there. The error is a panic's: the
+    /// debug information is damaged, and is not asked again.
+    pub(crate) fn debug(&self, address: u64) -> Result<Option<Answer>, String> {
+        let asked = self.debug.borrow();
+        let Some(parsed) = asked.as_ref() else { return Ok(None) };
+        let found = reading(|| {
+            let sym = parsed.find_sym(address, &FindSymOpts::CodeInfoAndInlined).ok()?.ok()?;
+            Some(Answer::new(sym.addr, sym.size, sym.name, sym.code_info.as_deref(), &sym.inlined))
+        });
+        drop(asked);
+        let mut found = found.inspect_err(|_| drop(self.debug.take()))?;
+        if let (Some(answer), Some((shared, _))) = (&mut found, &self.shared)
+            && answer.lines.iter().any(|l| l.function.is_empty())
+        {
+            shared.fill(address, &mut answer.lines);
+        }
+        Ok(found)
+    }
+
+    /// The function at `address` by the symbol tables. A table that cannot be
+    /// read names nothing.
+    pub(crate) fn table(&self, symbolizer: &Symbolizer, address: u64) -> Option<Answer> {
+        let mut elf = source::Elf::new(self.file.file.path());
+        elf.debug_syms = false;
+        let asked = source::Source::Elf(elf);
+        let found = reading(|| match symbolizer.symbolize_single(&asked, Input::VirtOffset(address)) {
+            Ok(Symbolized::Sym(sym)) => Some(Answer::new(sym.addr, sym.size, &sym.name, None, &[])),
+            _ => None,
+        });
+        found.ok().flatten()
+    }
+}
+
+/// Runs `f`, which reads a file nobody vouches for; the error says how it
+/// panicked.
+fn reading<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    contained(f).map_err(|how| format!("its reader {how}"))
+}
+
+/// A copy in memory of the sections of `file` named in `wanted`, inflated, with
+/// its build ID and a link to `shared`.
+fn copy(
+    file: &MappedFile,
+    headers: &ElfHeaders,
+    wanted: &[&str],
+    shared: Option<&MappedFile>,
+) -> io::Result<MappedFile> {
+    let mut left = room();
+    let mut out = Copy::new()?;
+    for name in wanted.iter().copied().chain([BUILD_ID]) {
+        if let Some(section) = headers.section(name).or_else(|| headers.section(&old_name(name))) {
+            out.add(name, section.kind, &mut inflated(section, file)?, &mut left)?;
+        }
+    }
+    if let Some(section) = headers.small_table() {
+        let stream = xz2::stream::Stream::new_stream_decoder(XZ_MEMORY, 0)?;
+        let inner = memory_file(&mut xz2::read::XzDecoder::new_stream(Contents::of(section, file), stream), &mut left)?;
+        let headers = ElfHeaders::read(&inner).ok_or_else(|| damaged("its compressed symbol table is no ELF file"))?;
+        for name in [".symtab", ".strtab"] {
+            if let Some(section) = headers.section(name) {
+                out.add(name, section.kind, &mut Contents::of(section, &inner), &mut left)?;
+            }
+        }
+    }
+    if let (Some(shared), Some(link)) = (shared, headers.section(SHARED)) {
+        let mut text = Vec::new();
+        Contents::of(link, file).take(64 << 10).read_to_end(&mut text)?;
+        let id = text.iter().position(|&b| b == 0).map_or(&[][..], |end| &text[end + 1..]);
+        let link = [shared.path().as_os_str().as_encoded_bytes(), &[0], id].concat();
+        out.add(SHARED, 1, &mut &link[..], &mut left)?;
+    }
+    out.finish(headers.header())
+}
+
+/// What older tools call a section they compressed: `.zdebug_info`.
+fn old_name(name: &str) -> String {
+    name.replacen(".debug_", ".zdebug_", 1)
+}
+
+fn damaged(why: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, why)
+}
+
+/// The contents of `section`, inflated if they are compressed.
+fn inflated<'a>(section: &Section, file: &'a MappedFile) -> io::Result<Box<dyn Read + 'a>> {
+    const ZLIB: u32 = 1;
+    const ZSTD: u32 = 2;
+    let mut contents = Contents::of(section, file);
+    if section.name.starts_with(".zdebug_") {
+        // "ZLIB" and the size, then the stream.
+        contents.read_exact(&mut [0; 12])?;
+        return Ok(Box::new(flate2::read::ZlibDecoder::new(contents)));
+    }
+    if !section.compressed {
+        return Ok(Box::new(contents));
+    }
+    let mut header = [0; 24];
+    contents.read_exact(&mut header)?;
+    match u32::from_le_bytes([header[0], header[1], header[2], header[3]]) {
+        ZLIB => Ok(Box::new(flate2::read::ZlibDecoder::new(contents))),
+        ZSTD => Ok(Box::new(zstd::stream::read::Decoder::new(contents)?)),
+        _ => Err(damaged("a section is compressed in a way memlive does not know")),
+    }
+}
+
+/// An empty file in memory.
+fn memory() -> io::Result<File> {
+    // SAFETY: a valid name; the descriptor is checked, and owned by the file.
+    unsafe {
+        match libc::memfd_create(c"memlive-debug".as_ptr(), libc::MFD_CLOEXEC) {
+            -1 => Err(io::Error::last_os_error()),
+            fd => Ok(File::from_raw_fd(fd)),
+        }
+    }
+}
+
+/// Copies all that `from` gives to `out`, which may take as many bytes as are
+/// `left`, and says how many there were.
+fn fill(from: &mut dyn Read, out: &mut dyn Write, left: &mut u64) -> io::Result<u64> {
+    let n = io::copy(&mut from.take(*left + 1), out)?;
+    *left = left.checked_sub(n).ok_or_else(|| damaged("it inflates to more than memlive takes"))?;
+    Ok(n)
+}
+
+/// A file in memory of all that `from` gives.
+fn memory_file(from: &mut dyn Read, left: &mut u64) -> io::Result<MappedFile> {
+    let mut file = memory()?;
+    fill(from, &mut file, left)?;
+    MappedFile::of(file)
+}
+
+/// An ELF file in the making: sections and nothing else.
+struct Copy {
+    out: BufWriter<File>,
+    at: u64,
+    /// The section headers so far, the first of which stands for none.
+    table: Vec<[u8; 64]>,
+    names: Vec<u8>,
+}
+
+impl Copy {
+    fn new() -> io::Result<Copy> {
+        let mut out = BufWriter::with_capacity(256 << 10, memory()?);
+        out.write_all(&[0; 64])?;
+        Ok(Copy { out, at: 64, table: vec![[0; 64]], names: vec![0] })
+    }
+
+    /// Adds the section called `name` with the contents that `from` gives.
+    fn add(&mut self, name: &str, kind: u32, from: &mut dyn Read, left: &mut u64) -> io::Result<()> {
+        let at = self.names.len();
+        self.names.extend_from_slice(name.as_bytes());
+        self.names.push(0);
+        self.add_named(at, kind, from, left)
+    }
+
+    /// The same for a section whose name is at `name` among the names.
+    fn add_named(&mut self, name: usize, kind: u32, from: &mut dyn Read, left: &mut u64) -> io::Result<()> {
+        // Tables are read in place, as arrays of what they hold.
+        let at = self.at.next_multiple_of(16);
+        self.out.write_all(&[0; 16][..(at - self.at) as usize])?;
+        let size = fill(from, &mut self.out, left)?;
+        self.at = at + size;
+        let mut header = [0; 64];
+        header[..4].copy_from_slice(&(name as u32).to_le_bytes());
+        header[4..8].copy_from_slice(&kind.to_le_bytes());
+        header[24..32].copy_from_slice(&at.to_le_bytes());
+        header[32..40].copy_from_slice(&size.to_le_bytes());
+        self.table.push(header);
+        Ok(())
+    }
+
+    /// The file, for the machine and of the kind that `like`, an ELF header,
+    /// says.
+    fn finish(mut self, like: &[u8]) -> io::Result<MappedFile> {
+        const STRINGS: u32 = 3;
+        let last = self.table.len();
+        let at = self.names.len();
+        let names = [&self.names[..], b".shstrtab\0"].concat();
+        self.add_named(at, STRINGS, &mut &names[..], &mut names.len().try_into().unwrap_or(u64::MAX))?;
+        let table = self.at.next_multiple_of(16);
+        self.out.write_all(&[0; 16][..(table - self.at) as usize])?;
+        for header in &self.table {
+            self.out.write_all(header)?;
+        }
+        let mut header = [0; 64];
+        // What the file is, and for which machine; no program headers.
+        header[..24].copy_from_slice(&like[..24]);
+        header[40..48].copy_from_slice(&table.to_le_bytes());
+        header[52..54].copy_from_slice(&64u16.to_le_bytes());
+        header[58..60].copy_from_slice(&64u16.to_le_bytes());
+        header[60..62].copy_from_slice(&(self.table.len() as u16).to_le_bytes());
+        header[62..64].copy_from_slice(&(last as u16).to_le_bytes());
+        let mut file = self.out.into_inner().map_err(|e| e.into_error())?;
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&header)?;
+        MappedFile::of(file)
+    }
+}

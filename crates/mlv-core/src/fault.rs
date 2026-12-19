@@ -147,6 +147,16 @@ pub fn guard<T>(
     }
 }
 
+/// Runs `f`, and gives what its panic said if one ends it: for code that reads
+/// what nobody vouches for, whose failure is to cost that reading alone. The
+/// panic is neither printed nor kept.
+pub fn contained<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    let outer = GUARDED.with(|g| g.replace(true));
+    let outcome = panic::catch_unwind(AssertUnwindSafe(f));
+    GUARDED.with(|g| g.set(outer));
+    outcome.map_err(|payload| LAST.with(|l| l.borrow_mut().take()).unwrap_or_else(|| payload_text(&*payload)))
+}
+
 /// [`guard`], reporting on a collector's channel.
 pub fn guard_sending<T>(
     from: Collector,

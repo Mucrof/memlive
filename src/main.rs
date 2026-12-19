@@ -251,6 +251,9 @@ fn run_command() -> Result<()> {
             {
                 checks.extend(doctor::target_checks(pid));
             }
+            if let Some(pid) = pid {
+                report.sections.push((format!("Names of the functions in {pid}"), doctor::names_checks(pid)));
+            }
             // After "Kernel features", before the target's own section.
             let at = report.sections.len().min(3);
             report.sections.insert(at, ebpf_checks());

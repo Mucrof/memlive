@@ -20,9 +20,10 @@ the terminal describes each key as it is pressed; it is not part of memlive.*
   resident, swapped out, shared with other processes or copy-on-write.
 - **Finding memory that keeps growing.** Every malloc, free and realloc is
   traced with its call stack and thread, named down to the line, inlined
-  functions included, where the program has debug information. The Sites
-  tab ranks the code that allocates, and one sort order puts first the
-  sites that only ever grow, the usual sign of a leak.
+  functions included, where the program has debug information, in it or in a
+  debug file apart from it. The Sites tab ranks the code that allocates, and
+  one sort order puts first the sites that only ever grow, the usual sign of a
+  leak.
 - **Finding what leaked.** As the program exits, memlive looks for the
   blocks nothing points to any more, and prints them by site after the run,
   with the blocks still live, the peak and the wrong frees. `R` makes such a

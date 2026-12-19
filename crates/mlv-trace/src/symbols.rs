@@ -8,7 +8,8 @@
 //! the compiler inlined at its address, then its own, each at its file and
 //! line ([`FrameName`]). A frame in a
 //! file the target maps is named from that file, opened here as the very
-//! file mapped; blazesym's own reading of the process names the others. The
+//! file mapped, or from its debug file (see [`crate::codefile`]);
+//! blazesym's own reading of the process names the others. The
 //! names are recorded like any other event, so a recording can be replayed with
 //! names on a machine that does not have the binaries.
 //!
@@ -63,15 +64,16 @@ use std::time::{Duration, Instant};
 
 use blazesym::Pid;
 use blazesym::symbolize::cache::{self, Cache};
-use blazesym::symbolize::source::{Elf, Process, Source};
-use blazesym::symbolize::{CodeInfo, Input, Sym, Symbolized, Symbolizer};
+use blazesym::symbolize::source::{Process, Source};
+use blazesym::symbolize::{Input, Symbolized, Symbolizer};
 use mlv_core::heap::StackId;
-use mlv_core::symbols::bare_name;
-use mlv_core::{Body, Collector, Event, FrameName, Layer, Layers, Message, Source as EventSource, SourceLine};
+use mlv_core::{Body, Collector, Event, FrameName, Layer, Layers, Message, Source as EventSource};
+use mlv_proc::debugfile::Places;
 use mlv_proc::mapped::{self, Mapping};
 use mlv_proc::target::Pin;
 
-use crate::demangle::{COPIED, SAME, demangle, without};
+use crate::codefile::CodeFile;
+use crate::demangle::demangle;
 
 /// What the symbolizer is told, in the order the process did it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -279,7 +281,7 @@ pub fn names(symbolizer: &Symbolizer, src: &Source, frames: &[u64]) -> Vec<Frame
             .iter()
             .zip(frames)
             .map(|(s, &a)| match s {
-                Symbolized::Sym(sym) => source_of(sym),
+                Symbolized::Sym(sym) => demangle(&sym.name).into(),
                 Symbolized::Unknown(_) => address(a),
             })
             .collect(),
@@ -293,27 +295,9 @@ pub(crate) fn address(a: u64) -> FrameName {
 }
 
 /// blazesym as memlive asks it: for names as the files have them, which
-/// [`demangle`] then makes readable.
+/// [`demangle`] then makes readable, and from no file but the one it is given.
 pub(crate) fn symbolizer() -> Symbolizer {
-    Symbolizer::builder().enable_demangling(false).build()
-}
-
-/// A frame's source from blazesym's answer for its address: the functions
-/// inlined there, innermost first, then `sym`'s own. blazesym lists the
-/// inlined ones outermost first, and gives each function the location of
-/// its own code at the address: for an inlined one, the call to the next
-/// inlined one, or the address itself for the innermost; for `sym`'s, the
-/// call to the first inlined one.
-/// A part of a function that was moved away has the function's name.
-fn source_of(sym: &Sym<'_>) -> FrameName {
-    let line = |function: &str, code: Option<&CodeInfo<'_>>| SourceLine {
-        function: demangle(without(function, SAME)).into(),
-        file: code.map(|c| c.to_path().to_string_lossy().into()),
-        line: code.and_then(|c| c.line).unwrap_or(0),
-    };
-    let mut lines: Vec<SourceLine> = sym.inlined.iter().rev().map(|f| line(&f.name, f.code_info.as_ref())).collect();
-    lines.push(line(&sym.name, sym.code_info.as_deref()));
-    FrameName::new(lines).unwrap_or_else(|| demangle(&sym.name).into())
+    Symbolizer::builder().enable_demangling(false).set_debug_dirs(Some([] as [&Path; 0])).build()
 }
 
 /// The most files kept open to name frames; past it, all are closed.
@@ -321,21 +305,20 @@ const MAX_OPEN_FILES: usize = 256;
 
 /// The files frames are named from, each opened as the very file mapped
 /// (`mlv_proc::mapped::open`) and kept, by its identity, while it is mapped:
-/// the path of its descriptor stays the same meanwhile, and blazesym,
-/// which keeps what it parsed by path and identity, parses it once.
+/// what names its code is parsed once.
 #[derive(Default)]
-struct Files(HashMap<((u32, u32), u64), OpenFile>);
+struct Files {
+    /// By device and inode.
+    open: HashMap<((u32, u32), u64), OpenFile>,
+}
 
 /// A file of [`Files`], and how the frames in it are named so far.
 ///
 /// A program's stacks share most of their return addresses: in a compile
 /// of C++, 5.17 million frames have 18 810 addresses between them. Each
-/// offset is named once, and every frame there shares the name. Asking
-/// blazesym costs about 10 µs a frame. Half of that is the kernel looking
-/// up the descriptor's path, which blazesym stats on every call to see
-/// whether the file changed. A fifth is demangling the name.
+/// offset is named once, and every frame there shares the name.
 struct OpenFile {
-    file: mapped::MappedFile,
+    code: CodeFile,
     /// How the frames at each offset asked for are named. While the file
     /// is open, no other file can take its identity, so the names hold.
     names: HashMap<u64, Named>,
@@ -352,29 +335,58 @@ enum Named {
     Address { at: u64, text: FrameName },
 }
 
+impl OpenFile {
+    /// How the frame at `offset` in the file, of return address `a`, is named.
+    fn name(&mut self, symbolizer: &Symbolizer, offset: u64, a: u64) -> FrameName {
+        let OpenFile { code, names } = self;
+        let named = names.entry(offset).or_insert_with(|| match code.name(symbolizer, offset) {
+            Some(name) => Named::Function(name),
+            None => Named::Address { at: a, text: address(a) },
+        });
+        match named {
+            Named::Function(name) => name.clone(),
+            Named::Address { at, text } if *at == a => text.clone(),
+            Named::Address { .. } => address(a),
+        }
+    }
+}
+
 impl Files {
     /// The file mapping `m` of `pid` maps, if it could be confirmed; once
     /// the process has ended (`pid` None), by its path alone.
     fn get(&mut self, pid: Option<u32>, m: &Mapping) -> Option<&mut OpenFile> {
         let key = (m.dev, m.inode);
-        if !self.0.contains_key(&key) {
+        if !self.open.contains_key(&key) {
             let file = match pid {
                 Some(pid) => mapped::open(pid, m, mapped::MAX_FILE_BYTES),
                 None => mapped::open_here(m, mapped::MAX_FILE_BYTES),
             }
             .ok()?;
-            if self.0.len() >= MAX_OPEN_FILES {
-                self.0.clear();
+            if self.open.len() >= MAX_OPEN_FILES {
+                self.open.clear();
             }
-            self.0.insert(key, OpenFile { file, names: HashMap::new() });
+            let code = CodeFile::open(file, m.path(), &places(pid));
+            self.open.insert(key, OpenFile { code, names: HashMap::new() });
         }
-        self.0.get_mut(&key)
+        self.open.get_mut(&key)
     }
 
     /// Closes the files no longer in `maps`.
     fn keep(&mut self, maps: &[Mapping]) {
-        self.0.retain(|&(dev, inode), _| maps.iter().any(|m| (m.dev, m.inode) == (dev, inode)));
+        self.open.retain(|&(dev, inode), _| maps.iter().any(|m| (m.dev, m.inode) == (dev, inode)));
     }
+
+    /// What is wrong with debug files, each thing once.
+    fn said(&mut self) -> Vec<String> {
+        self.open.values_mut().filter_map(|file| file.code.trouble()).collect()
+    }
+}
+
+/// Where the debug files of the program of process `pid` can be, or of one that
+/// has ended (None): in its own file system, which a container has, and here.
+pub(crate) fn places(pid: Option<u32>) -> Places {
+    let root = pid.map(|pid| mlv_proc::target::memory_file(pid, "root"));
+    Places { root, ..Places::default() }
 }
 
 /// Names from the ELF files themselves, for the frames in a file of the
@@ -403,17 +415,8 @@ fn names_from_files(
         }
         let addr = a.saturating_sub(1);
         let Some(m) = mapping_at(maps, addr).filter(|m| m.is_file()) else { continue };
-        let Some(OpenFile { file, names: found }) = files.get(pid, m) else { continue };
-        let offset = addr - m.start + m.offset;
-        let named = found.entry(offset).or_insert_with(|| match name_at(symbolizer, &file.path(), offset) {
-            Some(name) => Named::Function(name),
-            None => Named::Address { at: a, text: address(a) },
-        });
-        names[i] = Some(match named {
-            Named::Function(name) => name.clone(),
-            Named::Address { at, text } if *at == a => text.clone(),
-            Named::Address { .. } => address(a),
-        });
+        let Some(file) = files.get(pid, m) else { continue };
+        names[i] = Some(file.name(symbolizer, addr - m.start + m.offset, a));
     }
 }
 
@@ -442,82 +445,6 @@ fn names_elsewhere(
     }
 }
 
-/// The source at `offset` in the file at `path`.
-///
-/// blazesym says that a function starts at address 0 in two cases:
-///
-/// - the linker removed it: GNU ld and LLD write 0 for the address of code
-///   they discard. Its range then covers the start of the file, where the
-///   ELF header lies, and in a small program the first functions too, such
-///   as `_start`, which has no debug information of its own;
-/// - its code lies in two ranges, as GCC moves a function's rarely run part
-///   to a section of its own at `-O2` (`main.cold`), and its debug
-///   information then gives it no single start.
-///
-/// The symbol table, which names only code the file holds, tells them
-/// apart. Where it names the same function (see [`same_function`]) or a copy
-/// of it, the answer stands, with its files, lines and inlined functions,
-/// under the table's name for the function, which can be the fuller;
-/// elsewhere the symbol table's name is taken.
-///
-/// A stripped file keeps a table of the functions it exports only. The full
-/// one is in its debug file, which blazesym reads the debug information of
-/// and not the table. Where no table names the function, its size tells: one
-/// that was removed has a size, and one in two ranges has none.
-pub(crate) fn name_at(symbolizer: &Symbolizer, path: &Path, offset: u64) -> Option<FrameName> {
-    let found = symbol_at(symbolizer, path, offset, true)?;
-    if found.start != 0 {
-        return Some(found.named);
-    }
-    match symbol_at(symbolizer, path, offset, false).filter(|table| table.start != 0) {
-        Some(table) if same_function(found.named.function(), &table.function) => {
-            let mut lines = found.named.lines().to_vec();
-            if let Some(own) = lines.last_mut() {
-                own.function = table.function.into();
-            }
-            FrameName::new(lines)
-        }
-        Some(table) => Some(table.named),
-        None => (!found.sized).then_some(found.named),
-    }
-}
-
-/// Whether `debug`, the name the debug information gives a function, and
-/// `table`, the symbol table's, name the same function: alike, or alike
-/// without parameters and template arguments, or the table's then ends with
-/// the other's, as for a member function the debug information names
-/// alone (`_M_run` for `std::thread::_State_impl<…>::_M_run()`).
-fn same_function(debug: &str, table: &str) -> bool {
-    let (debug, table) = (bare_name(debug), bare_name(table));
-    table == debug || table.strip_suffix(&debug).is_some_and(|scope| scope.ends_with("::"))
-}
-
-/// What blazesym finds at an offset of a file.
-struct Found {
-    /// The address in the file where the function starts, or 0 (see
-    /// [`name_at`]).
-    start: u64,
-    /// Whether it says how large the function is.
-    sized: bool,
-    named: FrameName,
-    /// The function, by its own name where this is a copy of it.
-    function: String,
-}
-
-/// The function holding `offset` in the file at `path`, from the symbol table
-/// and, with `debug_syms`, the debug information too.
-fn symbol_at(symbolizer: &Symbolizer, path: &Path, offset: u64, debug_syms: bool) -> Option<Found> {
-    let mut elf = Elf::new(path);
-    elf.debug_syms = debug_syms;
-    match symbolizer.symbolize_single(&Source::Elf(elf), Input::FileOffset(offset)) {
-        Ok(Symbolized::Sym(sym)) => {
-            let function = demangle(without(&sym.name, COPIED));
-            Some(Found { start: sym.addr, sized: sym.size.is_some(), named: source_of(&sym), function })
-        }
-        _ => None,
-    }
-}
-
 fn run(
     pid: u32,
     pin: Option<&Pin>,
@@ -536,6 +463,9 @@ fn run(
     // the program could stop memlive anyway.
     // SAFETY: geteuid has no preconditions.
     process.perf_map = unsafe { libc::geteuid() } != 0;
+    // What it meets in a file after all, a file's tables name: its debug
+    // information could lead to others.
+    process.debug_syms = false;
     let src = Source::Process(process);
     // The program the process runs, its mappings as last seen, read again
     // while it runs (see `read_again`), and the files opened to name frames
@@ -651,6 +581,7 @@ fn run(
                 None => break,
             }
         }
+        events.extend(files.said().into_iter().map(|text| Event::warning(clock(), Collector::Symbols, text)));
         if !events.is_empty() && out.send(Message::Events(events)).is_err() {
             return;
         }
@@ -714,98 +645,7 @@ mod tests {
             assert!(Arc::ptr_eq(a.function(), b.expect("named").function()), "named twice: {a:?}");
         }
         files.keep(&[]);
-        assert!(files.0.is_empty(), "files kept, with their names, after their mappings went");
-    }
-
-    /// A function the linker removed, whose debug information says it
-    /// starts at address 0, names no frame: an address in the ELF header
-    /// has no name, and one in `_start`, which that function's range covers
-    /// too, is named `_start`. `_start` is the outermost frame of every
-    /// stack of a program's first thread.
-    #[test]
-    fn a_function_the_linker_removed_names_no_frame() {
-        use object::{Object, ObjectSymbol};
-        let Some(path) = mlv_testkit::programs::removed_code() else { return };
-        let path = Path::new(path);
-        let data = std::fs::read(path).unwrap();
-        let file = object::File::parse(&*data).unwrap();
-        let start = file.symbols().find(|s| s.name() == Ok("_start")).expect("_start").address();
-        let start = crate::frameless::file_offset(&file, start).expect("_start loaded") + 4;
-        let symbolizer = symbolizer();
-        // What the debug information alone says of both.
-        for offset in [0x10, start] {
-            let said = symbol_at(&symbolizer, path, offset, true);
-            let said = said.map(|f| (f.start, f.named.function().to_string()));
-            assert_eq!(said, Some((0, "never_called".into())), "at {offset:#x}");
-        }
-        assert_eq!(name_at(&symbolizer, path, 0x10), None);
-        assert_eq!(name_at(&symbolizer, path, start).as_ref().map(|n| &**n.function()), Some("_start"));
-    }
-
-    /// A function whose rarely run part the compiler moved away lies in two
-    /// ranges of code, and blazesym says it starts at address 0, as it says
-    /// of a function the linker removed. Its frames keep their file and
-    /// line, in both parts: the symbol table names the function there.
-    #[test]
-    fn a_function_in_two_ranges_keeps_its_lines() {
-        use object::{Object, ObjectSymbol};
-        let Some(path) = mlv_testkit::programs::split_code() else { return };
-        let path = Path::new(path);
-        let data = std::fs::read(path).unwrap();
-        let file = object::File::parse(&*data).unwrap();
-        assert!(file.symbols().any(|s| s.name() == Ok("split_work.cold")), "the rarely run part moved away");
-        let symbolizer = symbolizer();
-        for part in ["split_work", "split_work.cold"] {
-            let at = file.symbols().find(|s| s.name() == Ok(part)).expect(part).address();
-            let offset = crate::frameless::file_offset(&file, at).expect("loaded") + 4;
-            let said = symbol_at(&symbolizer, path, offset, true).map(|f| (f.start, f.sized));
-            assert_eq!(said, Some((0, false)), "blazesym gives a function in two ranges neither start nor size");
-            let named = name_at(&symbolizer, path, offset).expect("named");
-            let own = named.lines().last().unwrap();
-            assert_eq!(&*own.function, "split_work", "{part}");
-            assert!(own.file.as_deref().is_some_and(|f| f.ends_with("split_code.c")) && own.line > 0, "{named:?}");
-        }
-    }
-
-    /// The same in a stripped program: the table that names the function is in
-    /// its debug file, like the debug information.
-    #[test]
-    fn a_function_in_two_ranges_is_named_from_a_debug_file() {
-        use object::{Object, ObjectSymbol};
-        let Some(whole) = mlv_testkit::programs::split_code() else { return };
-        let Some(stripped) = mlv_testkit::programs::split_code_stripped() else { return };
-        let data = std::fs::read(whole).unwrap();
-        let file = object::File::parse(&*data).unwrap();
-        let symbolizer = symbolizer();
-        for part in ["split_work", "split_work.cold"] {
-            let at = file.symbols().find(|s| s.name() == Ok(part)).expect(part).address();
-            let offset = crate::frameless::file_offset(&file, at).expect("loaded") + 4;
-            let named = name_at(&symbolizer, Path::new(stripped), offset).expect("named");
-            assert_eq!(&**named.function(), "split_work");
-            assert_eq!(Some(named), name_at(&symbolizer, Path::new(whole), offset));
-        }
-    }
-
-    /// A C function has its own name, also one that stands for a type in C++'s
-    /// mangled names, where `f` is `float`.
-    #[test]
-    fn a_c_function_is_not_taken_for_a_type() {
-        use object::{Object, ObjectSymbol};
-        let Some(path) = mlv_testkit::programs::split_code() else { return };
-        let path = Path::new(path);
-        let data = std::fs::read(path).unwrap();
-        let file = object::File::parse(&*data).unwrap();
-        let f = file.symbols().find(|s| s.name() == Ok("f")).expect("f").address();
-        let offset = crate::frameless::file_offset(&file, f).expect("f loaded");
-        assert_eq!(&**name_at(&symbolizer(), path, offset).expect("named").function(), "f");
-    }
-
-    #[test]
-    fn functions_are_the_same_by_their_names_however_qualified() {
-        assert!(same_function("make_vector(unsigned long)", "make_vector(unsigned long)"));
-        let member = "std::thread::_State_impl<std::thread::_Invoker<std::tuple<main::{lambda()#1}> > >::_M_run()";
-        assert!(same_function("_M_run", member));
-        assert!(!same_function("never_called", "_start") && !same_function("run", member));
+        assert!(files.open.is_empty(), "files kept, with their names, after their mappings went");
     }
 
     #[test]

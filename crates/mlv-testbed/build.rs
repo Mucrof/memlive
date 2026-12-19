@@ -100,6 +100,20 @@ fn build(p: &Program, out: &Path) {
     }
 }
 
+/// Strips the program `from` of `out` into `FROM-stripped`, as distributions do
+/// what they install, with a link to its debug file, `FROM-stripped.debug`.
+fn strip(var: &str, from: &str, out: &Path) {
+    let objcopy = compiler(false).arg("-print-prog-name=objcopy").output().map(|o| o.stdout).unwrap_or_default();
+    let objcopy = String::from_utf8_lossy(&objcopy).trim().to_string();
+    let run = |args: [&str; 4]| Command::new(&objcopy).args(args).current_dir(out).status().is_ok_and(|s| s.success());
+    let (file, debug) = (format!("{from}-stripped"), format!("{from}-stripped.debug"));
+    let link = format!("--add-gnu-debuglink={debug}");
+    match run(["--only-keep-debug", "--", from, &debug]) && run(["--strip-all", &link, from, &file]) {
+        true => built(var, &out.join(file)),
+        false => unbuilt(var, "gcc", &format!("{file}: objcopy could not strip {from}")),
+    }
+}
+
 /// Removes what cargo set for this build script from a nested cargo
 /// command: those settings name this build's compiler flags and target
 /// directory (as mlv-trace's build script does).
@@ -285,4 +299,8 @@ fn main() {
     for p in &programs {
         build(p, &out);
     }
+    // Named by their debug files alone.
+    strip("MLV_HEAP_WORKERS_STRIPPED", "heap-workers", &out);
+    strip("MLV_LINES_STRIPPED", "lines", &out);
+    strip("MLV_POINTERS_STRIPPED", "pointers", &out);
 }

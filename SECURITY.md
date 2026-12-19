@@ -77,6 +77,24 @@ of at most 1 GiB with the mapping's inode. A file replaced since it was
 mapped, or a link put at its path (to a device, a FIFO or another file), is
 never read in its place.
 
+### Debug files
+
+A stripped file's names and lines are in a debug file, which memlive looks for
+by the file's build ID and by the name in its link. That name is only taken
+where it is a name: a link that holds a path, which could lead to any file, is
+not followed. What is found is opened as the program's files are, a regular
+file of at most 1 GiB, and used only if it has the same build ID; for a file
+that has none, only if its checksum is the one in the link. A debug file can
+name another that it shares parts with, by a path and a build ID: that one is
+opened in the same way, and used only if it has that build ID. None of this
+says who made a file: what a debug file holds is data like the rest.
+
+memlive inflates compressed sections itself, and stops at 1 GiB, and at a
+quarter of the memory that is available for all such files together, whatever a
+file claims to hold. A file whose debug information cannot be read, or on which
+the parser gives up, names its functions by its symbol table alone, or not at
+all. The session goes on and says so.
+
 ### The rings shared with the preload agent
 
 The program can write to these, and memlive, which may run as root, reads

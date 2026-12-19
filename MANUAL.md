@@ -557,7 +557,9 @@ Every malloc, free and realloc, with its call stack and thread.
 - **Lines.** With debug information (`-g`), each frame of a stack names
   the functions whose code is there, those the compiler inlined
   included, each at its file and line. The inspector gives each a row:
-  `make_node (inlined) node.h:12`, then `build tree.cc:57`.
+  `make_node (inlined) node.h:12`, then `build tree.cc:57`. Where it is in
+  a file apart from the program, see [Names of
+  functions](#names-of-functions).
 - **Arenas**, glibc's separate heaps, get statistics in the Stats tab:
   bloat (free memory still in RAM), fragmentation, and how much of the
   bloat `malloc_trim(0)` would give back.
@@ -756,6 +758,30 @@ frames through the preload agent. Each frame costs about 12 ns a call, and
 memlive keeps every distinct stack with its frames, so a program with
 hundreds of thousands of stacks (a compiler) takes about twice the memory
 at 32 frames. Uprobes keep 16 frames whatever `--frames` says.
+
+### Names of functions
+
+A frame is named from the program's and its libraries' own files. What
+distributions install is stripped: it names the functions a library exports,
+and nothing else, so the other frames are addresses. The rest of the names,
+with the files and lines, is in a **debug file**. memlive uses those that are
+on this machine, in sessions, recordings and core files alike:
+
+- what packages put into `/usr/lib/debug`: `libc6-dbg`, Ubuntu's `-dbgsym`
+  packages, Fedora's `-debuginfo`. For a program in a container, the
+  container's come first;
+- one beside the program, or in `.debug` there, to which the program has a
+  link, as `objcopy --only-keep-debug` and `objcopy --add-gnu-debuglink` make
+  them.
+
+A debug file is used only for the very build it belongs to: the build ID in
+both tells, or, for a program without one, the checksum in its link. One of
+another build, or a damaged one, is left out, and the session's messages say
+so. `memlive doctor PID` says for each file of a program what names its
+functions, and where from.
+
+A recording keeps the names that the functions had as it was made, so a replay
+shows them on any machine. What had no name then has none in a replay.
 
 ## Languages and allocators
 
@@ -1084,9 +1110,10 @@ A file can be right in such a directory, by its name or the shorter one that
 programs ask for it by (`libz.so.1` for `libz.so.1.3.1`), or under the path it
 had, as in a copy of that machine's file system. These directories come before
 the paths: a copy of the same build that was not stripped is the very file too,
-and names functions and lines that the installed one cannot. Where a file is
-not here, or is another, the panel and Help say so, and what needs it stays
-unknown.
+and names functions and lines that the installed one cannot. Debug files are
+looked for in them too, by name (`prog.debug`), by build ID (`.build-id`), and
+as under `/usr/lib/debug`. Where a file is not here, or is another, the panel
+and Help say so, and what needs it stays unknown.
 
 **Where core files come from:**
 
@@ -1276,6 +1303,9 @@ tab (`?`) of a session lists what it lost and why. Common cases:
 - **A recording is refused.** It was written by a memlive of another
   format version, which the message names (version and commit). Replay it
   with that version.
+- **Frames are addresses, or have no lines.** The file they are in was
+  stripped: `memlive doctor PID` names it, with the build ID to find its debug
+  file by (see [Names of functions](#names-of-functions)).
 - **The mouse does nothing in tmux.** Add `set -g mouse on` to your tmux
   configuration.
 - **`y` says that it copied, and a paste brings nothing.** Some terminals

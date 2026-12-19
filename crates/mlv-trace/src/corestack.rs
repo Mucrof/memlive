@@ -48,9 +48,11 @@ use mlv_core::FrameName;
 use mlv_core::memory::MemoryReader;
 use mlv_ebpf_common::arch::native;
 use mlv_proc::corefile::{CoreFile, CoreMapping, CoreMemory, Missing};
+use mlv_proc::debugfile::Places;
 use mlv_proc::mapped::MappedFile;
 use mlv_proc::stop::StoppedThread;
 
+use crate::codefile::CodeFile;
 use crate::symbols;
 
 /// Frames of one thread kept at most: a stack of 8 MiB, the usual limit, full
@@ -473,16 +475,23 @@ fn context(sp: u64) -> Option<u64> {
 pub struct CoreNames<'a> {
     core: &'a CoreFile,
     symbolizer: Symbolizer,
-    /// By number, as the core file numbers them. One stays open: what is parsed
-    /// of it is kept by the path of its descriptor.
-    files: HashMap<u64, Option<MappedFile>>,
+    /// Where their debug files can be.
+    places: Places,
+    /// By number, as the core file numbers them.
+    files: HashMap<u64, Option<CodeFile>>,
     /// By the address of the code.
     names: HashMap<u64, FrameName>,
 }
 
 impl<'a> CoreNames<'a> {
     pub fn new(core: &'a CoreFile) -> CoreNames<'a> {
-        CoreNames { core, symbolizer: symbols::symbolizer(), files: HashMap::new(), names: HashMap::new() }
+        CoreNames {
+            core,
+            symbolizer: symbols::symbolizer(),
+            places: places_of_core(core),
+            files: HashMap::new(),
+            names: HashMap::new(),
+        }
     }
 
     /// The functions at `frame`'s instruction, or its address where nothing
@@ -503,9 +512,23 @@ impl<'a> CoreNames<'a> {
 
     fn in_file(&mut self, code: u64) -> Option<FrameName> {
         let v = &self.core.mapping(code)?.vma;
-        let file = self.files.entry(v.inode).or_insert_with(|| self.core.file(v.inode).ok());
-        symbols::name_at(&self.symbolizer, &file.as_ref()?.path(), code - v.start + v.offset)
+        let file = self.files.entry(v.inode).or_insert_with(|| {
+            let path = self.core.file_info(v.inode)?.path();
+            Some(CodeFile::open(self.core.file(v.inode).ok()?, &path, &self.places))
+        });
+        file.as_mut()?.name(&self.symbolizer, code - v.start + v.offset)
     }
+
+    /// What is wrong with debug files, each thing once.
+    pub fn said(&mut self) -> Vec<String> {
+        self.files.values_mut().filter_map(|file| file.as_mut()?.trouble()).collect()
+    }
+}
+
+/// Where the debug files of the program of `core` can be: where its files are
+/// looked for.
+pub(crate) fn places_of_core(core: &CoreFile) -> Places {
+    Places { named: core.directories().to_vec(), ..Places::default() }
 }
 
 /// Follows the stacks of a core file's threads.

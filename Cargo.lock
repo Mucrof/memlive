@@ -1297,8 +1297,10 @@ dependencies = [
  "aya",
  "blazesym",
  "cpp_demangle",
+ "flate2",
  "gimli",
  "libc",
+ "memmap2",
  "mlv-core",
  "mlv-ebpf-common",
  "mlv-proc",
@@ -1306,6 +1308,8 @@ dependencies = [
  "object 0.40.0",
  "proptest",
  "rustc-demangle",
+ "xz2",
+ "zstd",
 ]
 
 [[package]]

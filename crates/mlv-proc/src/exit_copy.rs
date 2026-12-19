@@ -231,7 +231,7 @@ fn read_into(tid: u32, remote: &[libc::iovec], room: &mut [u8]) -> usize {
 /// control groups' limits included, where the kernel says: in a container,
 /// taking more has the kernel kill a process of it, the program as likely as
 /// memlive.
-fn memory_available() -> Option<u64> {
+pub fn memory_available() -> Option<u64> {
     let info = std::fs::read_to_string("/proc/meminfo").ok()?;
     let kib = info.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?.trim().strip_suffix("kB")?;
     let mut available = kib.trim().parse::<u64>().ok()? * 1024;
