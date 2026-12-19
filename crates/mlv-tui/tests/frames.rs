@@ -898,6 +898,9 @@ fn the_malloc_tab_shows_what_glibcs_records_said() {
         let shown = values(&mut app, w);
         assert!(shown.is_subset(&whole), "cut at {w}: {:?}", shown.difference(&whole).collect::<Vec<_>>());
     }
+    // What the walk said goes after a while, which can fall between the two
+    // frames compared: drawing all those widths takes time.
+    app.clear_status();
     // The Stats tab: what malloc_trim(0) would give back, next to bloat.
     app.handle_key(KeyEvent::from(KeyCode::Char('6')));
     insta::assert_snapshot!("stats_trim", snapshot_rows(&mut app, 3..8));
