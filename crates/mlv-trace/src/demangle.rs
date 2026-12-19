@@ -42,6 +42,13 @@ pub(crate) const SAME: &[&str] = &[".cold", ".lto_priv"];
 /// its callers: `work.constprop.0`, `work.isra.0.cold`.
 pub(crate) const COPIED: &[&str] = &[".cold", ".lto_priv", ".constprop", ".isra", ".part"];
 
+/// The name `raw` of an ELF file's symbol without its version. Linkers write the
+/// version behind the name in the full symbol table of a library that has
+/// versions: `fclose@@GLIBC_2.2.5`. The table of what it exports keeps them apart.
+pub(crate) fn without_version(raw: &str) -> &str {
+    raw.split_once('@').map(|(name, _)| name).filter(|name| !name.is_empty()).unwrap_or(raw)
+}
+
 /// A symbol's name `raw` without the `added` endings and their numbers.
 pub(crate) fn without<'a>(raw: &'a str, added: &[&str]) -> &'a str {
     let mut name = raw;
@@ -111,6 +118,19 @@ mod tests {
             "std::__relocate_a_1<long, long>",
         ),
     ];
+
+    #[test]
+    fn a_version_is_no_part_of_a_name() {
+        for (raw, name) in [
+            ("fclose@@GLIBC_2.2.5", "fclose"),
+            ("memcpy@GLIBC_2.2.5", "memcpy"),
+            ("_ZNSt6thread6detachEv@@GLIBCXX_3.4.11", "_ZNSt6thread6detachEv"),
+            ("malloc", "malloc"),
+            ("@odd", "@odd"),
+        ] {
+            assert_eq!(without_version(raw), name);
+        }
+    }
 
     #[test]
     fn parts_and_copies_have_the_name_of_their_function() {

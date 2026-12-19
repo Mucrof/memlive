@@ -19,7 +19,7 @@ use mlv_proc::elffile::ElfHeaders;
 use mlv_proc::mapped;
 
 use crate::corestack::places_of_core;
-use crate::demangle::demangle;
+use crate::demangle::{demangle, without_version};
 use crate::readable::Readable;
 use crate::symbols::places;
 
@@ -114,7 +114,7 @@ impl SymbolFinder for ElfSymbols {
                 if sym.addr == 0 || !sym.name.contains(key.as_str()) {
                     return ControlFlow::Continue(());
                 }
-                let demangled = demangle(&sym.name);
+                let demangled = demangle(without_version(&sym.name));
                 let found = FoundSymbol {
                     name: demangled,
                     addr: bias.wrapping_add(sym.addr),

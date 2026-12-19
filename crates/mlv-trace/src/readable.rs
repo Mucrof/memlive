@@ -34,7 +34,7 @@ use mlv_core::{FrameName, SourceLine};
 use mlv_proc::elffile::{Contents, ElfHeaders, Section};
 use mlv_proc::mapped::{MAX_FILE_BYTES, MappedFile};
 
-use crate::demangle::{COPIED, SAME, demangle, without};
+use crate::demangle::{COPIED, SAME, demangle, without, without_version};
 use crate::dwarf::{Information, SharedNames};
 
 /// The symbol tables: of all functions, and of those that are exported.
@@ -95,6 +95,7 @@ impl Answer {
         code: Option<&CodeInfo<'_>>,
         inlined: &[InlinedFn<'_>],
     ) -> Answer {
+        let name = without_version(name);
         let line = |function: &str, code: Option<&CodeInfo<'_>>| SourceLine {
             function: demangle(without(function, SAME)).into(),
             file: code.map(|c| c.to_path().to_string_lossy().into()),
