@@ -44,6 +44,7 @@ use crate::timeview::TimeView;
 mod contents;
 mod copy;
 mod corefile;
+mod delay;
 mod exit_scan;
 mod grid;
 mod hex;
@@ -362,6 +363,8 @@ pub struct App {
     /// went away) while the program may still run. A live view then says
     /// so instead of LIVE.
     pub stream_ended: bool,
+    /// How late the events come (see [`App::late`]).
+    delay: delay::Delay,
     pub timeline: Timeline,
     /// The full-screen timeline, while it is open (`t`).
     pub time_view: Option<TimeView>,
@@ -546,6 +549,7 @@ impl App {
             replay: false,
             core: None,
             stream_ended: false,
+            delay: Default::default(),
             timeline: Timeline::default(),
             time_view: None,
             hold_timeline: false,
@@ -795,6 +799,9 @@ impl App {
                 }
             }
             Message::Events(events) => {
+                if let (Some(now), Some(latest)) = (&self.clock, events.iter().map(|e| e.ts_ns).max()) {
+                    self.delay.comes(now(), latest);
+                }
                 for e in events {
                     self.timeline.observe(&e);
                     // A fork reported for the first time, of a child that

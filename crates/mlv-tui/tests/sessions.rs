@@ -2,6 +2,8 @@
 //! session of its own, the process bar lists both, and `P` switches between
 //! them.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{self, SyncSender};
 use std::time::{Duration, Instant};
@@ -199,6 +201,28 @@ fn a_view_that_lost_its_connection_is_no_longer_live() {
         assert!(header.contains("COLLECTION ENDED") && !header.contains("LIVE"), "{header}");
         assert!(shown.contains("memlive serve went away: nothing more will come"), "{shown}");
         assert_eq!(procs.shown().unread(), unread);
+    }
+}
+
+/// What comes over a slow connection shows the program as it was, and the header
+/// says how long ago, until the events come in time again.
+#[test]
+fn a_view_that_shows_events_late_says_how_late() {
+    const S: u64 = 1_000_000_000;
+    let now = Rc::new(Cell::new(100 * S));
+    let clock = now.clone();
+    let (tx, rx) = mpsc::sync_channel(4);
+    let app = App::new(target(42, "server", None)).with_clock(move || clock.get());
+    let mut procs = Processes::new(vec![(app, rx)]);
+    let steps = [(100, 97, "● LIVE "), (101, 101, "● LIVE "), (103, 91, "● LIVE, 12s late "), (105, 104, "● LIVE ")];
+    for (at, happened, says) in steps {
+        now.set(at * S);
+        tx.send(Message::Events(vec![Event { ts_ns: happened * S, ..heap(0x5555_0000_0000 + at * 0x100_0000) }]))
+            .unwrap();
+        procs.ingest(Instant::now() + Duration::from_secs(1));
+        let shown = screen(&mut procs, 140, 30);
+        let header = shown.lines().next().unwrap();
+        assert!(header.contains(&format!("{says}cell")), "{header}");
     }
 }
 

@@ -318,17 +318,19 @@ every process, for anyone who may start it, but traces nothing.
 From top to bottom:
 
 - **The header.** The process and how memlive watches it (`run`,
-  `attach`, or `child of` its parent's pid). Where the view stands in time:
-  LIVE; PAUSED, or PAST and how far behind live; REPLAY. The size of a cell.
-  Then the process's resident memory (RSS) with its anonymous, file and
-  shared parts, its peak, swap and virtual size, its numbers of mappings and
-  threads, the color mode, how memlive collects, and what tracing costs the
-  program per call. With eBPF, `drift` counts the bytes that a comparison
-  with `/proc`, made every two seconds, found mapped otherwise than the
-  events had told: it stays at 0 unless something was missed. At the right
-  end, when there is room: what memlive itself takes, the CPU of all its
-  threads as a share of one core and its resident memory, measured each
-  second (under `view`, the viewer's own).
+  `attach`, or `child of` its parent's pid). Where the view stands in
+  time: LIVE, with how late the events come if that is two seconds or
+  more, as over a slow connection; PAUSED, or PAST and how far behind
+  live; REPLAY. The size of a cell. Then the process's resident memory
+  (RSS) with its anonymous, file and shared parts, its peak, swap and
+  virtual size, its numbers of mappings and threads, the color mode, how
+  memlive collects, and what tracing costs the program per call. With
+  eBPF, `drift` counts the bytes that a comparison with `/proc`, made
+  every two seconds, found mapped otherwise than the events had told: it
+  stays at 0 unless something was missed. At the right end, when there
+  is room: what memlive itself takes, the CPU of all its threads as a
+  share of one core and its resident memory, measured each second (under
+  `view`, the viewer's own).
 - **The tabs**, `1` to `8`: the map; Mappings; Sites, the code that
   allocates; Threads; Events, the log of changes; Stats, per arena, under
   what watching costs (memlive's CPU and memory, and its rewind buffer with

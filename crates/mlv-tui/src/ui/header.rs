@@ -52,7 +52,10 @@ pub(super) fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         (Mode::Live, None) if app.stream_ended => {
             Span::styled("■ COLLECTION ENDED ", Style::new().fg(Color::DarkGray).bold())
         }
-        (Mode::Live, None) => Span::styled("● LIVE ", Style::new().fg(Color::Green).bold()),
+        (Mode::Live, None) => match app.late() {
+            Some(seconds) => Span::styled(format!("● LIVE, {seconds}s late "), Style::new().fg(Color::Yellow).bold()),
+            None => Span::styled("● LIVE ", Style::new().fg(Color::Green).bold()),
+        },
         (Mode::Frozen(_), _) => Span::styled("❚❚ PAUSED ", Style::new().fg(Color::Yellow).bold()),
         (Mode::History { .. }, _) => {
             Span::styled(format!("{} ", time_state(app)), Style::new().fg(Color::Yellow).bold())
