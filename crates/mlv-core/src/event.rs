@@ -655,16 +655,20 @@ pub fn pipeline() -> (std::sync::mpsc::SyncSender<Message>, std::sync::mpsc::Rec
 /// a copy of memory contents.
 pub const MARK_NOT_SET: &str = "mark not set";
 
+/// How a viewer's warning ends that says that its connection to `memlive serve`
+/// is gone: the program may go on, but the view of it is no longer live, which
+/// the interface then shows.
+pub const NOTHING_MORE: &str = "nothing more will come";
+
 /// What a collector sends to the viewer.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Message {
     Events(Vec<Event>),
     /// Something about memlive's own pipeline, not about the program, that
-    /// cannot go into the recording: the recorder's failures, a link to
-    /// `serve` that went away, the answer to a capture refused. Shown to
-    /// the user, never silently dropped. A collector's warning about the
-    /// program is an event instead ([`Body::Warning`]), so that the
-    /// recording keeps it.
+    /// cannot go into the recording: the recorder's failures, the answer to a
+    /// capture refused. Shown to the user, never silently dropped. A
+    /// collector's warning about the program is an event instead
+    /// ([`Body::Warning`]), so that the recording keeps it.
     Warning(String),
     /// From a recorder whose writer keeps no model: a keyframe is wanted from
     /// whoever applies the events, covering at least this many of them, which

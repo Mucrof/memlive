@@ -1,0 +1,180 @@
+//! `memlive view`, with the interface on a terminal of the test's: what it says
+//! once serve went away, and how it leaves.
+#![cfg(feature = "collect")]
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use mlv_testkit::terminal::Terminal;
+
+const MEMLIVE: &str = env!("CARGO_BIN_EXE_memlive");
+
+/// How long what a test waits for may take.
+const PATIENCE: Duration = Duration::from_secs(40);
+
+/// A directory of the test's own, removed when dropped. Anyone may make files in
+/// it: as root, memlive makes its own as the user who ran sudo.
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(what: &str) -> Dir {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("memlive-view-{what}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).expect("a directory");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1777)).expect("a directory for anyone");
+        Dir(dir)
+    }
+
+    fn file(&self, name: &str) -> String {
+        self.0.join(name).to_str().expect("a path in UTF-8").to_string()
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A program that does nothing for ten minutes and a bit, found by that bit. It
+/// is killed when dropped, if the test failed to have it stopped.
+struct Sleeper(String);
+
+impl Sleeper {
+    fn new(nth: u32) -> Sleeper {
+        Sleeper(format!("600.{}{nth}", std::process::id()))
+    }
+
+    /// The processes that run it, or are about to.
+    fn pids(&self) -> Vec<u32> {
+        let processes = std::fs::read_dir("/proc").expect("/proc").flatten();
+        let pids = processes.filter_map(|p| p.file_name().to_str()?.parse().ok());
+        pids.filter(|pid| {
+            let args = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            args.starts_with(b"sleep\0") && args.split(|&b| b == 0).any(|a| a == self.0.as_bytes())
+        })
+        .collect()
+    }
+
+    fn until(&self, runs: bool) {
+        let deadline = Instant::now() + PATIENCE;
+        while self.pids().is_empty() == runs {
+            assert!(Instant::now() < deadline, "sleep {} runs: {:?}", self.0, self.pids());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for Sleeper {
+    fn drop(&mut self) {
+        for pid in self.pids() {
+            // SAFETY: plain signal delivery, to a pid that is never 0.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        }
+    }
+}
+
+/// The interface of `memlive view ARGS`, in a terminal of its own.
+fn view(dir: &Dir, args: &[&str]) -> Terminal {
+    let mut cmd = Command::new(MEMLIVE);
+    cmd.arg("view").args(args);
+    cmd.env("MEMLIVE_GRAPHICS", "off").env("TERM", "xterm-256color").env("XDG_RUNTIME_DIR", &dir.0);
+    Terminal::start(&mut cmd, (160, 40), PATIENCE)
+}
+
+/// Where `text` first is in what a program wrote to its terminal.
+fn at(written: &[u8], text: &str) -> usize {
+    let found = written.windows(text.len()).position(|w| w == text.as_bytes());
+    found.unwrap_or_else(|| panic!("{text:?} was never written:\n{}", String::from_utf8_lossy(written)))
+}
+
+/// What `memlive export` gives of `recording`, which must be whole: finished,
+/// with its index.
+fn exported(recording: &str) -> String {
+    let export = Command::new(MEMLIVE)
+        .args(["export", recording, "--format", "jsonl", "-o", "-"])
+        .output()
+        .expect("starting memlive export");
+    let said = String::from_utf8_lossy(&export.stderr);
+    assert!(export.status.success() && !said.contains("recovered"), "{said}");
+    String::from_utf8_lossy(&export.stdout).into_owned()
+}
+
+/// When the connection goes, the viewer says why, and that the view is no
+/// longer live. What was collected stays to be looked at, and to be kept: the
+/// recording has the reason too. `serve` is told to end, as a machine that shuts
+/// down tells it; the program it started ends with it.
+fn loses_its_connection(sleeper: &Sleeper, serve: u32, mut view: Terminal, recording: &str, why: &str) {
+    // The first mappings come a moment after the interface shows.
+    view.until_text("LIVE");
+    view.write(b"2");
+    view.until_text("r-xp");
+    // SAFETY: plain signal delivery to a process the test started.
+    assert_eq!(unsafe { libc::kill(serve as libc::pid_t, libc::SIGTERM) }, 0);
+    view.until_text(&format!("{why}: nothing more will come"));
+    view.until_text("COLLECTION ENDED");
+    sleeper.until(false);
+    assert!(view.screen.text().contains("r-xp"), "{}", view.screen.text());
+    view.write(b"q");
+    view.ends();
+    assert!(exported(recording).contains(why), "the recording has no word of it");
+}
+
+#[test]
+fn a_serve_that_goes_away_is_said_and_what_was_seen_is_kept() {
+    let (dir, sleeper) = (Dir::new("away"), Sleeper::new(5));
+    let (recording, socket) = (dir.file("seen.mlvr"), dir.file("sock"));
+    let mut serve = serve_at(&socket, &sleeper);
+    let view = view(&dir, &["--record", &recording, &socket]);
+    loses_its_connection(&sleeper, serve.0.id(), view, &recording, "memlive serve went away");
+    assert!(serve.0.wait().expect("serve's end").success());
+}
+
+/// Told to end by a signal, as by a terminal that closes, the viewer leaves as
+/// when its user quits: it gives the terminal back, finishes its recording and
+/// closes the connection, which ends serve and the program.
+#[test]
+fn a_signal_ends_the_view_as_quitting_does() {
+    for signal in [libc::SIGTERM, libc::SIGHUP] {
+        let (dir, sleeper) = (Dir::new(&format!("signal-{signal}")), Sleeper::new(60 + signal as u32));
+        let (recording, socket) = (dir.file("seen.mlvr"), dir.file("sock"));
+        let mut serve = serve_at(&socket, &sleeper);
+        let mut view = view(&dir, &["--record", &recording, &socket]);
+        view.until_text("LIVE");
+        sleeper.until(true);
+        // SAFETY: plain signal delivery to our own child.
+        assert_eq!(unsafe { libc::kill(view.program.id() as libc::pid_t, signal) }, 0);
+        view.ends();
+        sleeper.until(false);
+        assert!(serve.0.wait().expect("serve's end").success());
+        at(&view.written, "\x1b[?1049l");
+        exported(&recording);
+    }
+}
+
+/// `memlive serve` on `socket`, where it listens once this returns, with
+/// `sleeper` to start.
+fn serve_at(socket: &str, sleeper: &Sleeper) -> Ended {
+    let mut cmd = Command::new(MEMLIVE);
+    cmd.args(["serve", "--socket", socket, "--", "sleep", &sleeper.0]);
+    let streams = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let serve = Ended(streams.spawn().expect("starting memlive serve"));
+    let deadline = Instant::now() + PATIENCE;
+    while !Path::new(socket).exists() {
+        assert!(Instant::now() < deadline, "serve never listened");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    serve
+}
+
+/// A process killed when dropped, if the test failed before it ended.
+struct Ended(Child);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}

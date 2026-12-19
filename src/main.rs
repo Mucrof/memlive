@@ -25,12 +25,6 @@ use crate::record::{FlightArgs, RecordArgs};
 use crate::replay::{export, replay};
 use crate::rewind::remove_stale_rewind_files;
 
-#[cfg(feature = "collect")]
-mod family;
-mod remote;
-#[cfg(feature = "collect")]
-mod signals;
-
 /// Prints a line on standard error, as `eprintln!` does, but a write that
 /// fails is no panic. `record` prints to a terminal that can hang up
 /// without a word to it, when the shell that leads its session ignores
@@ -54,10 +48,15 @@ mod demo;
 #[cfg(feature = "collect")]
 mod doctor;
 #[cfg(feature = "collect")]
+mod family;
+#[cfg(feature = "collect")]
 mod follow;
 mod record;
+mod remote;
 mod replay;
 mod rewind;
+#[cfg(feature = "collect")]
+mod signals;
 
 /// CLOCK_MONOTONIC, the clock of every event (mlv-proc's, without needing
 /// mlv-proc).

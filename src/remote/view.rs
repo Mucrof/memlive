@@ -400,8 +400,10 @@ pub fn view(socket: &Path, record: Option<PathBuf>, no_dvr: bool, rewind_limit: 
     // What arrives: each process's stream for its session, the children
     // asked for, and replies for their callers.
     let (arrived_tx, arrived) = mpsc::channel::<Arrived>();
+    // Set once the user quit.
+    let done = Arc::new(AtomicBool::new(false));
     {
-        let (client, routes) = (client.clone(), routes.clone());
+        let (client, routes, done) = (client.clone(), routes.clone(), done.clone());
         std::thread::Builder::new().name("mlv-view-reader".into()).spawn(move || {
             let route = |pid: u32, message: Message| {
                 let tx = lock(&routes).get(&pid).cloned();
@@ -415,8 +417,12 @@ pub fn view(socket: &Path, record: Option<PathBuf>, no_dvr: bool, rewind_limit: 
             // The time of each process's latest event, which stamps the
             // warnings of serve that a session keeps.
             let mut latest: HashMap<u32, u64> = HashMap::new();
-            let mut early = early.into_iter();
-            while let Some(frame) = early.next().or_else(|| wire::read_frame::<ToViewer>(&mut reader).ok()) {
+            let mut early = early.into_iter().map(Ok);
+            let end = loop {
+                let frame = match early.next().unwrap_or_else(|| wire::read_frame::<ToViewer>(&mut reader)) {
+                    Ok(frame) => frame,
+                    Err(e) => break e,
+                };
                 match frame {
                     ToViewer::Events { pid, events } => {
                         if let Some(ts) = events.iter().map(|e| e.ts_ns).max() {
@@ -437,14 +443,30 @@ pub fn view(socket: &Path, record: Option<PathBuf>, no_dvr: bool, rewind_limit: 
                     }
                     ToViewer::Hello(_) => {}
                 }
-            }
-            // The collector closed the connection (or this viewer is
-            // quitting, and nobody reads this any more): what is shown is
-            // all there will be, which a live view would not otherwise say,
-            // and no reply will come.
+            };
+            // The connection closed: no reply will come. Or what came is not
+            // to be understood, nor what comes after it.
+            let _ = reader.shutdown(std::net::Shutdown::Both);
             client.closed();
-            for tx in lock(&routes).values() {
-                let _ = tx.try_send(Message::Warning("memlive serve went away: nothing more will come".into()));
+            if done.load(Ordering::Relaxed) {
+                return;
+            }
+            // Not by this viewer: what is shown is all there will be. Each
+            // session keeps that as a warning, and says that it is no longer
+            // live. Its stream stays open, for the recording to be saved.
+            let text = match end.kind() {
+                std::io::ErrorKind::InvalidData => {
+                    format!("memlive serve sent what this viewer cannot read ({end})")
+                }
+                _ => "memlive serve went away".into(),
+            };
+            let text = format!("{text}: {}", mlv_core::NOTHING_MORE);
+            let streams: Vec<_> = lock(&routes).iter().map(|(&pid, tx)| (pid, tx.clone())).collect();
+            for (pid, tx) in streams {
+                let _ = tx.send(match latest.get(&pid) {
+                    Some(&ts) => Message::warning(ts, mlv_core::Collector::Interface, text.as_str()),
+                    None => Message::Warning(text.clone()),
+                });
             }
         })?;
     }
@@ -464,7 +486,6 @@ pub fn view(socket: &Path, record: Option<PathBuf>, no_dvr: bool, rewind_limit: 
     };
     // What each session shows, and whether it shows write or access heat,
     // go to the collector when they change.
-    let done = Arc::new(AtomicBool::new(false));
     {
         let (focuses, client, done) = (ctx.focuses.clone(), client.clone(), done.clone());
         std::thread::Builder::new().name("mlv-view-focus".into()).spawn(move || {
@@ -505,6 +526,9 @@ pub fn view(socket: &Path, record: Option<PathBuf>, no_dvr: bool, rewind_limit: 
         sessions.push(ctx.open(p, rx)?);
     }
     let procs = mlv_tui::Processes::new(sessions);
+    // From here on a signal to end leaves as quitting does.
+    #[cfg(feature = "collect")]
+    crate::signals::leave_on(&mlv_tui::LEAVE, &[libc::SIGTERM, libc::SIGHUP, libc::SIGINT]);
     let held = if hello.follows {
         let mut follow = RemoteFollow { ctx: &mut ctx, arrived };
         mlv_tui::run_holding(procs, Some(&mut follow))
@@ -523,16 +547,19 @@ pub fn view(socket: &Path, record: Option<PathBuf>, no_dvr: bool, rewind_limit: 
     let _ = stream.shutdown(std::net::Shutdown::Both);
     lock(&routes).clear();
     let kept = ctx.finish();
-    eprint!("{}", mlv_tui::messages::heap_reports(&ends));
+    let heaps = mlv_tui::messages::heap_reports(&ends);
+    if !heaps.is_empty() {
+        say!("{}", heaps.trim_end_matches('\n'));
+    }
     for k in &kept {
-        eprintln!("{}", k.report);
+        say!("{}", k.report);
     }
     for line in ends.iter().flat_map(|e| &e.saved) {
-        eprintln!("{line}");
+        say!("{line}");
     }
     if kept.len() > 1 {
         let files: Vec<String> = kept.iter().map(|k| k.path.display().to_string()).collect();
-        eprintln!("replay them together with: memlive replay {}", files.join(" "));
+        say!("replay them together with: memlive replay {}", files.join(" "));
     }
     result
 }

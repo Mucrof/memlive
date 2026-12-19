@@ -181,6 +181,27 @@ fn a_live_view_whose_stream_ended_says_so() {
     assert!(header.contains("COLLECTION ENDED") && !header.contains("LIVE"), "{header}");
 }
 
+/// So does one that lost its connection to serve, which it says in a warning
+/// while its stream stays open, for what it has to be saved. The warning of a
+/// process that sent something has a time, and is kept with its messages.
+#[test]
+fn a_view_that_lost_its_connection_is_no_longer_live() {
+    let text = format!("memlive serve went away: {}", mlv_core::NOTHING_MORE);
+    let timed = Message::warning(3, mlv_core::Collector::Interface, text.as_str());
+    for (lost, unread) in [(timed, 1), (Message::Warning(text), 0)] {
+        let (tx, rx) = mpsc::sync_channel(4);
+        let mut procs = Processes::new(vec![(App::new(target(42, "server", None)), rx)]);
+        tx.send(Message::Events(vec![heap(0x5555_0000_0000)])).unwrap();
+        tx.send(lost).unwrap();
+        procs.ingest(Instant::now() + Duration::from_secs(1));
+        let shown = screen(&mut procs, 140, 30);
+        let header = shown.lines().next().unwrap();
+        assert!(header.contains("COLLECTION ENDED") && !header.contains("LIVE"), "{header}");
+        assert!(shown.contains("memlive serve went away: nothing more will come"), "{shown}");
+        assert_eq!(procs.shown().unread(), unread);
+    }
+}
+
 #[test]
 fn the_bar_keeps_the_shown_process_when_they_do_not_all_fit() {
     let mut sessions = Vec::new();

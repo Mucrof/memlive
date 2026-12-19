@@ -847,6 +847,7 @@ impl App {
                         {
                             self.marks_pending = self.marks_pending.saturating_sub(1)
                         }
+                        Body::Warning { text, .. } if text.ends_with(mlv_core::NOTHING_MORE) => self.end_stream(),
                         Body::Contents(c) => self.announce_capture(c),
                         Body::ExitScan(_) => self.exit_scanned(&e),
                         _ => {}
@@ -876,6 +877,9 @@ impl App {
                 // that will not come.
                 if w.starts_with(mlv_core::contents::NOT_KEPT) || w.starts_with(mlv_core::MARK_NOT_SET) {
                     self.marks_pending = self.marks_pending.saturating_sub(1);
+                }
+                if w.ends_with(mlv_core::NOTHING_MORE) {
+                    self.end_stream();
                 }
                 self.set_status(format!("warning: {w}"));
             }
