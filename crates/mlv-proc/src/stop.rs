@@ -43,6 +43,14 @@ const LET_GO_FIXED: Duration = Duration::from_millis(5);
 /// for which signal.
 const LET_GO_PER_CALL: Duration = Duration::from_micros(8);
 
+/// How many of the stop's system calls the one that lets a stopped thread go
+/// counts for, on a machine slower than the one measured: it wakes the thread.
+/// Of the five that stop a thread only the interrupt does, and waking is what
+/// takes long where processors are slow to reach each other. On a virtual
+/// machine the call took as long as 2.4 of those five, and 3.2 at worst, which
+/// [`LET_GO_FIXED`] makes up for.
+const LET_GO_CALLS: f64 = 3.0;
+
 /// How long letting `threads` threads seen stopped go is counted to take,
 /// when stopping them took `stopping` (see [`let_go_estimate`]).
 fn let_go_time(threads: usize, stopping: Duration) -> Duration {
@@ -53,13 +61,15 @@ fn let_go_time(threads: usize, stopping: Duration) -> Duration {
 /// interrupted but not seen stopped is counted to take, when stopping them
 /// took `stopping` so far: [`LET_GO_FIXED`], and [`LET_GO_PER_CALL`] for
 /// each system call it takes or, on a machine slower than the one
-/// measured, twice what each of the stop's took, if more: five for a
-/// thread seen stopped (attach, interrupt, wait, registers, signal), two
-/// for one not (attach, interrupt).
+/// measured, what the stop's own calls tell, if more. Those were five for a
+/// thread seen stopped (attach, interrupt, wait, registers, signal), of which
+/// letting it go counts for [`LET_GO_CALLS`]; and two for one not (attach,
+/// interrupt), where the two calls that let it go count for four.
 fn let_go_estimate(seen: usize, unseen: usize, stopping: Duration) -> Duration {
     let calls = seen as f64 + 2.0 * unseen as f64;
     let stop_calls = 5.0 * seen as f64 + 2.0 * unseen as f64;
-    let measured = if stop_calls > 0.0 { stopping.mul_f64(2.0 * calls / stop_calls) } else { Duration::ZERO };
+    let as_stop_calls = LET_GO_CALLS * seen as f64 + 4.0 * unseen as f64;
+    let measured = if stop_calls > 0.0 { stopping.mul_f64(as_stop_calls / stop_calls) } else { Duration::ZERO };
     LET_GO_FIXED + LET_GO_PER_CALL.mul_f64(calls).max(measured)
 }
 
@@ -715,8 +725,8 @@ pub(crate) mod tests {
     }
 
     /// Letting threads go is counted by its system calls, one for a thread seen
-    /// stopped and two for one not, or by twice what the stop's system calls
-    /// took, on a slower machine.
+    /// stopped and two for one not, or by what the stop's system calls took, on a
+    /// slower machine.
     #[test]
     fn letting_go_is_counted_by_its_system_calls_or_by_how_long_stopping_took() {
         let ms = Duration::from_millis;
@@ -726,10 +736,11 @@ pub(crate) mod tests {
         near(let_go_estimate(1000, 0, ms(1)), ms(5) + ms(8));
         // 1 000 not seen stopped: twice as many calls.
         near(let_go_estimate(0, 1000, ms(1)), ms(5) + ms(16));
-        // Stopping 1 000 threads took 100 ms, five calls each: twice 20 ms.
-        near(let_go_estimate(1000, 0, ms(100)), ms(5) + ms(40));
+        // Stopping 1 000 threads took 100 ms, five calls each, 20 ms a call for
+        // them all: letting one go wakes it, and counts for three.
+        near(let_go_estimate(1000, 0, ms(100)), ms(5) + ms(60));
         // Attaching and interrupting them took 100 ms: two calls each, as
-        // many as letting them go.
+        // many as letting them go, which count twice.
         near(let_go_estimate(0, 1000, ms(100)), ms(5) + ms(200));
         near(let_go_estimate(0, 0, ms(100)), ms(5));
         near(let_go_time(1000, ms(1)), let_go_estimate(1000, 0, ms(1)));

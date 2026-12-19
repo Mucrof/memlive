@@ -586,15 +586,14 @@ fn a_heap_too_large_for_the_walk_at_attach_is_left_out_and_walked_whole_on_deman
 
 /// The walk at attach keeps the program still 100 ms at most, from its first
 /// thread stopped to its last let go, however many threads it has. A program of
-/// 2 000 threads that wait for ever, between two threads that note the longest
+/// 1 000 threads that wait for ever, between two threads that note the longest
 /// time between their wakings (200 µs apart), is walked as an attach walks it:
 /// from the start of the first's longest wait to the end of the second's, the
 /// program stood still no longer, and the walk says at least as long, letting
 /// the threads go included. The heap, small, is walked whole, and the main
 /// thread's cache and arena are found among the threads. A walk that read 16
 /// KiB of every thread's storage, twice, and kept every copy would hold the
-/// program still about 0.25 s, would say less, without the time letting the
-/// threads go takes, and would leave the main arena out. It runs with the
+/// program still about 0.17 s and leave the main arena out. It runs with the
 /// other tests here, as root, but needs none: the program is its child.
 #[test]
 fn a_program_of_many_threads_stands_still_no_longer_than_an_attach_may_stop_it() {
@@ -603,7 +602,10 @@ fn a_program_of_many_threads_stands_still_no_longer_than_an_attach_may_stop_it()
     use mlv_core::walk::{ATTACH_BUDGET, WalkBound};
     use mlv_proc::heapwalk::walk_process;
 
-    const THREADS: usize = 2000;
+    // Few enough for a slow machine, and still too many for a walk that reads
+    // all of their storage. To stop 2 000 threads and let them go took the kernel
+    // alone 60 to 128 ms on a virtual machine, which leaves a walk no time.
+    const THREADS: usize = 1000;
     let mut child = Reap(
         Command::new(heap_cases)
             .args(["tick".to_string(), format!("idle={THREADS}")])
