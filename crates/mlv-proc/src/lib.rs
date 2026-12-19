@@ -9,7 +9,9 @@
 pub mod capture;
 pub mod clock;
 pub mod corefile;
+pub mod debugfile;
 pub mod doctor;
+pub mod elffile;
 pub mod exit;
 pub mod exit_copy;
 pub mod heapwalk;

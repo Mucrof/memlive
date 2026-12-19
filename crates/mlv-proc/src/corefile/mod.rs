@@ -38,7 +38,7 @@
 //! what cannot be is left out and said, and nothing is set aside for what the
 //! file only claims to hold.
 
-mod elf;
+pub(crate) mod elf;
 mod files;
 mod memory;
 mod notes;

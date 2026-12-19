@@ -135,11 +135,11 @@ impl Source {
     }
 }
 
-pub(super) fn u16_at(b: &[u8], at: usize) -> u16 {
+pub(crate) fn u16_at(b: &[u8], at: usize) -> u16 {
     u16::from_le_bytes(b[at..at + 2].try_into().expect("2 bytes"))
 }
 
-pub(super) fn u32_at(b: &[u8], at: usize) -> u32 {
+pub(crate) fn u32_at(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().expect("4 bytes"))
 }
 
@@ -147,7 +147,7 @@ pub(super) fn i32_at(b: &[u8], at: usize) -> i32 {
     u32_at(b, at) as i32
 }
 
-pub(super) fn u64_at(b: &[u8], at: usize) -> u64 {
+pub(crate) fn u64_at(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(b[at..at + 8].try_into().expect("8 bytes"))
 }
 
@@ -425,7 +425,7 @@ const MAX_FILE_SEGMENTS: usize = 256;
 /// The program headers of a program or library, read through `read`, which
 /// fills a buffer from an offset of the file and says whether it could. `None`
 /// for a file that is not ELF, or whose headers cannot be read.
-fn program_headers(read: &dyn Fn(u64, &mut [u8]) -> bool) -> Option<Vec<u8>> {
+pub(crate) fn program_headers(read: &dyn Fn(u64, &mut [u8]) -> bool) -> Option<Vec<u8>> {
     let mut h = [0u8; HEADER];
     if !read(0, &mut h) || &h[..4] != b"\x7fELF" || h[4] != 2 || h[5] != 1 {
         return None;
@@ -517,7 +517,7 @@ impl Identity {
 
 /// The build ID among the notes of `len` bytes at `at`, each aligned to
 /// `align` (4, or 8 for some).
-fn build_id_in(read: &dyn Fn(u64, &mut [u8]) -> bool, at: u64, len: u64, align: u64) -> Option<Vec<u8>> {
+pub(crate) fn build_id_in(read: &dyn Fn(u64, &mut [u8]) -> bool, at: u64, len: u64, align: u64) -> Option<Vec<u8>> {
     const NT_GNU_BUILD_ID: u32 = 3;
     let align = if align == 8 { 8 } else { 4 };
     let end = at.checked_add(len.min(64 << 10))?;

@@ -1261,6 +1261,7 @@ name = "mlv-proc"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "crc32fast",
  "libc",
  "mlv-core",
  "mlv-ebpf-common",

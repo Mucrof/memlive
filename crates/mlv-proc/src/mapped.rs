@@ -179,6 +179,12 @@ pub struct MappedFile {
 }
 
 impl MappedFile {
+    /// `file`, one that memlive made itself.
+    pub fn of(file: File) -> io::Result<MappedFile> {
+        let st = fstat(&file)?;
+        Ok(MappedFile { file, size: st.st_size as u64, dev: st.st_dev, inode: st.st_ino })
+    }
+
     pub fn file(&self) -> &File {
         &self.file
     }

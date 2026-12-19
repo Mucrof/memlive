@@ -9,6 +9,8 @@ rust-version.workspace = true
 mlv-core.workspace = true
 mlv-ebpf-common = { path = "../mlv-ebpf-common", features = ["native"] }
 anyhow.workspace = true
+# The checksum by which a link knows its debug file (src/debugfile.rs).
+crc32fast = "1"
 libc.workspace = true
 
 [dev-dependencies]

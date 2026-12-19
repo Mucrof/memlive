@@ -61,6 +61,7 @@ use std::fmt::Display;
 use std::io::Write;
 
 pub mod corefile;
+pub mod elf;
 
 /// What a test needs that a machine, or the way a run was started, may
 /// lack.
@@ -292,6 +293,13 @@ pub mod programs {
     /// its symbols and debug information.
     pub fn split_code_stripped() -> Option<&'static str> {
         crate::built!("MLV_SPLIT_CODE_STRIPPED")
+    }
+
+    /// `shared_names.S`: a program whose debug information leaves the names of
+    /// its functions to the file beside it, `shared_part.S`.
+    pub fn shared_names() -> Option<&'static str> {
+        crate::built!("MLV_SHARED_PART")?;
+        crate::built!("MLV_SHARED_NAMES")
     }
 }
 

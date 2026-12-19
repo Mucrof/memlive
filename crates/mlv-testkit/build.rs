@@ -97,4 +97,12 @@ fn main() {
     let split: &[&str] = &["-g", "-O2", "-freorder-blocks-and-partition"];
     build("MLV_SPLIT_CODE", "split-code", "programs/split_code.c", &[split], &out);
     strip("MLV_SPLIT_CODE_STRIPPED", "split-code", "split-code-stripped", &out);
+    // A program that has its functions' names in another file, as dwz leaves
+    // them: where each is there, and the build ID both agree on.
+    let places = ["-nostdlib", "-DSHARED_WORK=12", "-DSHARED_STEP=25"];
+    let names: &[&str] = &[&places[..], &["-static"]].concat();
+    build("MLV_SHARED_NAMES", "shared-names", "programs/shared_names.S", &[names], &out);
+    let id = format!("-Wl,--build-id=0x{}", "11".repeat(20));
+    let part: &[&str] = &[&places[..], &["-shared", &id]].concat();
+    build("MLV_SHARED_PART", "shared-part", "programs/shared_part.S", &[part], &out);
 }
