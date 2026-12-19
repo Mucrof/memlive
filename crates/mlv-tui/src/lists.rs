@@ -56,6 +56,11 @@ impl Lists {
         shown.first
     }
 
+    /// How many rows of `list` there was room for.
+    pub(crate) fn room(&self, list: List) -> usize {
+        self.0[list as usize].room
+    }
+
     /// Scrolls `list` by `rows`, and returns the row then selected, of which
     /// `selected` was. Where the list does not scroll any further, the
     /// selection goes on to its end.

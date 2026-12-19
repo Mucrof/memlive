@@ -1036,6 +1036,18 @@ fn clicks_go_into_a_stack_and_out() {
         }
         let cell = app.cursor_cell().unwrap();
         assert!(app.tab == Tab::Map && (cell.0..cell.1).contains(&SP), "at {w}×{h}: {cell:x?}");
+        // The wheel scrolls the list that it is turned over.
+        app.tab = Tab::Threads;
+        app.threads.in_stack = None;
+        let (stack, threads) = (press_on(&mut app, " call stack of thread 4243", &name(2), 2000), 5);
+        app.threads.in_stack = None;
+        render(&mut app, w, h);
+        for (row, in_stack, thread) in [(stack, Some(1), 0), (stack, Some(2), 0), (threads, None, 1)] {
+            let turn = MouseEvent { kind: MouseEventKind::ScrollDown, column: 9, row, modifiers: KeyModifiers::NONE };
+            assert!(app.handle_mouse(turn));
+            assert_eq!((app.threads.in_stack, app.threads.selected), (in_stack, thread), "{row} at {w}×{h}");
+            render(&mut app, w, h);
+        }
     }
 }
 

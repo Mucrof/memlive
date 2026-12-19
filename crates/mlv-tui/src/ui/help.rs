@@ -366,6 +366,8 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("wheel", "the map: zoom in or out at the cell under the pointer, and at that cell again while the"),
         key("", "pointer stays still, as Enter and - do at the cursor"),
         also("lists: scroll; the full-screen timeline: zoom at the moment under the pointer"),
+        key("Shift+wheel", "scroll by a page, the map too; the full-screen timeline: go through time. Alt does the"),
+        key("", "same, where the terminal keeps Shift for itself"),
         also("Shift selects text in most terminals; with MEMLIVE_NO_MOUSE=1 the mouse stays the"),
         key("", "terminal's (in tmux, mouse events need `mouse on`)"),
         Line::raw(""),

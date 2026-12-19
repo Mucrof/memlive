@@ -431,6 +431,10 @@ column, so while the pointer stays still the wheel keeps zooming at that same
 cell, as Enter and `-` do at the cursor. Zooming in, the cursor lands inside
 the cell where `z` says, as with `+`.
 
+With Shift, the wheel scrolls by a page, the map too, and goes through time in
+the full-screen timeline. Many terminals keep Shift with the wheel for
+themselves; Alt does the same.
+
 Most terminals select text while Shift is held. `MEMLIVE_NO_MOUSE=1` leaves
 the mouse to the terminal. In tmux, mouse events reach memlive only with
 `set -g mouse on`.

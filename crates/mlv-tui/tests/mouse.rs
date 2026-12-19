@@ -619,3 +619,55 @@ fn a_list_scrolls_no_further_than_it_must() {
         }
     }
 }
+
+/// With Shift, or with Alt where the terminal keeps Shift for itself, the wheel
+/// goes by a page: in a list, in a text, and on the map, where it zooms alone.
+/// In the full-screen timeline it goes through time.
+#[test]
+fn the_wheel_goes_by_a_page_with_shift() {
+    let turn = |app: &mut App, up: bool, modifiers: KeyModifiers| {
+        let kind = if up { MouseEventKind::ScrollUp } else { MouseEventKind::ScrollDown };
+        app.handle_mouse(MouseEvent { kind, column: 20, row: 9, modifiers })
+    };
+    for (size, held) in SIZES.into_iter().zip([KeyModifiers::SHIFT, KeyModifiers::ALT, KeyModifiers::SHIFT]) {
+        for list in &LISTS {
+            let mut app = program();
+            (list.show)(&mut app);
+            let page = |app: &mut App| Screen::of(app, size).rows_of(list);
+            page(&mut app);
+            press_key(&mut app, KeyCode::End);
+            let (end, last) = (page(&mut app)[0].0, (list.selected)(&app));
+            press_key(&mut app, KeyCode::Home);
+            page(&mut app);
+            turn(&mut app, false, held);
+            // By as many rows as there is room for, or to the end.
+            let first = (last + 1 - end).min(end);
+            assert_eq!((page(&mut app)[0].0, (list.selected)(&app)), (first, first), "{} at {size:?}", (list.says)(9));
+            turn(&mut app, true, held);
+            press_key(&mut app, KeyCode::Up);
+            assert!((list.selected)(&app) < first, "{} at {size:?}", (list.says)(9));
+        }
+        let mut app = program();
+        app.tab = Tab::Help;
+        Screen::of(&mut app, size);
+        turn(&mut app, false, held);
+        assert_eq!(app.help.scroll, 10, "at {size:?}");
+        app.tab = Tab::Map;
+        app.grid.fit = false;
+        app.grid.bytes_per_cell = 256;
+        app.jump_to(ARENA);
+        Screen::of(&mut app, size);
+        let (cell, rows) = (app.grid.bytes_per_cell, app.grid.rows_visible);
+        turn(&mut app, false, held);
+        assert_eq!(app.grid.bytes_per_cell, cell, "it does not zoom, at {size:?}");
+        let row = cell * app.grid.columns;
+        assert_eq!(app.grid.cursor, Some(ARENA + row * (rows - 1)), "at {size:?}");
+        turn(&mut app, true, held);
+        assert_eq!(app.grid.cursor, Some(ARENA), "at {size:?}");
+        press_key(&mut app, KeyCode::Char('t'));
+        Screen::of(&mut app, size);
+        turn(&mut app, true, held);
+        let view = app.time_view.as_ref().unwrap();
+        assert!(view.span.is_none() && view.cursor.is_some_and(|t| t < 3 * S), "back in time, at {size:?}");
+    }
+}

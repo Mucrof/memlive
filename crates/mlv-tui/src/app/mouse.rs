@@ -6,7 +6,7 @@
 
 use std::time::{Duration, Instant};
 
-use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
 use crate::app::{App, HEX_ROW_BYTES, Tab};
 use crate::heapview::SitesLine;
@@ -74,7 +74,8 @@ impl App {
     /// a fold too, a drag selects a range as `v` does, and the wheel zooms in or
     /// out at the cell under the pointer. Elsewhere the wheel scrolls the rows
     /// of a list, or a text as `k` and `j` do, and zooms in time in the
-    /// full-screen timeline. Returns whether anything changed.
+    /// full-screen timeline; with Shift or Alt, it goes by a page, on the map
+    /// too, and there through time. Returns whether anything changed.
     pub fn handle_mouse(&mut self, ev: MouseEvent) -> bool {
         self.handle_mouse_at(ev, Instant::now())
     }
@@ -83,6 +84,8 @@ impl App {
     pub fn handle_mouse_at(&mut self, ev: MouseEvent, now: Instant) -> bool {
         let (x, y) = (ev.column, ev.row);
         self.pointer.presses.pointer_at(x, y);
+        // Many terminals keep the mouse for themselves while Shift is held.
+        let by_a_page = ev.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
         if !matches!(ev.kind, MouseEventKind::Drag(_) | MouseEventKind::Up(_) | MouseEventKind::Moved) {
             self.catch_up();
         }
@@ -102,8 +105,8 @@ impl App {
             _ if self.prompt.is_some() => false,
             MouseEventKind::Down(MouseButton::Left) => self.press(x, y, now),
             MouseEventKind::Drag(MouseButton::Left) => self.drag(x, y),
-            MouseEventKind::ScrollUp => self.wheel(x, y, true),
-            MouseEventKind::ScrollDown => self.wheel(x, y, false),
+            MouseEventKind::ScrollUp => self.wheel(x, y, true, by_a_page),
+            MouseEventKind::ScrollDown => self.wheel(x, y, false, by_a_page),
             _ => false,
         };
         if acted {
@@ -251,21 +254,30 @@ impl App {
     }
 
     /// The wheel was turned, away from the user if `up`.
-    fn wheel(&mut self, x: u16, y: u16, up: bool) -> bool {
-        if self.on_map() {
+    fn wheel(&mut self, x: u16, y: u16, up: bool, by_a_page: bool) -> bool {
+        if self.on_map() && !by_a_page {
             return self.zoom_at(x, y, up);
         }
-        if self.time_view.is_some() {
+        if self.time_view.is_some() && by_a_page {
+            // Through time, where the wheel alone zooms.
+            self.press_key(KeyCode::Char(if up { 'H' } else { 'L' }));
+        } else if self.time_view.is_some() {
             // At the moment under the pointer, as the map at the cell there.
             let spot = self.spots.get_mut().at(x, y);
             if let Some((area, Spot::Time(timeline))) = spot {
                 self.point_at_time(timeline, x - area.x);
             }
             self.press_key(KeyCode::Char(if up { '+' } else { '-' }));
-        } else if let Some(list) = self.list() {
-            self.scroll_list(list, if up { -1 } else { 1 });
+        } else if let Some(list) = self.list_at(x, y) {
+            let rows = if by_a_page { self.lists.get_mut().room(list) as isize } else { 1 };
+            self.scroll_list(list, if up { -rows } else { rows });
         } else {
-            self.press_key(KeyCode::Char(if up { 'k' } else { 'j' }));
+            self.press_key(match (up, by_a_page) {
+                (true, true) => KeyCode::PageUp,
+                (false, true) => KeyCode::PageDown,
+                (true, false) => KeyCode::Char('k'),
+                (false, false) => KeyCode::Char('j'),
+            });
         }
         true
     }
@@ -300,6 +312,19 @@ impl App {
         }
         self.pointer.wheel_at = self.grid.cursor.map(|c| (x, y, c));
         true
+    }
+
+    /// The list under the pointer, which the keys that choose a row then move in,
+    /// or else the one they do already.
+    fn list_at(&mut self, x: u16, y: u16) -> Option<List> {
+        let list = self.list();
+        match self.spots.get_mut().at(x, y) {
+            Some((_, Spot::Row(under, _))) if list.is_some_and(|list| list != under) => {
+                self.select_row(under, if under == List::Threads { self.threads.selected } else { 0 });
+                Some(under)
+            }
+            _ => list,
+        }
     }
 
     /// Selects `row` of `list`. Of a thread's call stack in a core file's
