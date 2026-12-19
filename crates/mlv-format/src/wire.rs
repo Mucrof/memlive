@@ -42,6 +42,12 @@ pub const MAX_REQUEST: u32 = 20 * MAX_REACH_BLOCKS as u32 + 64;
 /// bounded, may be large.
 const SMALL_REQUEST: usize = 64 << 10;
 
+/// The longest first frame a collector sends: a [`Hello`] of a few bytes, or
+/// a sentence that says why it takes no viewer. Text read as a frame claims a
+/// length above this, and so does a greeting with a single stray byte before
+/// it (see [`read_greeting`]).
+const MAX_GREETING: u32 = 1 << 10;
+
 /// The first frame from the collector.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
@@ -229,6 +235,15 @@ pub enum Request {
     },
 }
 
+/// What a viewer sends first to a collector that it started itself (`serve
+/// --stdio`), once it has read the greeting and speaks the same version. It
+/// is a request about no process and asks for nothing. The collector starts a
+/// program, or attaches to one, only once it has this: a viewer that leaves at
+/// the greeting, being of another version, has then done nothing to it.
+pub fn go_ahead() -> ToServer {
+    ToServer::For { pid: 0, request: Request::Heat { writes: false, accesses: false } }
+}
+
 /// A model for a [`Process`] frame: postcard, compressed with zstd, as
 /// keyframes are in recordings but without their chunk.
 pub fn encode_model(model: &Model) -> io::Result<Vec<u8>> {
@@ -271,6 +286,52 @@ pub fn encode_frame<T: Serialize>(value: &T) -> io::Result<Vec<u8>> {
 
 pub fn read_frame<T: DeserializeOwned>(r: &mut impl Read) -> io::Result<T> {
     postcard::from_bytes(&read_body(r, MAX_FRAME)?).map_err(invalid)
+}
+
+/// Why there is no greeting (see [`read_greeting`]).
+#[derive(Debug)]
+pub enum NoGreeting {
+    /// The connection closed or failed before anything came, or with a
+    /// greeting cut short.
+    Closed(io::Error),
+    /// Something came that no collector sends: the start of it.
+    NotServe(Vec<u8>),
+}
+
+impl NoGreeting {
+    fn ended() -> NoGreeting {
+        NoGreeting::Closed(io::ErrorKind::UnexpectedEof.into())
+    }
+}
+
+/// Reads what a collector sends first, its [`ToViewer::Hello`], or a
+/// [`ToViewer::Warning`] that says why it takes no viewer. What a command
+/// writes to its standard output may begin with something else, such as what
+/// the startup files of a shell print: that is given back, to be shown, rather
+/// than taken for a frame's length.
+pub fn read_greeting(r: &mut impl Read) -> Result<ToViewer, NoGreeting> {
+    let mut came = Vec::new();
+    if !read_up_to(r, 4, &mut came)? {
+        return Err(if came.is_empty() { NoGreeting::ended() } else { NoGreeting::NotServe(came) });
+    }
+    let len = u32::from_le_bytes([came[0], came[1], came[2], came[3]]);
+    if len > MAX_GREETING {
+        return Err(NoGreeting::NotServe(came));
+    }
+    if !read_up_to(r, 4 + len as usize, &mut came)? {
+        return Err(NoGreeting::ended());
+    }
+    match postcard::from_bytes(&came[4..]) {
+        Ok(frame @ (ToViewer::Hello(_) | ToViewer::Warning { .. })) => Ok(frame),
+        _ => Err(NoGreeting::NotServe(came)),
+    }
+}
+
+/// Reads on until `came` holds `len` bytes; false if the connection closes
+/// first.
+fn read_up_to(r: &mut impl Read, len: usize, came: &mut Vec<u8>) -> Result<bool, NoGreeting> {
+    r.by_ref().take((len - came.len()) as u64).read_to_end(came).map_err(NoGreeting::Closed)?;
+    Ok(came.len() == len)
 }
 
 /// Reads a request of a viewer, refused before it is decoded if its frame is
@@ -400,6 +461,40 @@ mod tests {
         let frame = encode_frame(&largest).unwrap();
         assert!(frame.len() - 4 <= MAX_REQUEST as usize, "{} bytes", frame.len());
         assert_eq!(read_request(&mut frame.as_slice()).unwrap(), largest);
+    }
+
+    /// A greeting is read whole and nothing after it. What is none is given
+    /// back, whatever it starts with: text, a stray byte before a greeting, or
+    /// a frame that is not sent first. Taken for a length, a stray line break
+    /// would have the viewer wait for thousands of bytes that never come.
+    #[test]
+    fn what_is_no_greeting_is_given_back() {
+        let hello = Hello { version: 99, monotonic_ns: 1 << 40, follows: false, processes: 1 };
+        let greeting = encode_frame(&ToViewer::Hello(hello.clone())).unwrap();
+        let mut sent = greeting.clone();
+        sent.extend(b"more");
+        let mut reader = sent.as_slice();
+        assert!(matches!(read_greeting(&mut reader), Ok(ToViewer::Hello(h)) if h == hello));
+        assert_eq!(reader, b"more");
+        let refusal = ToViewer::Warning { pid: 0, text: "serve has 8 viewers already".into() };
+        assert_eq!(read_greeting(&mut encode_frame(&refusal).unwrap().as_slice()).unwrap(), refusal);
+
+        let given_back = |sent: &[u8]| match read_greeting(&mut &sent[..]) {
+            Err(NoGreeting::NotServe(start)) => {
+                assert!(!start.is_empty() && sent.starts_with(&start), "{start:?}");
+            }
+            other => panic!("{sent:?}: {other:?}"),
+        };
+        given_back(b"Welcome to the machine\n");
+        given_back(b"ok");
+        for stray in [&b"\n"[..], b"\0", b"\r\n", b"x\n\n"] {
+            given_back(&[stray, &greeting].concat());
+        }
+        given_back(&encode_frame(&ToViewer::Events { pid: 1, events: Vec::new() }).unwrap());
+
+        for cut in [0, greeting.len() - 1] {
+            assert!(matches!(read_greeting(&mut &greeting[..cut]), Err(NoGreeting::Closed(_))), "{cut} bytes");
+        }
     }
 
     #[test]

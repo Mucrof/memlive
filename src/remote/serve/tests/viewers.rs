@@ -13,7 +13,7 @@ use crate::remote::serve::viewer::{ROOM, STALL};
 
 /// A program that allocates and frees in a loop, which the preload agent
 /// traces without root: a stream of some MiB a second.
-const BUSY: &str = "while True:\n    x = [bytearray(5000) for _ in range(1000)]";
+pub(super) const BUSY: &str = "while True:\n    x = [bytearray(5000) for _ in range(1000)]";
 
 /// A viewer that reads nothing holds up nobody: a viewer that connects
 /// meanwhile is greeted at once; the one that reads nothing is let go once

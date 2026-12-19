@@ -20,8 +20,8 @@ use crate::remote::lock;
 /// reads loses nothing; one that has read nothing for [`STALL`] while they
 /// waited is let go, with a message.
 pub(super) struct Viewer {
-    /// The process that connected.
-    pub(super) peer: u32,
+    /// The process that connected; not known of the one that started serve.
+    pub(super) peer: Option<u32>,
     /// Its connection, shut down when the viewer goes, which ends its
     /// writer and its reader: each has a copy of its own.
     socket: UnixStream,
@@ -100,7 +100,7 @@ pub(super) const SCANS_WAITING: usize = 4;
 impl Viewer {
     /// A viewer on `stream`, connected by process `peer`, whose writer
     /// starts now.
-    pub(super) fn start(stream: &UnixStream, peer: u32) -> std::io::Result<Arc<Viewer>> {
+    pub(super) fn start(stream: &UnixStream, peer: Option<u32>) -> std::io::Result<Arc<Viewer>> {
         let viewer = Arc::new(Viewer {
             peer,
             socket: stream.try_clone()?,
@@ -238,7 +238,8 @@ impl Viewer {
         self.moved.notify_all();
         drop(out);
         if let Some(why) = why {
-            eprintln!("serve let the viewer of pid {} go: {why}", self.peer);
+            let of = self.peer.map(|pid| format!(" of pid {pid}")).unwrap_or_default();
+            say!("serve let the viewer{of} go: {why}");
         }
     }
 

@@ -24,6 +24,8 @@ Examples:
   sudo memlive attach 1234                watch a running process, its allocations too
   memlive run --record s.mlvr -- ./prog   keep the session in a recording
   memlive record -o s.mlvr -- ./prog      record without the interface
+  memlive view -- ssh HOST memlive serve --stdio 1234
+                                          watch a process on another machine
   memlive replay s.mlvr                   replay a recording
   memlive core core.1234                  look at a program's memory as a crash left it
   memlive export s.mlvr --format html     a report of it that any browser opens
@@ -785,6 +787,15 @@ pub(super) struct ServeArgs {
     /// Where to listen (default: your runtime directory, /run/user/UID).
     #[arg(long, value_name = "PATH")]
     pub(super) socket: Option<PathBuf>,
+    /// Serve the viewer that starts this command, over standard input and
+    /// output, instead of listening. A program to start reads from /dev/null
+    /// then, as under `run`, and messages go to standard error.
+    #[arg(long, conflicts_with_all = ["socket", "stay"])]
+    pub(super) stdio: bool,
+    /// With --stdio, append a started program's stdout and stderr to this
+    /// file, on the machine it runs on (they are discarded otherwise).
+    #[arg(long, value_name = "FILE", requires = "stdio")]
+    pub(super) program_output: Option<PathBuf>,
     /// Keep collecting when the last viewer quits, until Ctrl-C, so that a
     /// viewer can connect again and go on from the present.
     #[arg(long)]
@@ -1100,6 +1111,25 @@ mod tests {
             Ok(Command::Run { command, .. }) => assert_eq!(command, ["sh", "-c", "echo --record"]),
             _ => panic!("a program and its arguments"),
         }
+    }
+
+    /// Over standard input and output there is one viewer, which comes once:
+    /// no socket, and nothing to stay for. A program's output has a file of
+    /// its own only there: else the program keeps the terminal.
+    #[cfg(feature = "collect")]
+    #[test]
+    fn serve_listens_or_answers_the_one_that_started_it() {
+        let stdio = |args: &[&str]| match parsed(&[&["serve"][..], args, &["sleep", "1"]].concat()) {
+            Ok(Command::Serve { serve, .. }) => Ok((serve.stdio, serve.program_output)),
+            Ok(_) => unreachable!(),
+            Err((kind, _)) => Err(kind),
+        };
+        assert_eq!(stdio(&[]), Ok((false, None)));
+        assert_eq!(stdio(&["--stdio", "-f", "--program-output", "o"]), Ok((true, Some("o".into()))));
+        for with in [&["--stay"][..], &["--socket", "s"]] {
+            assert_eq!(stdio(&[&["--stdio"], with].concat()), Err(clap::error::ErrorKind::ArgumentConflict));
+        }
+        assert!(stdio(&["--program-output", "o"]).is_err());
     }
 
     /// `serve` takes a lone number as a process id, as `-p` does, and

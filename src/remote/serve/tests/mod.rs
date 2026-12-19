@@ -17,6 +17,7 @@ use crate::cli::{LaunchArgs, PollArgs, ServeArgs, ServeTarget};
 mod ended;
 mod follow;
 mod requests;
+mod stdio;
 mod viewers;
 
 /// How long a test waits for serve, to listen or to send a frame: a
@@ -163,5 +164,5 @@ fn serve_sleep(what: &str) -> (Program, u32, PathBuf, std::thread::JoinHandle<Re
 fn viewer_pair() -> (Arc<Viewer>, UnixStream) {
     let (ours, theirs) = UnixStream::pair().unwrap();
     theirs.set_read_timeout(Some(PATIENCE)).unwrap();
-    (Viewer::start(&ours, 0).unwrap(), theirs)
+    (Viewer::start(&ours, None).unwrap(), theirs)
 }

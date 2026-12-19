@@ -1,11 +1,15 @@
 //! `memlive view`, with the interface on a terminal of the test's: what it says
-//! once serve went away, and how it leaves.
+//! once serve went away, and how it leaves. And `memlive serve --stdio`: its
+//! streams carry the wire and nothing else, and a program it starts ends with
+//! the viewer.
 #![cfg(feature = "collect")]
 
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+use mlv_format::wire::{self, Hello, ToViewer};
 use mlv_testkit::terminal::Terminal;
 
 const MEMLIVE: &str = env!("CARGO_BIN_EXE_memlive");
@@ -74,6 +78,139 @@ impl Drop for Sleeper {
             unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
         }
     }
+}
+
+/// `memlive serve --stdio ARGS`, with the test as its viewer.
+struct Serve {
+    serve: Child,
+    requests: Option<ChildStdin>,
+    answers: ChildStdout,
+}
+
+impl Drop for Serve {
+    fn drop(&mut self) {
+        let _ = self.serve.kill();
+        let _ = self.serve.wait();
+    }
+}
+
+impl Serve {
+    fn start(args: &[&str]) -> Serve {
+        let mut serve = Command::new(MEMLIVE)
+            .args(["serve", "--stdio"])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("starting memlive serve");
+        let (requests, answers) = (serve.stdin.take(), serve.stdout.take().expect("a pipe"));
+        Serve { serve, requests, answers }
+    }
+
+    /// Its greeting.
+    fn hello(&mut self) -> Hello {
+        match wire::read_greeting(&mut self.answers) {
+            Ok(ToViewer::Hello(hello)) => hello,
+            other => panic!("no greeting: {other:?}"),
+        }
+    }
+
+    fn go_ahead(&mut self) {
+        wire::write_frame(self.requests.as_mut().expect("not closed"), &wire::go_ahead()).expect("serve listens");
+    }
+
+    /// Leaves, and reads all that still comes, whose frames must be whole but
+    /// for the last. Gives how serve ended and what it said.
+    fn leave(mut self) -> (ExitStatus, String) {
+        drop(self.requests.take());
+        loop {
+            match wire::read_frame::<ToViewer>(&mut self.answers) {
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
+                Err(e) => panic!("something else is on the wire: {e}"),
+            }
+        }
+        let mut said = String::new();
+        self.serve.stderr.take().expect("a pipe").read_to_string(&mut said).expect("what serve said");
+        (self.serve.wait().expect("serve's end"), said)
+    }
+}
+
+/// Nothing is on serve's standard output but the wire: not what the program
+/// prints on either of its streams. The program runs once the viewer has agreed
+/// to the version it was greeted with, not before, and no longer than the
+/// viewer stays.
+#[test]
+fn standard_output_carries_the_wire_and_nothing_else() {
+    let sleeper = Sleeper::new(1);
+    let script = format!("echo printed; echo printed >&2; exec sleep {}", sleeper.0);
+    let mut serve = Serve::start(&["--", "sh", "-c", &script]);
+    let hello = serve.hello();
+    assert_eq!((hello.version, hello.processes), (wire::VERSION, 1));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(sleeper.pids().is_empty(), "the program runs before the viewer agreed");
+    serve.go_ahead();
+    let process = loop {
+        match wire::read_frame::<ToViewer>(&mut serve.answers).expect("a frame") {
+            ToViewer::Process(process) => break process,
+            ToViewer::Events { .. } | ToViewer::Warning { .. } => {}
+            other => panic!("{other:?}"),
+        }
+    };
+    assert!(process.launched && process.cmdline.contains("echo printed"), "{process:?}");
+    sleeper.until(true);
+    std::thread::sleep(Duration::from_millis(500));
+    let (status, said) = serve.leave();
+    assert!(status.success(), "{status}: {said}");
+    assert!(!said.contains("printed"), "{said}");
+    sleeper.until(false);
+}
+
+/// A viewer of another version leaves at the greeting: the program it asked for
+/// must not have run for a moment. Serve says so.
+#[test]
+fn nothing_is_started_for_a_viewer_that_leaves_at_the_greeting() {
+    let dir = Dir::new("left");
+    let ran = dir.file("ran");
+    let mut serve = Serve::start(&["--", "touch", &ran]);
+    serve.hello();
+    let (status, said) = serve.leave();
+    assert!(status.success() && said.contains("touch was never started"), "{status}: {said}");
+    assert!(!Path::new(&ran).exists());
+}
+
+/// What the program prints is kept where the user asks, on either stream.
+#[test]
+fn the_programs_output_goes_to_a_file() {
+    let dir = Dir::new("output");
+    let file = dir.file("output");
+    let mut serve = Serve::start(&["--program-output", &file, "--", "sh", "-c", "echo to one; echo to the other >&2"]);
+    serve.hello();
+    serve.go_ahead();
+    let deadline = Instant::now() + PATIENCE;
+    let printed = loop {
+        let printed = std::fs::read_to_string(&file).unwrap_or_default();
+        if printed.lines().count() == 2 || Instant::now() > deadline {
+            break printed;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(printed, "to one\nto the other\n");
+    let (status, said) = serve.leave();
+    assert!(status.success(), "{status}: {said}");
+}
+
+/// A terminal changes bytes on their way, as ssh's -t makes one: serve refuses
+/// it rather than garble the wire.
+#[test]
+fn serve_refuses_a_terminal() {
+    let mut cmd = Command::new(MEMLIVE);
+    cmd.args(["serve", "--stdio", "--", "true"]);
+    let mut serve = Terminal::start(&mut cmd, (200, 10), PATIENCE);
+    let status = serve.status();
+    let text = serve.screen.text();
+    assert!(!status.success() && text.contains("standard input is a terminal"), "{status}: {text}");
 }
 
 /// The interface of `memlive view ARGS`, in a terminal of its own.

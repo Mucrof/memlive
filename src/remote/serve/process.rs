@@ -350,7 +350,7 @@ impl Process {
             // One step of a search, which takes a moment whatever is asked for
             // ([`mlv_core::search::step`] checks it).
             Request::Search { id, what, from, limit } => {
-                let (pid, pin, itself) = (self.pid, self.pin.clone(), viewer.peer == self.pid);
+                let (pid, pin, itself) = (self.pid, self.pin.clone(), viewer.peer == Some(self.pid));
                 viewer.scan(Scan {
                     make: Box::new(move || {
                         let found = scanned(&pin, || match itself {
@@ -788,7 +788,7 @@ fn forward(server: &Arc<Server>, p: &Arc<Process>, collected: mpsc::Receiver<Mes
             } else if PROGRAM_RUNS.swap(false, Ordering::Relaxed) {
                 let how = info.sentence();
                 let until = if server.stay { "Ctrl-C here" } else { "the last viewer quits (or Ctrl-C here)" };
-                eprintln!("{} {how}; memlive serve goes on until {until}", mlv_core::text::printable(&p.target.name));
+                say!("{} {how}; memlive serve goes on until {until}", mlv_core::text::printable(&p.target.name));
             }
         }
     }

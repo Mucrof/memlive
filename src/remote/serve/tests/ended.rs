@@ -290,7 +290,7 @@ fn a_process_that_comes_to_run_as_another_user_is_served_no_more() {
     };
     // A viewer that is the program itself holds what it looks for.
     let (ours, mut its_own) = UnixStream::pair().unwrap();
-    let itself = Viewer::start(&ours, pid).unwrap();
+    let itself = Viewer::start(&ours, Some(pid)).unwrap();
     assert_eq!(found(&itself, &mut its_own), Err(ITSELF.into()));
     writeln!(tell.as_mut().unwrap(), "go").unwrap();
     assert_eq!(said.next().unwrap().unwrap(), "undumpable");

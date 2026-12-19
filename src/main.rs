@@ -28,7 +28,9 @@ use crate::rewind::remove_stale_rewind_files;
 /// Prints a line on standard error, as `eprintln!` does, but a write that
 /// fails is no panic. `record` prints to a terminal that can hang up
 /// without a word to it, when the shell that leads its session ignores
-/// SIGHUP, and it goes on recording then; `main` prints its error.
+/// SIGHUP, and it goes on recording then; `serve` has to stop the program it
+/// started although the ssh connection its messages went through is gone;
+/// `main` prints its error.
 macro_rules! say {
     ($($arg:tt)*) => {{
         use std::io::Write as _;
@@ -232,6 +234,9 @@ fn run_command() -> Result<()> {
             poll.config()?;
             match serve_target(pid, command)? {
                 ServeTarget::Pid(pid) => {
+                    if serve.program_output.is_some() {
+                        bail!("--program-output is for a program that serve starts: process {pid} has its output")
+                    }
                     let info = target::inspect(pid)?;
                     remote::serve(remote::Served::Running(pid, summary(&info, false)), &poll, serve)
                 }
