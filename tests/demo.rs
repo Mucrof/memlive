@@ -6,15 +6,14 @@
 //! where it is, and the test waits in vain for the next hint.
 #![cfg(feature = "collect")]
 
-use std::fs::File;
-use std::io::{Read, Write};
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::io::Write;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
-use std::sync::Mutex;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use mlv_demo::SCENARIOS;
+use mlv_testkit::terminal::{Screen, Terminal};
 use mlv_testkit::{Need, skip};
 use mlv_tui::tour::{BACK, Ends, NEXT, Scenario, keys, presses};
 use ratatui::crossterm::event::KeyCode;
@@ -164,166 +163,32 @@ const SHOWN: &[(&str, &[&[Seen]])] = &[
     ),
 ];
 
-/// Held while a test makes its terminal and starts memlive in it: openpty
-/// makes its descriptors without close-on-exec, and a program another test
-/// starts meanwhile would keep a copy.
-static SPAWNING: Mutex<()> = Mutex::new(());
-
-/// A terminal's screen, as far as memlive's interface writes to one: text, and
-/// where the cursor goes.
-struct Screen {
-    columns: usize,
-    rows: Vec<Vec<char>>,
-    x: usize,
-    y: usize,
-    /// The start of an escape sequence or a character whose rest is still to
-    /// come.
-    rest: Vec<u8>,
-}
-
-impl Screen {
-    fn new((columns, rows): (u16, u16)) -> Screen {
-        let columns = columns as usize;
-        Screen { columns, rows: vec![vec![' '; columns]; rows as usize], x: 0, y: 0, rest: Vec::new() }
-    }
-
-    fn take(&mut self, bytes: &[u8]) {
-        let mut all = std::mem::take(&mut self.rest);
-        all.extend(bytes);
-        let whole = match std::str::from_utf8(&all) {
-            Ok(_) => all.len(),
-            Err(e) => e.valid_up_to(),
-        };
-        let text = std::str::from_utf8(&all[..whole]).expect("cut where it is valid");
-        let mut at = 0;
-        while let Some(c) = text[at..].chars().next() {
-            if c != '\x1b' {
-                self.put(c);
-                at += c.len_utf8();
-                continue;
-            }
-            let Some(len) = sequence(&text[at..]) else { break };
-            self.obey(&text[at..at + len]);
-            at += len;
-        }
-        self.rest = all[at..].to_vec();
-    }
-
-    fn put(&mut self, c: char) {
-        match c {
-            '\r' => self.x = 0,
-            '\n' => self.y = (self.y + 1).min(self.rows.len() - 1),
-            c if c.is_control() => {}
-            c => {
-                if self.x < self.columns {
-                    self.rows[self.y][self.x] = c;
-                }
-                self.x += 1;
-            }
-        }
-    }
-
-    /// Does what an escape sequence says, if it moves the cursor or clears.
-    fn obey(&mut self, sequence: &str) {
-        let Some(csi) = sequence.strip_prefix("\x1b[") else { return };
-        let (parameters, what) = csi.split_at(csi.len() - 1);
-        let mut numbers = parameters.split(';').map(|n| n.parse::<usize>().unwrap_or(0));
-        match what {
-            "H" => {
-                self.y = numbers.next().unwrap_or(0).max(1).min(self.rows.len()) - 1;
-                self.x = numbers.next().unwrap_or(0).max(1) - 1;
-            }
-            "J" => self.rows.iter_mut().for_each(|row| row.fill(' ')),
-            "h" | "l" if parameters == "?1049" => self.rows.iter_mut().for_each(|row| row.fill(' ')),
-            _ => {}
-        }
-    }
-
-    fn text(&self) -> String {
-        self.rows.iter().map(|row| row.iter().collect::<String>().trim_end().to_string() + "\n").collect()
-    }
-}
-
-/// The length of the escape sequence `text` starts with, if it is all there.
-fn sequence(text: &str) -> Option<usize> {
-    let ends = |c: char| ('@'..='~').contains(&c);
-    match text.as_bytes().get(1)? {
-        b'[' => text[2..].find(ends).map(|i| i + 3),
-        // A string, such as a title: up to BEL or ST.
-        b']' | b'_' | b'P' => text.find('\x07').map(|i| i + 1).or_else(|| text[2..].find("\x1b\\").map(|i| i + 4)),
-        b'(' | b')' => (text.len() > 2).then_some(3),
-        _ => Some(2),
-    }
-}
-
 /// memlive in a terminal of its own, ended when dropped.
-struct Session {
-    memlive: Child,
-    terminal: File,
-    screen: Screen,
+struct Session(Terminal);
+
+impl Deref for Session {
+    type Target = Terminal;
+
+    fn deref(&self) -> &Terminal {
+        &self.0
+    }
 }
 
-impl Drop for Session {
-    fn drop(&mut self) {
-        let _ = self.memlive.kill();
-        let _ = self.memlive.wait();
+impl DerefMut for Session {
+    fn deref_mut(&mut self) -> &mut Terminal {
+        &mut self.0
     }
 }
 
 impl Session {
     /// Starts `memlive demo ARGS`, which puts its files under `runtime`.
     fn start(args: &[&str], size: (u16, u16), runtime: &Path) -> Session {
-        let spawning = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
-        let (mut master, mut slave) = (0, 0);
-        let window = libc::winsize { ws_row: size.1, ws_col: size.0, ws_xpixel: 0, ws_ypixel: 0 };
-        // SAFETY: valid out-pointers; the descriptors are owned below.
-        let (terminal, slave) = unsafe {
-            assert_eq!(libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), &window), 0);
-            libc::fcntl(master, libc::F_SETFL, libc::O_NONBLOCK);
-            libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
-            libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC);
-            (File::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
-        };
         let mut cmd = Command::new(MEMLIVE);
         cmd.env("MEMLIVE_GRAPHICS", "off").env("TERM", "xterm-256color");
         // As root the program goes under the temporary directory.
         cmd.env("XDG_RUNTIME_DIR", runtime).env("TMPDIR", runtime);
         cmd.arg("demo").args(args);
-        cmd.stdin(slave.try_clone().unwrap()).stdout(slave.try_clone().unwrap()).stderr(slave);
-        let memlive = cmd.spawn().expect("starting memlive");
-        drop(spawning);
-        Session { memlive, terminal, screen: Screen::new(size) }
-    }
-
-    fn read(&mut self) {
-        let mut buf = [0u8; 65536];
-        while let Ok(n @ 1..) = self.terminal.read(&mut buf) {
-            self.screen.take(&buf[..n]);
-        }
-    }
-
-    /// Whether `seen` becomes true of the screen within `time`.
-    fn shows_within(&mut self, time: Duration, seen: impl Fn(&Screen) -> bool) -> bool {
-        let deadline = Instant::now() + time;
-        loop {
-            self.read();
-            if seen(&self.screen) {
-                return true;
-            }
-            if Instant::now() >= deadline {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    /// Waits until `seen` is true of the screen; `what` says what that is.
-    fn until(&mut self, what: &str, seen: impl Fn(&Screen) -> bool) {
-        assert!(self.shows_within(PATIENCE, seen), "never saw {what}:\n{}", self.screen.text());
-    }
-
-    fn until_text(&mut self, text: &str) {
-        self.until(text, |screen| screen.text().contains(text));
+        Session(Terminal::start(&mut cmd, size, PATIENCE))
     }
 
     /// Presses the key a hint calls `name`.
@@ -380,20 +245,6 @@ impl Session {
         self.until_text(LIST);
         self.press("q");
         self.ends();
-    }
-
-    /// Waits until memlive has ended, as it does when its user leaves.
-    fn ends(&mut self) {
-        let deadline = Instant::now() + PATIENCE;
-        let status = loop {
-            self.read();
-            if let Some(status) = self.memlive.try_wait().expect("memlive's end") {
-                break status;
-            }
-            assert!(Instant::now() < deadline, "memlive did not end");
-            std::thread::sleep(Duration::from_millis(20));
-        };
-        assert!(status.success(), "{status}");
     }
 }
 
@@ -708,7 +559,7 @@ fn a_signal_ends_the_list_and_a_scenario() {
         let mut memlive = Session::start(args, SMALL, &runtime.0);
         memlive.until_text(shown);
         // SAFETY: plain signal delivery to our own child.
-        unsafe { libc::kill(memlive.memlive.id() as i32, libc::SIGTERM) };
+        unsafe { libc::kill(memlive.program.id() as i32, libc::SIGTERM) };
         memlive.ends();
         assert!(runtime.holds().is_empty(), "left behind: {:?}", runtime.holds());
     }
@@ -725,7 +576,7 @@ fn a_memlive_that_was_killed_leaves_nothing_for_long() {
     let mut memlive = Session::start(&["leak"], SMALL, &runtime.0);
     memlive.until_text("· 1 of");
     memlive.until_text("3 lists the functions");
-    let program = runtime.0.join(format!("memlive-demo-{}", memlive.memlive.id())).join("leak");
+    let program = runtime.0.join(format!("memlive-demo-{}", memlive.program.id())).join("leak");
     let runs = || {
         let processes = std::fs::read_dir("/proc").expect("/proc").flatten();
         processes.filter_map(|p| std::fs::read_link(p.path().join("exe")).ok()).any(|exe| exe == program)

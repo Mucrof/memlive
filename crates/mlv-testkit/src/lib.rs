@@ -45,6 +45,11 @@
 //! [`corefile`] makes core files as the kernel and gdb write them, for the
 //! tests that read some, cut them short or damage them.
 //!
+//! # Terminals
+//!
+//! [`terminal`] runs a program in a terminal of its own, for the tests of what
+//! memlive's interface shows and does with keys.
+//!
 //! # Expected needs
 //!
 //! `MLV_TEST_EXPECT` lists the needs the run expects to have, by
@@ -62,6 +67,7 @@ use std::io::Write;
 
 pub mod corefile;
 pub mod elf;
+pub mod terminal;
 
 /// What a test needs that a machine, or the way a run was started, may
 /// lack.
