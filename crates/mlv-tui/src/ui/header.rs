@@ -4,6 +4,7 @@
 
 use mlv_core::units::{format_size, format_size_short};
 use ratatui::Frame;
+use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
@@ -11,6 +12,7 @@ use ratatui::widgets::Paragraph;
 
 use crate::app::{App, stop_name};
 use crate::history::Mode;
+use crate::spots::Spot;
 use crate::ui::fit::{Part, drop_to_fit, numbers_whole};
 use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, dim, format_count, time_state};
 
@@ -103,6 +105,9 @@ pub(super) fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         Layout::horizontal([Constraint::Min(0), Constraint::Length(right_width)]).areas(line2);
     f.render_widget(Paragraph::new(left), left_area);
     f.render_widget(Paragraph::new(right).alignment(Alignment::Right), right_area);
+    // It comes first. Help has the messages.
+    let badge = unread_badge(app).iter().map(Span::width).sum::<usize>();
+    app.note(Rect { width: badge as u16, ..left_area }.intersection(left_area), Spot::Key(KeyCode::Char('?')));
 }
 
 /// The header's second line, in order of importance: what is wrong (the

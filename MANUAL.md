@@ -400,7 +400,11 @@ question says so, but bytes kept with `X` are left out.
 
 A click does what the thing under the pointer is for:
 
-- The title of a tab shows that tab.
+- The title of a tab shows that tab, and a process in the bar that process.
+- A key named on the last line, or on the timeline's border, is pressed. Only
+  `q` is not: a click that meant to bring the terminal to the front would end
+  the session.
+- The title of a column sorts the list by it, where `s` has that order.
 - A row of a list selects it, and a double click does what Enter does
   there: it shows a mapping, a site's blocks, a thread's stack or what a
   scan found on the map. In a core file's Threads tab, a click on a

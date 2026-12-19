@@ -75,6 +75,7 @@ mod tabline;
 mod threads;
 
 pub(crate) use hex::hit_style;
+pub(crate) use hints::note_keys;
 pub use map::{GHOST, HIT, flash_rgb, ghost_rgb};
 
 /// Narrowest inspector; it also takes the columns the grid cannot use,
@@ -556,8 +557,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
         app.note(area, Spot::Message);
         return;
     } else {
-        let hints = hints::line(app, area.width);
-        Line::styled(hints, dim())
+        return hints::draw(f, area, app);
     };
     f.render_widget(Paragraph::new(line), area);
 }

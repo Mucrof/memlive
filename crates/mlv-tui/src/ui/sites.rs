@@ -9,8 +9,8 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use crate::app::App;
-use crate::heapview::{SitesLine, Solo, lifetime_range, site_name, temporary_percent};
+use crate::app::{App, Order};
+use crate::heapview::{SiteSort, SitesLine, Solo, lifetime_range, site_name, temporary_percent};
 use crate::history::Trend;
 use crate::lists::List;
 use crate::ui::corefile::draw_nothing;
@@ -86,19 +86,20 @@ const CALLS: u16 = 9;
 /// once a baseline and a leak scan have filled them, and then stay longer
 /// than the others on a `narrow` terminal.
 fn columns(narrow: bool, growth: bool, leaked: bool) -> Vec<Column> {
+    let by = Order::Sites;
     let mut columns = vec![
-        Column::new(0, "live", 9, 7),
-        Column::new(3, "share", 6, 4),
-        Column::new(4, "trend", 18, 18),
-        Column::new(2, "blocks", BLOCKS, BLOCKS),
-        Column::new(5, "allocs", CALLS, CALLS),
+        Column::new(0, "live", 9, 7).sorts(by(SiteSort::Live)),
+        Column::new(3, "share", 6, 4).sorts(by(SiteSort::Live)),
+        Column::new(4, "trend", 18, 18).sorts(by(SiteSort::GrowthRate)),
+        Column::new(2, "blocks", BLOCKS, BLOCKS).sorts(by(SiteSort::Count)),
+        Column::new(5, "allocs", CALLS, CALLS).sorts(by(SiteSort::Churn)),
         Column::new(8, "frees", CALLS, CALLS),
         Column::new(7, "total", 9, 7),
-        Column::new(9, "temp", 5, 4),
+        Column::new(9, "temp", 5, 4).sorts(by(SiteSort::Temporary)),
         Column::new(6, "lifetime", 12, 12),
     ];
     if growth {
-        columns.push(Column::new(1, "growth", 9, 8));
+        columns.push(Column::new(1, "growth", 9, 8).sorts(by(SiteSort::Growth)));
     }
     if leaked {
         columns.push(Column::new(1, "leaked", 9, 7));

@@ -12,7 +12,7 @@ use mlv_tui::app::Tab;
 use mlv_tui::{App, Follow, Processes, TargetSummary};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
 fn target(pid: u32, name: &str, parent: Option<u32>) -> TargetSummary {
     TargetSummary { pid, name: name.into(), parent, ..TargetSummary::default() }
@@ -279,4 +279,47 @@ fn quitting_says_that_the_program_is_being_ended() {
     };
     assert!(said(true, false));
     assert!(!said(true, true) && !said(false, false));
+}
+
+/// A click on a process in the bar shows it, one on the count of those that do
+/// not fit the nearest of them, and one on the key of the next that one. While
+/// something is typed into a prompt, the bar takes none.
+#[test]
+fn a_click_on_the_bar_shows_that_process() {
+    let sessions = (0..12).map(|i| (App::new(target(100 + i, "worker", None)), mpsc::channel().1)).collect();
+    let mut procs = Processes::new(sessions);
+    // Each comes long after the one before, and is the first of two presses, the
+    // second of which does nothing: the bar can have another process there then.
+    let mut now = Instant::now();
+    let mut click = |procs: &mut Processes, text: &str, w: u16, h: u16| {
+        let bar = screen(procs, w, h).lines().next().unwrap().to_string();
+        let at = bar.find(text).unwrap_or_else(|| panic!("{text:?} is not in {bar:?}"));
+        let column = bar[..at].chars().count() as u16;
+        let kind = MouseEventKind::Down(MouseButton::Left);
+        let press = MouseEvent { kind, column, row: 0, modifiers: KeyModifiers::NONE };
+        now += Duration::from_secs(5);
+        let (acted, shown) = (procs.handle_mouse_at(press, now), procs.active);
+        screen(procs, w, h);
+        assert!(!procs.handle_mouse_at(press, now + Duration::from_millis(200)), "{text}");
+        assert_eq!(procs.active, shown, "{text}");
+        (acted, shown)
+    };
+    for (w, h, fit) in [(80, 24, 4), (250, 70, 12)] {
+        procs.active = 0;
+        assert_eq!(click(&mut procs, "102 worker", w, h), (true, 2), "at {w}×{h}");
+        assert!(procs.shown().status().unwrap().starts_with("process 102 "), "{:?}", procs.shown().status());
+        assert_eq!(click(&mut procs, "102 worker", w, h), (false, 2), "it is shown");
+        assert_eq!(click(&mut procs, "P next", w, h), (true, 3));
+        assert_eq!(click(&mut procs, "processes", w, h), (false, 3));
+        if fit < 12 {
+            let bar = screen(&mut procs, w, h).lines().next().unwrap().to_string();
+            let hidden = (0..12).filter(|i| !bar.contains(&format!("{} worker", 100 + i))).collect::<Vec<_>>();
+            let after = *hidden.iter().find(|&&i| i > 3).unwrap();
+            assert_eq!(click(&mut procs, "›", w, h), (true, after));
+        }
+        procs.active = 3;
+        procs.handle_key(key('/'));
+        assert_eq!(click(&mut procs, "102 worker", w, h), (false, 3));
+        procs.handle_key(KeyEvent::from(KeyCode::Esc));
+    }
 }

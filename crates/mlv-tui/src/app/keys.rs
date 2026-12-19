@@ -6,7 +6,7 @@ use mlv_core::walk::WalkBound;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::app::grid::LineTarget;
-use crate::app::{App, FindingsKind, InspectorView, Prompt, PromptKind, Tab};
+use crate::app::{App, FindingsKind, InspectorView, Order, Prompt, PromptKind, Tab};
 use crate::eventfilter::EventFilter;
 use crate::heapview::{self, SitesLine, Solo};
 use crate::palette::ColorMode;
@@ -300,11 +300,7 @@ impl App {
 
     fn handle_mappings_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Char('s') => {
-                self.mappings.sort = self.mappings.sort.next(self.core.is_some());
-                self.mappings.selected = 0;
-                self.set_status(format!("sorted by {}", self.mappings.sort.label()));
-            }
+            KeyCode::Char('s') => self.sort_by(Order::Mappings(self.mappings.sort.next(self.core.is_some()))),
             KeyCode::Enter => {
                 if let Some(start) = self.sorted_mappings().get(self.mappings.selected).map(|v| v.start) {
                     self.jump_to(start);
@@ -334,11 +330,7 @@ impl App {
                     "sites by function (L splits them by line)"
                 });
             }
-            KeyCode::Char('s') => {
-                self.sites.sort = self.sites.sort.next();
-                self.sites.selected = 0;
-                self.set_status(format!("sites sorted by {}", self.sites.sort.label()));
-            }
+            KeyCode::Char('s') => self.sort_by(Order::Sites(self.sites.sort.next())),
             KeyCode::Right | KeyCode::Char('l') => {
                 let Some(line) = self.sites_lines().into_iter().nth(self.sites.selected) else { return };
                 match line {

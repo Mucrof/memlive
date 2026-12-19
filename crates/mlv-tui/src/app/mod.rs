@@ -47,7 +47,7 @@ mod grid;
 mod hex;
 mod jobs;
 mod keys;
-mod mouse;
+pub(crate) mod mouse;
 mod playback;
 mod save;
 mod screen;
@@ -63,6 +63,7 @@ pub use hex::{HEX_ROW_BYTES, HexSource, HexState, hex_top_limit, read_resident};
 pub use jobs::{BiographyNews, BiographyState, BiographyView, FindingsKind, FindingsState, FindingsView, Found};
 pub use keys::BIG_STEP;
 pub use screen::TakenScreen;
+pub(crate) use tabs::Order;
 pub use tabs::{EventsTab, HelpTab, InspectorView, MallocTab, MappingsTab, SitesTab, SortKey, ThreadsTab};
 
 const STATUS_TTL: Duration = Duration::from_secs(4);
@@ -1184,6 +1185,10 @@ impl App {
     /// too, and the diff mode a baseline of its own; otherwise the color
     /// mode stays as it was.
     pub fn adopt_look(&mut self, other: &App) {
+        // Where this session took clicks, and what the mouse did there, when it
+        // was shown last.
+        self.spots.get_mut().clear();
+        self.pointer = mouse::Pointer::default();
         (self.tab, self.help.from) = (other.tab, other.help.from);
         let mode = other.color_mode;
         if mode != ColorMode::Diff && (!mode.is_heap() || self.live.heap().since_ns.is_some()) {

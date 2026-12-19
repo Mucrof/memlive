@@ -134,6 +134,13 @@ impl App {
                     self.press_key(KeyCode::Enter);
                 }
             }
+            // Where the titles stand can have changed with the first click.
+            Spot::Order(_) if again => return false,
+            Spot::Order(order) => self.sort_by(order),
+            // A click that only meant to bring the terminal to the front must
+            // not end the session.
+            Spot::Key(KeyCode::Char('q')) => self.set_status("q quits: press it, a click does not"),
+            Spot::Key(key) => self.press_key(key),
             Spot::Time(timeline) => {
                 self.pointer.held = Some(Held::Time);
                 let moved = self.point_at_time(timeline, columns);

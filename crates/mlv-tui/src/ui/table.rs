@@ -10,8 +10,9 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState};
 
-use crate::app::App;
+use crate::app::{App, Order};
 use crate::lists::List;
+use crate::spots::Spot;
 use crate::ui::fit::{cut_marked, drop_until, joined, numbers_whole};
 use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, dim, note_rows, table_block};
 
@@ -29,13 +30,15 @@ pub(super) struct Column {
     wants: u16,
     /// Whatever is cut in it ends with an ellipsis, a name too.
     marked: bool,
+    /// The order that a click on its title gives the list.
+    order: Option<Order>,
 }
 
 impl Column {
     /// A column of `width`, whose longest value takes `needs`.
     pub(super) fn new(rank: u8, title: &'static str, width: u16, needs: u16) -> Self {
         let wants = needs.max(title.chars().count() as u16);
-        Self { rank, title, width: Constraint::Length(width), needs, wants, marked: false }
+        Self { rank, title, width: Constraint::Length(width), needs, wants, marked: false, order: None }
     }
 
     /// A column that takes what the others leave, at least `least`.
@@ -46,13 +49,18 @@ impl Column {
     /// The column of names, which takes what the others leave, at least
     /// `least`, and reads well from `wants` on.
     pub(super) fn names(title: &'static str, least: u16, wants: u16) -> Self {
-        Self { rank: 0, title, width: Constraint::Min(least), needs: least, wants, marked: false }
+        Self { rank: 0, title, width: Constraint::Min(least), needs: least, wants, marked: false, order: None }
     }
 
     /// The same column, where a name that is cut says so as a number does: its
     /// values end with what tells them apart, as a line number.
     pub(super) fn marked(self) -> Self {
         Self { marked: true, ..self }
+    }
+
+    /// The same column, by which the list can be sorted.
+    pub(super) fn sorts(self, order: Order) -> Self {
+        Self { order: Some(order), ..self }
     }
 }
 
@@ -204,8 +212,15 @@ pub(super) fn draw_listing_with(f: &mut Frame, area: Rect, app: &App, listing: L
     let mut state = TableState::default().with_offset(first).with_selected(selected);
     let heights = [Constraint::Min(0), Constraint::Length(notes.len() as u16)];
     let [with_titles, under] = Layout::vertical(heights).areas(block.inner(area));
+    let [titles, below_titles] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(with_titles);
+    let mut x = titles.x;
+    for &(i, width) in &shown {
+        if let Some(order) = columns[i].order {
+            app.note(Rect { x, width, ..titles }.intersection(titles), Spot::Order(order));
+        }
+        x += width + 1;
+    }
     if let Some(list) = list {
-        let [_, below_titles] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(with_titles);
         let from = from.unwrap_or(0);
         note_rows(app, below_titles, list, from + first..from + rows.len());
     }

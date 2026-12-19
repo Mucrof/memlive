@@ -2,9 +2,10 @@
 //! its place as it is drawn, so that a click goes to what is seen under the
 //! pointer: no second account of the screen has to agree with the one drawn.
 
+use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::{Position, Rect};
 
-use crate::app::Tab;
+use crate::app::{Order, Tab};
 use crate::lists::List;
 use crate::timeview::Columns;
 
@@ -15,6 +16,10 @@ pub(crate) enum Spot {
     Tab(Tab),
     /// A row of a list, by its place in the whole list.
     Row(List, usize),
+    /// The title of a column that the list can be sorted by.
+    Order(Order),
+    /// A key where the screen says what it does.
+    Key(KeyCode),
     /// The columns of a timeline.
     Time(Columns),
     /// A mark or an exec on it, with its name, by the time it was at.

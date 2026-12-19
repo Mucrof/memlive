@@ -1,9 +1,16 @@
 //! The hint line under the screen: the keys of what is shown, as many as
 //! fit, the least useful left out first, and the way to Help always last.
 
+use ratatui::Frame;
+use ratatui::crossterm::event::KeyCode;
+use ratatui::layout::Rect;
+use ratatui::text::Line;
+use ratatui::widgets::Paragraph;
+
 use crate::app::{App, Tab};
-use crate::ui::MIN_WIDTH_FOR_INSPECTOR;
+use crate::spots::Spot;
 use crate::ui::fit::drop_to_fit;
+use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, dim};
 
 /// A key and what it does, with its rank: when the line is too narrow,
 /// hints of a higher rank are left out first. They are shown in the order
@@ -149,13 +156,61 @@ fn hints_of_a_program(app: &App, width: u16) -> Vec<Hint> {
     }
 }
 
-/// The hint line for a width of `width` columns: " hjkl move  + - zoom …
-/// ? help".
-pub(super) fn line(app: &App, width: u16) -> String {
+/// Draws the hints that fit in `area`: " hjkl move  + - zoom … ? help".
+pub(super) fn draw(f: &mut Frame, area: Rect, app: &App) {
+    let mut items: Vec<_> = hints(app, area.width).into_iter().map(|(rank, keys, what)| (rank, (keys, what))).collect();
+    items.push((0, pinned(app)));
     let item = |keys: &str, what: &str| format!(" {keys} {what} ");
-    let mut items: Vec<(u8, String)> = hints(app, width).iter().map(|h| (h.0, item(h.1, h.2))).collect();
-    let (keys, what) = pinned(app);
-    items.push((0, item(keys, what)));
-    drop_to_fit(&mut items, width as usize, |items| items.iter().map(|(_, i)| i.chars().count()).sum());
-    items.into_iter().map(|(_, i)| i).collect::<String>().trim_end().to_string()
+    let wide = |(_, (keys, what)): &(u8, (&str, &str))| item(keys, what).chars().count();
+    drop_to_fit(&mut items, area.width as usize, |items| items.iter().map(wide).sum());
+    let mut text = String::new();
+    for (_, (keys, what)) in items {
+        note_keys(app, area, text.chars().count() as u16 + 1, keys, what);
+        text.push_str(&item(keys, what));
+    }
+    f.render_widget(Paragraph::new(Line::styled(text.trim_end().to_string(), dim())), area);
+}
+
+/// Has a click press the keys that a hint names on `line`: the `keys` from its
+/// column `x` on, and after them `what` they do, where that is one thing.
+pub(crate) fn note_keys(app: &App, line: Rect, x: u16, keys: &str, what: &str) {
+    let note = |from: usize, columns: usize, key: KeyCode| {
+        let area = Rect { x: line.x + x + from as u16, width: columns as u16, height: 1, ..line };
+        app.note(area.intersection(line), Spot::Key(key));
+    };
+    let mut named = Vec::new();
+    let mut from = 0;
+    for name in keys.split(' ') {
+        match key_named(name) {
+            Some(key) => named.push((from, name.chars().count(), key)),
+            // Letters in a row are a key each.
+            None => named.extend(name.chars().enumerate().map(|(i, c)| (from + i, 1, KeyCode::Char(c)))),
+        }
+        from += name.chars().count() + 1;
+    }
+    // Esc beside another key does the same.
+    if let [(.., key), rest @ ..] = &named[..]
+        && rest.iter().all(|(.., key)| *key == KeyCode::Esc)
+    {
+        note(from, what.chars().count(), *key);
+    }
+    named.into_iter().for_each(|(from, columns, key)| note(from, columns, key));
+}
+
+/// The key that the hints call `name`, unless that is several.
+fn key_named(name: &str) -> Option<KeyCode> {
+    let mut letters = name.chars();
+    match (name, letters.next(), letters.next()) {
+        ("Enter", ..) => Some(KeyCode::Enter),
+        ("Esc", ..) => Some(KeyCode::Esc),
+        ("Tab", ..) => Some(KeyCode::Tab),
+        ("Backspace", ..) => Some(KeyCode::Backspace),
+        ("Home", ..) => Some(KeyCode::Home),
+        ("End", ..) => Some(KeyCode::End),
+        ("space", ..) => Some(KeyCode::Char(' ')),
+        ("↑", ..) => Some(KeyCode::Up),
+        ("↓", ..) => Some(KeyCode::Down),
+        (_, Some(letter), None) => Some(KeyCode::Char(letter)),
+        _ => None,
+    }
 }

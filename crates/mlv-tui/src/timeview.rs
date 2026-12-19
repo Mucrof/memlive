@@ -18,7 +18,7 @@ use crate::history::{Extremes, Timeline};
 use crate::palette::to_color;
 use crate::spots::Spot;
 use crate::ui::fit::{Part, first_parts, fitted};
-use crate::ui::{CURSOR_RGB, clip, clock, dim, faint, format_count, put, time_state};
+use crate::ui::{CURSOR_RGB, clip, clock, dim, faint, format_count, note_keys, put, time_state};
 
 /// The narrowest window the full-screen timeline zooms in to.
 pub const MIN_SPAN_NS: u64 = 100_000_000;
@@ -355,6 +355,7 @@ pub fn draw_panel(f: &mut Frame, area: Rect, app: &App) {
         if title.chars().count() + more.chars().count() > room {
             break;
         }
+        note_keys(app, Rect { height: 1, ..area }, title.chars().count() as u16 + 3, keys, what);
         title.push_str(&more);
     }
     let Some(start) = tl.first() else {

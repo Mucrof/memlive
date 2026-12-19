@@ -16,19 +16,21 @@
 //! `bell`): the interface sleeps until something comes, rather than look at
 //! every stream many times a second.
 
+use std::ops::Range;
 use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
 use std::time::{Duration, Instant};
 
 use mlv_core::{Body, Message, Model};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::app::App;
+use crate::app::mouse::Presses;
 use crate::history::{Mode, Moment};
 use crate::messages::{SessionEnd, keep_heap};
 use crate::share::screen::off_screen;
@@ -157,6 +159,10 @@ pub struct Processes {
     footprint_shown: u64,
     /// The terminal's columns and rows, as drawn last.
     size: (u16, u16),
+    /// The process bar as drawn last, for clicks: the columns that stand for a
+    /// process, with its place in the list. Empty without a bar.
+    bar: Vec<(Range<u16>, usize)>,
+    presses: Presses,
 }
 
 /// What the screen shows, in short, as [`Processes::shown_key`] gives it.
@@ -207,6 +213,8 @@ impl Processes {
             footprint: Default::default(),
             footprint_shown: 0,
             size: (0, 0),
+            bar: Vec::new(),
+            presses: Default::default(),
         };
         p.sync_focus();
         p
@@ -695,9 +703,27 @@ impl Processes {
         cells
     }
 
-    /// The mouse acts on the session shown.
-    pub fn handle_mouse(&mut self, ev: ratatui::crossterm::event::MouseEvent) -> bool {
-        self.list[self.active].app.handle_mouse(ev)
+    /// The mouse acts on the session shown, and a click on the process bar above
+    /// it shows another.
+    pub fn handle_mouse(&mut self, ev: MouseEvent) -> bool {
+        self.handle_mouse_at(ev, Instant::now())
+    }
+
+    /// As [`Processes::handle_mouse`], for what happened at `now`.
+    pub fn handle_mouse_at(&mut self, ev: MouseEvent, now: Instant) -> bool {
+        if ev.kind != MouseEventKind::Down(MouseButton::Left) || ev.row > 0 || self.bar.is_empty() {
+            return self.shown().handle_mouse_at(ev, now);
+        }
+        // The bar goes with the process shown: a second press of a double click
+        // can find another one there.
+        let again = self.presses.press(ev.column, ev.row, now);
+        let clicked = self.bar.iter().find(|(columns, _)| columns.contains(&ev.column)).map(|&(_, i)| i);
+        if again || self.shown().prompt.is_some() {
+            return false;
+        }
+        let Some(i) = clicked.filter(|&i| i != self.active && i < self.list.len()) else { return false };
+        self.switch(i as isize - self.active as isize);
+        true
     }
 
     pub fn quit(&self) -> bool {
@@ -712,12 +738,15 @@ impl Processes {
             Some(tour) => tour.draw_below(f, self),
             None => f.area(),
         };
+        self.bar.clear();
         if self.list.len() < 2 {
             ui::draw_in(f, area, &mut self.list[self.active].app);
         } else {
             let bar = Rect { height: 1, ..area };
             let rest = Rect { y: area.y + 1, height: area.height.saturating_sub(1), ..area };
-            f.render_widget(Paragraph::new(self.bar_line(area.width as usize)), bar);
+            let line;
+            (line, self.bar) = self.bar_line(area.width as usize);
+            f.render_widget(Paragraph::new(line), bar);
             ui::draw_in(f, rest, &mut self.list[self.active].app);
         }
         ui::scrub(f.buffer_mut());
@@ -725,8 +754,10 @@ impl Processes {
 
     /// The process bar: each process with its state, the one shown
     /// highlighted. When they do not all fit, those nearest to the one
-    /// shown are kept, and the others counted.
-    fn bar_line(&self, width: usize) -> Line<'static> {
+    /// shown are kept, and the others counted. With it, the columns where a
+    /// click shows a process: on its entry, on a count of others the nearest
+    /// of them, and on the key that shows the next one, that one.
+    fn bar_line(&self, width: usize) -> (Line<'static>, Vec<(Range<u16>, usize)>) {
         let moment = self.moment();
         let entries: Vec<Vec<Span<'static>>> =
             self.list.iter().enumerate().map(|(i, p)| entry(p, i == self.active, moment)).collect();
@@ -753,18 +784,18 @@ impl Processes {
                 break;
             }
         }
-        let mut spans = vec![head];
-        if lo > 0 {
-            spans.push(Span::styled(format!("‹{lo} "), dim()));
+        let n = entries.len();
+        let before = (lo > 0).then(|| (vec![Span::styled(format!("‹{lo} "), dim())], lo - 1));
+        let after = (hi < n).then(|| (vec![Span::styled(format!(" {}›", n - hi), dim())], hi));
+        let shown = entries.into_iter().zip(0..).skip(lo).take(hi - lo);
+        let parts = before.into_iter().chain(shown).chain(after).chain([(vec![tail], (self.active + 1) % n)]);
+        let (mut line, mut places) = (Line::from(head), Vec::new());
+        for (spans, shows) in parts {
+            let from = line.width() as u16;
+            spans.into_iter().for_each(|span| line.push_span(span));
+            places.push((from..line.width() as u16, shows));
         }
-        for e in &entries[lo..hi] {
-            spans.extend(e.iter().cloned());
-        }
-        if hi < entries.len() {
-            spans.push(Span::styled(format!(" {}›", entries.len() - hi), dim()));
-        }
-        spans.push(tail);
-        Line::from(spans)
+        (line, places)
     }
 }
 

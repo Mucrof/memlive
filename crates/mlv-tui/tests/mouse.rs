@@ -11,8 +11,8 @@ use mlv_core::vma::classify;
 use mlv_core::walk::{HeapWalk, WalkedArena};
 use mlv_core::{Body, Event, Message, Perms, Source, Vma};
 use mlv_format::biography::Biography;
-use mlv_tui::app::{BiographyState, BiographyView, FindingsKind, FindingsState, FindingsView, Found, Tab};
-use mlv_tui::heapview::Solo;
+use mlv_tui::app::{BiographyState, BiographyView, FindingsKind, FindingsState, FindingsView, Found, SortKey, Tab};
+use mlv_tui::heapview::{SiteSort, Solo};
 use mlv_tui::{App, TargetSummary, ui};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -353,6 +353,108 @@ fn a_question_takes_the_mouse() {
     Screen::of(&mut app, SIZES[0]);
     assert!(click(&mut app, screen.at("lib05.so")));
     assert_eq!(app.mappings.selected, 7);
+}
+
+/// The keys that the last line names are pressed by a click on them, and so is
+/// a lone key by one on what it does. Where several keys stand together, each
+/// is its own.
+#[test]
+fn a_click_presses_the_keys_named() {
+    for size in SIZES {
+        let mut app = program();
+        let last = size.1 - 1;
+        let screen = Screen::of(&mut app, size);
+        let zoom = screen.within(last, "+ - zoom");
+        let cell = app.grid.bytes_per_cell;
+        assert!(click(&mut app, zoom));
+        assert_eq!(app.grid.bytes_per_cell, cell / 4, "+ at {size:?}");
+        // A message would lie over the keys.
+        app.clear_status();
+        Screen::of(&mut app, size);
+        assert!(!click(&mut app, (zoom.0 + 5, last)), "`zoom` is neither + nor -");
+        for times in 1..=3 {
+            assert!(click(&mut app, (zoom.0 + 2, last)));
+            assert_eq!(app.grid.bytes_per_cell, (cell / 4) << (2 * times), "- again and again, at {size:?}");
+            app.clear_status();
+            Screen::of(&mut app, size);
+        }
+        app.clear_status();
+        let screen = Screen::of(&mut app, size);
+        // The second of the four.
+        let (x, cursor) = (screen.within(last, "hjkl move").0, app.grid.cursor);
+        assert!(click(&mut app, (x + 1, last)));
+        assert_ne!(app.grid.cursor, cursor, "j at {size:?}");
+        let color = app.color_mode;
+        Screen::of(&mut app, size);
+        click(&mut app, (screen.within(last, "c color").0 + 4, last));
+        assert_ne!(app.color_mode, color, "at {size:?}");
+        app.clear_status();
+        let help = Screen::of(&mut app, size).within(last, "? help");
+        click(&mut app, (help.0 + 3, last));
+        assert_eq!(app.tab, Tab::Help, "at {size:?}");
+        let back = Screen::of(&mut app, size).within(last, "? Esc back");
+        click(&mut app, (back.0 + 2, last));
+        assert_eq!(app.tab, Tab::Map, "at {size:?}");
+        // One key that a stray click must not press.
+        let screen = Screen::of(&mut app, size);
+        click(&mut app, (screen.within(last, "q quit").0 + 2, last));
+        assert!(!app.quit && app.status().unwrap().contains("q quits"), "{:?}", app.status());
+    }
+}
+
+/// So are the keys on the timeline's border.
+#[test]
+fn the_timelines_border_names_keys_to_click() {
+    // On a small terminal it has no room for them beside where the time stands.
+    for size in [SIZES[1], SIZES[2]] {
+        let mut app = program();
+        let at = Screen::of(&mut app, size).at("t full screen");
+        assert!(click(&mut app, at), "at {size:?}");
+        assert!(app.time_view.is_some(), "at {size:?}");
+        press_key(&mut app, KeyCode::Char('t'));
+        let pause = Screen::of(&mut app, size).within(at.1, "space pause");
+        assert!(click(&mut app, (pause.0 + 7, at.1)));
+        assert!(!app.following(), "at {size:?}");
+    }
+}
+
+/// A click on a column's title sorts the list by it, where the list can be. On
+/// the others it does nothing.
+#[test]
+fn a_click_on_a_columns_title_sorts_by_it() {
+    for size in SIZES {
+        let mut app = program();
+        app.tab = Tab::Mappings;
+        press_key(&mut app, KeyCode::End);
+        let screen = Screen::of(&mut app, size);
+        for (title, sort) in [("size", SortKey::Size), ("RSS", SortKey::Rss), ("start", SortKey::Address)] {
+            let at = screen.within(4, title);
+            assert!(click(&mut app, at), "{title} at {size:?}");
+            assert_eq!((app.mappings.sort, app.mappings.selected), (sort, 0), "{title} at {size:?}");
+            assert!(app.status().unwrap().starts_with("sorted by "));
+            app.clear_status();
+        }
+        assert!(!click(&mut app, screen.within(4, "perm")));
+        app.tab = Tab::Sites;
+        let screen = Screen::of(&mut app, size);
+        for (title, sort) in [("blocks", SiteSort::Count), ("live", SiteSort::Live)] {
+            assert!(click(&mut app, screen.within(4, title)), "{title} at {size:?}");
+            assert_eq!(app.sites.sort, sort, "{title} at {size:?}");
+        }
+        assert!(!click(&mut app, screen.within(4, "site")));
+    }
+}
+
+/// The badge that counts the messages not read opens Help, which lists them.
+#[test]
+fn a_click_on_the_unread_messages_shows_them() {
+    let mut app = program();
+    let warning = Body::Warning { from: mlv_core::Collector::Walker, text: "the heap could not be walked".into() };
+    app.ingest(Message::Events(vec![Event::new(3 * S, Source::Walker, warning)]));
+    app.clear_status();
+    let at = Screen::of(&mut app, SIZES[1]).at("⚠ 1");
+    assert!(click(&mut app, at));
+    assert_eq!(app.tab, Tab::Help);
 }
 
 /// The rows of a list hold still while the selected one moves among them. The

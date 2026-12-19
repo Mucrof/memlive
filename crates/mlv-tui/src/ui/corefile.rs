@@ -5,16 +5,18 @@
 
 use mlv_core::units::format_size_short;
 use ratatui::Frame;
+use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 
-use crate::app::App;
+use crate::app::{App, Order, SortKey};
 use crate::corestack::{CoreFrame, StackRow};
 use crate::coreview::{CoreThread, CoreView};
 use crate::lists::List;
 use crate::palette::{kind_rgb, to_color};
+use crate::spots::Spot;
 use crate::ui::fit::wrapped;
 use crate::ui::table::{Column, ListRow, Listing, Rest, draw_listing_with, rows_shown, shows_all};
 use crate::ui::{
@@ -86,7 +88,11 @@ pub(super) fn draw_panel(f: &mut Frame, area: Rect, app: &App, core: &CoreView) 
             // The last line says that there is more.
             let hint = if more > 0 && i == last { format!(" (and {more} more: ?)") } else { String::new() };
             let room = (inner.width as usize).saturating_sub(hint.len());
-            Line::from(vec![Span::styled(clip(&format!(" {text}"), room), style), Span::styled(hint, dim())])
+            let text = clip(&format!(" {text}"), room);
+            let x = inner.x + text.chars().count() as u16;
+            let place = Rect { x, y: inner.y + i as u16, width: hint.len() as u16, height: 1 };
+            app.note(place, Spot::Key(KeyCode::Char('?')));
+            Line::from(vec![Span::styled(text, style), Span::styled(hint, dim())])
         })
         .collect();
     f.render_widget(Paragraph::new(drawn), inner);
@@ -94,14 +100,14 @@ pub(super) fn draw_panel(f: &mut Frame, area: Rect, app: &App, core: &CoreView) 
 
 /// The columns of the mappings, with addresses of `digits`.
 fn mapping_columns(digits: usize) -> Vec<Column> {
-    let digits = digits as u16;
+    let (digits, by) = (digits as u16, Order::Mappings);
     vec![
-        Column::new(0, "start", digits, digits),
-        Column::new(4, "end", digits, digits),
-        Column::new(0, "size", 7, 7),
+        Column::new(0, "start", digits, digits).sorts(by(SortKey::Address)),
+        Column::new(4, "end", digits, digits).sorts(by(SortKey::Address)),
+        Column::new(0, "size", 7, 7).sorts(by(SortKey::Size)),
         Column::new(0, "perm", 4, 4),
         Column::new(3, "kind", 14, 13),
-        Column::new(1, "in core", 7, 7),
+        Column::new(1, "in core", 7, 7).sorts(by(SortKey::InCore)),
         Column::new(2, "from file", 9, 7),
         Column::new(0, "not known", 9, 7),
         Column::names("name", 20, 24),

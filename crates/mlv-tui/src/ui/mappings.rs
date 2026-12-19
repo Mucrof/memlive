@@ -6,7 +6,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use crate::app::App;
+use crate::app::{App, Order, SortKey};
 use crate::heapview::call_site_name;
 use crate::lists::List;
 use crate::palette::{kind_rgb, to_color};
@@ -16,16 +16,16 @@ use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, addr_text, address_digits, clip, mappin
 /// The columns, with addresses of `digits`, and with who made each mapping
 /// if `made`.
 fn columns(digits: usize, made: bool) -> Vec<Column> {
-    let digits = digits as u16;
+    let (digits, by) = (digits as u16, Order::Mappings);
     let mut columns = vec![
-        Column::new(0, "start", digits, digits),
-        Column::new(3, "end", digits, digits),
-        Column::new(0, "size", 7, 7),
+        Column::new(0, "start", digits, digits).sorts(by(SortKey::Address)),
+        Column::new(3, "end", digits, digits).sorts(by(SortKey::Address)),
+        Column::new(0, "size", 7, 7).sorts(by(SortKey::Size)),
         Column::new(0, "perm", 4, 4),
         Column::new(0, "kind", 14, 13),
-        Column::new(0, "RSS", 7, 7),
+        Column::new(0, "RSS", 7, 7).sorts(by(SortKey::Rss)),
         Column::new(1, "PSS", 7, 7),
-        Column::new(2, "swap", 7, 7),
+        Column::new(2, "swap", 7, 7).sorts(by(SortKey::Swap)),
     ];
     if made {
         columns.push(Column::new(4, "made by", MADE_BY_WIDTH as u16, MADE_BY_WIDTH as u16));

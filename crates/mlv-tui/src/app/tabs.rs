@@ -48,6 +48,13 @@ impl SortKey {
     }
 }
 
+/// An order of a tab's list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Order {
+    Mappings(SortKey),
+    Sites(SiteSort),
+}
+
 /// The Mappings tab's state.
 pub struct MappingsTab {
     pub selected: usize,
@@ -130,6 +137,20 @@ impl App {
             Tab::Events if biography() => Some(List::Biography),
             Tab::Malloc => Some(List::Arenas),
             Tab::Map | Tab::Events | Tab::Stats | Tab::Help => None,
+        }
+    }
+
+    /// Sorts a tab's list by `order`, from its first row on.
+    pub(super) fn sort_by(&mut self, order: Order) {
+        match order {
+            Order::Mappings(by) => {
+                (self.mappings.sort, self.mappings.selected) = (by, 0);
+                self.set_status(format!("sorted by {}", by.label()));
+            }
+            Order::Sites(by) => {
+                (self.sites.sort, self.sites.selected) = (by, 0);
+                self.set_status(format!("sites sorted by {}", by.label()));
+            }
         }
     }
 
