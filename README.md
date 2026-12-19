@@ -161,8 +161,9 @@ it is and what: unmapped, reserved without access, or memlive's own.
 | `S` | save the screen as a picture, for a browser |
 | `1`–`8`, `?`, `q` | switch tabs, help, quit |
 
-The Help tab lists every key, and the mouse works too: click a tab, a row or
-a cell, double-click for Enter, drag to select, scroll to zoom.
+The Help tab lists every key, and the mouse works too: click a tab, a row, a
+cell or a moment on the timeline, double-click for Enter, drag to select or to
+go through time, scroll to zoom.
 
 ## Record and replay
 

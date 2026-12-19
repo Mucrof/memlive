@@ -407,15 +407,20 @@ A click does what the thing under the pointer is for:
   function goes into the call stack.
 - On the map, a click moves the cursor, a double click zooms in, and a
   drag selects.
+- On the timeline, a click shows that moment, paused, and a drag goes
+  through time. The right end is the present again. A click on a mark or its
+  name goes to the mark's very moment. In the full-screen timeline, a click or
+  a drag moves the cursor, and a double click shows its moment.
 - A message goes away.
 
 While a question stands on the last line, the mouse does nothing until it is
 answered.
 
-The wheel scrolls lists and zooms the map, at the cell under the pointer. A
-zoom moves that cell to another column, so while the pointer stays still the
-wheel keeps zooming at that same cell, as Enter and `-` do at the cursor.
-Zooming in, the cursor lands inside the cell where `z` says, as with `+`.
+The wheel scrolls lists, and zooms the map and the full-screen timeline at
+what is under the pointer. A zoom of the map moves the cell there to another
+column, so while the pointer stays still the wheel keeps zooming at that same
+cell, as Enter and `-` do at the cursor. Zooming in, the cursor lands inside
+the cell where `z` says, as with `+`.
 
 Most terminals select text while Shift is held. `MEMLIVE_NO_MOUSE=1` leaves
 the mouse to the terminal. In tmux, mouse events reach memlive only with

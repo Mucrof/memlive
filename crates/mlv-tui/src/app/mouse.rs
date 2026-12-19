@@ -11,6 +11,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, Mous
 use crate::app::{App, Tab};
 use crate::lists::List;
 use crate::spots::Spot;
+use crate::timeview::Columns;
 
 /// The longest time between the two presses of a double click, as long as most
 /// desktops have it.
@@ -19,14 +20,26 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 /// What the mouse did last, which says what it does next.
 #[derive(Debug, Default)]
 pub(super) struct Pointer {
-    /// The cell a press of the left button went to, while it is held: a drag
-    /// from there selects.
-    drag_from: Option<u64>,
+    /// What a press of the left button went to, while it is held.
+    held: Option<Held>,
+    /// The column of the timeline that a drag came to, until the moment there
+    /// is shown (see [`App::catch_up`]).
+    dragged_to: Option<(Columns, u16)>,
     presses: Presses,
     /// The pointer's column and row at the wheel's last zoom of the map, and
     /// the cursor that zoom left. The next turn there zooms at the cursor
     /// again, unless something else moved it.
     wheel_at: Option<(u16, u16, u64)>,
+}
+
+/// What a drag goes on from.
+#[derive(Clone, Copy, Debug)]
+enum Held {
+    /// A cell of the map: a drag selects.
+    Cell(u64),
+    /// The timeline: a drag takes the playhead along, or the cursor of the
+    /// full-screen one.
+    Time,
 }
 
 /// When and where the left button was pressed last, while the next press there
@@ -68,6 +81,9 @@ impl App {
     pub fn handle_mouse_at(&mut self, ev: MouseEvent, now: Instant) -> bool {
         let (x, y) = (ev.column, ev.row);
         self.pointer.presses.pointer_at(x, y);
+        if !matches!(ev.kind, MouseEventKind::Drag(_) | MouseEventKind::Up(_) | MouseEventKind::Moved) {
+            self.catch_up();
+        }
         let acted = match ev.kind {
             MouseEventKind::Moved => {
                 // A pointer moved to another cell points anew.
@@ -77,7 +93,7 @@ impl App {
                 false
             }
             MouseEventKind::Up(_) => {
-                self.pointer.drag_from = None;
+                self.pointer.held = None;
                 false
             }
             // Until it is answered, a question takes no other input.
@@ -100,13 +116,14 @@ impl App {
         let again = self.pointer.presses.press(x, y, now);
         let spot = self.spots.borrow().at(x, y);
         match spot {
-            Some((_, spot)) => self.click(spot, again),
+            Some((area, spot)) => self.click(spot, x - area.x, again),
             None => self.click_map(x, y, again),
         }
     }
 
-    /// A click on `spot`, or the second one of a double click (`again`).
-    fn click(&mut self, spot: Spot, again: bool) -> bool {
+    /// A click on `spot`, so many `columns` into it, or the second one of a
+    /// double click (`again`).
+    fn click(&mut self, spot: Spot, columns: u16, again: bool) -> bool {
         match spot {
             // The titles may have moved as the first click showed its tab.
             Spot::Tab(_) if again => return false,
@@ -114,6 +131,21 @@ impl App {
             Spot::Row(list, row) => {
                 self.select_row(list, row);
                 if again {
+                    self.press_key(KeyCode::Enter);
+                }
+            }
+            Spot::Time(timeline) => {
+                self.pointer.held = Some(Held::Time);
+                let moved = self.point_at_time(timeline, columns);
+                if again && self.time_view.is_some() {
+                    self.press_key(KeyCode::Enter);
+                }
+                return moved || again;
+            }
+            Spot::Mark(t) => {
+                self.pointer.held = Some(Held::Time);
+                self.point_at_mark(t);
+                if again && self.time_view.is_some() {
                     self.press_key(KeyCode::Enter);
                 }
             }
@@ -144,15 +176,29 @@ impl App {
         if again {
             self.press_key(KeyCode::Enter);
         } else {
-            self.pointer.drag_from = Some(addr);
+            self.pointer.held = Some(Held::Cell(addr));
         }
         true
     }
 
     /// The pointer moved with the left button held.
     fn drag(&mut self, x: u16, y: u16) -> bool {
+        let from = match self.pointer.held {
+            Some(Held::Cell(from)) => from,
+            // Wherever the pointer is by now, its column counts.
+            Some(Held::Time) => {
+                let Some((area, timeline)) = self.spots.get_mut().timeline() else { return false };
+                let column = x.saturating_sub(area.x).min(timeline.last());
+                if self.time_view.is_some() {
+                    return self.point_at_time(timeline, column);
+                }
+                self.pointer.dragged_to = Some((timeline, column));
+                return false;
+            }
+            None => return false,
+        };
         let cell = if self.on_map() { self.cell_at(x, y) } else { None };
-        let (Some(from), Some(addr)) = (self.pointer.drag_from, cell) else { return false };
+        let Some(addr) = cell else { return false };
         if addr != from && self.selection.is_none() {
             self.selection = Some(from);
             self.set_status("selecting: Z fits it, B tells its biography, p who points into it; Esc ends it");
@@ -161,18 +207,37 @@ impl App {
         true
     }
 
+    /// Shows the moment that a drag along the timeline has come to, if it is
+    /// not shown yet, and returns whether anything changed. The loop asks for it
+    /// before each frame, and a key counts from there: every moment on the way
+    /// would be looked up in the recording, which can take longer than the
+    /// pointer takes to go on.
+    pub fn catch_up(&mut self) -> bool {
+        let Some((timeline, column)) = self.pointer.dragged_to.take() else { return false };
+        let moved = self.point_at_time(timeline, column);
+        if moved {
+            self.touch_contents();
+            self.sync_focus(true);
+        }
+        moved
+    }
+
     /// The wheel was turned, away from the user if `up`.
     fn wheel(&mut self, x: u16, y: u16, up: bool) -> bool {
         if self.on_map() {
             return self.zoom_at(x, y, up);
         }
-        let list = self.list().filter(|_| self.time_view.is_none());
-        match (list, self.time_view.is_some(), up) {
-            (Some(list), _, _) => self.scroll_list(list, if up { -1 } else { 1 }),
-            (None, true, true) => self.press_key(KeyCode::Char('+')),
-            (None, true, false) => self.press_key(KeyCode::Char('-')),
-            (None, false, true) => self.press_key(KeyCode::Char('k')),
-            (None, false, false) => self.press_key(KeyCode::Char('j')),
+        if self.time_view.is_some() {
+            // At the moment under the pointer, as the map at the cell there.
+            let spot = self.spots.get_mut().at(x, y);
+            if let Some((area, Spot::Time(timeline))) = spot {
+                self.point_at_time(timeline, x - area.x);
+            }
+            self.press_key(KeyCode::Char(if up { '+' } else { '-' }));
+        } else if let Some(list) = self.list() {
+            self.scroll_list(list, if up { -1 } else { 1 });
+        } else {
+            self.press_key(KeyCode::Char(if up { 'k' } else { 'j' }));
         }
         true
     }

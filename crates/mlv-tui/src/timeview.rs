@@ -16,6 +16,7 @@ use ratatui::widgets::Block;
 use crate::app::App;
 use crate::history::{Extremes, Timeline};
 use crate::palette::to_color;
+use crate::spots::Spot;
 use crate::ui::fit::{Part, first_parts, fitted};
 use crate::ui::{CURSOR_RGB, clip, clock, dim, faint, format_count, put, time_state};
 
@@ -126,8 +127,8 @@ impl TimeView {
 }
 
 /// `n` columns over `[from, from + span)`.
-#[derive(Clone, Copy, Debug)]
-struct Columns {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Columns {
     from: u64,
     span: u64,
     n: u16,
@@ -143,12 +144,21 @@ impl Columns {
     }
 
     /// The column of `t`; times outside the window go to its edges.
-    fn x_of(&self, t: u64) -> u16 {
+    pub(crate) fn x_of(&self, t: u64) -> u16 {
         let x = t.saturating_sub(self.from) as u128 * self.n as u128 / self.span as u128;
         x.min(self.n as u128 - 1) as u16
     }
 
-    fn shows(&self, t: u64) -> bool {
+    /// The first moment of column `x`, or of the last one for those after it.
+    pub(crate) fn time_of(&self, x: u16) -> u64 {
+        self.from + (self.last().min(x) as u128 * self.span as u128).div_ceil(self.n as u128) as u64
+    }
+
+    pub(crate) fn last(&self) -> u16 {
+        self.n - 1
+    }
+
+    pub(crate) fn shows(&self, t: u64) -> bool {
         t >= self.from && t <= self.to()
     }
 }
@@ -380,7 +390,8 @@ pub fn draw_panel(f: &mut Frame, area: Rect, app: &App) {
         }
     }
     let marks_y = inner.y + inner.height - 1;
-    draw_moments(buf, x0, marks_y, cols, tl);
+    app.note(Rect { x: x0, width, ..inner }, Spot::Time(cols));
+    draw_moments(buf, x0, marks_y, cols, app);
     // Drawn last, so that nothing covers it.
     put(buf, x0 + playhead, marks_y, "▲", playhead_style(app));
 }
@@ -453,15 +464,19 @@ impl Moment {
 /// before the next thing drawn. Execs and the user's marks are named
 /// first, and their names may cover the program's marks, which can come
 /// many a second: those are ticks, so that a crowd of them stays quiet,
-/// named only where there is room.
-fn draw_moments(buf: &mut Buffer, x0: u16, y: u16, cols: Columns, tl: &Timeline) {
+/// named only where there is room. A click on either finds the moment.
+fn draw_moments(buf: &mut Buffer, x0: u16, y: u16, cols: Columns, app: &App) {
+    let tl = &app.timeline;
     let crowd = crowded(tl, cols);
-    let mut points: Vec<(u16, Moment, &str)> = tl
+    let mut points: Vec<(u16, Moment, &str, u64)> = tl
         .marks
         .iter()
         .filter(|m| cols.shows(m.t) && (m.own || !crowd))
-        .map(|m| (cols.x_of(m.t), if m.own { Moment::Own } else { Moment::Program }, &*m.label))
-        .chain(tl.execs.iter().filter(|(t, _)| cols.shows(*t)).map(|(t, name)| (cols.x_of(*t), Moment::Exec, &**name)))
+        .map(|m| (cols.x_of(m.t), if m.own { Moment::Own } else { Moment::Program }, &*m.label, m.t))
+        .chain(
+            (tl.execs.iter().filter(|(t, _)| cols.shows(*t)))
+                .map(|(t, name)| (cols.x_of(*t), Moment::Exec, &**name, *t)),
+        )
         .collect();
     // One glyph a column: the one named first.
     points.sort_by_key(|p| (p.0, p.1));
@@ -470,14 +485,14 @@ fn draw_moments(buf: &mut Buffer, x0: u16, y: u16, cols: Columns, tl: &Timeline)
     // What stops a name: for the program's marks, any glyph; for the
     // others, only theirs. Names stop every name after them.
     let (mut taken, mut blocked, mut covered) = (vec![false; w], vec![false; w], vec![false; w]);
-    for &(x, kind, _) in &points {
+    for &(x, kind, ..) in &points {
         taken[x as usize] = true;
         blocked[x as usize] = kind != Moment::Program;
     }
     let mut order: Vec<usize> = (0..points.len()).collect();
     order.sort_by_key(|&i| (points[i].1, points[i].0));
     for i in order {
-        let (x, kind, label) = points[i];
+        let (x, kind, label, t) = points[i];
         let x = x as usize;
         if covered[x] {
             continue;
@@ -494,6 +509,7 @@ fn draw_moments(buf: &mut Buffer, x0: u16, y: u16, cols: Columns, tl: &Timeline)
             let text = clip(label, room);
             let n = text.chars().count();
             buf.set_string(x0 + x as u16 + 2, y, text, kind.glyph().1.not_bold());
+            app.note(Rect { x: x0 + x as u16, y, width: 2 + n as u16, height: 1 }, Spot::Mark(t));
             // With a blank after it, where a tick of the program's may
             // stand: a name glued to a tick reads as one word.
             for c in x + 1..(x + 3 + n).min(w) {
@@ -501,9 +517,10 @@ fn draw_moments(buf: &mut Buffer, x0: u16, y: u16, cols: Columns, tl: &Timeline)
             }
         }
     }
-    for (x, kind, _) in points.into_iter().filter(|p| !covered[p.0 as usize]) {
+    for (x, kind, _, t) in points.into_iter().filter(|p| !covered[p.0 as usize]) {
         let (glyph, style) = kind.glyph();
         put(buf, x0 + x, y, glyph, style);
+        app.note(Rect { x: x0 + x, y, width: 1, height: 1 }, Spot::Mark(t));
     }
 }
 
@@ -701,9 +718,10 @@ pub fn draw_full(f: &mut Frame, area: Rect, app: &App) {
         let text = format!("{n} marks by the program in view, too close to draw: + zooms in");
         buf.set_string(x0, marks_y, clip(&text, cols.n as usize), dim());
     }
-    draw_moments(buf, x0, marks_y, cols, tl);
     // The axis: a tick and a label at each round moment.
     let (axis_y, labels_y) = (marks_y + 1, marks_y + 2);
+    app.note(Rect { x: x0, y: inner.y + 1, width: cols.n, height: labels_y - inner.y }, Spot::Time(cols));
+    draw_moments(buf, x0, marks_y, cols, app);
     for x in 0..cols.n {
         put(buf, x0 + x, axis_y, "─", faint());
     }
@@ -806,6 +824,19 @@ mod tests {
         assert_eq!(c.short(15.1 * 1024.0 * 1024.0), "15.1M");
         let r = Curve { unit: Unit::PerSecond, ..c };
         assert_eq!(r.short(118_700.0), "118.7k");
+    }
+
+    /// What a click on a column finds is drawn there again.
+    #[test]
+    fn a_columns_first_moment_is_in_it() {
+        for (from, span, n) in [(0, 10 * S, 73), (7, 1_000_003, 113), (5 * S, 200, 200), (0, 86_400 * S, 238)] {
+            let cols = Columns::new(from, from + span, n);
+            for x in 0..n {
+                let t = cols.time_of(x);
+                assert!(cols.x_of(t) == x && (t == from || cols.x_of(t - 1) == x - 1), "{cols:?}: {x}");
+            }
+            assert_eq!(cols.time_of(n), cols.time_of(n - 1));
+        }
     }
 
     #[test]

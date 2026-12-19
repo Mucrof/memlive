@@ -263,6 +263,7 @@ fn event_loop(
                 Next::Event(_) => dirty = true,
             }
         }
+        dirty |= procs.shown().catch_up();
         if procs.quit() || LEAVE.load(Ordering::Relaxed) {
             return Ok(());
         }

@@ -13,6 +13,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::app::{App, BIG_STEP, Tab};
 use crate::heap_end::HeapEnd;
 use crate::history::{Mark, Mode, Moment, Sample, Watch, describe};
+use crate::timeview::Columns;
 
 impl App {
     /// Replays a recorded file, and the view starts at the end, showing the
@@ -233,7 +234,8 @@ impl App {
 
     /// Leaves the present for the latest recorded moment, paused.
     pub(super) fn enter_history(&mut self) -> bool {
-        if !matches!(self.mode, Mode::Live) {
+        // A frozen present has no past without a recording either.
+        if matches!(self.mode, Mode::History { .. }) {
             return true;
         }
         let Some(player) = self.player.as_mut() else {
@@ -421,11 +423,62 @@ impl App {
         };
         if self.enter_history() {
             self.seek(|p| p.seek_time(t));
-            let kept = self.view().captures().iter().find(|(at, _)| *at == t).map(|(_, c)| {
-                format!(", with the contents of {:#x}-{:#x} it kept (x at the cursor shows them)", c.start, c.end)
-            });
-            self.set_status(format!("{what} at +{:.1}s{}", self.timeline.rel(t), kept.unwrap_or_default()));
+            self.say_mark(t, &what);
         }
+    }
+
+    /// Says that the moment shown is that of the mark `what`, at `t`.
+    fn say_mark(&mut self, t: u64, what: &str) {
+        let kept = self.view().captures().iter().find(|(at, _)| *at == t).map(|(_, c)| {
+            format!(", with the contents of {:#x}-{:#x} it kept (x at the cursor shows them)", c.start, c.end)
+        });
+        self.set_status(format!("{what} at +{:.1}s{}", self.timeline.rel(t), kept.unwrap_or_default()));
+    }
+
+    /// A click on column `x` of a timeline, or a drag there, shows the moment
+    /// it stands for, paused, and the last column the present. In the
+    /// full-screen timeline, it takes the cursor there. Returns false where
+    /// that is so already.
+    pub(super) fn point_at_time(&mut self, columns: Columns, x: u16) -> bool {
+        let t = columns.time_of(x);
+        let playhead = self.playhead();
+        let (start, present) = (self.timeline.first().unwrap_or(t), self.timeline_end());
+        if let Some(view) = self.time_view.as_mut() {
+            let cursor = view.cursor_at(playhead, start, present);
+            if columns.shows(cursor) && columns.x_of(cursor) == x {
+                return false;
+            }
+            view.set_cursor(t, start, present);
+            return true;
+        }
+        match x == columns.last() {
+            true if self.following() => return false,
+            true => self.go_live(),
+            // A playhead held where it is stays at its very event.
+            false if columns.x_of(playhead) == x => return false,
+            false => self.go_to_time(t),
+        }
+        true
+    }
+
+    /// A click on the mark at `t` shows its moment, paused, or takes the
+    /// full-screen timeline's cursor there.
+    pub(super) fn point_at_mark(&mut self, t: u64) {
+        let Some((t, what)) = self.timeline.next_mark(t.saturating_sub(1)) else { return };
+        if self.time_view.is_some() {
+            self.show_mark_in_time_view(t, &what);
+        } else if self.enter_history() {
+            self.go_to_time(t);
+            self.say_mark(t, &what);
+        }
+    }
+
+    fn show_mark_in_time_view(&mut self, t: u64, what: &str) {
+        let (start, present) = (self.timeline.first().unwrap_or(t), self.timeline_end());
+        if let Some(view) = self.time_view.as_mut() {
+            view.set_cursor(t, start, present);
+        }
+        self.set_status(format!("{what} at +{:.3}s: Enter shows that moment", self.timeline.rel(t)));
     }
 
     /// Keys of the full-screen timeline (`t`). Returns false for those it
@@ -492,11 +545,7 @@ impl App {
                     self.timeline.next_mark(cursor)
                 };
                 match found {
-                    Some((t, what)) => {
-                        view.set_cursor(t, start, present);
-                        let text = format!("{what} at +{:.3}s: Enter shows that moment", self.timeline.rel(t));
-                        self.set_status(text);
-                    }
+                    Some((t, what)) => self.show_mark_in_time_view(t, &what),
                     None => self.set_status("no marks yet: m sets one"),
                 }
             }

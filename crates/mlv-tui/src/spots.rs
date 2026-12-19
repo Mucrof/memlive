@@ -6,6 +6,7 @@ use ratatui::layout::{Position, Rect};
 
 use crate::app::Tab;
 use crate::lists::List;
+use crate::timeview::Columns;
 
 /// What a click finds at its place.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -14,6 +15,10 @@ pub(crate) enum Spot {
     Tab(Tab),
     /// A row of a list, by its place in the whole list.
     Row(List, usize),
+    /// The columns of a timeline.
+    Time(Columns),
+    /// A mark or an exec on it, with its name, by the time it was at.
+    Mark(u64),
     /// A message, which can lie over the rows above the status line.
     Message,
     /// Something without a use for clicks, over what has one.
@@ -40,5 +45,12 @@ impl Spots {
     /// drawn there last.
     pub(crate) fn at(&self, x: u16, y: u16) -> Option<(Rect, Spot)> {
         self.0.iter().rev().find(|(area, _)| area.contains(Position { x, y })).copied()
+    }
+
+    /// Where the timeline is, and its columns.
+    pub(crate) fn timeline(&self) -> Option<(Rect, Columns)> {
+        self.0
+            .iter()
+            .find_map(|&(area, spot)| if let Spot::Time(columns) = spot { Some((area, columns)) } else { None })
     }
 }

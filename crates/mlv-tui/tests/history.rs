@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use mlv_core::vma::classify;
 use mlv_core::{Body, Counters, Event, Message, Perms, Source, Vma};
 use mlv_format::{Header, Player, Reader, Writer, WriterConfig};
+use mlv_tui::app::Tab;
 use mlv_tui::history::{BufferLimit, LimitBy, Mode, RecordingInfo};
 use mlv_tui::{App, TargetSummary};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -764,4 +765,278 @@ fn ctrl_s_says_why_it_saves_nothing() {
     assert_eq!(app.status(), Some("still saving to elsewhere.mlvr: one copy at a time"));
     drop(writer);
     std::fs::remove_file(&path).unwrap();
+}
+
+/// The timeline on terminals of three sizes, and the mouse on it: what is
+/// pointed at is found on the screen drawn.
+mod pointed_at {
+    use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    use super::*;
+
+    const SIZES: [(u16, u16); 3] = [(80, 24), (120, 44), (250, 70)];
+    const LEFT: MouseButton = MouseButton::Left;
+
+    fn drawn(app: &mut App, (w, h): (u16, u16)) -> Vec<Vec<char>> {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        term.draw(|f| mlv_tui::ui::draw(f, app)).unwrap();
+        let buf = term.backend().buffer();
+        (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol().chars().next().unwrap_or(' ')).collect()).collect()
+    }
+
+    fn text(row: &[char]) -> String {
+        row.iter().collect()
+    }
+
+    /// The row that holds `what`, and where in it that begins.
+    fn find(rows: &[Vec<char>], what: &str) -> (u16, u16) {
+        let found = rows.iter().enumerate().find_map(|(y, row)| {
+            let row = text(row);
+            row.find(what).map(|at| (row[..at].chars().count() as u16, y as u16))
+        });
+        found.unwrap_or_else(|| panic!("{what:?} is not on the screen"))
+    }
+
+    /// The panel's row of RSS, the first column of its curve, and the last.
+    fn curve(rows: &[Vec<char>]) -> (u16, u16, u16) {
+        let (_, title) = find(rows, "┌ timeline · ");
+        assert!(text(&rows[title as usize + 1]).starts_with("│RSS "));
+        (title + 1, 6, rows[0].len() as u16 - 2)
+    }
+
+    /// The column of the playhead, on the panel's row of marks.
+    fn playhead(rows: &[Vec<char>]) -> u16 {
+        find(rows, "▲").0
+    }
+
+    /// Does `kind` at `at`, at `seconds` after the start, with no more to come
+    /// before the next frame.
+    fn point(app: &mut App, kind: MouseEventKind, at: (u16, u16), seconds: f64) -> bool {
+        point_on(app, kind, at, seconds) | app.catch_up()
+    }
+
+    fn point_on(app: &mut App, kind: MouseEventKind, (column, row): (u16, u16), seconds: f64) -> bool {
+        thread_local!(static START: Instant = Instant::now());
+        let now = START.with(|start| *start + Duration::from_secs_f64(seconds));
+        app.handle_mouse_at(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE }, now)
+    }
+
+    fn replay(name: &str, events: &[Event]) -> App {
+        let path = temp(name);
+        record(&path, events);
+        let app = App::new(TargetSummary::default()).replaying(Player::new(Reader::open(&path).unwrap()));
+        std::fs::remove_file(&path).unwrap();
+        app
+    }
+
+    /// A click on the timeline takes the playhead there, and a drag takes it
+    /// along, wherever the pointer goes meanwhile: the moment shown is that of
+    /// the column under it. On every tab, as the panel is.
+    #[test]
+    fn the_playhead_goes_where_the_timeline_is_clicked_and_dragged() {
+        for (size, tab) in SIZES.into_iter().zip([Tab::Map, Tab::Mappings, Tab::Help]) {
+            let mut app = replay(&format!("pointed-{}", size.0), &session());
+            app.tab = tab;
+            let rows = drawn(&mut app, size);
+            let (y, first, last) = curve(&rows);
+            assert_eq!(playhead(&rows), last, "at its end");
+            let middle = first + (last - first) / 2;
+            assert!(point(&mut app, MouseEventKind::Down(LEFT), (middle, y), 0.0));
+            let rows = drawn(&mut app, size);
+            assert_eq!(playhead(&rows), middle, "at {size:?}");
+            assert_eq!(app.view().vma_count(), 5, "half of ten seconds: the mappings of seconds 1 to 5");
+            assert!(app.status().unwrap().contains("paused: space plays"), "{:?}", app.status());
+            // Off the panel, its column still counts.
+            for (x, at) in [(middle + 7, middle + 7), (first + 1, first + 1), (0, first), (middle, middle)] {
+                assert!(point(&mut app, MouseEventKind::Drag(LEFT), (x, 1), 1.0), "{x} at {size:?}");
+                assert_eq!(playhead(&drawn(&mut app, size)), at, "{x} at {size:?}");
+            }
+            assert!(!point(&mut app, MouseEventKind::Drag(LEFT), (middle, y), 1.0), "it is there already");
+            assert!(point(&mut app, MouseEventKind::Drag(LEFT), (size.0 - 1, 1), 1.0));
+            assert_eq!(app.playhead(), 10 * SEC, "past the right end, the end of the recording");
+            assert_eq!((app.tab, app.view().vma_count()), (tab, 9));
+            // Let go, the playhead stays.
+            point(&mut app, MouseEventKind::Up(LEFT), (middle, y), 1.0);
+            assert!(!point(&mut app, MouseEventKind::Drag(LEFT), (middle, y), 1.0));
+            assert_eq!(app.playhead(), 10 * SEC);
+            // The curves' names and the border are no moment.
+            for at in [(first - 1, y), (first, y - 1), (last + 1, y)] {
+                assert!(!point(&mut app, MouseEventKind::Down(LEFT), at, 2.0), "{at:?} at {size:?}");
+            }
+        }
+    }
+
+    /// Of a drag that goes on faster than frames are drawn, only where it has come
+    /// to is looked up in the recording. A key, or another click, counts from
+    /// there.
+    #[test]
+    fn a_fast_drag_looks_up_one_moment() {
+        let mut app = replay("fast", &session());
+        let (y, first, last) = curve(&drawn(&mut app, SIZES[1]));
+        point(&mut app, MouseEventKind::Down(LEFT), (last - 3, y), 0.0);
+        let at = app.playhead();
+        for x in (first..last - 3).rev() {
+            assert!(!point_on(&mut app, MouseEventKind::Drag(LEFT), (x, y), 1.0));
+            assert_eq!(app.playhead(), at);
+        }
+        point_on(&mut app, MouseEventKind::Up(LEFT), (first, y), 1.0);
+        assert!(app.catch_up() && !app.catch_up());
+        assert_eq!(app.playhead(), SEC, "the first moment recorded");
+        point(&mut app, MouseEventKind::Down(LEFT), (first, y), 2.0);
+        point_on(&mut app, MouseEventKind::Drag(LEFT), (first + (last - first) / 2, y), 3.0);
+        app.handle_key(key('.'));
+        assert_eq!(app.playhead(), 6 * SEC, "the event after the middle");
+    }
+
+    /// Of a running program, a click goes into the past, and one at the right
+    /// end back to the present, as a drag there does. The playhead that a press
+    /// finds where it is stays at its very event.
+    #[test]
+    fn the_right_end_of_the_timeline_is_the_present() {
+        for size in SIZES {
+            let (mut app, mut writer, path) = live_app_named(&format!("pointed-{}", size.0));
+            for e in session() {
+                feed(&mut app, &mut writer, e);
+            }
+            let (y, first, last) = curve(&drawn(&mut app, size));
+            assert!(!point(&mut app, MouseEventKind::Down(LEFT), (last, y), 0.0), "the present is shown");
+            assert!(app.following() && app.status().is_none());
+            assert!(point(&mut app, MouseEventKind::Down(LEFT), (first + 3, y), 1.0));
+            assert!(!app.following());
+            assert_eq!(playhead(&drawn(&mut app, size)), first + 3, "at {size:?}");
+            app.handle_key(key('.'));
+            let (at, column) = (app.playhead(), playhead(&drawn(&mut app, size)));
+            assert!(!point(&mut app, MouseEventKind::Down(LEFT), (column, y), 2.0));
+            assert_eq!(app.playhead(), at, "where `.` took it");
+            assert!(point(&mut app, MouseEventKind::Drag(LEFT), (last, y), 2.0));
+            assert!(app.following(), "at {size:?}");
+            assert!(point(&mut app, MouseEventKind::Drag(LEFT), (last - 4, y), 2.0));
+            assert!(!app.following(), "and back into the past without letting go");
+            point(&mut app, MouseEventKind::Up(LEFT), (last - 4, y), 2.0);
+            drawn(&mut app, size);
+            assert!(point(&mut app, MouseEventKind::Down(LEFT), (last, y), 3.0));
+            assert!(app.following());
+            writer.finish().unwrap();
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    /// A click on a mark, or on its name, shows its very moment, which lies
+    /// somewhere in its column. In the full-screen timeline it takes the cursor
+    /// there.
+    #[test]
+    fn a_click_on_a_mark_goes_to_it() {
+        let mut events = session();
+        let marked = 4 * SEC + 567_890_123;
+        let mark = |label: &str| Event::new(marked, Source::Launcher, Body::Mark { label: label.into() });
+        events.insert(8, mark("before the fall"));
+        for size in SIZES {
+            let mut app = replay(&format!("marked-{}", size.0), &events);
+            let (x, y) = find(&drawn(&mut app, size), "before the fall");
+            for x in [x - 2, x, x + 14] {
+                app.handle_key(key('^'));
+                drawn(&mut app, size);
+                assert!(point(&mut app, MouseEventKind::Down(LEFT), (x, y), x as f64));
+                assert_eq!(app.playhead(), marked, "{x} at {size:?}");
+                assert!(app.status().unwrap().contains("before the fall"), "{:?}", app.status());
+            }
+            app.handle_key(key('^'));
+            app.handle_key(key('t'));
+            let (x, y) = find(&drawn(&mut app, size), "◆ before the fall");
+            assert!(point(&mut app, MouseEventKind::Down(LEFT), (x, y), 900.0));
+            assert_eq!(app.time_view.as_ref().unwrap().cursor, Some(marked), "at {size:?}");
+            assert_eq!(app.playhead(), SEC, "nothing else moved");
+            assert!(point(&mut app, MouseEventKind::Down(LEFT), (x, y), 900.2));
+            assert_eq!(app.playhead(), marked, "a double click shows it");
+        }
+    }
+
+    /// In the full-screen timeline, a click moves the cursor, a drag takes it
+    /// along, and a double click shows its moment, as Enter does. The wheel
+    /// zooms at the moment under the pointer.
+    #[test]
+    fn the_full_screen_timeline_has_its_cursor_under_the_pointer() {
+        for size in SIZES {
+            let mut app = replay(&format!("full-{}", size.0), &session());
+            app.handle_key(key('t'));
+            let rows = drawn(&mut app, size);
+            let (_, y) = find(&rows, " RSS memory in RAM");
+            let (first, last) = (9, size.0 - 2);
+            // The white triangle on the axis, left of the playhead's at the end.
+            let cursor = |app: &mut App| {
+                let rows = drawn(app, size);
+                let axis =
+                    rows.iter().find(|row| text(row).contains("─┬") && text(row).contains('▲')).expect("the axis");
+                axis.iter().position(|c| *c == '▲').unwrap() as u16
+            };
+            let middle = first + (last - first) / 2;
+            assert!(point(&mut app, MouseEventKind::Down(LEFT), (middle, y + 1), 0.0));
+            assert_eq!((cursor(&mut app), app.playhead()), (middle, 10 * SEC), "at {size:?}");
+            assert!(point(&mut app, MouseEventKind::Drag(LEFT), (middle - 9, y + 2), 1.0));
+            assert_eq!((cursor(&mut app), app.playhead()), (middle - 9, 10 * SEC), "at {size:?}");
+            point(&mut app, MouseEventKind::Up(LEFT), (middle - 9, y + 2), 1.0);
+            let moment = app.time_view.as_ref().unwrap().cursor.unwrap();
+            for at in [5.0, 5.2] {
+                point(&mut app, MouseEventKind::Down(LEFT), (middle - 9, y + 2), at);
+                drawn(&mut app, size);
+            }
+            assert_eq!(app.playhead(), moment, "at {size:?}");
+            // The moment under the pointer stays there, zoom after zoom.
+            let at = (first + (last - first) / 4, y + 2);
+            for _ in 0..3 {
+                assert!(point(&mut app, MouseEventKind::ScrollUp, at, 9.0));
+                drawn(&mut app, size);
+            }
+            let view = app.time_view.clone().unwrap();
+            let (cursor, (from, to)) = (view.cursor.unwrap(), view.window(SEC, 10 * SEC));
+            assert_eq!(to - from, 9 * SEC / 8, "at {size:?}");
+            let quarter = SEC + 9 * SEC / 4;
+            assert!(
+                cursor.abs_diff(quarter) < 9 * SEC / 50 && (from..to).contains(&cursor),
+                "{cursor} in {from}..{to}"
+            );
+            let at_pointer = from + (to - from) * u64::from(at.0 - first) / u64::from(last - first + 1);
+            assert!(cursor.abs_diff(at_pointer) < (to - from) / 30, "{cursor} in {from}..{to} at {size:?}");
+        }
+    }
+
+    /// Without a recording there is no past to go to, paused or not, and the
+    /// click says so.
+    #[test]
+    fn without_a_recording_the_timeline_says_why_it_stays() {
+        let mut app = App::new(TargetSummary::default());
+        app.ingest(Message::Events(session()));
+        for paused in [false, true] {
+            if paused {
+                app.handle_key(key(' '));
+            }
+            let (y, first, _) = curve(&drawn(&mut app, SIZES[1]));
+            let at = app.playhead();
+            point(&mut app, MouseEventKind::Down(LEFT), (first + 9, y), if paused { 9.0 } else { 0.0 });
+            assert!(app.status().unwrap().starts_with("no recording in this session"), "{:?}", app.status());
+            assert_eq!((app.following(), app.playhead()), (!paused, at));
+        }
+    }
+
+    /// What lies over the timeline takes the clicks: the whole inspector, and a
+    /// long message, which a click clears.
+    #[test]
+    fn a_covered_timeline_takes_no_clicks() {
+        for size in SIZES {
+            let mut app = replay(&format!("covered-{}", size.0), &session());
+            let (y, first, _) = curve(&drawn(&mut app, size));
+            let at = (first + 9, y);
+            app.handle_key(key('e'));
+            drawn(&mut app, size);
+            assert!(!point(&mut app, MouseEventKind::Down(LEFT), at, 0.0), "at {size:?}");
+            app.handle_key(key('e'));
+            app.set_status("a message as long as several rows of the screen ".repeat(size.0 as usize / 8));
+            drawn(&mut app, size);
+            assert!(point(&mut app, MouseEventKind::Down(LEFT), at, 5.0), "at {size:?}");
+            assert_eq!((app.status(), app.playhead()), (None, 10 * SEC), "at {size:?}");
+            drawn(&mut app, size);
+            assert!(point(&mut app, MouseEventKind::Down(LEFT), at, 9.0), "at {size:?}");
+            assert!(app.playhead() < 10 * SEC);
+        }
+    }
 }

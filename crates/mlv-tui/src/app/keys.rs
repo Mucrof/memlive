@@ -17,6 +17,7 @@ pub const BIG_STEP: i64 = 8;
 
 impl App {
     pub fn handle_key(&mut self, key: KeyEvent) {
+        self.catch_up();
         // What a key changes is drawn before a click can be meant for it.
         self.spots.get_mut().clear();
         self.touch_contents();
