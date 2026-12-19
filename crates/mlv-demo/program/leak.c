@@ -4,7 +4,7 @@
 
 #include "demo.h"
 
-enum { PRODUCTS = 96, PICTURE = 100 << 10, PAGE = 6000 };
+enum { CATALOG = 9600 << 10, PAGE = 6000 };
 
 /* Twenty visitors a second, until a shop that nobody watches any more has
  * lost 50 MiB. */
@@ -15,15 +15,15 @@ struct session {
     char cart[1020];
 };
 
-static char *catalog[PRODUCTS];
+static char *catalog;
 static struct session *latest;
 
-/* Large, and kept for as long as the shop is open: no leak. */
+/* Large, and kept for as long as the shop is open: no leak. In one block, so
+ * that memlive never sees a part of it: on a slow machine, one that came block
+ * by block would be a site that only grew, too. */
 static void load_catalog(void) {
-    for (int i = 0; i < PRODUCTS; i++) {
-        catalog[i] = malloc(PICTURE);
-        memset(catalog[i], 'c', PICTURE);
-    }
+    catalog = malloc(CATALOG);
+    memset(catalog, 'c', CATALOG);
 }
 
 /* Small, and never freed: once the next visitor comes, nothing points to this

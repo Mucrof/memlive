@@ -611,6 +611,9 @@ pub(super) fn prepare_launch(
         ProgramIo::Asked(input) => {
             let mut cmd = launch::command(program, rest, None)?;
             cmd.stdin(input.try_clone().context("handing the program its input")?);
+            // On 64-bit ARM glibc's malloc asks for pages of 2 MiB for its
+            // heap. The tour speaks of the pages of 4 KiB it has elsewhere.
+            cmd.env("GLIBC_TUNABLES", "glibc.malloc.hugetlb=0");
             cmd
         }
     };

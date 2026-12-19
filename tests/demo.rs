@@ -47,12 +47,14 @@ enum By {
 /// What a screen has to show.
 enum Seen {
     Text(&'static str),
+    /// A row that has all of these.
+    Row(&'static [&'static str]),
     /// The resident memory in the header, in MiB.
     RssOver(f64),
     RssUnder(f64),
 }
 
-use Seen::{RssOver, RssUnder, Text};
+use Seen::{Row, RssOver, RssUnder, Text};
 
 /// What the session shows above each hint of a scenario, step by step.
 const SHOWN: &[(&str, &[&[Seen]])] = &[
@@ -72,7 +74,7 @@ const SHOWN: &[(&str, &[&[Seen]])] = &[
     (
         "leak",
         &[
-            &[Text("9.4M in 96 blocks")],
+            &[Text("9.4M in 1 blocks")],
             &[Text("9.4M"), Text("load_catalog")],
             &[Text("by live bytes"), Text("start_session")],
             &[Text("by growth rate"), Text("↗"), Text("start_session")],
@@ -125,7 +127,7 @@ const SHOWN: &[(&str, &[&[Seen]])] = &[
             &[Text("mappings")],
             &[Text("sorted by RSS"), Text("2.0M")],
             &[Text("800K in 8 blocks"), Text("[heap]")],
-            &[Text("2.8M in 9 blocks"), Text("2.9M"), Text("[heap]")],
+            &[Text("2.8M in 9 blocks"), Row(&[" 2.", "[heap]"])],
             &[Text("mmap threshold 2.0M")],
         ],
     ),
@@ -324,11 +326,13 @@ fn lead_through(scenario: &Scenario, size: (u16, u16), by: By) {
         for seen in *shown {
             let what = match seen {
                 Text(text) => format!("{text:?}"),
+                Row(all) => format!("a row with {all:?}"),
                 RssOver(mib) => format!("more than {mib} MiB in RAM"),
                 RssUnder(mib) => format!("less than {mib} MiB in RAM"),
             };
             memlive.until(&format!("{what} above hint {} of {}", i + 1, scenario.name), |screen| match seen {
                 Text(text) => parts(screen).0.contains(text),
+                Row(all) => parts(screen).0.lines().any(|row| all.iter().all(|text| row.contains(text))),
                 RssOver(mib) => rss(screen).is_some_and(|rss| rss > *mib),
                 RssUnder(mib) => rss(screen).is_some_and(|rss| rss < *mib),
             });

@@ -48,6 +48,14 @@ static void show_balance(void) {
     shown = user->balance;
 }
 
+/* Overwrites what the calls before left below the stack pointer. A copy of the
+ * block's address is there with some compilers and processors, and nothing uses
+ * it: the tour speaks of the two variables that point to the block. */
+static __attribute__((noinline)) void clean_stack(void) {
+    volatile char below[16 * 1024];
+    for (size_t i = 0; i < sizeof below; i++) below[i] = 0;
+}
+
 void shop_counter(void) {
     log_in("alice");
     MLV_MARK("alice logged in");
@@ -57,6 +65,7 @@ void shop_counter(void) {
     if (!next_act()) return;
     place_order("a piano");
     show_balance();
+    clean_stack();
     MLV_MARK("a piano ordered");
     while (next_act()) {}
 }
