@@ -287,6 +287,12 @@ pub mod programs {
     pub fn split_code() -> Option<&'static str> {
         crate::built!("MLV_SPLIT_CODE")
     }
+
+    /// The same program stripped, with a link to the file beside it that has
+    /// its symbols and debug information.
+    pub fn split_code_stripped() -> Option<&'static str> {
+        crate::built!("MLV_SPLIT_CODE_STRIPPED")
+    }
 }
 
 /// Writes the skip's line, or panics when the run expects `need`.

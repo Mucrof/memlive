@@ -71,7 +71,7 @@ use mlv_core::{Body, Collector, Event, FrameName, Layer, Layers, Message, Source
 use mlv_proc::mapped::{self, Mapping};
 use mlv_proc::target::Pin;
 
-use crate::demangle::demangle;
+use crate::demangle::{COPIED, SAME, demangle, without};
 
 /// What the symbolizer is told, in the order the process did it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -304,9 +304,10 @@ pub(crate) fn symbolizer() -> Symbolizer {
 /// its own code at the address: for an inlined one, the call to the next
 /// inlined one, or the address itself for the innermost; for `sym`'s, the
 /// call to the first inlined one.
+/// A part of a function that was moved away has the function's name.
 fn source_of(sym: &Sym<'_>) -> FrameName {
     let line = |function: &str, code: Option<&CodeInfo<'_>>| SourceLine {
-        function: demangle(function).into(),
+        function: demangle(without(function, SAME)).into(),
         file: code.map(|c| c.to_path().to_string_lossy().into()),
         line: code.and_then(|c| c.line).unwrap_or(0),
     };
@@ -454,24 +455,30 @@ fn names_elsewhere(
 ///   information then gives it no single start.
 ///
 /// The symbol table, which names only code the file holds, tells them
-/// apart. Where it names the same function (see [`same_function`]), the
-/// answer stands, with its files, lines and inlined functions, under the
-/// table's name, which can be the fuller; elsewhere the symbol table's
-/// name, or none, is taken.
+/// apart. Where it names the same function (see [`same_function`]) or a copy
+/// of it, the answer stands, with its files, lines and inlined functions,
+/// under the table's name for the function, which can be the fuller;
+/// elsewhere the symbol table's name is taken.
+///
+/// A stripped file keeps a table of the functions it exports only. The full
+/// one is in its debug file, which blazesym reads the debug information of
+/// and not the table. Where no table names the function, its size tells: one
+/// that was removed has a size, and one in two ranges has none.
 pub(crate) fn name_at(symbolizer: &Symbolizer, path: &Path, offset: u64) -> Option<FrameName> {
-    match symbol_at(symbolizer, path, offset, true)? {
-        (0, named) => {
-            let (_, table) = symbol_at(symbolizer, path, offset, false).filter(|&(start, _)| start != 0)?;
-            if !same_function(named.function(), table.function()) {
-                return Some(table);
-            }
-            let mut lines = named.lines().to_vec();
+    let found = symbol_at(symbolizer, path, offset, true)?;
+    if found.start != 0 {
+        return Some(found.named);
+    }
+    match symbol_at(symbolizer, path, offset, false).filter(|table| table.start != 0) {
+        Some(table) if same_function(found.named.function(), &table.function) => {
+            let mut lines = found.named.lines().to_vec();
             if let Some(own) = lines.last_mut() {
-                own.function = table.function().clone();
+                own.function = table.function.into();
             }
             FrameName::new(lines)
         }
-        (_, named) => Some(named),
+        Some(table) => Some(table.named),
+        None => (!found.sized).then_some(found.named),
     }
 }
 
@@ -485,14 +492,28 @@ fn same_function(debug: &str, table: &str) -> bool {
     table == debug || table.strip_suffix(&debug).is_some_and(|scope| scope.ends_with("::"))
 }
 
-/// The address in the file at `path` where the function holding `offset`
-/// starts, and the source there, from the symbol table and, with
-/// `debug_syms`, the debug information too.
-fn symbol_at(symbolizer: &Symbolizer, path: &Path, offset: u64, debug_syms: bool) -> Option<(u64, FrameName)> {
+/// What blazesym finds at an offset of a file.
+struct Found {
+    /// The address in the file where the function starts, or 0 (see
+    /// [`name_at`]).
+    start: u64,
+    /// Whether it says how large the function is.
+    sized: bool,
+    named: FrameName,
+    /// The function, by its own name where this is a copy of it.
+    function: String,
+}
+
+/// The function holding `offset` in the file at `path`, from the symbol table
+/// and, with `debug_syms`, the debug information too.
+fn symbol_at(symbolizer: &Symbolizer, path: &Path, offset: u64, debug_syms: bool) -> Option<Found> {
     let mut elf = Elf::new(path);
     elf.debug_syms = debug_syms;
     match symbolizer.symbolize_single(&Source::Elf(elf), Input::FileOffset(offset)) {
-        Ok(Symbolized::Sym(sym)) => Some((sym.addr, source_of(&sym))),
+        Ok(Symbolized::Sym(sym)) => {
+            let function = demangle(without(&sym.name, COPIED));
+            Some(Found { start: sym.addr, sized: sym.size.is_some(), named: source_of(&sym), function })
+        }
         _ => None,
     }
 }
@@ -714,7 +735,7 @@ mod tests {
         // What the debug information alone says of both.
         for offset in [0x10, start] {
             let said = symbol_at(&symbolizer, path, offset, true);
-            let said = said.map(|(at, name)| (at, name.function().to_string()));
+            let said = said.map(|f| (f.start, f.named.function().to_string()));
             assert_eq!(said, Some((0, "never_called".into())), "at {offset:#x}");
         }
         assert_eq!(name_at(&symbolizer, path, 0x10), None);
@@ -724,7 +745,7 @@ mod tests {
     /// A function whose rarely run part the compiler moved away lies in two
     /// ranges of code, and blazesym says it starts at address 0, as it says
     /// of a function the linker removed. Its frames keep their file and
-    /// line: the symbol table names the same function there.
+    /// line, in both parts: the symbol table names the function there.
     #[test]
     fn a_function_in_two_ranges_keeps_its_lines() {
         use object::{Object, ObjectSymbol};
@@ -733,15 +754,36 @@ mod tests {
         let data = std::fs::read(path).unwrap();
         let file = object::File::parse(&*data).unwrap();
         assert!(file.symbols().any(|s| s.name() == Ok("split_work.cold")), "the rarely run part moved away");
-        let work = file.symbols().find(|s| s.name() == Ok("split_work")).expect("split_work").address();
-        let offset = crate::frameless::file_offset(&file, work).expect("split_work loaded") + 4;
         let symbolizer = symbolizer();
-        let said = symbol_at(&symbolizer, path, offset, true).map(|(at, _)| at);
-        assert_eq!(said, Some(0), "blazesym gives a function in two ranges no start");
-        let named = name_at(&symbolizer, path, offset).expect("named");
-        let own = named.lines().last().unwrap();
-        assert_eq!(&*own.function, "split_work");
-        assert!(own.file.as_deref().is_some_and(|f| f.ends_with("split_code.c")) && own.line > 0, "{named:?}");
+        for part in ["split_work", "split_work.cold"] {
+            let at = file.symbols().find(|s| s.name() == Ok(part)).expect(part).address();
+            let offset = crate::frameless::file_offset(&file, at).expect("loaded") + 4;
+            let said = symbol_at(&symbolizer, path, offset, true).map(|f| (f.start, f.sized));
+            assert_eq!(said, Some((0, false)), "blazesym gives a function in two ranges neither start nor size");
+            let named = name_at(&symbolizer, path, offset).expect("named");
+            let own = named.lines().last().unwrap();
+            assert_eq!(&*own.function, "split_work", "{part}");
+            assert!(own.file.as_deref().is_some_and(|f| f.ends_with("split_code.c")) && own.line > 0, "{named:?}");
+        }
+    }
+
+    /// The same in a stripped program: the table that names the function is in
+    /// its debug file, like the debug information.
+    #[test]
+    fn a_function_in_two_ranges_is_named_from_a_debug_file() {
+        use object::{Object, ObjectSymbol};
+        let Some(whole) = mlv_testkit::programs::split_code() else { return };
+        let Some(stripped) = mlv_testkit::programs::split_code_stripped() else { return };
+        let data = std::fs::read(whole).unwrap();
+        let file = object::File::parse(&*data).unwrap();
+        let symbolizer = symbolizer();
+        for part in ["split_work", "split_work.cold"] {
+            let at = file.symbols().find(|s| s.name() == Ok(part)).expect(part).address();
+            let offset = crate::frameless::file_offset(&file, at).expect("loaded") + 4;
+            let named = name_at(&symbolizer, Path::new(stripped), offset).expect("named");
+            assert_eq!(&**named.function(), "split_work");
+            assert_eq!(Some(named), name_at(&symbolizer, Path::new(whole), offset));
+        }
     }
 
     /// A C function has its own name, also one that stands for a type in C++'s

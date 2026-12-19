@@ -32,6 +32,29 @@ pub fn demangle(raw: &str) -> String {
     readable(whole.as_deref().unwrap_or(raw)).into_owned()
 }
 
+/// What compilers add to the name of a function that stays the same: for the
+/// rarely run part of it, which they move to a place of its own (GCC's
+/// `work.cold`, LLVM's `work.cold.1`), and to tell a file's own function from
+/// others of its name as they optimize the whole program (`work.lto_priv.0`).
+pub(crate) const SAME: &[&str] = &[".cold", ".lto_priv"];
+
+/// The same, and what GCC adds for a copy of a function that it made for some of
+/// its callers: `work.constprop.0`, `work.isra.0.cold`.
+pub(crate) const COPIED: &[&str] = &[".cold", ".lto_priv", ".constprop", ".isra", ".part"];
+
+/// A symbol's name `raw` without the `added` endings and their numbers.
+pub(crate) fn without<'a>(raw: &'a str, added: &[&str]) -> &'a str {
+    let mut name = raw;
+    loop {
+        let numbered = name.trim_end_matches(|c: char| c.is_ascii_digit()).strip_suffix('.');
+        let ending = numbered.unwrap_or(name);
+        match added.iter().find_map(|a| ending.strip_suffix(a)).filter(|rest| !rest.is_empty()) {
+            Some(rest) => name = rest,
+            None => return name,
+        }
+    }
+}
+
 /// `name`, a function's as `cpp_demangle` gives it: demangled, or mangled still
 /// where that failed. See the module's documentation.
 fn readable(name: &str) -> Cow<'_, str> {
@@ -88,6 +111,24 @@ mod tests {
             "std::__relocate_a_1<long, long>",
         ),
     ];
+
+    #[test]
+    fn parts_and_copies_have_the_name_of_their_function() {
+        for name in ["_Z4workl", "_Z4workl.cold", "_Z4workl.cold.2", "_Z4workl.lto_priv.0.cold"] {
+            assert_eq!(demangle(without(name, SAME)), "work(long)");
+        }
+        for name in ["work", "work.constprop.0", "work.isra.0.cold", "work.part.0.constprop.12"] {
+            assert_eq!(without(name, COPIED), "work");
+        }
+        assert_eq!(without("work.constprop.0.cold", SAME), "work.constprop.0");
+        // A name of its own: a Rust function's, a variable of a function's, and
+        // what is nothing but an ending.
+        for name in
+            ["_ZN3std2rt10lang_start28_$u7b$$u7b$closure$u7d$$u7d$E", "kept.5", "work2", ".cold", "work.coldest"]
+        {
+            assert_eq!(without(name, COPIED), name);
+        }
+    }
 
     #[test]
     fn names_are_demangled() {

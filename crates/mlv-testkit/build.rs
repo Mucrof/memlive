@@ -57,6 +57,23 @@ fn build(var: &str, file: &str, source: &str, tries: &[&[&str]], out: &Path) {
     println!("cargo::warning={var} not built, its tests will skip [gcc]: {why}");
 }
 
+/// Strips the program `from` of `out` as distributions strip theirs: `file` is
+/// the program without symbols and debug information, and `file.debug`, to which
+/// it has a link, has them. Tells the tests as [`build`] does.
+fn strip(var: &str, from: &str, file: &str, out: &Path) {
+    let objcopy = gcc().arg("-print-prog-name=objcopy").output().map(|o| o.stdout).unwrap_or_default();
+    let objcopy = String::from_utf8_lossy(&objcopy).trim().to_string();
+    let run = |args: [&str; 4]| Command::new(&objcopy).args(args).current_dir(out).status().is_ok_and(|s| s.success());
+    let debug = format!("{file}.debug");
+    let link = format!("--add-gnu-debuglink={debug}");
+    if run(["--only-keep-debug", "--", from, &debug]) && run(["--strip-all", &link, from, file]) {
+        println!("cargo::rustc-env={var}={}", out.join(file).display());
+    } else {
+        println!("cargo::rustc-env={var}_UNBUILT=gcc: {file}: objcopy could not strip {from}");
+        println!("cargo::warning={var} not built, its tests will skip [gcc]: objcopy could not strip {from}");
+    }
+}
+
 fn main() {
     println!("cargo::rerun-if-changed=programs");
     println!("cargo::rerun-if-env-changed=MLV_TESTBED_SYSROOT");
@@ -79,4 +96,5 @@ fn main() {
     // does at -O2 by default for x86 only.
     let split: &[&str] = &["-g", "-O2", "-freorder-blocks-and-partition"];
     build("MLV_SPLIT_CODE", "split-code", "programs/split_code.c", &[split], &out);
+    strip("MLV_SPLIT_CODE_STRIPPED", "split-code", "split-code-stripped", &out);
 }
