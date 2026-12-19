@@ -381,8 +381,9 @@ impl Drop for HeapWalker {
 /// the same on every machine.
 const SEARCH_STEPS: u64 = 1 << 18;
 
-/// Steps between two readings of the clock: a step costs far less than a
-/// reading.
+/// Steps between two readings of the clock at most: a step costs far less than
+/// a reading. A read of the program's memory costs far more, and the clock is
+/// read after each.
 const STEPS_PER_CLOCK: u32 = 4096;
 
 /// The share of a walk's time, in percent, that its steps along chunks may
@@ -457,7 +458,8 @@ impl Budget {
     /// Counts a unit of the work that classifies the chunks walked (a chunk
     /// indexed by address, a link of a list followed, a chunk classified):
     /// whether the deadline has passed, then or before. The clock is read
-    /// every [`STEPS_PER_CLOCK`] units.
+    /// every [`STEPS_PER_CLOCK`] units, and after a read of the program's
+    /// memory through the walk's window.
     fn late(&mut self) -> bool {
         if !self.late {
             match self.until_clock.checked_sub(1) {

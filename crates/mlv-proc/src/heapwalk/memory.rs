@@ -24,43 +24,71 @@ impl<'a> Window<'a> {
         Window { mem, base: 0, buf: Vec::new(), budget }
     }
 
+    /// The word at `addr`, from the window, which moves there first if it
+    /// lies elsewhere.
     pub(super) fn u64(&mut self, addr: u64) -> Option<u64> {
-        // A word that would end past the top of the address space is no
-        // word: the program's records can hold any address.
-        let end = addr.checked_add(8)?;
-        if addr < self.base || end > self.base.saturating_add(self.buf.len() as u64) {
-            self.base = addr & !(WINDOW - 1);
-            self.buf.resize(WINDOW as usize, 0);
-            let n = self.mem.read(self.base, &mut self.buf).unwrap_or(0);
-            self.buf.truncate(n);
-            if end > self.base + n as u64 {
-                // The window ends at a mapping boundary; read what is
-                // asked for alone.
-                let mut b = [0u8; 8];
-                return (self.mem.read(addr, &mut b) == Ok(8)).then(|| u64::from_le_bytes(b));
+        if !self.holds(addr) {
+            // From a boundary on, for the words shortly before this one. A heap
+            // starts anywhere between two, and nothing is read from an address
+            // that is not mapped: then from the word on. Read on its own, each
+            // word up to the next boundary would take two system calls.
+            self.move_to(addr & !(WINDOW - 1));
+            if !self.holds(addr) {
+                self.move_to(addr);
             }
         }
-        let at = (addr - self.base) as usize;
-        Some(u64::from_le_bytes(self.buf[at..at + 8].try_into().expect("8 bytes")))
+        self.held(addr)
     }
 
     /// The word at `addr`, from the window when it holds it, else read on
     /// its own: for words far apart, where moving the window would read
     /// 64 KiB for each.
-    pub(super) fn word(&self, addr: u64) -> Option<u64> {
-        let end = addr.checked_add(8)?;
-        if addr >= self.base && end <= self.base.saturating_add(self.buf.len() as u64) {
-            let at = (addr - self.base) as usize;
-            return Some(u64::from_le_bytes(self.buf[at..at + 8].try_into().expect("8 bytes")));
+    pub(super) fn word(&mut self, addr: u64) -> Option<u64> {
+        if self.holds(addr) {
+            return self.held(addr);
         }
         let mut b = [0u8; 8];
-        (self.mem.read(addr, &mut b) == Ok(8)).then(|| u64::from_le_bytes(b))
+        (self.read(addr, &mut b) == 8).then(|| u64::from_le_bytes(b))
+    }
+
+    /// Whether the word at `addr` is in the window. One that would end past the
+    /// top of the address space never is: the program's records can hold any
+    /// address.
+    fn holds(&self, addr: u64) -> bool {
+        let end = self.base.saturating_add(self.buf.len() as u64);
+        addr >= self.base && addr.checked_add(8).is_some_and(|word_end| word_end <= end)
+    }
+
+    /// The word at `addr`, if the window holds it.
+    fn held(&self, addr: u64) -> Option<u64> {
+        let at = addr.checked_sub(self.base)? as usize;
+        let b = self.buf.get(at..at.checked_add(8)?)?;
+        Some(u64::from_le_bytes(b.try_into().expect("8 bytes")))
+    }
+
+    /// Moves the window to `base`, as far as memory can be read from there on.
+    fn move_to(&mut self, base: u64) {
+        let mut buf = std::mem::take(&mut self.buf);
+        buf.resize(WINDOW.min(u64::MAX - base) as usize, 0);
+        let n = self.read(base, &mut buf);
+        buf.truncate(n);
+        (self.base, self.buf) = (base, buf);
+    }
+
+    /// Reads the program's memory at `addr`, and returns how many bytes it
+    /// could. A read takes as long as many steps of a walk, so the next step
+    /// looks at the clock: between two readings of it, as many reads as steps
+    /// would keep the program stopped far beyond the walk's budget.
+    fn read(&mut self, addr: u64, buf: &mut [u8]) -> usize {
+        self.budget.until_clock = 0;
+        self.mem.read(addr, buf).unwrap_or(0)
     }
 
     /// Counts one step of a walk along chunks, at `p`: an error once the
     /// walk's budget has run out, here or before. The clock is read at the
-    /// first step and every [`STEPS_PER_CLOCK`] steps after it; the steps
-    /// end at the budget's share for them, `steps_until`.
+    /// first step, after each read of the program's memory, and every
+    /// [`STEPS_PER_CLOCK`] steps; the steps end at the budget's share for
+    /// them, `steps_until`.
     pub(super) fn step(&mut self, p: u64) -> Result<(), String> {
         let b = &mut self.budget;
         if b.spent_at.is_none() {
