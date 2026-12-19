@@ -24,7 +24,7 @@ use mlv_core::{Body, Message, Model};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
@@ -34,7 +34,7 @@ use crate::app::mouse::Presses;
 use crate::history::{Mode, Moment};
 use crate::messages::{SessionEnd, keep_heap};
 use crate::share::screen::off_screen;
-use crate::tour::Tour;
+use crate::tour::{BACK, Band, NEXT, Tour, presses};
 use crate::ui::{self, dim};
 
 /// A session: its interface and the stream it shows.
@@ -163,6 +163,8 @@ pub struct Processes {
     /// process, with its place in the list. Empty without a bar.
     bar: Vec<(Range<u16>, usize)>,
     presses: Presses,
+    /// Where the tour's hint was drawn last.
+    hint: Band,
 }
 
 /// What the screen shows, in short, as [`Processes::shown_key`] gives it.
@@ -215,6 +217,7 @@ impl Processes {
             size: (0, 0),
             bar: Vec::new(),
             presses: Default::default(),
+            hint: Band::default(),
         };
         p.sync_focus();
         p
@@ -703,17 +706,57 @@ impl Processes {
         cells
     }
 
-    /// The mouse acts on the session shown, and a click on the process bar above
-    /// it shows another.
+    /// The mouse acts on the session shown. A click on the process bar above it
+    /// shows another, and one on a key that the tour below it names presses that.
     pub fn handle_mouse(&mut self, ev: MouseEvent) -> bool {
         self.handle_mouse_at(ev, Instant::now())
     }
 
     /// As [`Processes::handle_mouse`], for what happened at `now`.
     pub fn handle_mouse_at(&mut self, ev: MouseEvent, now: Instant) -> bool {
-        if ev.kind != MouseEventKind::Down(MouseButton::Left) || ev.row > 0 || self.bar.is_empty() {
-            return self.shown().handle_mouse_at(ev, now);
+        let press = ev.kind == MouseEventKind::Down(MouseButton::Left);
+        let acts = press || matches!(ev.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown);
+        let at = Position { x: ev.column, y: ev.row };
+        if acts && self.hint.area.contains(at) {
+            // Beside its keys a hint takes no clicks, and the wheel does nothing
+            // there. Only a drag that began in the session goes on.
+            let Some(name) = self.hint.named_at(at).filter(|_| press) else { return false };
+            let again = self.presses.press(ev.column, ev.row, now);
+            return self.click_named(&name, again);
         }
+        if acts {
+            self.shown().release_message();
+        }
+        let acted = match press && ev.row == 0 && !self.bar.is_empty() {
+            true => self.click_bar(ev, now),
+            false => self.shown().handle_mouse_at(ev, now),
+        };
+        if acted {
+            self.with_tour(|tour, procs| tour.clicked(procs));
+        }
+        acted
+    }
+
+    /// A press of the left button on `name` in the tour's hint: a key, or a text
+    /// to type into the prompt that the key before it opens. Says whether it was
+    /// pressed or typed.
+    fn click_named(&mut self, name: &str, again: bool) -> bool {
+        let keys = presses(name);
+        let goes = match &keys[..] {
+            // Any other key would be typed.
+            [key] if self.shown().prompt.is_some() => key.code == KeyCode::Enter,
+            // A double click on the key that goes on is meant for one hint.
+            [key] => !again || ![NEXT, BACK].map(KeyCode::Char).contains(&key.code),
+            _ => !again && self.shown().prompt.is_some(),
+        };
+        if goes {
+            keys.into_iter().for_each(|key| self.handle_key(key));
+        }
+        goes
+    }
+
+    /// A press of the left button on the process bar.
+    fn click_bar(&mut self, ev: MouseEvent, now: Instant) -> bool {
         // The bar goes with the process shown: a second press of a double click
         // can find another one there.
         let again = self.presses.press(ev.column, ev.row, now);
@@ -734,10 +777,11 @@ impl Processes {
     /// there are several, and above the tour's hint.
     pub fn draw(&mut self, f: &mut Frame) {
         self.size = (f.area().width, f.area().height);
-        let area = match &self.tour {
+        let (area, hint) = match &self.tour {
             Some(tour) => tour.draw_below(f, self),
-            None => f.area(),
+            None => (f.area(), Band::default()),
         };
+        self.hint = hint;
         self.bar.clear();
         if self.list.len() < 2 {
             ui::draw_in(f, area, &mut self.list[self.active].app);

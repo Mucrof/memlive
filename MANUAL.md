@@ -169,6 +169,9 @@ next hint comes once that key has done its work, or when you ask for it:
 | `;` | Go on: presses the keys the hint names for you, or lets the program do what comes next |
 | `:` | Read the hint before again |
 
+A click on a key in the hint presses it, and one on a text to type enters it
+once its prompt is open.
+
 The program waits for you at each step, so you miss nothing while you look
 elsewhere, and every other key works as it always does. If a hint speaks of
 something that is not on screen any more, its place says how to get back there.
@@ -401,9 +404,9 @@ question says so, but bytes kept with `X` are left out.
 A click does what the thing under the pointer is for:
 
 - The title of a tab shows that tab, and a process in the bar that process.
-- A key named on the last line, or on the timeline's border, is pressed. Only
-  `q` is not: a click that meant to bring the terminal to the front would end
-  the session.
+- A key named on the last line, on the timeline's border or in a tour's hint is
+  pressed. Only the last line's `q` is not: a click that meant to bring the
+  terminal to the front would end the session.
 - The title of a column sorts the list by it, where `s` has that order.
 - A row of a list selects it, and a double click does what Enter does
   there: it shows a mapping, a site's blocks, a thread's stack or what a

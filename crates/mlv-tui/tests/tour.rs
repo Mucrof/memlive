@@ -17,7 +17,7 @@ use mlv_tui::tour::{BACK, Ends, NEXT, Scenario, Step, Tour, View, keys, presses}
 use mlv_tui::{App, Processes, TargetSummary};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
 static SCENARIO: Scenario = Scenario {
     name: "try",
@@ -396,4 +396,107 @@ fn keys_are_read_from_a_hint() {
     assert_eq!(codes("Enter"), [KeyCode::Enter]);
     assert_eq!(codes("space"), [KeyCode::Char(' ')]);
     assert_eq!(codes("↓"), [KeyCode::Down]);
+}
+
+/// A click leads through a tour as the keys do: on a key that its hint names, on
+/// the tour's own, and on what the hint speaks of, wherever that is on the
+/// screen.
+#[test]
+fn clicks_lead_through_a_tour() {
+    for size in [(80, 24), (120, 44), (250, 70)] {
+        let mut tour = Played::new();
+        tour.acts();
+        let mut now = Instant::now();
+        // On the last row that has the text: a hint is under all else.
+        let mut click = |tour: &mut Played, text: &str| {
+            let rows = tour.screen(size.0, size.1);
+            let y = rows.iter().rposition(|row| row.contains(text)).unwrap_or_else(|| panic!("{text}: {rows:#?}"));
+            let column = rows[y][..rows[y].find(text).unwrap()].chars().count() as u16;
+            let kind = MouseEventKind::Down(MouseButton::Left);
+            now += Duration::from_secs(1);
+            let press = MouseEvent { kind, column, row: y as u16, modifiers: KeyModifiers::NONE };
+            assert!(tour.procs.handle_mouse_at(press, now), "{text} at {size:?}");
+        };
+        click(&mut tour, "3 Sites");
+        tour.expect(&["2 of 4", "Now the program does something."]);
+        click(&mut tour, "go on");
+        assert_eq!(tour.asked.get(), 1, "at {size:?}");
+        tour.expect(&["wait…"]);
+        tour.acts();
+        tour.expect(&["3 of 4"]);
+        for _ in 0..4 {
+            click(&mut tour, "s until");
+        }
+        tour.expect(&["4 of 4", "That was all."]);
+        click(&mut tour, ": back");
+        tour.expect(&["3 of 4"]);
+        click(&mut tour, "; go on");
+        tour.expect(&["4 of 4"]);
+        assert!(!tour.procs.quit());
+        click(&mut tour, "q leaves");
+        assert!(tour.procs.quit(), "at {size:?}");
+    }
+}
+
+/// A hint that has something looked for can be clicked through, the text to type
+/// too. While there is nothing to type it into, a click on it presses none of its
+/// letters, and no other key is typed into the prompt.
+#[test]
+fn a_text_that_a_hint_names_is_typed_by_a_click() {
+    static LOOKS: Scenario = Scenario {
+        name: "look",
+        title: "Looking for a name",
+        follows_forks: false,
+        steps: &[
+            Step { hint: "`/` `log_in` `Enter` looks for it, and `x` shows it.", view: View::Any, ends: Ends::Read },
+            Step { hint: "`q` leaves.", view: View::Any, ends: Ends::Done(|app| app.quit) },
+        ],
+    };
+    let mut tour = Played::of(&LOOKS);
+    tour.acts();
+    let mut now = Instant::now();
+    let mut click = |tour: &mut Played, text: &str, later: u64| {
+        let rows = tour.screen(80, 24);
+        let y = (21..24).find(|&y| rows[y].contains(text)).unwrap_or_else(|| panic!("{text}: {rows:#?}"));
+        let column = rows[y][..rows[y].find(text).unwrap()].chars().count() as u16;
+        let kind = MouseEventKind::Down(MouseButton::Left);
+        now += Duration::from_millis(later);
+        let press = MouseEvent { kind, column, row: y as u16, modifiers: KeyModifiers::NONE };
+        let acted = tour.procs.handle_mouse_at(press, now);
+        (acted, tour.procs.shown().prompt.as_ref().map(|p| p.input.clone()))
+    };
+    let typed = |text: &str| Some(text.to_string());
+    assert_eq!(click(&mut tour, "log_in", 1000), (false, None));
+    assert_eq!(tour.procs.shown().grid.cursor, Played::of(&LOOKS).procs.shown().grid.cursor);
+    assert_eq!(click(&mut tour, "/ log_in", 1000), (true, typed("")));
+    assert_eq!(click(&mut tour, "x shows", 1000), (false, typed("")));
+    assert_eq!(click(&mut tour, "log_in", 1000), (true, typed("log_in")));
+    assert_eq!(click(&mut tour, "log_in", 100), (false, typed("log_in")), "once, if clicked twice");
+    assert_eq!(click(&mut tour, "Enter", 1000), (true, None));
+    assert!(
+        tour.procs.shown().status().is_some_and(|said| said.contains("log_in")),
+        "{:?}",
+        tour.procs.shown().status()
+    );
+}
+
+/// The rows of the hint are not the session's: a click there, beside the keys it
+/// names, does nothing, and the wheel scrolls nothing. Above them it does.
+#[test]
+fn the_hints_rows_take_nothing_for_the_session() {
+    let mut tour = Played::new();
+    tour.acts();
+    tour.press('?');
+    let mouse = |tour: &mut Played, kind, row| {
+        tour.screen(80, 24);
+        tour.procs.handle_mouse(MouseEvent { kind, column: 40, row, modifiers: KeyModifiers::NONE })
+    };
+    let help = tour.screen(80, 24);
+    for row in 21..24 {
+        assert!(!mouse(&mut tour, MouseEventKind::ScrollDown, row), "row {row}");
+        assert!(!mouse(&mut tour, MouseEventKind::Down(MouseButton::Left), row), "row {row}");
+    }
+    assert_eq!(tour.screen(80, 24), help);
+    assert!(mouse(&mut tour, MouseEventKind::ScrollDown, 10));
+    assert_ne!(tour.screen(80, 24), help);
 }

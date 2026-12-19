@@ -1,6 +1,6 @@
 //! `memlive demo`: each scenario led through to its end, in a terminal of its
-//! own, by the keys its hints name, and by the tour's own key alone. The screen
-//! then has to show what each hint speaks of.
+//! own, by the keys its hints name, by clicks on them there, and by the tour's
+//! own key alone. The screen then has to show what each hint speaks of.
 //!
 //! A key that a hint names and that no longer does what it says leaves the tour
 //! where it is, and the test waits in vain for the next hint.
@@ -39,6 +39,8 @@ const MOST_PRESSES: usize = 12;
 enum By {
     /// By the keys that its hints name.
     ItsHints,
+    /// By clicks on what they name, where the hint is drawn.
+    Clicks,
     /// In a hurry: by the tour's own key alone.
     GoingOn,
 }
@@ -344,6 +346,35 @@ impl Session {
         self.terminal.write_all(&bytes).expect("a key");
     }
 
+    /// Clicks on column `x` of row `y`.
+    fn click(&mut self, (x, y): (usize, usize)) {
+        let at = format!("\x1b[<0;{};{}", x + 1, y + 1);
+        self.terminal.write_all(format!("{at}M{at}m").as_bytes()).expect("a click");
+    }
+
+    /// Takes the key that `hint` names as its `nth`.
+    fn take(&mut self, by: By, hint: &str, nth: usize) {
+        match by {
+            By::Clicks => self.click(place_of(&self.screen, hint, nth)),
+            By::ItsHints | By::GoingOn => self.press(keys(hint).nth(nth).expect("a key")),
+        }
+    }
+
+    /// Has the tour go on.
+    fn go_on(&mut self, by: By) {
+        if by != By::Clicks {
+            return self.press(&NEXT.to_string());
+        }
+        // Two clicks in one place are a double click if they come too fast, and
+        // that goes on by one hint.
+        std::thread::sleep(Duration::from_millis(450));
+        self.read();
+        let y = self.screen.rows.len() - 3;
+        let row: String = self.screen.rows[y].iter().collect();
+        let before = row.split(&format!("{NEXT} go on")).next().expect("a part");
+        self.click((before.chars().count(), y));
+    }
+
     /// Leaves the list, and memlive with it.
     fn leave(mut self) {
         self.until_text(LIST);
@@ -397,6 +428,15 @@ fn parts(screen: &Screen) -> (String, String) {
     (session.join("\n"), band.join(" ").split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
+/// Where the `nth` key that `hint` names is drawn: the two last rows have its
+/// words in their order, with blanks and a line's end between them.
+fn place_of(screen: &Screen, hint: &str, nth: usize) -> (usize, usize) {
+    let rows = screen.rows.len() - 2..screen.rows.len();
+    let cells = rows.flat_map(|y| (0..screen.columns).map(move |x| (x, y)));
+    let before = hint.split('`').take(2 * nth + 1).flat_map(str::chars).filter(|c| *c != ' ').count();
+    cells.filter(|&(x, y)| screen.rows[y][x] != ' ').nth(before).expect("the hint on the screen")
+}
+
 /// The resident memory in the header, in MiB.
 fn rss(screen: &Screen) -> Option<f64> {
     let text = screen.text();
@@ -443,21 +483,20 @@ fn lead_through(scenario: &Scenario, size: (u16, u16), by: By) {
             });
         }
         println!("{}", memlive.screen.text());
-        let named: Vec<&str> = keys(step.hint).collect();
+        let named = keys(step.hint).count();
         match step.ends {
-            _ if by == By::GoingOn => memlive.press(&NEXT.to_string()),
-            Ends::Read | Ends::Shown(_) | Ends::Act => memlive.press(&NEXT.to_string()),
-            Ends::Done(_) => named.iter().for_each(|key| memlive.press(key)),
+            _ if by == By::GoingOn => memlive.go_on(by),
+            Ends::Read | Ends::Shown(_) | Ends::Act => memlive.go_on(by),
+            Ends::Done(_) => (0..named).for_each(|nth| memlive.take(by, step.hint, nth)),
             // Once more than it takes would undo it: the screen is given the
             // time to show what a press did.
             Ends::Until(_) => {
-                let key = named.last().expect("a key to press");
                 let next = format!("· {} of", i + 2);
                 let pressed = (0..MOST_PRESSES).any(|_| {
-                    memlive.press(key);
+                    memlive.take(by, step.hint, named - 1);
                     memlive.shows_within(Duration::from_secs(1), |screen| parts(screen).1.contains(&next))
                 });
-                assert!(pressed, "{key} led nowhere:\n{}", memlive.screen.text());
+                assert!(pressed, "{hint:?} led nowhere:\n{}", memlive.screen.text());
             }
         }
     }
@@ -483,7 +522,7 @@ fn on_both_screens(name: &str) {
     }
     let scenario = mlv_demo::scenario(name).expect("a scenario");
     lead_through(scenario, SMALL, By::ItsHints);
-    lead_through(scenario, LARGE, By::ItsHints);
+    lead_through(scenario, LARGE, By::Clicks);
     lead_through(scenario, SMALL, By::GoingOn);
 }
 

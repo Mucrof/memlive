@@ -9,6 +9,7 @@ use ratatui::widgets::Paragraph;
 
 use crate::app::{App, Tab};
 use crate::spots::Spot;
+use crate::tour::presses;
 use crate::ui::fit::drop_to_fit;
 use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, dim};
 
@@ -181,12 +182,13 @@ pub(crate) fn note_keys(app: &App, line: Rect, x: u16, keys: &str, what: &str) {
     let mut named = Vec::new();
     let mut from = 0;
     for name in keys.split(' ') {
-        match key_named(name) {
-            Some(key) => named.push((from, name.chars().count(), key)),
+        let columns = name.chars().count();
+        match &presses(name)[..] {
+            [key] => named.push((from, columns, key.code)),
             // Letters in a row are a key each.
-            None => named.extend(name.chars().enumerate().map(|(i, c)| (from + i, 1, KeyCode::Char(c)))),
+            several => named.extend(several.iter().enumerate().map(|(i, key)| (from + i, 1, key.code))),
         }
-        from += name.chars().count() + 1;
+        from += columns + 1;
     }
     // Esc beside another key does the same.
     if let [(.., key), rest @ ..] = &named[..]
@@ -195,22 +197,4 @@ pub(crate) fn note_keys(app: &App, line: Rect, x: u16, keys: &str, what: &str) {
         note(from, what.chars().count(), *key);
     }
     named.into_iter().for_each(|(from, columns, key)| note(from, columns, key));
-}
-
-/// The key that the hints call `name`, unless that is several.
-fn key_named(name: &str) -> Option<KeyCode> {
-    let mut letters = name.chars();
-    match (name, letters.next(), letters.next()) {
-        ("Enter", ..) => Some(KeyCode::Enter),
-        ("Esc", ..) => Some(KeyCode::Esc),
-        ("Tab", ..) => Some(KeyCode::Tab),
-        ("Backspace", ..) => Some(KeyCode::Backspace),
-        ("Home", ..) => Some(KeyCode::Home),
-        ("End", ..) => Some(KeyCode::End),
-        ("space", ..) => Some(KeyCode::Char(' ')),
-        ("↑", ..) => Some(KeyCode::Up),
-        ("↓", ..) => Some(KeyCode::Down),
-        (_, Some(letter), None) => Some(KeyCode::Char(letter)),
-        _ => None,
-    }
 }

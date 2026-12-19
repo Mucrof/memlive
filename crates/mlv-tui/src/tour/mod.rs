@@ -27,6 +27,7 @@ use crate::sessions::Processes;
 mod band;
 pub mod list;
 
+pub(crate) use band::Band;
 pub use band::{fits, title_fits};
 
 /// Goes on to the next step.
@@ -167,6 +168,8 @@ pub fn presses(name: &str) -> Vec<KeyEvent> {
         "Tab" => KeyCode::Tab,
         "Backspace" => KeyCode::Backspace,
         "space" => KeyCode::Char(' '),
+        "Home" => KeyCode::Home,
+        "End" => KeyCode::End,
         "←" => KeyCode::Left,
         "→" => KeyCode::Right,
         "↑" => KeyCode::Up,
@@ -270,6 +273,13 @@ impl Tour {
                 self.open = true;
             }
         }
+        self.look(procs);
+    }
+
+    /// The mouse did something in the session shown, which can end a step as a
+    /// key does.
+    pub(crate) fn clicked(&mut self, procs: &mut Processes) {
+        self.open = true;
         self.look(procs);
     }
 
