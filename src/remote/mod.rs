@@ -37,6 +37,7 @@ use std::sync::{Mutex, MutexGuard};
 use crate::rewind::rewind_dir;
 
 mod carrier;
+mod memory;
 #[cfg(feature = "collect")]
 mod serve;
 mod view;

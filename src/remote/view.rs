@@ -12,7 +12,6 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use mlv_core::contents::CaptureRequest;
 use mlv_core::focus::Focus;
-use mlv_core::memory::MemoryReader;
 use mlv_core::pointers::{PointerHit, PointerScanner, Reachability};
 use mlv_core::search::{ContentSearcher, Pattern, Step};
 use mlv_core::{Message, Model};
@@ -23,12 +22,16 @@ use mlv_tui::{App, TargetSummary};
 use crate::monotonic_ns;
 use crate::record::{Kept, finish_recording, record_path_for, start_recording};
 use crate::remote::carrier::Carrier;
+use crate::remote::memory::RemoteMemory;
 use crate::remote::{Reached, lock};
 use crate::rewind::RewindSize;
 
+/// Why no answer comes once the connection closed.
+pub(super) const GONE: &str = "the collector is gone";
+
 /// The viewer's end of the connection: sends requests and hands each
 /// reply to the caller waiting for it.
-struct Client {
+pub(super) struct Client {
     writer: Mutex<UnixStream>,
     next: AtomicU64,
     /// The callers waiting for a reply, by request; `None` once the
@@ -45,27 +48,39 @@ impl Client {
         self.send(&ToServer::For { pid, request })
     }
 
-    /// Sends the request `make(id)` about `pid` and waits for its reply,
-    /// at most `timeout`, and no longer than the connection lasts.
-    fn call(&self, pid: u32, make: impl FnOnce(u64) -> Request, timeout: Duration) -> Result<Reply, String> {
-        const GONE: &str = "the collector is gone";
+    /// Sends the request `make(id)` about `pid`: its id, and where its reply
+    /// comes, or the end of that once the connection closes.
+    pub(super) fn begin(
+        &self,
+        pid: u32,
+        make: impl FnOnce(u64) -> Request,
+    ) -> Result<(u64, mpsc::Receiver<Reply>), String> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         match lock(&self.waiting).as_mut() {
             Some(waiting) => waiting.insert(id, tx),
             None => return Err(GONE.into()),
         };
-        let forget = || {
-            if let Some(waiting) = lock(&self.waiting).as_mut() {
-                waiting.remove(&id);
-            }
-        };
         if !self.ask(pid, make(id)) {
-            forget();
+            self.forget(id);
             return Err(GONE.into());
         }
+        Ok((id, rx))
+    }
+
+    /// Nobody waits for the reply to request `id` any more.
+    fn forget(&self, id: u64) {
+        if let Some(waiting) = lock(&self.waiting).as_mut() {
+            waiting.remove(&id);
+        }
+    }
+
+    /// Sends the request `make(id)` about `pid` and waits for its reply,
+    /// at most `timeout`, and no longer than the connection lasts.
+    fn call(&self, pid: u32, make: impl FnOnce(u64) -> Request, timeout: Duration) -> Result<Reply, String> {
+        let (id, rx) = self.begin(pid, make)?;
         rx.recv_timeout(timeout).map_err(|e| {
-            forget();
+            self.forget(id);
             match e {
                 mpsc::RecvTimeoutError::Timeout => "the collector did not answer in time".to_string(),
                 mpsc::RecvTimeoutError::Disconnected => GONE.to_string(),
@@ -84,23 +99,11 @@ impl Client {
     fn closed(&self) {
         lock(&self.waiting).take();
     }
-}
 
-/// The hex view's memory, read by the collector.
-struct RemoteMemory(Arc<Client>, u32);
-
-impl MemoryReader for RemoteMemory {
-    fn read(&self, addr: u64, buf: &mut [u8]) -> Result<usize, String> {
-        let len = buf.len() as u32;
-        match self.0.call(self.1, |id| Request::Read { id, addr, len }, Duration::from_secs(2))? {
-            Reply::Memory(Ok(bytes)) => {
-                let n = bytes.len().min(buf.len());
-                buf[..n].copy_from_slice(&bytes[..n]);
-                Ok(n)
-            }
-            Reply::Memory(Err(e)) => Err(e),
-            _ => Err("an unexpected answer from the collector".into()),
-        }
+    /// Closes the connection, as the viewer does when it quits.
+    #[cfg(test)]
+    pub(super) fn shut(&self) {
+        let _ = lock(&self.writer).shutdown(std::net::Shutdown::Both);
     }
 }
 
@@ -240,7 +243,7 @@ impl ViewContext {
             app = app.with_model(m.clone());
         }
         if p.memory {
-            app = app.with_memory(Box::new(RemoteMemory(self.client.clone(), pid)));
+            app = app.with_memory(Box::new(RemoteMemory::new(self.client.clone(), pid)));
             app = app.with_contents(Arc::new(RemoteContents(self.client.clone(), pid)));
         }
         // Marks go into the collector's stream, and come back in it.
@@ -636,7 +639,7 @@ pub fn view(serve: Reached, record: Option<PathBuf>, no_dvr: bool, rewind_limit:
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// How long a test waits for serve, to listen or to send a frame: a
@@ -645,7 +648,7 @@ mod tests {
 
     /// A viewer's end of a connection, with its reader as in `view`, which
     /// reads until the connection closes; and the collector's end.
-    fn connected() -> (Arc<Client>, std::thread::JoinHandle<()>, UnixStream) {
+    pub(in crate::remote) fn connected() -> (Arc<Client>, std::thread::JoinHandle<()>, UnixStream) {
         let (ours, theirs) = UnixStream::pair().unwrap();
         let client = Arc::new(Client {
             writer: Mutex::new(ours.try_clone().unwrap()),
