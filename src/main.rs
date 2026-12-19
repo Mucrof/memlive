@@ -48,6 +48,8 @@ mod collectors;
 #[cfg(feature = "collect")]
 mod corefile;
 #[cfg(feature = "collect")]
+mod debuginfod;
+#[cfg(feature = "collect")]
 mod demo;
 #[cfg(feature = "collect")]
 mod doctor;
@@ -86,6 +88,8 @@ fn main() -> std::process::ExitCode {
     mlv_core::fault::install_hook();
     fail_writes_past_the_file_size_limit();
     let result = run_command();
+    #[cfg(feature = "collect")]
+    debuginfod::stop();
     for kept in mlv_core::fault::kept() {
         say!("memlive: {}", mlv_core::text::printable_lines(&kept));
     }
@@ -130,6 +134,12 @@ fn run_command() -> Result<()> {
     // Every model this process makes or reads tells sites by this rule,
     // set before the first.
     let _ = mlv_core::site::SiteRule::set_for_process(mlv_core::site::SiteRule::skipping(cli.command.site_skip()));
+    #[cfg(feature = "collect")]
+    {
+        let servers = cli.command.names().map(|n| debuginfod::servers(n.debuginfod.as_deref())).transpose()?;
+        let awaited = matches!(cli.command, Command::Record { .. }).then(record::awaited);
+        debuginfod::set_up(servers.unwrap_or_default(), awaited)?;
+    }
     match cli.command {
         #[cfg(feature = "collect")]
         Command::Attach { pid, poll, session, site_rule: _ } => {
@@ -235,7 +245,7 @@ fn run_command() -> Result<()> {
             remote::view(&socket, record, no_dvr, rewind_limit)
         }
         #[cfg(feature = "collect")]
-        Command::Core { file, files } => corefile::open(&file, &files),
+        Command::Core { file, files, names: _ } => corefile::open(&file, &files),
         #[cfg(feature = "collect")]
         Command::Demo { scenario } => demo::demo(scenario.as_deref()),
         Command::Replay { files, site_rule: _ } => replay(&files),
@@ -253,6 +263,9 @@ fn run_command() -> Result<()> {
             }
             if let Some(pid) = pid {
                 report.sections.push((format!("Names of the functions in {pid}"), doctor::names_checks(pid)));
+            }
+            if let Some((_, settings)) = report.sections.get_mut(1) {
+                settings.push(doctor::debuginfod_check());
             }
             // After "Kernel features", before the target's own section.
             let at = report.sections.len().min(3);

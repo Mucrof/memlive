@@ -557,6 +557,7 @@ pub fn serve(what: Served, poll: &PollArgs, args: ServeArgs) -> Result<()> {
     // collectors, as quitting `run` stops its program. Children stop in
     // parallel with it (each takes about a second with eBPF).
     let running = PROGRAM_RUNS.swap(false, Ordering::Relaxed);
+    crate::debuginfod::stop();
     let children: Vec<_> = lock(&server.processes)
         .drain(..)
         .filter(|p| !Arc::ptr_eq(p, &main))

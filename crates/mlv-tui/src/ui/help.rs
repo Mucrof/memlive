@@ -283,7 +283,7 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("", "callers at their lines too, where the program has debug information (-g); L again joins"),
         key("", "them. The map's colors and solo follow; the growth curves stay by function"),
         key("names", "a function shown as an address is in a file that was stripped of its names. They are in a"),
-        key("", "debug file: `memlive doctor PID` says which files lack theirs"),
+        key("", "debug file: `memlive doctor PID` says which files lack theirs, and --debuginfod fetches them"),
         key("Stats tab", "per arena: live, free, in RAM, bloat (free but in RAM), fragmentation, and trim:"),
         key("", "what malloc_trim(0) would give back of it at the latest heap walk (W); above the table,"),
         key("", "what watching costs: memlive's own CPU and memory (also at the header's right end, when"),

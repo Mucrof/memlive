@@ -242,7 +242,7 @@ fn user_ids(user: User) -> Option<(u32, u32)> {
 }
 
 /// The home directory of the user `uid`, from the user database.
-pub(crate) fn home_of(uid: u32) -> Option<String> {
+pub fn home_of(uid: u32) -> Option<String> {
     // SAFETY: the strings of an entry that was found end with a zero, and
     // stay while it is read.
     from_entry(User::Id(uid), |pw| unsafe { std::ffi::CStr::from_ptr(pw.pw_dir) }.to_str().ok().map(String::from))?

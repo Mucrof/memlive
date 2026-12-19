@@ -14,6 +14,8 @@ use mlv_tui::{App, TargetSummary};
 use crate::cli::{PollArgs, SessionArgs};
 #[cfg(feature = "collect")]
 use crate::collectors::{Collectors, Launch};
+#[cfg(feature = "collect")]
+use crate::debuginfod::Awaited;
 use crate::monotonic_ns;
 use crate::rewind::{RewindSize, in_ram, invoking_user, rewind_limit, rewind_path};
 #[cfg(feature = "collect")]
@@ -22,8 +24,21 @@ use crate::signals;
 /// Set by SIGINT, SIGTERM or SIGHUP while recording without the interface.
 static STOP_RECORDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Set by a signal that comes once the recording has stopped: what its end
+/// still waits for is not waited for.
+static ENOUGH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 extern "C" fn stop_recording(_: libc::c_int) {
-    STOP_RECORDING.store(true, std::sync::atomic::Ordering::Relaxed);
+    if STOP_RECORDING.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        ENOUGH.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// How the end of a recording waits for debug files that are fetched: nobody
+/// can name its functions later.
+#[cfg(feature = "collect")]
+pub(super) fn awaited() -> Awaited {
+    Awaited { at_most: Duration::from_secs(60), enough: &ENOUGH }
 }
 
 /// What `memlive record` was asked for.
@@ -234,6 +249,10 @@ pub(super) fn record(
         said.warning(monotonic_ns(), mlv_core::Collector::Interface, why.into());
         say!("{why}");
     }
+    // From here on a signal ends the waiting for debug files, and one that asks
+    // memlive to leave has none of it.
+    let stopped = STOP_RECORDING.swap(true, std::sync::atomic::Ordering::Relaxed);
+    signals::leave_on(&ENOUGH, &[]);
     // What collection says as it stops is printed and logged too: the
     // readers of the agent's rings and of eBPF count what they lost in
     // their last round then, after the program's end. The collectors stop
@@ -288,7 +307,7 @@ pub(super) fn record(
     }
     match exit {
         Some(info) => say!("the program {}", info.sentence()),
-        None if STOP_RECORDING.load(std::sync::atomic::Ordering::Relaxed) => say!("stopped"),
+        None if stopped => say!("stopped"),
         None => say!("recorded for {:.0?}", started.elapsed()),
     }
     let complete = kept.as_ref().is_none_or(|k| k.complete);

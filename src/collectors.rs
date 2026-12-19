@@ -1204,6 +1204,7 @@ pub(super) fn watch_with(
     // Stopping takes about a second with eBPF (detaching uprobes waits for
     // the kernel): the children's sessions stop in parallel with this one.
     let children = follower.map(|f| std::thread::spawn(move || f.finish()));
+    crate::debuginfod::stop();
     c.stop();
     let mut kept = Vec::new();
     kept.extend(finish_recording(recorder, record_path));

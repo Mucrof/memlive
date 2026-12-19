@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, OnceLock};
 use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use mlv_core::heap::StackId;
@@ -143,6 +144,9 @@ fn walk(core: &CoreFile, out: &SyncSender<Message>) {
     });
 }
 
+/// How often to look whether a debug file that is fetched has come.
+const FILES_EVERY: Duration = Duration::from_millis(200);
+
 /// Threads whose stacks are sent in one message at most.
 const STACKS_AT_ONCE: usize = 256;
 
@@ -159,6 +163,11 @@ fn follow_stacks(
     let (mut unwinder, mut names) = (CoreUnwinder::new(core), CoreNames::new(core));
     let event = |body| Event::new(MOMENT, Collector::Symbols.source(), body);
     let warning = |text: String| Event::warning(MOMENT, Collector::Symbols, text);
+    let say = |names: &mut CoreNames| {
+        let said: Vec<Event> = names.said().into_iter().map(warning).collect();
+        said.is_empty() || out.send(Message::Events(said)).is_ok()
+    };
+    let mut all = Vec::new();
     let crashed = core.threads.len().min(1);
     for threads in [0..crashed, crashed..core.threads.len()] {
         let is_crashed = threads.start == 0;
@@ -189,21 +198,37 @@ fn follow_stacks(
         if is_crashed && let Some(words) = last_words(core) {
             let _ = said.set(words);
         }
-        for stacks in stacks.chunks(STACKS_AT_ONCE) {
-            let mut named = Vec::new();
-            for (id, stack) in stacks {
-                let names = stack.frames.iter().map(|f| names.name(f)).collect();
-                named.push(event(Body::StackNames { id: *id, names }));
-            }
-            if out.send(Message::Events(named)).is_err() {
-                return;
-            }
+        if !name_stacks(&stacks, &mut names, out) || !say(&mut names) {
+            return;
         }
-        let said: Vec<Event> = names.said().into_iter().map(warning).collect();
-        if !said.is_empty() && out.send(Message::Events(said)).is_err() {
+        all.append(&mut stacks);
+    }
+    // The names that debug files have, as those come.
+    while names.is_waiting() {
+        thread::sleep(FILES_EVERY);
+        // Nothing, to learn whether anybody waits for more.
+        if out.send(Message::Events(Vec::new())).is_err()
+            || names.renews() && !name_stacks(&all, &mut names, out)
+            || !say(&mut names)
+        {
             return;
         }
     }
+}
+
+/// Names the functions of `stacks`. False once nobody takes them any more.
+fn name_stacks(
+    stacks: &[(StackId, mlv_trace::corestack::CoreStack)],
+    names: &mut CoreNames,
+    out: &SyncSender<Message>,
+) -> bool {
+    stacks.chunks(STACKS_AT_ONCE).all(|stacks| {
+        let named = stacks.iter().map(|(id, stack)| {
+            let names = stack.frames.iter().map(|f| names.name(f)).collect();
+            Event::new(MOMENT, Collector::Symbols.source(), Body::StackNames { id: *id, names })
+        });
+        out.send(Message::Events(named.collect())).is_ok()
+    })
 }
 
 /// What the interface shows of `core` besides its model.

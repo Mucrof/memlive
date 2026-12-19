@@ -39,9 +39,11 @@ use crate::symbols::places;
 /// A file, open, with what names its code.
 pub(crate) struct CodeFile {
     /// While it is open, no other file can take its identity.
-    _file: Rc<MappedFile>,
+    file: Rc<MappedFile>,
     /// Where the program has it.
     path: PathBuf,
+    /// Where its debug file was looked for.
+    places: Places,
     headers: ElfHeaders,
     /// What to ask for names: the file itself if it has debug information; else
     /// its debug file, if there is one, then the file's own tables. Only the
@@ -70,11 +72,20 @@ impl CodeFile {
     /// `file`, which the program has at `path`, with the debug file that
     /// `places` have of it.
     pub(crate) fn open(file: MappedFile, path: &Path, places: &Places) -> CodeFile {
-        let file = Rc::new(file);
+        CodeFile::new(Rc::new(file), path, places)
+    }
+
+    /// The same file, with the debug file that has come since.
+    pub(crate) fn again(&self) -> CodeFile {
+        CodeFile::new(self.file.clone(), &self.path, &self.places)
+    }
+
+    fn new(file: Rc<MappedFile>, path: &Path, places: &Places) -> CodeFile {
         let headers = ElfHeaders::read(&file).unwrap_or_default();
         let mut code = CodeFile {
-            _file: file.clone(),
+            file: file.clone(),
             path: path.to_path_buf(),
+            places: places.clone(),
             headers: headers.clone(),
             sources: Vec::new(),
             origin: Origin::default(),
@@ -173,6 +184,16 @@ impl CodeFile {
 
     fn has_whole_table(&self) -> bool {
         self.sources.iter().any(Readable::has_symbols)
+    }
+
+    /// The build ID of a file that would name more, and is not here.
+    pub(crate) fn missing(&self) -> Option<&[u8]> {
+        self.origin.missing.as_deref()
+    }
+
+    /// The file's name, for people.
+    pub(crate) fn name_of_file(&self) -> String {
+        self.path.file_name().unwrap_or(self.path.as_os_str()).to_string_lossy().into_owned()
     }
 
     /// What was wrong with a debug file, told once.

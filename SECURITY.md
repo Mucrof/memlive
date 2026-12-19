@@ -13,6 +13,8 @@ says what it trusts, what it does with each input, and where the limits are.
   program's files, as root.** To keep the interface out of root, collect
   with `sudo memlive serve PID` and view with `memlive view SOCKET` as
   yourself. The collector still parses the program's files as root.
+- **memlive talks to no other machine** unless you give `--debuginfod` (see
+  [What memlive sends](#what-memlive-sends-and-to-whom)).
 - **Recordings can hold sensitive data**: the program's command line, the
   paths it maps, and any memory contents you kept with `X`. Look before you
   share one (see [What a recording
@@ -149,11 +151,46 @@ is as much their data as the core file is, and is read with the same care.
 
 `memlive core` needs no root: there is no reason to run it with sudo.
 
+## What memlive sends, and to whom
+
+Nothing, to nobody, unless you say so. memlive has no code of its own that talks
+to a network.
+
+With `--debuginfod`, or `MEMLIVE_DEBUGINFOD` in its environment, memlive asks
+debuginfod servers for debug files: those you name, or else those the system
+names in `DEBUGINFOD_URLS` or `/etc/debuginfod`. That variable alone, which
+distributions set for everybody, makes memlive ask nothing.
+
+**What is sent** is the build ID of a file, in the path of a web request, and
+nothing else of the program, of you or of memlive. It is sent once in a session
+for each stripped program and library that a call stack goes through and whose
+debug file is not on this machine, your own stripped programs included. Whoever
+runs the server sees from which address and when a build was asked for, and
+which program of which version that is, if it is one they know.
+
+**How.** `curl` asks, run as the user who ran sudo, or as `nobody` where root
+works for no one else, never as root. It takes HTTPS only, also where a server
+sends it on, except from this machine itself. It reads no configuration file,
+and has nothing of memlive's environment but `PATH` and the variables that name
+proxies and certificates. It writes into a file that memlive opened as that user,
+which the kernel keeps within 1 GiB and half the space that is free.
+
+**What is recorded** is which files got no debug file, and why, not which
+server was asked. The names a server gave are in a recording like all others: an
+export with `--redact` keeps the names of functions and files, and takes home
+directories out of their paths.
+
+**What comes** is kept only if it is an ELF file with the build ID that was asked
+for. A server can still send what it likes under that build ID, such as wrong
+names and lines, so ask only those you trust for your debugger too. What it sends
+is read with the same care as other debug files.
+
 ## What memlive writes as root
 
 Everything memlive writes belongs to the user who ran sudo. A recording,
-an export or a program's output is created with that user's identity, so
-only where they may write, and without following a link at its name. An
+an export, a debug file fetched or a program's output is created with that
+user's identity, so only where they may write, and without following a link at
+its name. An
 existing file owned by root, or one with a second name (a hard link), is
 refused. A program's output may also go to a terminal, `/dev/null` or a
 named pipe the user may write to, which is written as it is.

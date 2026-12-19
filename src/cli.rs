@@ -312,6 +312,8 @@ Examples:
         /// taken: their build IDs tell.
         #[arg(long, value_name = "DIR")]
         files: Vec<PathBuf>,
+        #[command(flatten)]
+        names: NamesArgs,
     },
     /// Replay recordings made with --record or `memlive record`.
     ///
@@ -723,6 +725,23 @@ pub(super) struct PollArgs {
     /// calls exit or returns from main.
     #[arg(long)]
     pub(super) no_leak_scan: bool,
+    #[command(flatten)]
+    pub(super) names: NamesArgs,
+}
+
+/// Where the names of functions may come from: an option of the commands that
+/// name them. What they show or record elsewhere is named already.
+#[derive(Args, Clone)]
+pub(super) struct NamesArgs {
+    /// Fetch the debug files that name the functions of stripped programs and
+    /// libraries from debuginfod servers. They learn which programs run here:
+    /// the build ID of each stripped file that a call stack goes through and
+    /// whose debug file is not on this machine. Without this option nobody is
+    /// asked. Give servers as https://HOST, several with commas between them;
+    /// without any, those that the system names in DEBUGINFOD_URLS or
+    /// /etc/debuginfod are asked. It needs curl, which runs as you, not as root.
+    #[arg(long, value_name = "URL", num_args = 0..=1, require_equals = true, default_missing_value = "")]
+    pub(super) debuginfod: Option<String>,
 }
 
 /// The options of a session with the interface (`attach`, `top` and `run`):
@@ -794,6 +813,25 @@ pub(super) struct SiteArgs {
 }
 
 impl Command {
+    /// The options of naming, where the command names functions.
+    #[cfg(feature = "collect")]
+    pub(super) fn names(&self) -> Option<&NamesArgs> {
+        match self {
+            Command::Attach { poll, .. }
+            | Command::Top { poll, .. }
+            | Command::Run { poll, .. }
+            | Command::Record { poll, .. }
+            | Command::Serve { poll, .. } => Some(&poll.names),
+            Command::Core { names, .. } => Some(names),
+            // The demo's program names itself.
+            Command::View { .. }
+            | Command::Replay { .. }
+            | Command::Export { .. }
+            | Command::Doctor { .. }
+            | Command::Demo { .. } => None,
+        }
+    }
+
     /// The prefixes given with `--site-skip`.
     pub(super) fn site_skip(&self) -> &[String] {
         match self {
@@ -838,6 +876,10 @@ fn belongs(command: &str, option: &str) -> Option<&'static str> {
         }
         ("serve", "--log") => "serve shows nothing, its viewers do: --log is for attach, top, run and record",
         ("serve", "--site-skip") => "serve's viewers tell the sites: give --site-skip to `memlive view`",
+        ("view", "--debuginfod") => "functions are named where the program runs: give --debuginfod to `memlive serve`",
+        ("replay" | "export", "--debuginfod") => {
+            "a recording keeps the names that its functions had: give --debuginfod as you record"
+        }
         _ => return None,
     })
 }
@@ -1081,6 +1123,35 @@ mod tests {
         assert!(late.contains("a process id comes last") && late.contains("-p"), "{late}");
         assert!(target(&["serve"]).is_err(), "a process or a program is needed");
         assert!(target(&["serve", "-p", "1234", "sleep", "1"]).is_err(), "not both");
+    }
+
+    /// `--debuginfod` goes to the commands that name functions, alone or with
+    /// servers behind `=`: what follows it otherwise is the command's own.
+    #[cfg(feature = "collect")]
+    #[test]
+    fn debuginfod_goes_to_each_command_that_names_functions() {
+        let asked = |args: &[&str]| parsed(args).map(|c| c.names().map(|n| n.debuginfod.clone())).map_err(|(_, t)| t);
+        let commands = [
+            vec!["attach", "1234"],
+            vec!["top"],
+            vec!["run", "true"],
+            vec!["record", "-o", "r.mlvr", "true"],
+            vec!["serve", "1234"],
+            vec!["core", "core.1234"],
+        ];
+        for command in commands {
+            assert_eq!(asked(&command), Ok(Some(None)), "{command:?}");
+            for (option, value) in [("--debuginfod", ""), ("--debuginfod=https://a.example", "https://a.example")] {
+                let args = [&command[..1], &[option], &command[1..]].concat();
+                assert_eq!(asked(&args), Ok(Some(Some(value.into()))), "{args:?}");
+            }
+        }
+        for command in [vec!["view", "s.sock"], vec!["replay", "r.mlvr"], vec!["doctor"]] {
+            assert_eq!(asked(&command), Ok(None), "{command:?}");
+            let text = asked(&[&command[..], &["--debuginfod"]].concat()).unwrap_err();
+            assert!(text.contains("unexpected argument '--debuginfod'"), "{text}");
+            assert_eq!(text.contains("give --debuginfod"), command[0] != "doctor", "{text}");
+        }
     }
 
     /// Every command that shows sites or acts on them takes `--site-skip`,

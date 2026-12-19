@@ -53,7 +53,9 @@ use mlv_proc::mapped::MappedFile;
 use mlv_proc::stop::StoppedThread;
 
 use crate::codefile::CodeFile;
-use crate::symbols;
+use crate::fetch::DebugFiles;
+use crate::later::Later;
+use crate::symbols::{self, FileId};
 
 /// Frames of one thread kept at most: a stack of 8 MiB, the usual limit, full
 /// of the smallest frames a compiler makes.
@@ -479,6 +481,8 @@ pub struct CoreNames<'a> {
     places: Places,
     /// By number, as the core file numbers them.
     files: HashMap<u64, Option<CodeFile>>,
+    /// Those whose debug files are on their way.
+    later: Later,
     /// By the address of the code.
     names: HashMap<u64, FrameName>,
 }
@@ -490,6 +494,7 @@ impl<'a> CoreNames<'a> {
             symbolizer: symbols::symbolizer(),
             places: places_of_core(core),
             files: HashMap::new(),
+            later: Later::default(),
             names: HashMap::new(),
         }
     }
@@ -514,21 +519,51 @@ impl<'a> CoreNames<'a> {
         let v = &self.core.mapping(code)?.vma;
         let file = self.files.entry(v.inode).or_insert_with(|| {
             let path = self.core.file_info(v.inode)?.path();
-            Some(CodeFile::open(self.core.file(v.inode).ok()?, &path, &self.places))
+            let file = CodeFile::open(self.core.file(v.inode).ok()?, &path, &self.places);
+            self.later.ask(file_id(v.inode), &file);
+            Some(file)
         });
         file.as_mut()?.name(&self.symbolizer, code - v.start + v.offset)
     }
 
-    /// What is wrong with debug files, each thing once.
+    /// Whether debug files are on their way, with which frames will have other
+    /// names.
+    pub fn is_waiting(&self) -> bool {
+        !self.later.is_over()
+    }
+
+    /// Takes the debug files that have come since. Whether frames have other
+    /// names now.
+    pub fn renews(&mut self) -> bool {
+        let arrived = self.later.arrived();
+        for id in &arrived {
+            let Some(Some(file)) = self.files.get_mut(&id.1) else { continue };
+            *file = file.again();
+            self.later.ask(*id, file);
+        }
+        let is_in = |code: &u64| self.core.mapping(*code).is_some_and(|m| arrived.contains(&file_id(m.vma.inode)));
+        self.names.retain(|code, _| !is_in(code));
+        !arrived.is_empty()
+    }
+
+    /// What there is to say of debug files, each thing once: what is wrong with
+    /// one, unless a better one is on its way, and which did not come.
     pub fn said(&mut self) -> Vec<String> {
-        self.files.values_mut().filter_map(|file| file.as_mut()?.trouble()).collect()
+        let settled = self.files.iter_mut().filter(|(number, _)| !self.later.awaits(&file_id(**number)));
+        let trouble: Vec<String> = settled.filter_map(|(_, file)| file.as_mut()?.trouble()).collect();
+        trouble.into_iter().chain(self.later.report()).collect()
     }
 }
 
 /// Where the debug files of the program of `core` can be: where its files are
-/// looked for.
+/// looked for, and among those fetched.
 pub(crate) fn places_of_core(core: &CoreFile) -> Places {
-    Places { named: core.directories().to_vec(), ..Places::default() }
+    Places { named: core.directories().to_vec(), fetched: DebugFiles::of_process().fetched.clone(), root: None }
+}
+
+/// The file of number `inode` in the core file, as [`Later`] knows files.
+fn file_id(inode: u64) -> FileId {
+    ((0, 0), inode)
 }
 
 /// Follows the stacks of a core file's threads.

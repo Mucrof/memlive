@@ -110,6 +110,8 @@ pub enum Need {
     /// Go's pprof tool (`go tool pprof`, in the golang-go package), which
     /// reads memlive's pprof exports.
     Pprof,
+    /// curl, with which memlive fetches debug files.
+    Curl,
     /// What the platform is: the processor's architecture and features, and
     /// how the system's libraries were built (Ubuntu's mimalloc is built as
     /// C, so its operator new aborts where C++'s throws; a C library may
@@ -121,7 +123,7 @@ pub enum Need {
 
 impl Need {
     /// Every need, in the order the scripts list them.
-    pub const ALL: [Need; 20] = [
+    pub const ALL: [Need; 21] = [
         Need::Root,
         Need::User,
         Need::Sudo,
@@ -140,6 +142,7 @@ impl Need {
         Need::Gdb,
         Need::Kernel,
         Need::Pprof,
+        Need::Curl,
         Need::Platform,
         Need::System,
     ];
@@ -165,6 +168,7 @@ impl Need {
             Need::Gdb => "gdb",
             Need::Kernel => "kernel",
             Need::Pprof => "pprof",
+            Need::Curl => "curl",
             Need::Platform => "platform",
             Need::System => "system",
         }

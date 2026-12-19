@@ -87,7 +87,6 @@ pub fn run(pid: Option<u32>) -> Report {
     let ptrace_scope = read_trimmed("/proc/sys/kernel/yama/ptrace_scope");
     let paranoid = read_trimmed("/proc/sys/kernel/perf_event_paranoid");
     let unpriv_bpf = read_trimmed("/proc/sys/kernel/unprivileged_bpf_disabled");
-    let debuginfod = std::env::var("DEBUGINFOD_URLS").ok().filter(|s| !s.trim().is_empty());
     report.sections.push((
         "Security settings".into(),
         vec![
@@ -110,14 +109,6 @@ pub fn run(pid: Option<u32>) -> Report {
                 "unprivileged_bpf_disabled",
                 Status::Info,
                 format!("{}: non-zero means BPF programs need root or CAP_BPF", unpriv_bpf.as_deref().unwrap_or("?")),
-            ),
-            check(
-                "debuginfod",
-                Status::Info,
-                format!(
-                    "{} (not used by memlive yet)",
-                    debuginfod.unwrap_or_else(|| "DEBUGINFOD_URLS unset".into())
-                ),
             ),
         ],
     ));

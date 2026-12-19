@@ -772,13 +772,33 @@ on this machine, in sessions, recordings and core files alike:
   container's come first;
 - one beside the program, or in `.debug` there, to which the program has a
   link, as `objcopy --only-keep-debug` and `objcopy --add-gnu-debuglink` make
-  them.
+  them;
+- what gdb and other debuginfod clients have fetched for you.
 
 A debug file is used only for the very build it belongs to: the build ID in
 both tells, or, for a program without one, the checksum in its link. One of
 another build, or a damaged one, is left out, and the session's messages say
 so. `memlive doctor PID` says for each file of a program what names its
 functions, and where from.
+
+**`--debuginfod` fetches those that are missing** from debuginfod servers.
+Most distributions run one for their packages, and gdb asks the same:
+
+```
+memlive run --debuginfod -- ./prog
+sudo memlive attach --debuginfod 1234
+memlive core core.1234 --debuginfod=https://debuginfod.elfutils.org
+```
+
+Without this option memlive asks nobody: a server learns which programs run
+here. The servers are those given with it (several with commas between them),
+or else those the system names, in `DEBUGINFOD_URLS` or `/etc/debuginfod`. The
+names come after some seconds, and the frames are addresses until then.
+`record` waits for them at the end, for a minute at most, and Ctrl-C ends the
+wait. The files stay where gdb and the others keep theirs, in
+`~/.cache/debuginfod_client`, and may be deleted at any time. memlive uses
+`curl` for this, which has to be installed. [What is sent, and how what comes
+is checked](SECURITY.md#what-memlive-sends-and-to-whom) is told in SECURITY.md.
 
 A recording keeps the names that the functions had as it was made, so a replay
 shows them on any machine. What had no name then has none in a replay.
@@ -1156,6 +1176,7 @@ These apply to `attach`, `top`, `run`, `record` and `serve`:
 | `--no-smaps`, `--no-pages` | leave out those figures, and the page scans |
 | `--no-heap-walk` | skip the heap walk when attaching |
 | `--no-leak-scan` | do not hold the program at its exit to look for leaks; see [Leaks at the end of a run](#leaks-at-the-end-of-a-run) |
+| `--debuginfod[=URL]` (and `core`) | fetch the debug files that name the functions of stripped programs; see [Names of functions](#names-of-functions) |
 
 ### What a session keeps, and its children
 
@@ -1222,6 +1243,7 @@ These apply to `run`, `record` and `serve`:
 |---|---|
 | `MEMLIVE_GRAPHICS=off` | draw the minimap in braille, never as an image |
 | `MEMLIVE_NO_MOUSE=1` | leave the mouse to the terminal (any value does) |
+| `MEMLIVE_DEBUGINFOD=1` | as `--debuginfod` with every command that takes it, or with the servers given in place of `1`. sudo drops the variable: give the option there |
 | `MEMLIVE_REORDER_MS` | how long events are held to put the threads' events in order (60 ms). A machine that stalls threads for longer, an emulated one for example, delivers some late, and the model then counts frees of blocks it never saw allocated. `MEMLIVE_REORDER_MS=200` holds them longer, at the cost of showing them later. |
 | `COLORTERM=truecolor` (or `24bit`) | 24-bit color; otherwise the nearest of 256 colors |
 | `MEMLIVE_NO_EBPF=1` | when building: leave the eBPF programs out |
@@ -1304,8 +1326,8 @@ tab (`?`) of a session lists what it lost and why. Common cases:
   format version, which the message names (version and commit). Replay it
   with that version.
 - **Frames are addresses, or have no lines.** The file they are in was
-  stripped: `memlive doctor PID` names it, with the build ID to find its debug
-  file by (see [Names of functions](#names-of-functions)).
+  stripped: `memlive doctor PID` names it, with its build ID, and `--debuginfod`
+  fetches its debug file (see [Names of functions](#names-of-functions)).
 - **The mouse does nothing in tmux.** Add `set -g mouse on` to your tmux
   configuration.
 - **`y` says that it copied, and a paste brings nothing.** Some terminals

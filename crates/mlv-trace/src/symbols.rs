@@ -74,6 +74,8 @@ use mlv_proc::target::Pin;
 
 use crate::codefile::CodeFile;
 use crate::demangle::demangle;
+use crate::fetch::DebugFiles;
+use crate::later::{At, HeldStack, Later};
 
 /// What the symbolizer is told, in the order the process did it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,6 +137,9 @@ impl Identity {
 
 pub struct Symbols {
     tx: Option<Sender<Ask>>,
+    /// Closes once every stack asked for has names, though better ones may
+    /// still come.
+    named: Receiver<()>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -149,6 +154,7 @@ impl Symbols {
         source: EventSource,
     ) -> Symbols {
         let (tx, rx) = mpsc::channel();
+        let (busy, named) = mpsc::channel();
         // A process the caller did not pin (a child) is pinned here.
         // Without a pin, the process was gone already: nothing is read by
         // its pid.
@@ -160,11 +166,11 @@ impl Symbols {
                 let fault_out = out.clone();
                 let stops = Layers::of(&[Layer::Names]);
                 mlv_core::fault::guard_sending(Collector::Symbols, stops, clock, &fault_out, || {
-                    run(pid, pin.as_deref(), rx, out, clock, source)
+                    run(pid, pin.as_deref(), rx, out, clock, source, busy)
                 });
             })
             .expect("spawning the symbolizer thread");
-        Symbols { tx: Some(tx), thread: Some(thread) }
+        Symbols { tx: Some(tx), named, thread: Some(thread) }
     }
 
     pub fn sender(&self) -> Sender<Ask> {
@@ -175,7 +181,11 @@ impl Symbols {
 impl Drop for Symbols {
     fn drop(&mut self) {
         self.tx = None;
-        if let Some(t) = self.thread.take() {
+        // Nothing is sent: it closes. The thread may go on for names that come
+        // later. It keeps the session's events from ending, and nothing else
+        // waits for it, least of all the program.
+        let _ = self.named.recv();
+        if let Some(t) = self.thread.take().filter(|_| DebugFiles::of_process().fetch.is_none()) {
             mlv_core::fault::join(t);
         }
     }
@@ -191,6 +201,12 @@ fn mapping_at(maps: &[Mapping], addr: u64) -> Option<&Mapping> {
 /// The shortest time between two readings of the mappings while nothing
 /// asks for one sooner.
 const READ_EVERY: Duration = Duration::from_millis(500);
+
+/// Stacks named again in one message at most.
+const NAMED_AT_ONCE: usize = 1024;
+
+/// How often to look whether a debug file that is fetched has come.
+const LOOK_EVERY: Duration = Duration::from_millis(200);
 
 /// Whether to read the mappings again, read `since` ago in `took`, or never
 /// (`since` None). Reading them, here and by blazesym, costs about 2.5 µs a
@@ -308,9 +324,13 @@ const MAX_OPEN_FILES: usize = 256;
 /// what names its code is parsed once.
 #[derive(Default)]
 struct Files {
-    /// By device and inode.
-    open: HashMap<((u32, u32), u64), OpenFile>,
+    open: HashMap<FileId, OpenFile>,
+    /// Those whose debug files are on their way.
+    later: Later,
 }
+
+/// A mapped file's device and inode.
+pub(crate) type FileId = ((u32, u32), u64);
 
 /// A file of [`Files`], and how the frames in it are named so far.
 ///
@@ -362,31 +382,62 @@ impl Files {
                 None => mapped::open_here(m, mapped::MAX_FILE_BYTES),
             }
             .ok()?;
-            if self.open.len() >= MAX_OPEN_FILES {
+            // Those that stacks are to be named from again stay.
+            if self.open.len() >= MAX_OPEN_FILES && self.later.is_over() {
                 self.open.clear();
             }
             let code = CodeFile::open(file, m.path(), &places(pid));
+            self.later.ask(key, &code);
             self.open.insert(key, OpenFile { code, names: HashMap::new() });
         }
         self.open.get_mut(&key)
     }
 
-    /// Closes the files no longer in `maps`.
+    /// Closes the files no longer in `maps`, unless stacks are to be named from
+    /// them again.
     fn keep(&mut self, maps: &[Mapping]) {
-        self.open.retain(|&(dev, inode), _| maps.iter().any(|m| (m.dev, m.inode) == (dev, inode)));
+        if self.later.is_over() {
+            self.open.retain(|&(dev, inode), _| maps.iter().any(|m| (m.dev, m.inode) == (dev, inode)));
+        }
     }
 
-    /// What is wrong with debug files, each thing once.
+    /// Takes the debug files that have come since, and gives the stacks that are
+    /// to be named again with them.
+    fn take_arrived(&mut self) -> Vec<HeldStack> {
+        let arrived = self.later.arrived();
+        for &id in &arrived {
+            let Some(file) = self.open.get_mut(&id) else { continue };
+            *file = OpenFile { code: file.code.again(), names: HashMap::new() };
+            self.later.ask(id, &file.code);
+        }
+        self.later.stacks_through(&arrived)
+    }
+
+    fn names_of(&mut self, symbolizer: &Symbolizer, stack: &HeldStack) -> Vec<FrameName> {
+        let name = |(a, at): (u64, At)| match at {
+            At::File(id, offset) => {
+                self.open.get_mut(&id).map_or_else(|| address(a), |f| f.name(symbolizer, offset, a))
+            }
+            At::Named(name) => name,
+        };
+        stack.frames().map(name).collect()
+    }
+
+    /// What there is to say of debug files, each thing once: what is wrong with
+    /// one, unless a better one is on its way, and which did not come.
     fn said(&mut self) -> Vec<String> {
-        self.open.values_mut().filter_map(|file| file.code.trouble()).collect()
+        let settled = self.open.iter_mut().filter(|(id, _)| !self.later.awaits(id));
+        let trouble: Vec<String> = settled.filter_map(|(_, file)| file.code.trouble()).collect();
+        trouble.into_iter().chain(self.later.report()).collect()
     }
 }
 
 /// Where the debug files of the program of process `pid` can be, or of one that
-/// has ended (None): in its own file system, which a container has, and here.
+/// has ended (None): in its own file system, which a container has, here, and
+/// among those fetched.
 pub(crate) fn places(pid: Option<u32>) -> Places {
     let root = pid.map(|pid| mlv_proc::target::memory_file(pid, "root"));
-    Places { root, ..Places::default() }
+    Places { root, fetched: DebugFiles::of_process().fetched.clone(), named: Vec::new() }
 }
 
 /// Names from the ELF files themselves, for the frames in a file of the
@@ -452,6 +503,7 @@ fn run(
     out: SyncSender<Message>,
     clock: fn() -> u64,
     source: EventSource,
+    busy: Sender<()>,
 ) {
     let symbolizer = symbolizer();
     let mut process = Process::new(Pid::from(pid));
@@ -501,8 +553,27 @@ fn run(
         (read_at, took) = (Some(start), start.elapsed());
         fresh
     };
+    // Sends what came since it was last sent: names from debug files that
+    // were fetched, and what there is to say of debug files.
+    let come = |files: &mut Files| {
+        for stacks in files.take_arrived().chunks(NAMED_AT_ONCE) {
+            let now = clock();
+            let name = |stack: &HeldStack| Body::StackNames { id: stack.id, names: files.names_of(&symbolizer, stack) };
+            let names = stacks.iter().map(name).map(|body| Event::new(now, source, body)).collect();
+            if out.send(Message::Events(names)).is_err() {
+                return false;
+            }
+        }
+        let said = files.said().into_iter().map(|text| Event::warning(clock(), Collector::Symbols, text));
+        let said: Vec<Event> = said.collect();
+        said.is_empty() || out.send(Message::Events(said)).is_ok()
+    };
     loop {
-        let first = match rx.recv_timeout(READ_EVERY) {
+        if !come(&mut files) {
+            return;
+        }
+        let wait = if files.later.is_over() { READ_EVERY } else { LOOK_EVERY };
+        let first = match rx.recv_timeout(wait) {
             Ok(first) => first,
             Err(RecvTimeoutError::Timeout) => {
                 if ran_since(mlv_proc::target::cpu_time(pid), read_cpu.get()) {
@@ -510,7 +581,18 @@ fn run(
                 }
                 continue;
             }
-            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Disconnected) => {
+                drop(busy);
+                while files.later.goes_on() {
+                    thread::sleep(LOOK_EVERY);
+                    if !come(&mut files) {
+                        return;
+                    }
+                }
+                files.later.give_up();
+                come(&mut files);
+                return;
+            }
         };
         // Everything waiting, in one go: the stacks of each program from the
         // files that program maps, each opened as the very file mapped, and
@@ -555,6 +637,7 @@ fn run(
                     over = true;
                     named = stacks.iter().map(|(_, frames)| name(frames, false)).collect();
                 }
+                files.later.hold(&stacks, &named, &program.maps);
                 let names = stacks.into_iter().zip(named);
                 events.extend(names.map(|((id, _), names)| Event::new(now, source, Body::StackNames { id, names })));
             }
@@ -581,7 +664,6 @@ fn run(
                 None => break,
             }
         }
-        events.extend(files.said().into_iter().map(|text| Event::warning(clock(), Collector::Symbols, text)));
         if !events.is_empty() && out.send(Message::Events(events)).is_err() {
             return;
         }

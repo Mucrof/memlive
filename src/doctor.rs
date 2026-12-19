@@ -7,6 +7,7 @@ use mlv_proc::doctor::{self, Check, Status};
 use mlv_trace::codefile::Origin;
 
 use crate::collectors::{AttachPath, attach_path};
+use crate::debuginfod::known_servers;
 
 /// How attaching to `pid` traces its allocations: as root, the path memlive
 /// would take and why, with what it costs a call and, under uprobes,
@@ -144,6 +145,16 @@ pub(super) fn ebpf_checks() -> (String, Vec<doctor::Check>) {
         Err(e) => checks.push(check("uprobe cost", Status::Unknown, format!("not measured: {e:#}"))),
     }
     ("eBPF tracing".into(), checks)
+}
+
+/// Whom `--debuginfod` would ask for debug files.
+pub(super) fn debuginfod_check() -> Check {
+    let servers = known_servers();
+    let detail = match &servers[..] {
+        [] => "no server is named in DEBUGINFOD_URLS or /etc/debuginfod: --debuginfod=https://HOST names one".into(),
+        _ => format!("{}: asked for debug files with --debuginfod only", servers.join(" ")),
+    };
+    Check { label: "debuginfod".into(), status: Status::Info, detail }
 }
 
 /// What names the functions of the files that process `pid` maps code of, and
