@@ -245,8 +245,9 @@ fn run_command() -> Result<()> {
                 }
             }
         }
-        Command::View { socket, record, no_dvr, rewind_limit, site_rule: _ } => {
-            remote::view(&socket, record, no_dvr, rewind_limit)
+        Command::View { socket, record, no_dvr, rewind_limit, site_rule: _, command } => {
+            let serve = socket.as_deref().map_or(remote::Reached::By(&command), remote::Reached::At);
+            remote::view(serve, record, no_dvr, rewind_limit)
         }
         #[cfg(feature = "collect")]
         Command::Core { file, files, names: _ } => corefile::open(&file, &files),

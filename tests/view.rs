@@ -1,16 +1,19 @@
-//! `memlive view`, with the interface on a terminal of the test's: what it says
-//! once serve went away, and how it leaves. And `memlive serve --stdio`: its
-//! streams carry the wire and nothing else, and a program it starts ends with
-//! the viewer.
+//! `memlive view`, with the interface on a terminal of the test's: on a socket,
+//! and with a command that starts `memlive serve --stdio`. The streams of that
+//! command carry the wire and nothing else, what it says reaches the terminal
+//! while the interface does not have it, and each way for the two to end leaves
+//! no program behind. Through ssh too, with a server that the test runs itself.
 #![cfg(feature = "collect")]
 
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use mlv_format::wire::{self, Hello, ToViewer};
 use mlv_testkit::terminal::Terminal;
+use mlv_testkit::{Need, is_root, skip};
 
 const MEMLIVE: &str = env!("CARGO_BIN_EXE_memlive");
 
@@ -213,11 +216,19 @@ fn serve_refuses_a_terminal() {
     assert!(!status.success() && text.contains("standard input is a terminal"), "{status}: {text}");
 }
 
-/// The interface of `memlive view ARGS`, in a terminal of its own.
+/// The interface of `memlive view ARGS`, in a terminal that is its own in every
+/// respect: what asks for a password finds it as /dev/tty.
 fn view(dir: &Dir, args: &[&str]) -> Terminal {
     let mut cmd = Command::new(MEMLIVE);
     cmd.arg("view").args(args);
     cmd.env("MEMLIVE_GRAPHICS", "off").env("TERM", "xterm-256color").env("XDG_RUNTIME_DIR", &dir.0);
+    // SAFETY: plain system calls between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| match libc::setsid() != -1 && libc::ioctl(0, libc::TIOCSCTTY, 0) != -1 {
+            true => Ok(()),
+            false => Err(std::io::Error::last_os_error()),
+        });
+    }
     Terminal::start(&mut cmd, (160, 40), PATIENCE)
 }
 
@@ -225,6 +236,34 @@ fn view(dir: &Dir, args: &[&str]) -> Terminal {
 fn at(written: &[u8], text: &str) -> usize {
     let found = written.windows(text.len()).position(|w| w == text.as_bytes());
     found.unwrap_or_else(|| panic!("{text:?} was never written:\n{}", String::from_utf8_lossy(written)))
+}
+
+/// What the command says goes to the terminal as it comes before the interface
+/// takes that, and after it gave it back, and is never drawn over it. Quitting
+/// stops the program started on the other side.
+#[test]
+fn what_the_command_says_stays_out_of_the_interface() {
+    let (dir, sleeper) = (Dir::new("said"), Sleeper::new(2));
+    let script = format!(
+        "echo said before >&2; (sleep 2; printf 'said\\033[31m mean\\r\\nwhile' >&2) & \
+         {MEMLIVE} serve --stdio -- sleep {}; echo said after >&2",
+        sleeper.0
+    );
+    let mut view = view(&dir, &["--", "sh", "-c", &script]);
+    view.until_text("LIVE");
+    view.until_text(&format!("sleep {}", sleeper.0));
+    sleeper.until(true);
+    // The command has said something by then, which nothing shows.
+    std::thread::sleep(Duration::from_secs(3));
+    view.read();
+    assert!(!view.screen.text().contains("said"), "{}", view.screen.text());
+    view.write(b"q");
+    view.ends();
+    sleeper.until(false);
+    let order = ["said before", "\x1b[?1049h", "\x1b[?1049l", "said\\u{1b}[31m mean\nwhile", "said after"];
+    let written = String::from_utf8_lossy(&view.written).replace("\r\n", "\n");
+    let places: Vec<usize> = order.iter().map(|text| at(written.as_bytes(), text)).collect();
+    assert!(places.is_sorted(), "{order:?} at {places:?}:\n{written}");
 }
 
 /// What `memlive export` gives of `recording`, which must be whole: finished,
@@ -257,6 +296,19 @@ fn loses_its_connection(sleeper: &Sleeper, serve: u32, mut view: Terminal, recor
     view.write(b"q");
     view.ends();
     assert!(exported(recording).contains(why), "the recording has no word of it");
+}
+
+#[test]
+fn a_command_that_ends_is_said_and_what_was_seen_is_kept() {
+    let (dir, sleeper) = (Dir::new("lost"), Sleeper::new(3));
+    let recording = dir.file("seen.mlvr");
+    let view = view(&dir, &["--record", &recording, "--", MEMLIVE, "serve", "--stdio", "--", "sleep", &sleeper.0]);
+    sleeper.until(true);
+    let pid = view.program.id();
+    let serve = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).expect("view's children");
+    let serve = serve.trim().parse().expect("one command");
+    let why = "the connection to memlive serve is gone (memlive ended: interrupted; collection stopped)";
+    loses_its_connection(&sleeper, serve, view, &recording, why);
 }
 
 #[test]
@@ -314,4 +366,121 @@ impl Drop for Ended {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+/// A command that fails is told with all it said, how it ended and what may
+/// help. One that answers with something else is told from memlive's serve, and
+/// a memlive of another version is named with both versions.
+#[test]
+fn a_command_that_serves_nothing_is_explained() {
+    let dir = Dir::new("failed");
+    let greeting = |version: u32| {
+        let hello = Hello { version, monotonic_ns: 1, follows: false, processes: 1 };
+        let file = dir.file(&format!("greeting-{version}"));
+        std::fs::write(&file, wire::encode_frame(&ToViewer::Hello(hello)).expect("a frame")).expect("a file");
+        file
+    };
+    let (older, newer) = (greeting(wire::VERSION - 1), greeting(wire::VERSION + 1));
+    let versions =
+        |theirs: u32| format!("version {theirs} of the protocol between them and this one version {}", wire::VERSION);
+    let sudo = "echo 'sudo: a password is required' >&2; exit 1";
+    let blank = format!("echo; exec {MEMLIVE} serve --stdio -- true");
+    let cases: &[(&[&str], &[&str])] = &[
+        (
+            &["sh", "-c", sudo],
+            &["sudo: a password is required\n", "sh ended with exit status 1 before memlive served", "cannot ask"],
+        ),
+        (&["sh", "-c", "kill -9 $$"], &["sh was ended by signal 9 before memlive served"]),
+        (&["sh", "-c", "echo Welcome to the machine; cat"], &["begins with: Welcome to the machine\n", ".bashrc"]),
+        (&["sh", "-c", &blank], &["did not bring an answer", "true was never started"]),
+        (&["cat", &older], &[&versions(wire::VERSION - 1), "the one that serves is the older"]),
+        (&["cat", &newer], &[&versions(wire::VERSION + 1), "this one is the older"]),
+        (&["/nowhere/such-a-program"], &["such-a-program: command not found"]),
+        (&["ssh", "box", MEMLIVE, "serve", "1234"], &["put --stdio after serve"]),
+        (&[MEMLIVE, "serve", "--stdio", "such-a-program"], &["such-a-program: command not found\n"]),
+    ];
+    for (command, says) in cases {
+        let output = Command::new(MEMLIVE)
+            .args(["view", "--"])
+            .args(*command)
+            .stdin(Stdio::null())
+            .output()
+            .expect("starting memlive view");
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success() && output.stdout.is_empty(), "{command:?}: {}\n{said}", output.status);
+        for what in *says {
+            assert!(said.contains(what), "{command:?} does not say {what:?}:\n{said}");
+        }
+    }
+}
+
+/// Writes `text` to `name` in `dir`, for its owner alone, as ssh wants it.
+fn private(dir: &Dir, name: &str, text: &str) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(dir.0.join(name));
+    file.and_then(|mut f| f.write_all(text.as_bytes())).expect("a file");
+}
+
+/// A program on another machine, as far as ssh knows: its client asks for the
+/// host's key to be confirmed and for the key's passphrase, on the terminal,
+/// before the interface takes that, and its server runs `memlive serve --stdio`
+/// as it runs any command. The server is the test's own, with keys of its own,
+/// and the client reads none of the user's files.
+#[test]
+fn a_program_is_watched_through_ssh() {
+    const SSHD: &str = "/usr/sbin/sshd";
+    if is_root() {
+        return skip(Need::User, "sshd lets a user in who runs it, and root only as the system's settings say");
+    }
+    let installed = |program: &str| Command::new(program).arg("-V").stderr(Stdio::null()).status().is_ok();
+    if !installed("ssh") || !Path::new(SSHD).exists() {
+        return skip(Need::Ssh, "ssh and /usr/sbin/sshd (the openssh-server package) carry the connection");
+    }
+    let (dir, sleeper) = (Dir::new("ssh"), Sleeper::new(4));
+    let key = |name: &str, passphrase: &str| {
+        let made = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", passphrase, "-C", "a test", "-f", &dir.file(name)])
+            .status();
+        assert!(made.expect("starting ssh-keygen").success());
+    };
+    key("host", "");
+    key("user", "open sesame");
+    private(
+        &dir,
+        "sshd_config",
+        &format!(
+            "HostKey {}\nAuthorizedKeysFile {}\nStrictModes no\nUsePAM no\nPidFile none\n",
+            dir.file("host"),
+            dir.file("user.pub")
+        ),
+    );
+    private(
+        &dir,
+        "ssh_config",
+        &format!(
+            "Host box\n IdentityFile {}\n IdentitiesOnly yes\n IdentityAgent none\n UserKnownHostsFile {}\n \
+             GlobalKnownHostsFile /dev/null\n StrictHostKeyChecking ask\n ProxyCommand {SSHD} -i -f {} -E {}\n",
+            dir.file("user"),
+            dir.file("known_hosts"),
+            dir.file("sshd_config"),
+            dir.file("sshd.log")
+        ),
+    );
+    let config = dir.file("ssh_config");
+    let mut view =
+        view(&dir, &["--", "ssh", "-F", &config, "box", MEMLIVE, "serve", "--stdio", "--", "sleep", &sleeper.0]);
+    let log = || std::fs::read_to_string(dir.file("sshd.log")).unwrap_or_default();
+    for (asked, answer) in [("continue connecting", "yes\r"), ("passphrase for key", "open sesame\r")] {
+        let seen = view.shows_within(PATIENCE, |screen| screen.text().contains(asked));
+        assert!(seen, "never asked {asked:?}:\n{}\nsshd: {}", view.screen.text(), log());
+        assert!(sleeper.pids().is_empty());
+        view.write(answer.as_bytes());
+    }
+    let live = view.shows_within(PATIENCE, |screen| screen.text().contains("LIVE"));
+    assert!(live, "never live:\n{}\nsshd: {}", view.screen.text(), log());
+    view.until_text(&format!("sleep {}", sleeper.0));
+    sleeper.until(true);
+    view.write(b"q");
+    view.ends();
+    sleeper.until(false);
 }

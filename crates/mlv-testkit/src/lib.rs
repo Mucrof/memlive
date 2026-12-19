@@ -111,6 +111,8 @@ pub enum Need {
     Ptrace,
     /// gdb, which writes core files of running programs (`gcore`).
     Gdb,
+    /// OpenSSH's client and server, to watch a program through them.
+    Ssh,
     /// A feature of the running kernel.
     Kernel,
     /// Go's pprof tool (`go tool pprof`, in the golang-go package), which
@@ -129,7 +131,7 @@ pub enum Need {
 
 impl Need {
     /// Every need, in the order the scripts list them.
-    pub const ALL: [Need; 21] = [
+    pub const ALL: [Need; 22] = [
         Need::Root,
         Need::User,
         Need::Sudo,
@@ -146,6 +148,7 @@ impl Need {
         Need::Agent,
         Need::Ptrace,
         Need::Gdb,
+        Need::Ssh,
         Need::Kernel,
         Need::Pprof,
         Need::Curl,
@@ -172,6 +175,7 @@ impl Need {
             Need::Agent => "agent",
             Need::Ptrace => "ptrace",
             Need::Gdb => "gdb",
+            Need::Ssh => "ssh",
             Need::Kernel => "kernel",
             Need::Pprof => "pprof",
             Need::Curl => "curl",

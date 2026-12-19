@@ -2,8 +2,9 @@
 //! sends, and asks serve for what only the collector can do.
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
@@ -16,12 +17,13 @@ use mlv_core::pointers::{PointerHit, PointerScanner, Reachability};
 use mlv_core::search::{ContentSearcher, Pattern, Step};
 use mlv_core::{Message, Model};
 use mlv_format::Recorder;
-use mlv_format::wire::{self, Reply, Request, ToServer, ToViewer};
+use mlv_format::wire::{self, Hello, NoGreeting, Reply, Request, ToServer, ToViewer};
 use mlv_tui::{App, TargetSummary};
 
 use crate::monotonic_ns;
 use crate::record::{Kept, finish_recording, record_path_for, start_recording};
-use crate::remote::lock;
+use crate::remote::carrier::Carrier;
+use crate::remote::{Reached, lock};
 use crate::rewind::RewindSize;
 
 /// The viewer's end of the connection: sends requests and hands each
@@ -173,6 +175,8 @@ type SessionRecording = (u32, Option<Recorder>, Option<(PathBuf, bool)>);
 /// and how to record.
 struct ViewContext {
     client: Arc<Client>,
+    /// How the collector is reached, for Help: " through ssh", or nothing.
+    through: String,
     /// The collector's clock less the viewer's (on another machine).
     offset: i128,
     focuses: Focuses,
@@ -202,7 +206,7 @@ impl ViewContext {
             cmdline: p.cmdline.clone(),
             launched: p.launched,
             residency: p.residency.clone(),
-            events: format!("{} · served", p.events),
+            events: format!("{} · served{}", p.events, self.through),
             parent: p.parent,
             // The collector's machine, which the recording describes.
             arch: p.arch.clone(),
@@ -358,21 +362,74 @@ fn from_serve(text: String, latest_ns: Option<u64>) -> Message {
     }
 }
 
-/// `memlive view`: shows what a collector serves on `socket`, each process
-/// in a session of its own (`P` switches), recorded as `run` records.
-pub fn view(socket: &Path, record: Option<PathBuf>, no_dvr: bool, rewind_limit: Option<u64>) -> Result<()> {
-    let stream = UnixStream::connect(socket).with_context(|| format!("connecting to {}", socket.display()))?;
-    let mut reader = stream.try_clone()?;
-    let greeting = wire::read_frame::<ToViewer>(&mut reader)
-        .context("reading the collector's greeting (serve admits only the user who started it, and root)")?;
-    let hello = match greeting {
-        ToViewer::Hello(h) => h,
+/// The collector's greeting, read first from `stream`, or why there is none to
+/// go on with.
+fn greeting(stream: &UnixStream, carrier: Option<&Carrier>) -> Result<Hello> {
+    let hello = match (wire::read_greeting(&mut &*stream), carrier) {
+        (Ok(ToViewer::Hello(hello)), _) => hello,
         // Refused, with why: serve has as many viewers as it serves.
-        ToViewer::Warning { text, .. } => bail!("{}", mlv_core::text::printable(&text)),
-        _ => bail!("the collector did not greet first"),
+        (Ok(ToViewer::Warning { text, .. }), _) => bail!("{}", mlv_core::text::printable(&text)),
+        (Ok(_), _) => bail!("the collector did not greet first"),
+        (Err(NoGreeting::Closed(_)), Some(carrier)) => return Err(carrier.ended_early()),
+        (Err(NoGreeting::Closed(e)), None) => {
+            let what = "reading the collector's greeting (serve admits only the user who started it, and root)";
+            return Err(anyhow::Error::new(e).context(what));
+        }
+        (Err(NoGreeting::NotServe(start)), _) => bail!("{}", not_serve(stream, start, carrier)),
     };
     if hello.version != wire::VERSION {
-        bail!("the collector speaks protocol version {}, this viewer {}", hello.version, wire::VERSION);
+        let older = if hello.version < wire::VERSION { "the one that serves" } else { "this one" };
+        bail!(
+            "the memlive that serves speaks version {} of the protocol between them and this one version {}: install \
+             the same memlive on both sides ({older} is the older; this one is memlive {}, built from commit {})",
+            hello.version,
+            wire::VERSION,
+            env!("CARGO_PKG_VERSION"),
+            env!("MEMLIVE_COMMIT")
+        );
+    }
+    Ok(hello)
+}
+
+/// What to say when something other than a collector answers, which wrote
+/// `start` first: the line it begins with, as far as it comes soon.
+fn not_serve(stream: &UnixStream, mut start: Vec<u8>, carrier: Option<&Carrier>) -> String {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+    let _ = stream.take(1 << 10).read_to_end(&mut start);
+    let text = String::from_utf8_lossy(&start);
+    let line = text.lines().find(|line| !line.trim().is_empty()).unwrap_or(&text);
+    let wrote = mlv_core::text::printable(&line.chars().take(300).collect::<String>()).into_owned();
+    match carrier {
+        Some(carrier) => format!(
+            "{} did not bring an answer of `memlive serve --stdio`. What came begins with: {wrote}\nIf a startup file \
+             of the shell there prints this (.bashrc, say), have it print only at a terminal",
+            carrier.name()
+        ),
+        None => format!("what listens there is not `memlive serve`. It answered: {wrote}"),
+    }
+}
+
+/// `memlive view`: shows what a collector serves, each process in a session of
+/// its own (`P` switches), recorded as `run` records.
+pub fn view(serve: Reached, record: Option<PathBuf>, no_dvr: bool, rewind_limit: Option<u64>) -> Result<()> {
+    let (carrier, stream) = match serve {
+        Reached::At(socket) => {
+            let stream = UnixStream::connect(socket).with_context(|| format!("connecting to {}", socket.display()))?;
+            (None, stream)
+        }
+        Reached::By(command) => {
+            let (carrier, stream) = Carrier::start(command)?;
+            (Some(carrier), stream)
+        }
+    };
+    let hello = greeting(&stream, carrier.as_ref())?;
+    // The present is the collector's: on another machine, its clock differs
+    // from ours by this much.
+    let offset = hello.monotonic_ns as i128 - monotonic_ns() as i128;
+    let mut reader = stream.try_clone()?;
+    if carrier.is_some() {
+        // One that is gone already shows as the next frame is read.
+        let _ = wire::write_frame(&mut &stream, &wire::go_ahead());
     }
     // The processes served now, the target first, each with its stream.
     // The collector joins this viewer to each in turn, so the stream of a
@@ -382,7 +439,11 @@ pub fn view(socket: &Path, record: Option<PathBuf>, no_dvr: bool, rewind_limit: 
     let mut initial = Vec::new();
     let mut early = Vec::new();
     while initial.len() < hello.processes as usize {
-        match wire::read_frame::<ToViewer>(&mut reader).context("reading what the collector serves")? {
+        let frame = match (wire::read_frame::<ToViewer>(&mut reader), &carrier) {
+            (Err(e), Some(carrier)) if e.kind() != std::io::ErrorKind::InvalidData => return Err(carrier.ended_early()),
+            (frame, _) => frame.context("reading what the collector serves")?,
+        };
+        match frame {
             ToViewer::Process(p) => {
                 let (tx, rx) = mlv_core::pipeline();
                 lock(&routes).insert(p.pid, tx);
@@ -404,6 +465,7 @@ pub fn view(socket: &Path, record: Option<PathBuf>, no_dvr: bool, rewind_limit: 
     let done = Arc::new(AtomicBool::new(false));
     {
         let (client, routes, done) = (client.clone(), routes.clone(), done.clone());
+        let command = carrier.as_ref().map(Carrier::running);
         std::thread::Builder::new().name("mlv-view-reader".into()).spawn(move || {
             let route = |pid: u32, message: Message| {
                 let tx = lock(&routes).get(&pid).cloned();
@@ -454,11 +516,12 @@ pub fn view(socket: &Path, record: Option<PathBuf>, no_dvr: bool, rewind_limit: 
             // Not by this viewer: what is shown is all there will be. Each
             // session keeps that as a warning, and says that it is no longer
             // live. Its stream stays open, for the recording to be saved.
-            let text = match end.kind() {
-                std::io::ErrorKind::InvalidData => {
+            let text = match command {
+                _ if end.kind() == std::io::ErrorKind::InvalidData => {
                     format!("memlive serve sent what this viewer cannot read ({end})")
                 }
-                _ => "memlive serve went away".into(),
+                Some(command) => format!("the connection to memlive serve is gone ({})", command.how_it_ended()),
+                None => "memlive serve went away".into(),
             };
             let text = format!("{text}: {}", mlv_core::NOTHING_MORE);
             let streams: Vec<_> = lock(&routes).iter().map(|(&pid, tx)| (pid, tx.clone())).collect();
@@ -470,11 +533,9 @@ pub fn view(socket: &Path, record: Option<PathBuf>, no_dvr: bool, rewind_limit: 
             }
         })?;
     }
-    // The present is the collector's: on another machine (a socket
-    // forwarded over SSH), its clock differs from ours by this much.
-    let offset = hello.monotonic_ns as i128 - monotonic_ns() as i128;
     let mut ctx = ViewContext {
         client: client.clone(),
+        through: carrier.as_ref().map(|c| format!(" through {}", c.name())).unwrap_or_default(),
         offset,
         focuses: Arc::default(),
         record,
@@ -526,7 +587,11 @@ pub fn view(socket: &Path, record: Option<PathBuf>, no_dvr: bool, rewind_limit: 
         sessions.push(ctx.open(p, rx)?);
     }
     let procs = mlv_tui::Processes::new(sessions);
-    // From here on a signal to end leaves as quitting does.
+    if let Some(carrier) = &carrier {
+        carrier.quiet();
+    }
+    // From here on a signal to end leaves as quitting does. Until here, while
+    // a command asks for a password, say, it ends the viewer at once.
     #[cfg(feature = "collect")]
     crate::signals::leave_on(&mlv_tui::LEAVE, &[libc::SIGTERM, libc::SIGHUP, libc::SIGINT]);
     let held = if hello.follows {
@@ -546,6 +611,9 @@ pub fn view(socket: &Path, record: Option<PathBuf>, no_dvr: bool, rewind_limit: 
     // routes, the streams the recorders read: they finish their files.
     let _ = stream.shutdown(std::net::Shutdown::Both);
     lock(&routes).clear();
+    if let Some(carrier) = &carrier {
+        carrier.speak();
+    }
     let kept = ctx.finish();
     let heaps = mlv_tui::messages::heap_reports(&ends);
     if !heaps.is_empty() {
@@ -560,6 +628,9 @@ pub fn view(socket: &Path, record: Option<PathBuf>, no_dvr: bool, rewind_limit: 
     if kept.len() > 1 {
         let files: Vec<String> = kept.iter().map(|k| k.path.display().to_string()).collect();
         say!("replay them together with: memlive replay {}", files.join(" "));
+    }
+    if let Some(carrier) = &carrier {
+        carrier.finish();
     }
     result
 }

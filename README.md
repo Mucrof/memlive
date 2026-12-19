@@ -113,6 +113,16 @@ discarded unless `--program-output FILE` says where to write it. For an
 interactive program such as a shell or Python's prompt, run `memlive serve
 cmd` in one terminal and `memlive view` in another.
 
+A program on another machine, or in a container, takes one command, with memlive
+installed on both sides:
+
+```
+memlive view -- ssh HOST memlive serve --stdio PID
+```
+
+[The manual](MANUAL.md#a-program-on-another-machine) has the rest: as root, a
+program started there, podman, docker and kubectl.
+
 ### With or without root
 
 | | Without root | As root (`sudo`) |

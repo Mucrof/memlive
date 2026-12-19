@@ -14,7 +14,9 @@ says what it trusts, what it does with each input, and where the limits are.
   with `sudo memlive serve PID` and view with `memlive view SOCKET` as
   yourself. The collector still parses the program's files as root.
 - **memlive talks to no other machine** unless you give `--debuginfod` (see
-  [What memlive sends](#what-memlive-sends-and-to-whom)).
+  [What memlive sends](#what-memlive-sends-and-to-whom)), or have `memlive
+  view` start a command that does, such as ssh (see [Through
+  ssh](#through-ssh-or-into-a-container)).
 - **Recordings can hold sensitive data**: the program's command line, the
   paths it maps, and any memory contents you kept with `X`. Look before you
   share one (see [What a recording
@@ -154,7 +156,9 @@ is as much their data as the core file is, and is read with the same care.
 ## What memlive sends, and to whom
 
 Nothing, to nobody, unless you say so. memlive has no code of its own that talks
-to a network.
+to a network. To watch a program on another machine, `memlive view` starts the
+command you give it, ssh for one, and talks through that to the memlive there
+(see [Through ssh, or into a container](#through-ssh-or-into-a-container)).
 
 With `--debuginfod`, or `MEMLIVE_DEBUGINFOD` in its environment, memlive asks
 debuginfod servers for debug files: those you name, or else those the system
@@ -274,6 +278,33 @@ Two gaps remain until the collectors hold a process by more than its pid:
   seen only at the next look at `/proc`, a tenth of a second later, or a
   second later alongside eBPF. A process given the pid within that time
   would be collected in its place.
+
+## Through ssh, or into a container
+
+`memlive view -- ssh HOST memlive serve --stdio PID` opens nothing on either
+machine, no port and no socket. The connection is ssh's, with its encryption
+and its keys, and it has one viewer: the one that started the command.
+
+- **Whoever may run the command there sees what memlive there sees.** Without
+  root, that is what they could see by running memlive there themselves.
+- **A sudo rule for `memlive` makes a user root there**: `memlive serve
+  --stdio -- CMD` starts CMD as root. The script in [the
+  manual](MANUAL.md#as-root-there) takes a process id alone and starts
+  nothing. It still reads the memory of every process of that machine, keys
+  and passwords included, so allow it only to people who may see those.
+- **The viewer treats the other side as hostile**, as it does the program.
+  What comes is bounded before it is decoded, as from a socket. Its text is
+  shown without what a terminal would act on, and so is what the command prints
+  to standard error, which plain ssh would hand to your terminal as it is. A
+  machine that lies can still show a program that is not there, and make the
+  viewer take up to 4 GiB of memory.
+- **The command is yours.** memlive starts it as you typed it, as you, without
+  a shell, and nothing from the other side becomes part of it.
+
+The memlive there ends with the connection, and stops the program it started.
+If the connection hangs instead, the program goes on until 8 MiB wait for the
+viewer, and waits for half a minute at most: then `serve` gives the viewer up
+and ends.
 
 ## If memlive itself dies
 

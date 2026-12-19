@@ -237,11 +237,16 @@ Examples:
     /// quitting `run` does, unless --stay keeps it collecting for a viewer
     /// to come back. With -f, the viewers follow the program's children
     /// through serve.
+    ///
+    /// With --stdio it serves the one viewer that starts it, on another
+    /// machine through ssh or in a container: see `memlive view --help`.
     #[command(after_help = "\
 Examples:
   sudo memlive serve 1234     collect from process 1234 as root; it prints the
                               `memlive view SOCKET` to run as yourself elsewhere
-  memlive serve python3       start an interactive program on this terminal")]
+  memlive serve python3       start an interactive program on this terminal
+  memlive view -- ssh HOST memlive serve --stdio 1234
+                              watch a process of another machine on this one")]
     Serve {
         /// Process id to watch, instead of starting a program.
         #[arg(long, short = 'p', value_name = "PID")]
@@ -262,10 +267,31 @@ Examples:
         )]
         command: Vec<OsString>,
     },
-    /// Show what `memlive serve` collects.
+    /// Show what `memlive serve` collects, on this machine or another.
+    ///
+    /// Give the socket that `memlive serve` printed. Or give, after `--`, the
+    /// command that starts `memlive serve --stdio` on another machine, in a
+    /// container or as another user: memlive runs it, without a shell, and
+    /// talks to it over its standard input and output. ssh asks for its
+    /// password as always, before the interface takes the screen. memlive has
+    /// to be installed on both sides, in the same version. Quitting ends what
+    /// collects on the other side, with a program it started.
+    #[command(after_help = "\
+Examples:
+  memlive view -- ssh HOST memlive serve --stdio 1234
+                              watch a process of yours on another machine
+  memlive view -- ssh HOST sudo -n memlive serve --stdio 1234
+                              any process there, with its allocations: sudo has
+                              to allow it without a password, for want of a
+                              terminal to ask on
+  memlive view -- ssh HOST memlive serve --stdio -- ./server --port 8080
+                              start a program there and watch it from its start
+  memlive view -- podman exec -i NAME memlive serve --stdio 1
+                              a process in a container (docker, kubectl alike)")]
     View {
         /// The socket `memlive serve` printed.
-        socket: PathBuf,
+        #[arg(required_unless_present = "command", conflicts_with = "command")]
+        socket: Option<PathBuf>,
         /// Record what is shown to this file (replay it with `memlive
         /// replay`). With `serve -f`, a child's recording is named after
         /// it, with the child's pid.
@@ -280,6 +306,10 @@ Examples:
         rewind_limit: Option<u64>,
         #[command(flatten)]
         site_rule: SiteArgs,
+        /// The command that starts `memlive serve --stdio`, with its
+        /// arguments, in place of a socket.
+        #[arg(last = true)]
+        command: Vec<OsString>,
     },
     #[cfg(feature = "collect")]
     /// Look at a core file: a program's memory as a crash left it.
@@ -788,8 +818,9 @@ pub(super) struct ServeArgs {
     #[arg(long, value_name = "PATH")]
     pub(super) socket: Option<PathBuf>,
     /// Serve the viewer that starts this command, over standard input and
-    /// output, instead of listening. A program to start reads from /dev/null
-    /// then, as under `run`, and messages go to standard error.
+    /// output, instead of listening: `memlive view -- ssh HOST memlive serve
+    /// --stdio PID`. A program to start reads from /dev/null then, as under
+    /// `run`, and messages go to standard error.
     #[arg(long, conflicts_with_all = ["socket", "stay"])]
     pub(super) stdio: bool,
     /// With --stdio, append a started program's stdout and stderr to this
@@ -871,7 +902,8 @@ fn parse_site_prefix(s: &str) -> Result<String, String> {
 
 /// Where an option belongs when it is given to a command that does not take
 /// it: `record` and `serve` share the options of collection with `attach`,
-/// `top` and `run`, but not those of a session with the interface.
+/// `top` and `run`, but not those of a session with the interface. Or a word:
+/// `view` takes one, a socket, and a command after `--`.
 fn belongs(command: &str, option: &str) -> Option<&'static str> {
     let option = option.split('=').next().unwrap_or(option);
     Some(match (command, option) {
@@ -890,6 +922,10 @@ fn belongs(command: &str, option: &str) -> Option<&'static str> {
         ("view", "--debuginfod") => "functions are named where the program runs: give --debuginfod to `memlive serve`",
         ("replay" | "export", "--debuginfod") => {
             "a recording keeps the names that its functions had: give --debuginfod as you record"
+        }
+        ("view", word) if !word.starts_with('-') => {
+            "a command that starts `memlive serve --stdio` goes after `--`: memlive view -- ssh HOST memlive serve \
+             --stdio PID"
         }
         _ => return None,
     })
@@ -1111,6 +1147,27 @@ mod tests {
             Ok(Command::Run { command, .. }) => assert_eq!(command, ["sh", "-c", "echo --record"]),
             _ => panic!("a program and its arguments"),
         }
+    }
+
+    /// `view` takes a socket, or after `--` a command, whose own options and
+    /// `--` are left to it. Without `--` it says where the command goes.
+    #[test]
+    fn view_takes_a_socket_or_a_command() {
+        let view = |args: &[&str]| match parsed(&[&["view"][..], args].concat()) {
+            Ok(Command::View { socket, record, command, .. }) => {
+                Ok((socket, record, command.iter().map(|w| w.to_string_lossy().into_owned()).collect::<Vec<_>>()))
+            }
+            Ok(_) => unreachable!(),
+            Err((_, text)) => Err(text),
+        };
+        assert_eq!(view(&["s.sock"]).unwrap(), (Some("s.sock".into()), None, vec![]));
+        let command = ["kubectl", "exec", "-i", "pod", "--", "memlive", "serve", "--stdio", "--record", "1"];
+        let given = view(&[&["--record", "r.mlvr", "--"][..], &command].concat()).unwrap();
+        assert_eq!(given, (None, Some("r.mlvr".into()), command.map(String::from).to_vec()));
+        assert!(view(&[]).is_err(), "a socket or a command is needed");
+        assert!(view(&["s.sock", "--", "ssh"]).is_err(), "not both");
+        let text = view(&["ssh", "box", "memlive", "serve", "--stdio", "1"]).unwrap_err();
+        assert!(text.contains("tip: a command that starts `memlive serve --stdio` goes after `--`"), "{text}");
     }
 
     /// Over standard input and output there is one viewer, which comes once:

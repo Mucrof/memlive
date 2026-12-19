@@ -135,8 +135,9 @@ there the full build stops at once with a message that says so.
 | `top` | List your processes (every process as root) with their resident memory and its growth over the last ten seconds. `s` sorts by memory or by growth, `/` filters, Enter watches the selected one. |
 | `run -- CMD ARGS` | Start a program and watch it from its first instruction: memlive holds it until tracing is in place. The program reads from `/dev/null` and its output is discarded unless `--program-output FILE` says where to write it. Quitting memlive ends the program. |
 | `record` | Record without the interface (see [Recording](#recording-replay-and-export)). |
-| `serve PID`, `serve CMD ARGS` | Collect for a viewer in another terminal (below). |
+| `serve PID`, `serve CMD ARGS` | Collect for a viewer in another terminal (see [serve and view](#serve-and-view)). |
 | `view SOCKET` | Show what `serve` collects. |
+| `view -- COMMAND` | Show a program on another machine or in a container, through ssh or the like (see [A program on another machine](#a-program-on-another-machine)). |
 | `replay FILE...` | Replay recordings. |
 | `export FILE --format FORMAT` | Make a report or a cast of a recording, for someone without memlive, or export it for other tools (see [Export](#export)). |
 | `core FILE` | Look at a core file, a program's memory as a crash left it (see [Core files](#core-files)). |
@@ -212,6 +213,105 @@ temporary directory, or where `--socket PATH` says.
   ends `serve` at once, and a program it was to start never runs.
 - With `-f`, the viewers follow the program's children through `serve`.
 - `memlive view --record FILE` records what a viewer shows.
+
+### A program on another machine
+
+`memlive view -- COMMAND` starts COMMAND and shows what the `memlive serve
+--stdio` that it starts collects. With ssh as the command, that is a program on
+another machine:
+
+```
+memlive view -- ssh HOST memlive serve --stdio PID             # a process of yours there
+memlive view -- ssh HOST sudo -n memlive serve --stdio PID     # any process, allocations too
+memlive view -- ssh HOST memlive serve --stdio -- CMD ARGS     # a program, from its start
+```
+
+memlive has to be installed on both machines, in the same version. Nothing
+else is needed there: the two talk over the standard input and output of the
+command, so there is no port to open and no socket to forward.
+
+- **Passwords and host keys.** ssh asks for them as always, before the
+  interface takes the screen. Its messages, and those of the memlive there, are
+  shown as they come until then. What comes later is printed once you quit.
+- **Options.** Those before `--` are the viewer's: `--record FILE` writes the
+  recording here. Those after `serve --stdio` are the collector's: `-f`,
+  `--min-alloc SIZE` and the others under [Options](#options-and-environment).
+- **Quoting.** memlive starts COMMAND as it is, without a shell. ssh joins its
+  words and gives them to your shell there, so what that shell must not split
+  or expand takes quotes of its own: `-- ./prog "'two words'"`.
+- **A program started there** reads from `/dev/null`, and what it prints is
+  discarded unless `--program-output FILE`, after `--stdio`, names a file
+  there.
+- **The end.** Quitting ends the memlive there, with a program it started. So
+  does a connection that breaks, at the latest half a minute after the program
+  has more to tell than the connection takes. The view then says why, and what
+  it has seen stays, to look at and to save. A network that goes away without a
+  word is noticed by ssh only if told to look: `ssh -o ServerAliveInterval=15`.
+- **A slow connection** loses nothing: a program that has more to tell than the
+  connection takes waits, as it waits for memlive on this machine, and the
+  header says so, and how late the events come. As a measure, 80 000
+  allocations and frees a second took 1.5 MB/s, with `ssh -C` a quarter less.
+  `--min-alloc SIZE` after `--stdio` leaves the small ones out. Keys answer at
+  once all the same; the hex view has its bytes a moment later.
+
+The same works for whatever passes standard input and output on:
+
+```
+memlive view -- podman exec -i NAME memlive serve --stdio 1       # or docker
+memlive view -- kubectl exec -i POD -- memlive serve --stdio 1
+memlive view -- sudo memlive serve --stdio PID                    # on this machine
+```
+
+The container has to have memlive in it, and process ids are the container's.
+Leave out `-t`, which every one of these commands has: the terminal that it
+makes there changes bytes on their way, and `serve --stdio` refuses one.
+
+`serve --stdio` has one viewer, and ends with it. For several, or one that
+leaves and comes back, let ssh forward a socket: start `memlive serve --stay
+PID` there, which prints the path of its socket, and here
+
+```
+ssh -N -o StreamLocalBindUnlink=yes \
+    -L /run/user/1000/there.sock:/run/user/1000/memlive-PID.sock HOST
+memlive view /run/user/1000/there.sock
+```
+
+ssh leaves the socket here behind when it ends; the option removes it at the
+next start.
+
+#### As root there
+
+Without root, memlive sees of a process of yours what it sees here (see [With
+or without root](#with-or-without-root)), and a program it starts needs none.
+For the rest, sudo has to let memlive run without asking for a password, since
+it has no terminal there to ask on. Either of these does:
+
+- **Sign in as root**, where the machine allows that: `memlive view -- ssh
+  root@HOST memlive serve --stdio PID`.
+- **A script that takes a process id and nothing else**, which sudo lets you
+  run. Put this in `/usr/local/sbin/memlive-pid`. It and memlive have to belong
+  to root and be writable by nobody else (mode 755):
+
+  ```
+  #!/bin/sh
+  case $1 in ''|*[!0-9]*) echo "usage: memlive-pid PID" >&2; exit 2 ;; esac
+  exec /usr/local/bin/memlive serve --stdio "$1"
+  ```
+
+  With `visudo -f /etc/sudoers.d/memlive`, allow it to a user:
+
+  ```
+  alice ALL=(root) NOPASSWD: /usr/local/sbin/memlive-pid
+  ```
+
+  Then: `memlive view -- ssh HOST sudo -n /usr/local/sbin/memlive-pid PID`.
+
+Do not allow `memlive` itself that way unless the user may be root there
+anyway: it starts programs, as root under sudo. And whoever may run the script
+can read the memory of every process there (see
+[SECURITY.md](SECURITY.md#through-ssh-or-into-a-container)). Capabilities given
+to the file (`setcap`) do not replace sudo: with them memlive reads the maps of
+every process, for anyone who may start it, but traces nothing.
 
 ## The screen
 
