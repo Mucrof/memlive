@@ -390,6 +390,7 @@ else the mapping.
 | `f` (Events) | filter by kind, thread, address range or the cursor's cell; Esc clears it |
 | `P` | the next process, with `-f` |
 | `S` | save the screen as a picture |
+| `y` | copy an address, a block, a call stack or a gdb command (see [Copying](#copying-y)) |
 | Esc | cancel a prompt, clear the message |
 | `q`, Ctrl+C | quit (a program memlive started ends too) |
 
@@ -442,6 +443,36 @@ themselves; Alt does the same.
 Most terminals select text while Shift is held. `MEMLIVE_NO_MOUSE=1` leaves
 the mouse to the terminal. In tmux, mouse events reach memlive only with
 `set -g mouse on`.
+
+### Copying (`y`)
+
+`y` copies what the cursor is on, or the selected row of a list, for
+another program. Where there is more than one thing to copy, the last line asks
+which, with a key for each, which a click presses too:
+
+| Key | |
+|---|---|
+| `a` | the address: of the cell, the byte, the mapping, the arena, of what a scan found; of a thread, its stack pointer |
+| `r` | the range: the one selected with `v`, the mapping's, or the thread's stack |
+| `b` | the block: its address, its size, the function that allocated it and its thread |
+| `s` | the call stack that allocated the block, made the mapping or ran in a core file's thread; in the Sites tab, the call path |
+| `g` | the command that has gdb stop when the block changes |
+| `n`, `t`, `i` | the name of a mapping or a site; a thread's id; the instruction of a function in a core file's stack |
+
+Everything is copied as one line, without control characters, so that a paste
+into a shell or a debugger runs nothing by itself. A call stack reads from its
+innermost function: `make_node node.h:12 ← build ← main`.
+
+The command for gdb is for a gdb attached to the program (`gdb -p PID`), 9 or
+later. A processor watches 32 bytes at once. Of a larger block, the command
+names 32 bytes from the map's cursor on, or the word of 8 bytes under the hex
+view's, and the message says so: to watch more, gdb would run the program an
+instruction at a time.
+
+The text goes to the terminal, which keeps the clipboard (the sequence OSC 52),
+also over ssh, under sudo, and in tmux or GNU screen. No terminal says whether
+it took it, and memlive never asks for what the clipboard holds. If a paste
+brings nothing, see [Troubleshooting](#troubleshooting).
 
 ## What it shows
 
@@ -1246,4 +1277,9 @@ tab (`?`) of a session lists what it lost and why. Common cases:
   format version, which the message names (version and commit). Replay it
   with that version.
 - **The mouse does nothing in tmux.** Add `set -g mouse on` to your tmux
+  configuration.
+- **`y` says that it copied, and a paste brings nothing.** Some terminals
+  take no text from a program, or only once a setting allows it. tmux passes
+  it on from version 3.2 if memlive runs on the same machine; an older one, or
+  one that memlive writes to over ssh, needs `set -s set-clipboard on` in its
   configuration.

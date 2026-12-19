@@ -1131,12 +1131,12 @@ fn keys_that_do_nothing_say_so() {
     for tab in Tab::ALL {
         app.tab = tab;
         app.clear_status();
-        app.handle_key(key(KeyCode::Char('y')));
-        assert_eq!(app.status(), Some("y does nothing here (? lists the keys)"), "{tab:?}");
+        app.handle_key(key(KeyCode::Char('U')));
+        assert_eq!(app.status(), Some("U does nothing here (? lists the keys)"), "{tab:?}");
         app.clear_status();
         app.handle_key(key(KeyCode::Down));
         assert_eq!(app.status(), None, "{tab:?}: Down moves");
-        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT));
-        assert_eq!(app.status(), None, "{tab:?}: Alt+y may be the terminal's");
+        app.handle_key(KeyEvent::new(KeyCode::Char('U'), KeyModifiers::ALT));
+        assert_eq!(app.status(), None, "{tab:?}: Alt+U may be the terminal's");
     }
 }

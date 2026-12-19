@@ -29,8 +29,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use crate::app::App;
 use crate::app::mouse::Presses;
+use crate::app::{App, Prompt};
 use crate::history::{Mode, Moment};
 use crate::messages::{SessionEnd, keep_heap};
 use crate::share::screen::off_screen;
@@ -747,7 +747,7 @@ impl Processes {
             [key] if self.shown().prompt.is_some() => key.code == KeyCode::Enter,
             // A double click on the key that goes on is meant for one hint.
             [key] => !again || ![NEXT, BACK].map(KeyCode::Char).contains(&key.code),
-            _ => !again && self.shown().prompt.is_some(),
+            _ => !again && self.shown().prompt.as_ref().is_some_and(Prompt::takes_text),
         };
         if goes {
             keys.into_iter().for_each(|key| self.handle_key(key));

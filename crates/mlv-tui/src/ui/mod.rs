@@ -29,11 +29,11 @@ use ratatui::Frame;
 use ratatui::buffer::{Buffer, CellDiffOption};
 use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 
-use crate::app::{App, BodyPlan, PromptKind, Tab};
+use crate::app::{App, BodyPlan, Offer, Prompt, PromptKind, Tab};
 use crate::history::Mode;
 use crate::legend;
 use crate::lists::List;
@@ -77,6 +77,7 @@ mod threads;
 
 pub(crate) use hex::hit_style;
 pub(crate) use hints::note_keys;
+pub(crate) use malloc::{in_order, start_of};
 pub use map::{GHOST, HIT, flash_rgb, ghost_rgb};
 pub(crate) use minimap::address_at;
 
@@ -518,6 +519,9 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
         return;
     }
     let width = area.width as usize;
+    if let Some(Prompt { kind: PromptKind::Copy(offers), .. }) = &app.prompt {
+        return draw_offers(f, area, app, offers);
+    }
     let line = if let Some(p) = &app.prompt {
         // A narrow terminal keeps its columns for what is typed.
         let narrow = area.width < MIN_WIDTH_FOR_INSPECTOR;
@@ -532,6 +536,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
             PromptKind::Save if narrow => "save as: ".into(),
             PromptKind::Save => format!("save {} as (a new file; Esc: not saved): ", app.what_is_saved()),
             PromptKind::Screen(taken) => taken.question(width),
+            PromptKind::Copy(_) => String::new(),
         };
         // Where its examples leave too little, a label goes without them.
         const TYPED: usize = 20;
@@ -565,6 +570,33 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
     } else {
         return hints::draw(f, area, app);
     };
+    f.render_widget(Paragraph::new(line), area);
+}
+
+/// The question of `y`: what there is to copy, each with the key that takes it,
+/// as a click there does. Without the room for all of it, the keys alone.
+fn draw_offers(f: &mut Frame, area: Rect, app: &App, offers: &[Offer]) {
+    let line = |words: bool| {
+        let (mut line, mut places) = (Line::from(" copy".fg(Color::Yellow)), Vec::new());
+        for offer in offers {
+            line.push_span("  ");
+            let from = line.width() as u16;
+            line.push_span(Span::styled(offer.key.to_string(), Style::new().fg(Color::White).bold()));
+            if words {
+                line.push_span(Span::styled(format!(" {}", offer.what), dim()));
+            }
+            let place = Rect { x: area.x + from, width: line.width() as u16 - from, ..area };
+            places.push((place.intersection(area), Spot::Answer(KeyCode::Char(offer.key))));
+        }
+        (line, places)
+    };
+    let (mut line, places) =
+        Some(line(true)).filter(|(line, _)| line.width() <= area.width.into()).unwrap_or_else(|| line(false));
+    let esc = "  Esc nothing";
+    if line.width() + esc.len() <= area.width.into() {
+        line.push_span(Span::styled(esc, dim()));
+    }
+    places.into_iter().for_each(|(place, answer)| app.note(place, answer));
     f.render_widget(Paragraph::new(line), area);
 }
 

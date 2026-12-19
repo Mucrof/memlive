@@ -40,7 +40,12 @@ fn hints(app: &App, width: u16) -> Vec<Hint> {
         if app.tab == Tab::Threads {
             list = match app.threads.in_stack {
                 Some(_) => {
-                    vec![(1, "j k", "select"), (2, "Enter", "its frame on the map"), (3, "h", "leave the stack")]
+                    vec![
+                        (1, "j k", "select"),
+                        (2, "Enter", "its frame on the map"),
+                        (3, "h", "leave the stack"),
+                        (4, "y", "copy"),
+                    ]
                 }
                 None => [&list[..2], &[(2, "l", "into its stack"), (5, "r", "registers")], &list[2..]].concat(),
             };
@@ -77,8 +82,13 @@ fn hints_of_a_program(app: &App, width: u16) -> Vec<Hint> {
             (6, "q", "quit"),
         ],
         Tab::Map if app.hex.is_some() => {
-            let mut v =
-                vec![(1, "hjkl", "move"), (2, "f", "follow pointer"), (3, "Backspace", "back"), (4, "g", "address")];
+            let mut v = vec![
+                (1, "hjkl", "move"),
+                (2, "f", "follow pointer"),
+                (3, "Backspace", "back"),
+                (4, "g", "address"),
+                (7, "y", "copy"),
+            ];
             if app.following() && app.capturer.is_some() {
                 v.push((5, "X", "keep in the recording"));
             }
@@ -95,6 +105,7 @@ fn hints_of_a_program(app: &App, width: u16) -> Vec<Hint> {
                 (10, "[ ]", "mapping"),
                 (3, "g", "go to"),
                 (11, "v", "select"),
+                (13, "y", "copy"),
                 (4, "c", "color"),
                 (13, "o", "shade"),
                 (14, "f", "bars"),
@@ -111,6 +122,7 @@ fn hints_of_a_program(app: &App, width: u16) -> Vec<Hint> {
                 (1, "j k", "select"),
                 (2, "Enter", "show on map"),
                 (3, "s", "sort"),
+                (6, "y", "copy"),
                 (5, "Tab", "next tab"),
                 (4, "q", "quit"),
             ]
@@ -122,16 +134,24 @@ fn hints_of_a_program(app: &App, width: u16) -> Vec<Hint> {
             (4, "l h", "call paths"),
             (6, "d", "baseline"),
             (7, "R", "leak scan"),
+            (9, "y", "copy"),
             (8, "Tab", "next tab"),
             (5, "q", "quit"),
         ],
         Tab::Threads => {
-            vec![(1, "j k", "select"), (2, "Enter", "its stack on the map"), (4, "Tab", "next tab"), (3, "q", "quit")]
+            vec![
+                (1, "j k", "select"),
+                (2, "Enter", "its stack on the map"),
+                (5, "y", "copy"),
+                (4, "Tab", "next tab"),
+                (3, "q", "quit"),
+            ]
         }
         Tab::Events if app.findings.is_some() => vec![
             (1, "j k", "select"),
             (2, "Enter", "show it"),
             (3, "Esc", "back to the log"),
+            (6, "y", "copy"),
             (5, "Tab", "next tab"),
             (4, "q", "quit"),
         ],
@@ -140,6 +160,7 @@ fn hints_of_a_program(app: &App, width: u16) -> Vec<Hint> {
             (2, "Enter", "that moment"),
             (3, "B Esc", "back to the log"),
             (4, "f", "filter"),
+            (7, "y", "copy"),
             (6, "Tab", "next tab"),
             (5, "q", "quit"),
         ],

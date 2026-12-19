@@ -157,6 +157,7 @@ it is and what: unmapped, reserved without access, or memlive's own.
 | `B` | biography: every recorded event that changed this cell |
 | `e`, `x` | the whole inspector, with call stacks in full; hex view, with pointer following |
 | `/`, `n` `N` | find what memory holds (`"text"`, `x:de ad`, `=42`), or blocks by size or site; next, previous |
+| `y` | copy an address, a block, a call stack, or a gdb command that stops when the block changes |
 | `d` | take a baseline; then green is what grew since, orange what shrank |
 | `S` | save the screen as a picture, for a browser |
 | `1`–`8`, `?`, `q` | switch tabs, help, quit |

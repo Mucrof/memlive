@@ -12,7 +12,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 
 use crate::app::{App, Order, SortKey};
-use crate::corestack::{CoreFrame, StackRow};
+use crate::corestack::{CoreFrame, StackRow, rounds_text};
 use crate::coreview::{CoreThread, CoreView};
 use crate::lists::List;
 use crate::palette::{kind_rgb, to_color};
@@ -365,10 +365,9 @@ fn draw_stack(f: &mut Frame, area: Rect, app: &App, t: &CoreThread, alone: bool)
             true => "a signal: the kernel called the function above".into(),
             false => app.row_text(t, row),
         };
-        // The rounds of a recursion come first, where they are never cut.
-        let rounds = if row.times > 1 { format!("{} × ", row.times) } else { String::new() };
         let size = of_frame(row, &|frame| frame.size().map_or("?".into(), format_size_short));
-        let cells = [row.number.to_string(), rounds + &function, place(row), instruction(row), size];
+        // The rounds of a recursion come first, where they are never cut.
+        let cells = [row.number.to_string(), rounds_text(row) + &function, place(row), instruction(row), size];
         ListRow { cells: cells.map(Line::from).to_vec(), style }
     });
     let selected = at.map(|row| row - first);

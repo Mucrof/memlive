@@ -245,6 +245,6 @@ styles, 256 colors:
 68|└ peak RSS 3M · heap 77.3K · ev/s 159 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
   24  50a4×1 7a69×6 4149×4 7a69×2 50a4×3 1026×5 7a69×5 50a4×3 fe34×5 7a69×3 50a4×213
   256 50a4×1 7a69×6 4149×4 7a69×2 50a4×3 1026×5 7a69×5 50a4×3 fe34×5 7a69×3 50a4×213
-69| j k select  Enter show on map  s sort  l h call paths  d baseline  R leak scan  Tab next tab  q quit  ? help
-  24  7a69×109 d245×141
-  256 7a69×109 d245×141
+69| j k select  Enter show on map  s sort  l h call paths  d baseline  R leak scan  y copy  Tab next tab  q quit  ? help
+  24  7a69×117 d245×133
+  256 7a69×117 d245×133

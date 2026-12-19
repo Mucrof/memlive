@@ -35,6 +35,8 @@ pub(crate) enum Spot {
     /// The minimap: how many bytes of the mappings, laid end to end, a row of
     /// it stands for, and a column.
     Minimap(u64, u64),
+    /// A key that answers the question on the status line.
+    Answer(KeyCode),
     /// A message, which can lie over the rows above the status line.
     Message,
     /// Something without a use for clicks, over what has one.

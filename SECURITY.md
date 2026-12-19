@@ -51,7 +51,9 @@ Its name, command line and threads' names, the paths it maps, its
 functions and its marks are printed with anything a terminal would act on
 (escape sequences, bidirectional-text controls) escaped, and taken out of
 every frame of the interface. A CSV field that would start a spreadsheet
-formula is written as text.
+formula is written as text. What `y` copies is one line without any of it, so
+that a paste into a shell or a debugger runs nothing by itself. memlive never
+reads the clipboard.
 
 In a report and in a saved screen it is text too, never markup, and either
 tells the browser to run and load nothing. A cast holds nothing a terminal
@@ -60,9 +62,10 @@ would act on but the colors and the places of the characters memlive draws.
 ### tmux
 
 In tmux, memlive asks tmux through its `tmux` command whether the terminal
-shows images. A tmux server can have the command that asks it run a program.
-Under sudo the command therefore runs as the user memlive works for, and root
-without such a user asks only a server of root's own.
+shows images, and hands it what `y` copies. A tmux server can have the command
+that asks it run a program. Under sudo the command therefore runs as the user
+memlive works for, and root without such a user asks only a server of root's
+own.
 
 ### The program's files
 

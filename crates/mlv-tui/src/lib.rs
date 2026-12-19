@@ -29,6 +29,7 @@
 pub mod app;
 mod bell;
 pub mod chunks;
+mod clipboard;
 pub mod corestack;
 pub mod coreview;
 pub mod eventfilter;
@@ -274,6 +275,12 @@ fn event_loop(
         dirty |= procs.shown().catch_up();
         if procs.quit() || LEAVE.load(Ordering::Relaxed) {
             return Ok(());
+        }
+        // A terminal that takes nothing any more fails the next frame too.
+        if let Some(text) = procs.shown().take_copied()
+            && let Ok(Some(but)) = clipboard::copy(terminal.backend_mut(), &text)
+        {
+            procs.shown().say_of_copy(but);
         }
         // Apply what arrived since the last frame, but no longer than a
         // frame's time: under a flood of events the picture still updates

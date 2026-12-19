@@ -102,7 +102,13 @@ impl App {
                 false
             }
             // Until it is answered, a question takes no other input.
-            _ if self.prompt.is_some() => false,
+            _ if self.prompt.is_some() => match (ev.kind, self.spots.get_mut().at(x, y)) {
+                (MouseEventKind::Down(MouseButton::Left), Some((_, Spot::Answer(key)))) => {
+                    self.press_key(key);
+                    true
+                }
+                _ => false,
+            },
             MouseEventKind::Down(MouseButton::Left) => self.press(x, y, now),
             MouseEventKind::Drag(MouseButton::Left) => self.drag(x, y),
             MouseEventKind::ScrollUp => self.wheel(x, y, true, by_a_page),
@@ -181,7 +187,7 @@ impl App {
                 }
             }
             Spot::Message => self.clear_status(),
-            Spot::Cover => return false,
+            Spot::Cover | Spot::Answer(_) => return false,
         }
         true
     }

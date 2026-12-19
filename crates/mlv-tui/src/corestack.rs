@@ -42,6 +42,11 @@ const SEARCHED: usize = 4096;
 /// writes one for code without a name.
 const ADDRESS: &str = "0x";
 
+/// The rounds of a recursion, which come before its function's name: "500 × ".
+pub(crate) fn rounds_text(row: &StackRow<'_>) -> String {
+    if row.times > 1 { format!("{} × ", row.times) } else { String::new() }
+}
+
 /// A function's frame on a thread's stack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CoreFrame {
@@ -251,7 +256,7 @@ impl App {
                 Some(f) if own.is_some() && !self.is_library_row(t, row) => line_text(f, false),
                 Some(f) => short_name(f.function).to_string(),
             };
-            if row.times > 1 { format!("{} × {text}", row.times) } else { text }
+            rounds_text(row) + &text
         };
         let cut = t.walked.get().is_some_and(|stack| stack.cut.is_some());
         // What fits of the rows from a number on after `lead`, and the number

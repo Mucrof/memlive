@@ -1,4 +1,5 @@
-//! The tmux that memlive may run in, asked with tmux's own command.
+//! The tmux or GNU screen that memlive may run in. tmux is asked with its own
+//! command.
 //!
 //! A tmux server can have the command that asks it run a program. So root never
 //! asks one that another user runs: under sudo, where the tmux around memlive is
@@ -20,6 +21,12 @@ pub(crate) fn is_between() -> bool {
     let set = |var: &str| std::env::var_os(var).is_some_and(|v| !v.is_empty());
     let term = std::env::var("TERM").unwrap_or_default();
     (set("TMUX") && may_be_in_a_pane()) || set("STY") || term.starts_with("tmux") || term.starts_with("screen")
+}
+
+/// Whether memlive's terminal is a window of GNU screen. A terminal started from
+/// inside one inherits STY, but not TERM.
+pub(crate) fn in_screen() -> bool {
+    std::env::var("TERM").is_ok_and(|term| term.starts_with("screen")) && around("STY").is_some()
 }
 
 /// Whether this terminal is a pane of the tmux that TMUX names, as far as that

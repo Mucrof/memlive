@@ -2,6 +2,7 @@
 //! `malloc_trim(0)` would give back.
 
 use mlv_core::units::format_size_short;
+use mlv_core::walk::{MallocReport, WalkedArena};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
@@ -49,6 +50,18 @@ fn share_bar(share: f64, width: usize) -> String {
     let mut s = "█".repeat(eighths / 8);
     s.push_str(PARTS[eighths % 8]);
     s
+}
+
+/// The arenas as the tab lists them, the main one first.
+pub(crate) fn in_order(report: &MallocReport) -> Vec<&WalkedArena> {
+    let mut arenas: Vec<&WalkedArena> = report.arenas.iter().collect();
+    arenas.sort_by_key(|a| (!a.main, start_of(a)));
+    arenas
+}
+
+/// Where an arena's memory begins, or its records, before it has any.
+pub(crate) fn start_of(a: &WalkedArena) -> u64 {
+    a.heaps.first().map_or(a.state, |heap| heap.0)
 }
 
 /// What glibc's own records said at the latest heap walk: malloc's parameters,
@@ -191,11 +204,9 @@ pub(super) fn draw_malloc(f: &mut Frame, area: Rect, app: &mut App) {
         Paragraph::new(params).wrap(Wrap { trim: false }).block(table_block(title, area.width)),
         params_area,
     );
-    // The arenas, the main one first.
-    let mut arenas: Vec<&mlv_core::walk::WalkedArena> = report.arenas.iter().collect();
-    arenas.sort_by_key(|a| (!a.main, a.heaps.first().map_or(a.state, |h| h.0)));
+    let arenas = in_order(&report);
     let selected = app.malloc.selected.min(arenas.len().saturating_sub(1));
-    let arena_name = |a: &mlv_core::walk::WalkedArena| match (a.main, a.heaps.first()) {
+    let arena_name = |a: &WalkedArena| match (a.main, a.heaps.first()) {
         (true, _) if a.heaps.len() > 1 => format!("main arena, {} parts", a.heaps.len()),
         (true, _) => "main arena".to_string(),
         (false, Some(&(start, _))) => format!("arena at {start:#x}"),

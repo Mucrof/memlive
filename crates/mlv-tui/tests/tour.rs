@@ -80,6 +80,13 @@ struct Played {
     asked: Rc<Cell<usize>>,
 }
 
+/// 64 KiB at 0x10000.
+fn mapping() -> Body {
+    let perms = Perms::parse("rw-p").unwrap();
+    let kind = classify(perms, 0, None);
+    Body::map(Vma { start: 0x10000, end: 0x20000, perms, offset: 0, dev: (0, 0), inode: 0, kind, name: None })
+}
+
 impl Played {
     fn new() -> Played {
         Played::of(&SCENARIO)
@@ -211,18 +218,7 @@ fn the_next_step_can_be_asked_for() {
 #[test]
 fn the_way_back_to_the_map_goes_by_what_covers_it() {
     let mut tour = Played::of(&ON_THE_MAP);
-    let perms = Perms::parse("rw-p").unwrap();
-    let kind = classify(perms, 0, None);
-    tour.tells(Body::map(Vma {
-        start: 0x10000,
-        end: 0x20000,
-        perms,
-        offset: 0,
-        dev: (0, 0),
-        inode: 0,
-        kind,
-        name: None,
-    }));
+    tour.tells(mapping());
     tour.acts();
     tour.expect(&["1 of 4", "Look at the map."]);
     tour.press('e');
@@ -478,6 +474,15 @@ fn a_text_that_a_hint_names_is_typed_by_a_click() {
         "{:?}",
         tour.procs.shown().status()
     );
+    // Nothing is typed into the question of `y`: a letter would answer it, and
+    // those after it would be keys again.
+    tour.tells(mapping());
+    tour.tells(Body::HeapTraced { from_start: true });
+    tour.tells(Body::Alloc { addr: 0x10000, size: 48, stack: 0 });
+    tour.screen(80, 24);
+    tour.press('y');
+    assert!(tour.procs.shown().prompt.is_some());
+    assert_eq!(click(&mut tour, "log_in", 1000), (false, typed("")));
 }
 
 /// The rows of the hint are not the session's: a click there, beside the keys it
@@ -499,4 +504,31 @@ fn the_hints_rows_take_nothing_for_the_session() {
     assert_eq!(tour.screen(80, 24), help);
     assert!(mouse(&mut tour, MouseEventKind::ScrollDown, 10));
     assert_ne!(tour.screen(80, 24), help);
+}
+
+/// `y` under a tour copies what the session shows, by the keys and by clicks on
+/// the line that asks, which is the session's last. The hint stays.
+#[test]
+fn y_copies_from_the_session_above_the_hint() {
+    let mut tour = Played::of(&ON_THE_MAP);
+    tour.tells(mapping());
+    tour.tells(Body::HeapTraced { from_start: true });
+    tour.tells(Body::Alloc { addr: 0x10000, size: 48, stack: 0 });
+    tour.acts();
+    tour.screen(80, 24);
+    tour.press('y');
+    let asks = tour.screen(80, 24)[20].clone();
+    assert!(asks.starts_with(" copy  a address  b block"), "{asks:?}");
+    tour.expect(&["1 of 4", "Look at the map."]);
+    tour.press('b');
+    let block = tour.procs.shown().take_copied().unwrap();
+    assert!(block.starts_with("0x10000, 48 bytes"), "{block}");
+    tour.press('y');
+    tour.screen(80, 24);
+    let kind = MouseEventKind::Down(MouseButton::Left);
+    let press =
+        MouseEvent { kind, column: asks.find("address").unwrap() as u16, row: 20, modifiers: KeyModifiers::NONE };
+    assert!(tour.procs.handle_mouse(press));
+    assert_eq!(tour.procs.shown().take_copied().as_deref(), Some("0x10000"));
+    tour.expect(&["1 of 4", "Look at the map.", "; go on"]);
 }

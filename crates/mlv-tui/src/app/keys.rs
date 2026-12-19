@@ -102,6 +102,7 @@ impl App {
             KeyCode::Char('g') => self.prompt = Some(Prompt { kind: PromptKind::Goto, input: String::new() }),
             KeyCode::Char('=') => self.prompt = Some(Prompt { kind: PromptKind::Granularity, input: String::new() }),
             KeyCode::Char('/') => self.prompt = Some(Prompt { kind: PromptKind::Search, input: String::new() }),
+            KeyCode::Char('y') => self.offer_copies(),
             KeyCode::Char('n') => self.next_match(true),
             KeyCode::Char('N') => self.next_match(false),
             KeyCode::Esc if self.tab == Tab::Events && self.findings.is_some() => self.findings = None,
@@ -507,6 +508,16 @@ impl App {
 
     fn handle_prompt_key(&mut self, key: KeyEvent) {
         let Some(prompt) = self.prompt.as_mut() else { return };
+        if let PromptKind::Copy(offers) = &mut prompt.kind {
+            let taken = offers.iter().position(|offer| key.code == KeyCode::Char(offer.key));
+            let taken = taken.map(|i| offers.swap_remove(i));
+            self.prompt = None;
+            match taken {
+                Some(offer) => self.copy(offer),
+                None => self.set_status("nothing copied"),
+            }
+            return;
+        }
         match key.code {
             KeyCode::Esc => self.prompt = None,
             KeyCode::Backspace => {
@@ -521,6 +532,8 @@ impl App {
                     PromptKind::Search => self.start_search(&input),
                     PromptKind::Save => self.save_to(&input),
                     PromptKind::Screen(taken) => self.save_screen(&input, &taken),
+                    // Answered by a key of its own.
+                    PromptKind::Copy(_) => {}
                     PromptKind::EventFilter => match EventFilter::parse(&input) {
                         Ok(f) => {
                             self.events.filter = f;

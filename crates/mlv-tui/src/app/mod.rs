@@ -11,6 +11,7 @@
 //! - `hex`: the hex view.
 //! - `jobs`: work done beside the interface, whose results it polls for.
 //! - `keys`: the keys.
+//! - `copy`: what `y` hands to other programs.
 //! - `mouse`: the mouse.
 //! - `tabs`: what the tables of the tabs list.
 
@@ -41,6 +42,7 @@ use crate::spots::{Spot, Spots};
 use crate::timeview::TimeView;
 
 mod contents;
+mod copy;
 mod corefile;
 mod exit_scan;
 mod grid;
@@ -56,6 +58,7 @@ mod tabs;
 mod tests;
 
 pub use contents::ContentSearch;
+pub use copy::Offer;
 pub use grid::{
     GridHits, GridState, HILBERT_SIDE, LandedOn, Landing, ScreenRow, ZOOM_FACTOR, ZOOM_STOPS, screen_rows, stop_name,
 };
@@ -183,6 +186,8 @@ pub enum PromptKind {
     Save,
     /// The name of a file for this screen (`S`).
     Screen(Box<TakenScreen>),
+    /// Which of these to copy (`y`): a key answers, and nothing is typed.
+    Copy(Vec<Offer>),
 }
 
 /// What `/` looks for.
@@ -246,6 +251,13 @@ pub struct Search {
 pub struct Prompt {
     pub kind: PromptKind,
     pub input: String,
+}
+
+impl Prompt {
+    /// Whether something is typed into it: one key answers the question of `y`.
+    pub(crate) fn takes_text(&self) -> bool {
+        !matches!(self.kind, PromptKind::Copy(_))
+    }
 }
 
 pub struct App {
@@ -379,6 +391,8 @@ pub struct App {
     /// What changed lately in the model shown, while `grid.flashes` is on.
     pub flashes: Flashes,
     pub prompt: Option<Prompt>,
+    /// What `y` copied, until the loop hands it to the terminal.
+    copied: Option<String>,
     status: Option<(String, Instant)>,
     /// Messages stay on the status line until the next key at least, rather
     /// than for a few seconds: a tour's hint may speak of one, however long it
@@ -544,6 +558,7 @@ impl App {
             watch: None,
             flashes: Flashes::default(),
             prompt: None,
+            copied: None,
             status: None,
             hold_messages: false,
             held: false,
