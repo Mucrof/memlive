@@ -64,8 +64,8 @@ const UNTRACED: &str = "<section><h2>The heap</h2><p>Allocations were not traced
 /// What the report says of the recording itself.
 pub struct About<'a> {
     pub header: &'a Header,
-    /// The file was not closed properly: the bytes at its end that could
-    /// not be read.
+    /// The file was not closed properly: how many bytes of it could not be
+    /// read.
     pub unread: Option<u64>,
     /// It was read without what tells of the person who recorded it (see
     /// `mlv_format::Reader::redacted`).
@@ -218,7 +218,7 @@ fn missing(page: &mut Page, app: &App, about: &About) {
             0,
             match bytes {
                 0 => "the recording was not closed properly: it ends where it was cut short".into(),
-                n => format!("the recording was not closed properly: its last {} could not be read", format_size(n)),
+                n => format!("the recording was not closed properly: {} of it could not be read", format_size(n)),
             },
         );
     }

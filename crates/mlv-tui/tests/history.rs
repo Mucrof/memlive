@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use mlv_core::vma::classify;
 use mlv_core::{Body, Counters, Event, Message, Perms, Source, Vma};
-use mlv_format::{Header, Player, Reader, Writer, WriterConfig};
+use mlv_format::{ChunkKind, Header, Player, Reader, Writer, WriterConfig};
 use mlv_tui::app::Tab;
 use mlv_tui::history::{BufferLimit, LimitBy, Mode, RecordingInfo};
 use mlv_tui::{App, TargetSummary};
@@ -74,6 +74,57 @@ fn replay_starts_at_the_end_and_moves_through_time() {
     assert_eq!(app.view().vma_count(), 5);
     app.handle_key(key('<'));
     assert_eq!(app.view().vma_count(), 4, "one second back");
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// A recording that lacks events says so wherever the replay stands: at their
+/// place in the log, in the header until the next snapshot, which was made with
+/// them, and at the recording's end in what was lost.
+#[test]
+fn a_damaged_recording_says_what_it_lacks() {
+    let path = temp("damaged");
+    let cfg = WriterConfig {
+        keyframe_every: Duration::MAX,
+        keyframe_every_events: 8,
+        chunk_events: 4,
+        flush_every: Duration::MAX,
+        ..Default::default()
+    };
+    let mut w = Writer::create(&path, &Header { version: 1, ..Default::default() }, cfg).unwrap();
+    session().into_iter().for_each(|e| w.push(e).unwrap());
+    w.finish().unwrap();
+    let chunks = Reader::open(&path).unwrap().chunks();
+    let damaged = chunks.iter().find(|c| c.kind == ChunkKind::Events && c.first_index == 9).unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[damaged.end() as usize - 1] ^= 1;
+    bytes.truncate(chunks.last().unwrap().end() as usize);
+    std::fs::write(&path, bytes).unwrap();
+    let reader = Reader::open(&path).unwrap();
+    let gaps: Vec<_> = reader.gaps().copied().collect();
+    assert_eq!((gaps.len(), gaps[0].events), (1, 4));
+    let incomplete = gaps[0].from_ns..gaps[0].right_ns.unwrap();
+    assert!(incomplete.end - incomplete.start >= 3 * SEC, "{incomplete:?}");
+    let mut app = App::new(TargetSummary::default()).replaying(Player::new(reader));
+    let at = |ts: u64| format!("+{:.1}s", (ts - SEC) as f64 / 1e9);
+    let (from, until, right) = (at(incomplete.start), at(gaps[0].until_ns), at(incomplete.end));
+    app.tab = Tab::Stats;
+    let shown = screen(&mut app);
+    let told = format!(
+        " 4 events missing from the recording, which is damaged there  ({from} to {until}; what happened there \
+         is known again from {right} on)"
+    );
+    assert!(shown.contains(&told), "{told}: {shown}");
+    app.tab = Tab::Help;
+    let shown = screen(&mut app);
+    assert!(shown.contains("4 events: missing from the recording, which is damaged"), "{shown}");
+    assert!(shown.contains(&format!("{from} the recording: 4 events missing from the ")), "{shown}");
+    app.tab = Tab::Events;
+    assert!(screen(&mut app).contains("LOST   4 events missing up to "), "{}", screen(&mut app));
+    for t in (1..=10).rev().map(|s| s * SEC) {
+        let shown = screen(&mut app);
+        assert_eq!(shown.contains(" INCOMPLETE: 4 events missing "), incomplete.contains(&t), "{t}: {shown}");
+        app.handle_key(key('<'));
+    }
     std::fs::remove_file(&path).unwrap();
 }
 

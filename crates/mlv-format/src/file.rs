@@ -10,11 +10,11 @@
 //! ```
 //!
 //! Every chunk header starts with a magic number and carries a CRC-32 of
-//! its payload, so chunks are self-delimiting. A file whose writer crashed
-//! or was killed has no index and no footer; the reader then rebuilds the
-//! index by walking the chunks from the start and stops at the first one
-//! that is incomplete or damaged. Everything written before that point is
-//! recovered.
+//! itself and its payload, so a whole chunk is known wherever it is found. A
+//! file whose writer crashed or was killed has no index and no footer. The
+//! reader then finds the chunks by walking them from the start, past those that
+//! are damaged (see `crate::damage`): what it lists says where events are
+//! missing.
 //!
 //! A writer whose write fails, on a full disk or at the file size limit,
 //! ends the file itself: after the last chunk written whole come a warning
@@ -38,18 +38,19 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use mlv_core::contents::Capture;
-use mlv_core::{Body, Collector, Event, Model};
+use mlv_core::{Body, Collector, Event, Gap, Model};
 use serde::{Deserialize, Serialize};
 
 use crate::biography::Touches;
 use crate::codec;
+use crate::damage::{self, Hole, Missing, Survey};
 use crate::origin::{self, Origin};
 use crate::output::{self, Existing};
 use crate::redact::Redaction;
 
 pub(crate) const FILE_MAGIC: &[u8; 8] = b"MLVREC\0\0";
-const CHUNK_MAGIC: &[u8; 4] = b"MLVC";
-const FOOTER_MAGIC: &[u8; 8] = b"MLVINDEX";
+pub(crate) const CHUNK_MAGIC: &[u8; 4] = b"MLVC";
+pub(crate) const FOOTER_MAGIC: &[u8; 8] = b"MLVINDEX";
 /// The format's version, in which recordings are written. Each version
 /// added to the one before:
 ///
@@ -115,11 +116,14 @@ const FOOTER_MAGIC: &[u8; 8] = b"MLVINDEX";
 ///   none, as events and in the model; and in the model's heap, the most
 ///   bytes live at once, what the process did itself since its fork, and what
 ///   the programs it ran before its last one left.
+/// - 33: where events are missing from a recording that was damaged, as events
+///   and in the model's ledger; and chunk checksums that cover the chunk's
+///   header too.
 ///
 /// The versions from [`OLDEST`] on are read. A build that cannot read a file
 /// still reads its prefix, and its refusal names the build that wrote the
 /// file.
-pub const VERSION: u32 = 32;
+pub const VERSION: u32 = 33;
 /// The oldest version this build reads. The types stored say at each field
 /// which version it came with, and are told which one they read (see
 /// `mlv_core::stored`, which says how a stored type may change). From this
@@ -127,7 +131,9 @@ pub const VERSION: u32 = 32;
 /// (`src/forms.rs`), and tests read it; nothing holds the types to the
 /// versions before.
 pub const OLDEST: u32 = 32;
-const CHUNK_HEADER_LEN: u64 = 48;
+/// The first version whose chunks' checksums cover their headers.
+const HEADERS_CHECKED: u32 = 33;
+pub(crate) const CHUNK_HEADER_LEN: u64 = 48;
 /// Refuse chunks claiming to be larger than this: a damaged length field
 /// must not make the reader allocate gigabytes.
 const MAX_CHUNK_BYTES: u32 = 1 << 30;
@@ -213,10 +219,37 @@ pub struct ChunkMeta {
     pub t_last: u64,
     pub raw_len: u32,
     pub comp_len: u32,
+    /// The chunk's checksum: see [`ChunkMeta::checksum`].
     pub crc: u32,
 }
 
 impl ChunkMeta {
+    /// A chunk at `offset` that holds no event and nothing yet.
+    pub(crate) fn new(kind: ChunkKind, offset: u64) -> ChunkMeta {
+        ChunkMeta { offset, kind, first_index: 0, count: 0, t_first: 0, t_last: 0, raw_len: 0, comp_len: 0, crc: 0 }
+    }
+
+    /// The CRC-32 of this chunk in a file of `version`: of its header up to the
+    /// checksum, then of its `payload`. Before version 33 it was of the
+    /// payload alone, and a header damaged in a file without an index went
+    /// unseen until the chunk was read.
+    pub fn checksum(&self, version: u32, payload: &[u8]) -> u32 {
+        let mut crc = crc32fast::Hasher::new();
+        if version >= HEADERS_CHECKED {
+            let header = self.encode_header();
+            crc.update(&header[..header.len() - size_of::<u32>()]);
+        }
+        crc.update(payload);
+        crc.finalize()
+    }
+
+    /// This chunk with the sizes and the checksum of its `payload`, which
+    /// decompresses to `raw_len` bytes, as it is written.
+    fn holding(self, payload: &[u8], raw_len: usize) -> ChunkMeta {
+        let meta = ChunkMeta { raw_len: raw_len as u32, comp_len: payload.len() as u32, ..self };
+        ChunkMeta { crc: meta.checksum(VERSION, payload), ..meta }
+    }
+
     fn encode_header(&self) -> [u8; CHUNK_HEADER_LEN as usize] {
         let mut h = [0u8; CHUNK_HEADER_LEN as usize];
         h[0..4].copy_from_slice(CHUNK_MAGIC);
@@ -231,7 +264,7 @@ impl ChunkMeta {
         h
     }
 
-    fn decode_header(offset: u64, h: &[u8; CHUNK_HEADER_LEN as usize]) -> Option<ChunkMeta> {
+    pub(crate) fn decode_header(offset: u64, h: &[u8; CHUNK_HEADER_LEN as usize]) -> Option<ChunkMeta> {
         if &h[0..4] != CHUNK_MAGIC {
             return None;
         }
@@ -617,17 +650,14 @@ impl Out {
         self.state.failed.store(true, Ordering::Release);
     }
 
-    fn write_chunk(&mut self, mut meta: ChunkMeta, raw: &[u8], touched: u64) -> Result<()> {
+    fn write_chunk(&mut self, meta: ChunkMeta, raw: &[u8], touched: u64) -> Result<()> {
         // A reader refuses a larger chunk as damaged: fail here, loudly,
         // rather than write a recording that cannot be read past it.
         if raw.len() > MAX_CHUNK_BYTES as usize {
             bail!("a chunk of {} is more than a recording can hold", mlv_core::units::format_size(raw.len() as u64));
         }
         let compressed = codec::compress(raw)?;
-        meta.offset = self.pos;
-        meta.raw_len = raw.len() as u32;
-        meta.comp_len = compressed.len() as u32;
-        meta.crc = crc32fast::hash(&compressed);
+        let meta = ChunkMeta { offset: self.pos, ..meta }.holding(&compressed, raw.len());
         // The chunk is written only where it and the end after it fit.
         let entry = serialized_len(&meta);
         self.room.take(&self.file, meta.end() + self.room.end_len(entry, touched))?;
@@ -658,17 +688,7 @@ impl Out {
 
     fn write_encoded(&mut self, chunk: codec::EncodedEvents, first_index: u64) -> Result<()> {
         let codec::EncodedEvents { raw, count, t_first, t_last, touches } = chunk;
-        let meta = ChunkMeta {
-            offset: 0,
-            kind: ChunkKind::Events,
-            first_index,
-            count,
-            t_first,
-            t_last,
-            raw_len: 0,
-            comp_len: 0,
-            crc: 0,
-        };
+        let meta = ChunkMeta { first_index, count, t_first, t_last, ..ChunkMeta::new(ChunkKind::Events, 0) };
         let before = self.pos;
         // What the chunk touched, for biographies: known to readers as soon
         // as the chunk is, and its entry at the end kept room for.
@@ -688,32 +708,12 @@ impl Out {
     }
 
     fn write_summary(&mut self, raw: &[u8]) -> Result<()> {
-        let meta = ChunkMeta {
-            offset: 0,
-            kind: ChunkKind::Summary,
-            first_index: 0,
-            count: 0,
-            t_first: 0,
-            t_last: 0,
-            raw_len: 0,
-            comp_len: 0,
-            crc: 0,
-        };
-        self.write_chunk(meta, raw, 0)
+        self.write_chunk(ChunkMeta::new(ChunkKind::Summary, 0), raw, 0)
     }
 
     fn write_keyframe(&mut self, raw: &[u8], applied: u64, ts: u64) -> Result<()> {
-        let meta = ChunkMeta {
-            offset: 0,
-            kind: ChunkKind::Keyframe,
-            first_index: applied,
-            count: 0,
-            t_first: ts,
-            t_last: ts,
-            raw_len: 0,
-            comp_len: 0,
-            crc: 0,
-        };
+        let meta =
+            ChunkMeta { first_index: applied, t_first: ts, t_last: ts, ..ChunkMeta::new(ChunkKind::Keyframe, 0) };
         let before = self.pos;
         self.write_chunk(meta, raw, 0)?;
         self.state.last_keyframe_bytes.store(self.pos - before, Ordering::Relaxed);
@@ -725,17 +725,7 @@ impl Out {
     /// records: a capture holds up to 64 MiB.
     fn write_contents(&mut self, capture: &Capture, ts: u64, first_index: u64) -> Result<()> {
         let raw = codec::encode_capture(capture)?;
-        let meta = ChunkMeta {
-            offset: 0,
-            kind: ChunkKind::Contents,
-            first_index,
-            count: 0,
-            t_first: ts,
-            t_last: ts,
-            raw_len: 0,
-            comp_len: 0,
-            crc: 0,
-        };
+        let meta = ChunkMeta { first_index, t_first: ts, t_last: ts, ..ChunkMeta::new(ChunkKind::Contents, 0) };
         self.write_chunk(meta, &raw, 0)
     }
 
@@ -903,16 +893,13 @@ impl Out {
             let raw = codec::encode_events(&[Event::warning(ts, Collector::Recorder, text)], ts)?;
             let compressed = codec::compress(&raw)?;
             let meta = ChunkMeta {
-                offset: at,
-                kind: ChunkKind::Events,
                 first_index: self.events_end,
                 count: 1,
                 t_first: ts,
                 t_last: ts,
-                raw_len: raw.len() as u32,
-                comp_len: compressed.len() as u32,
-                crc: crc32fast::hash(&compressed),
-            };
+                ..ChunkMeta::new(ChunkKind::Events, at)
+            }
+            .holding(&compressed, raw.len());
             bytes.extend_from_slice(&meta.encode_header());
             bytes.extend_from_slice(&compressed);
             chunks.push(meta);
@@ -1056,7 +1043,7 @@ const CHUNK_META_MAX: ChunkMeta = ChunkMeta {
     crc: u32::MAX,
 };
 
-const FOOTER_LEN: u64 = 16;
+pub(crate) const FOOTER_LEN: u64 = 16;
 
 /// The bytes `value` takes encoded (postcard).
 fn serialized_len<T: Serialize + ?Sized>(value: &T) -> u64 {
@@ -1182,6 +1169,16 @@ impl Writer {
         if self.written_events > 0 || self.pending_len() > 0 || model.events_applied() > 0 {
             bail!("a recording starts from a model before its first event, and the model from no event");
         }
+        self.model = model;
+        self.write_keyframe(self.model.last_ts_ns())
+    }
+
+    /// Goes on from `model` in place of the one kept so far, after the same
+    /// events: the one that a snapshot of the recording written anew held, made
+    /// with events which that recording lacks. The next keyframe is this.
+    pub(crate) fn go_on_from(&mut self, mut model: Model) -> Result<()> {
+        self.flush_events()?;
+        model.read_after([], self.written_events);
         self.model = model;
         self.write_keyframe(self.model.last_ts_ns())
     }
@@ -1638,9 +1635,10 @@ pub struct Reader {
     header: Header,
     index: IndexSource,
     recovered: bool,
-    /// Bytes at the end of a recovered file that could not be read: a
-    /// chunk cut short by the crash, or a damaged one and all after it.
-    unread_bytes: u64,
+    /// What of the file could not be read, and the events missing for it from
+    /// the chunks listed (see `crate::damage`).
+    holes: Arc<[Hole]>,
+    missing: Arc<[Missing]>,
     /// What every string read goes through (see [`Reader::redacted`]).
     redaction: Option<Arc<Redaction>>,
 }
@@ -1691,44 +1689,58 @@ fn read_header_bytes(file: &mut File) -> Result<(u32, Origin, Vec<u8>, u64)> {
 }
 
 impl Reader {
-    /// Opens a finished recording, or recovers what a crashed writer left.
+    /// Opens a finished recording, or recovers what a crashed writer left: all
+    /// the whole chunks of a file without its index, whatever lies between
+    /// them. What is missing is told by [`Reader::holes`] and
+    /// [`Reader::gaps`], and by the events and the snapshots read.
+    ///
+    /// The chunks an index lists are not looked at, which would take as long as
+    /// reading them all: one that is damaged is refused when it is read.
     pub fn open(path: &Path) -> Result<Reader> {
-        let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-        let (header, data_start) = read_header(&mut file)?;
-        let mut reader = Reader {
-            path: path.to_path_buf(),
-            file,
-            header,
-            index: IndexSource::Fixed(Vec::new()),
-            recovered: false,
-            unread_bytes: 0,
-            redaction: None,
-        };
-        let chunks = match reader.read_footer_index(data_start) {
-            Ok(Some(chunks)) => chunks,
+        let (mut reader, data_start) = Reader::start(path)?;
+        match reader.read_footer_index(data_start) {
+            Ok(Some(chunks)) => reader.index = IndexSource::Fixed(chunks),
             _ => {
                 reader.recovered = true;
-                reader.scan_chunks(data_start)?
+                let found = damage::survey(&reader.file, reader.version(), data_start)?;
+                reader.mend(found, data_start);
             }
-        };
-        reader.index = IndexSource::Fixed(chunks);
+        }
         Ok(reader)
     }
 
     /// Opens a recording that a writer in this process is still writing,
     /// using the writer's live chunk list.
     pub fn open_live(path: &Path, index: SharedIndex) -> Result<Reader> {
+        let (reader, _) = Reader::start(path)?;
+        Ok(Reader { index: IndexSource::Live(index), ..reader })
+    }
+
+    /// A reader of the file at `path` that lists no chunk yet, and where the
+    /// first one starts.
+    fn start(path: &Path) -> Result<(Reader, u64)> {
         let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-        let (header, _) = read_header(&mut file)?;
-        Ok(Reader {
+        let (header, data_start) = read_header(&mut file)?;
+        let reader = Reader {
             path: path.to_path_buf(),
             file,
             header,
-            index: IndexSource::Live(index),
+            index: IndexSource::Fixed(Vec::new()),
             recovered: false,
-            unread_bytes: 0,
+            holes: Arc::default(),
+            missing: Arc::default(),
             redaction: None,
-        })
+        };
+        Ok((reader, data_start))
+    }
+
+    /// Lists the chunks `found`, which start at `start`, with what is missing
+    /// between them.
+    fn mend(&mut self, mut found: Survey, start: u64) {
+        let mended = damage::mend(&mut found, start, self.header.monotonic_at_creation_ns);
+        self.holes = found.holes.into();
+        self.missing = mended.missing.into();
+        self.index = IndexSource::Fixed(mended.chunks);
     }
 
     /// Another reader of the same recording, with a position of its own,
@@ -1745,7 +1757,8 @@ impl Reader {
             header: self.header.clone(),
             index,
             recovered: self.recovered,
-            unread_bytes: self.unread_bytes,
+            holes: self.holes.clone(),
+            missing: self.missing.clone(),
             redaction: self.redaction.clone(),
         })
     }
@@ -1782,12 +1795,21 @@ impl Reader {
         self.recovered
     }
 
-    /// In a recovered file, how many bytes at its end could not be read:
-    /// the chunk the crash cut short, or a damaged chunk and everything
-    /// after it (the events after a lost chunk cannot be applied to a
-    /// model that missed it, so they are not used).
+    /// What of the file could not be read: a chunk cut short by a crash, or
+    /// damaged ones.
+    pub fn holes(&self) -> &[Hole] {
+        &self.holes
+    }
+
+    /// How many bytes that is.
     pub fn unread_bytes(&self) -> u64 {
-        self.unread_bytes
+        self.holes.iter().map(Hole::len).sum()
+    }
+
+    /// Where events are missing for it. Those that were missing when the file
+    /// was written are among its events, and in its snapshots' ledgers.
+    pub fn gaps(&self) -> impl Iterator<Item = &Gap> {
+        self.missing.iter().map(|m| &m.gap)
     }
 
     /// Current chunk list (it grows while a live recording is written). One
@@ -1813,8 +1835,22 @@ impl Reader {
         let chunks: Vec<ChunkMeta> =
             crate::budget::decode(&raw, self.version(), budget).map_err(|e| damaged(&meta, e))?;
         let mut claims = Claims::new(self.file.metadata()?.len(), data_start);
+        let mut next_event = None;
         for c in &chunks {
-            claims.admit(c, meta.offset).map_err(|e| damaged(&meta, format_args!("it lists a {e}")))?;
+            // The events of one chunk follow those of the one before, as the
+            // player looks them up.
+            let follows = claims.check(c, meta.offset).and_then(|()| match (c.kind, next_event) {
+                (ChunkKind::Index, _) => Err("the index itself".into()),
+                (ChunkKind::Events, Some(next)) if next != c.first_index => {
+                    Err(format!("of events from {}, not {next}", c.first_index))
+                }
+                _ => Ok(()),
+            });
+            follows.map_err(|e| damaged(&meta, format_args!("it lists a chunk at {}: {e}", c.offset)))?;
+            claims.take(c);
+            if c.kind == ChunkKind::Events {
+                next_event = Some(c.first_index + c.count as u64);
+            }
         }
         Ok(Some(chunks))
     }
@@ -1847,71 +1883,32 @@ impl Reader {
         Ok(ChunkMeta::decode_header(offset, &h))
     }
 
-    /// Walks the chunks from `start` and returns every complete, intact one
-    /// before the first that is not, noting how many bytes are left after
-    /// them. A chunk is checked without being decompressed: its place and
-    /// what it claims (see [`Claims`]), its checksum, and its zstd frame's
-    /// own account of its sizes. Decompressing each to check it would cost
-    /// every opening of a recovered recording what reading it whole does,
-    /// and a crafted one up to 32 768 times its size; a chunk whose bytes
-    /// do not decompress as they claim is refused when it is read.
-    fn scan_chunks(&mut self, start: u64) -> Result<Vec<ChunkMeta>> {
-        let len = self.file.metadata()?.len();
-        let mut claims = Claims::new(len, start);
-        let mut chunks = Vec::new();
-        let mut offset = start;
-        while offset + CHUNK_HEADER_LEN <= len {
-            let Some(meta) = self.read_chunk_header(offset)? else { break };
-            if meta.kind == ChunkKind::Index {
-                // The index itself, whose footer was lost: nothing after it.
-                if claim(&meta, len).is_ok() && self.intact(&meta, len).is_ok() {
-                    offset = len;
-                }
-                break;
-            }
-            if claims.admit(&meta, len).is_err() || self.intact(&meta, len).is_err() {
-                break;
-            }
-            chunks.push(meta);
-            offset = meta.end();
-        }
-        self.unread_bytes = len.saturating_sub(offset);
-        Ok(chunks)
-    }
-
-    /// Whether a chunk's bytes are whole: its checksum, and its zstd
-    /// frame's own account of its sizes, read without decompressing it.
-    fn intact(&mut self, meta: &ChunkMeta, len: u64) -> Result<()> {
-        let compressed = self.read_compressed(meta, len)?;
-        codec::frame_fits(&compressed, meta.raw_len as u64).map_err(|e| damaged(meta, e))
-    }
-
-    /// A chunk's compressed bytes, checked against its checksum. The chunk
-    /// must end within the file's `len` bytes: nothing is made for bytes the
-    /// file does not hold.
-    fn read_compressed(&mut self, meta: &ChunkMeta, len: u64) -> Result<Vec<u8>> {
-        let end = meta.offset.checked_add(CHUNK_HEADER_LEN + meta.comp_len as u64);
-        if end.is_none_or(|end| end > len) {
-            bail!("chunk at {} is cut short: the file ends before it does", meta.offset);
-        }
-        self.file.seek(SeekFrom::Start(meta.offset + CHUNK_HEADER_LEN))?;
-        let mut compressed = vec![0u8; meta.comp_len as usize];
-        self.file.read_exact(&mut compressed).context("reading a chunk")?;
-        if crc32fast::hash(&compressed) != meta.crc {
-            bail!("chunk at {} is damaged (checksum mismatch)", meta.offset);
-        }
-        Ok(compressed)
-    }
-
     /// Reads, checks and decompresses a chunk's payload, whose sizes must
     /// be those a chunk of this file may claim (see [`claim`]); returns it
     /// with what is left of the chunk's budget for decoding it.
     fn read_payload(&mut self, meta: &ChunkMeta) -> Result<(Vec<u8>, u64)> {
+        let stored = self.as_stored(meta);
         let len = self.file.metadata()?.len();
-        let budget = claim(meta, len).map_err(|why| anyhow::anyhow!("chunk at {} {why}", meta.offset))?;
-        let compressed = self.read_compressed(meta, len)?;
+        let compressed = whole_chunk(&self.file, self.version(), &stored, len).map_err(|e| damaged(meta, e))?;
         let raw = codec::decompress(&compressed, meta.raw_len as usize).map_err(|e| damaged(meta, e))?;
-        Ok((raw, budget - meta.raw_len as u64))
+        Ok((raw, budget_of(meta, len) - meta.raw_len as u64))
+    }
+
+    /// The events missing before position `position`, and what its number
+    /// is in the file.
+    fn missing_before(&self, position: u64) -> (&[Missing], u64) {
+        let before = &self.missing[..self.missing.partition_point(|m| m.at < position)];
+        (before, position + before.last().map_or(0, |m| m.behind))
+    }
+
+    /// A chunk listed, numbered as the file has it.
+    fn as_stored(&self, meta: &ChunkMeta) -> ChunkMeta {
+        match meta.kind {
+            ChunkKind::Events | ChunkKind::Keyframe => {
+                ChunkMeta { first_index: self.missing_before(meta.first_index).1, ..*meta }
+            }
+            _ => *meta,
+        }
     }
 
     /// What reading a chunk of this recording may take, its bytes once
@@ -1954,6 +1951,12 @@ impl Reader {
     /// The events of a chunk of events, which must be those its header
     /// gives: as many, the first at its first time and none after its last.
     pub fn read_events(&mut self, meta: &ChunkMeta) -> Result<Vec<Event>> {
+        // One that is not in the file stands for events missing from it.
+        if meta.raw_len == 0
+            && let Ok(i) = self.missing.binary_search_by_key(&meta.first_index, |m| m.at)
+        {
+            return Ok(vec![self.missing[i].gap.event()]);
+        }
         let (raw, budget) = self.read_payload(meta)?;
         let redaction = self.redaction.as_deref();
         let events = codec::decode_events_redacted(&raw, self.version(), meta.t_first, budget, redaction)
@@ -1969,18 +1972,24 @@ impl Reader {
     }
 
     /// The model a keyframe holds, which must be the one its header gives:
-    /// after as many events, at its time.
+    /// after as many events, at its time. It was made with the events missing
+    /// before it: it is right, and its ledger says that the recording lacks
+    /// them.
     pub fn read_keyframe(&mut self, meta: &ChunkMeta) -> Result<Model> {
         let (raw, budget) = self.read_payload(meta)?;
-        let model = codec::decode_model_redacted(&raw, self.version(), budget, self.redaction.as_deref())
+        let mut model = codec::decode_model_redacted(&raw, self.version(), budget, self.redaction.as_deref())
             .map_err(|e| damaged(meta, e))?;
+        let (missing, stored_index) = self.missing_before(meta.first_index);
         let (applied, ts) = (model.events_applied(), model.last_ts_ns());
-        if (applied, ts) != (meta.first_index, meta.t_last) {
-            let said = format!("{} events, at {}", meta.first_index, meta.t_last);
+        if (applied, ts) != (stored_index, meta.t_last) {
+            let said = format!("{stored_index} events, at {}", meta.t_last);
             return Err(damaged(
                 meta,
                 format_args!("its model is the one after {applied} events, at {ts}, not {said}"),
             ));
+        }
+        if !missing.is_empty() {
+            model.read_after(damage::for_a_ledger(missing), meta.first_index);
         }
         Ok(model)
     }
@@ -2018,83 +2027,114 @@ fn damaged(meta: &ChunkMeta, why: impl std::fmt::Display) -> anyhow::Error {
     anyhow::anyhow!("chunk at {} is damaged ({why:#})", meta.offset)
 }
 
-/// What reading the chunk `meta` of a file of `len` bytes may take (see
-/// `crate::budget`), if its sizes are those a chunk may claim: no more than
-/// any chunk holds, and once decompressed no more than that budget. A
-/// capture of memory contents has a budget of its own. Otherwise, why not,
-/// to follow "chunk at …".
-fn claim(meta: &ChunkMeta, len: u64) -> Result<u64, String> {
-    if meta.comp_len > MAX_CHUNK_BYTES || meta.raw_len > MAX_CHUNK_BYTES {
-        return Err("claims an impossible size".into());
+/// The compressed bytes of the chunk `meta` in `file`, which is `len` bytes
+/// long and in `version` of the format, or why they are not whole: what it
+/// claims must be within what a chunk may (see [`claim`]) and within the
+/// file, its checksum must be that of its bytes, and its zstd frame must
+/// give the sizes it does.
+///
+/// Nothing is decompressed for this: opening a recording without its index
+/// looks at every chunk, and one made by hand could hold 32 768 times its
+/// size. A chunk whose bytes do not decompress as they claim is refused when
+/// it is read.
+pub(crate) fn whole_chunk(file: &File, version: u32, meta: &ChunkMeta, len: u64) -> Result<Vec<u8>, String> {
+    claim(meta, len)?;
+    if meta.offset.checked_add(CHUNK_HEADER_LEN + meta.comp_len as u64).is_none_or(|end| end > len) {
+        return Err("it is cut short: the file ends before it does".into());
     }
-    let budget = match meta.kind {
+    let mut compressed = vec![0u8; meta.comp_len as usize];
+    file.read_exact_at(&mut compressed, meta.offset + CHUNK_HEADER_LEN).map_err(|e| format!("reading it: {e}"))?;
+    if meta.checksum(version, &compressed) != meta.crc {
+        return Err("checksum mismatch".into());
+    }
+    codec::frame_fits(&compressed, meta.raw_len as u64)?;
+    Ok(compressed)
+}
+
+/// What reading the chunk `meta` of a file of `len` bytes may take (see
+/// `crate::budget`). A capture of memory contents has a budget of its own.
+fn budget_of(meta: &ChunkMeta, len: u64) -> u64 {
+    match meta.kind {
         ChunkKind::Contents => crate::budget::CAPTURE.max(crate::budget::of_file(len)),
         _ => crate::budget::of_file(len),
-    };
+    }
+}
+
+/// Whether the sizes of the chunk `meta` of a file of `len` bytes are those
+/// a chunk may claim: no more than any chunk holds, and once decompressed no
+/// more than its budget. Otherwise, why not.
+fn claim(meta: &ChunkMeta, len: u64) -> Result<(), String> {
+    if meta.comp_len > MAX_CHUNK_BYTES || meta.raw_len > MAX_CHUNK_BYTES {
+        return Err("it claims an impossible size".into());
+    }
+    let budget = budget_of(meta, len);
     if meta.raw_len as u64 > budget {
         let size = mlv_core::units::format_size;
         let (raw, len, budget) = (size(meta.raw_len as u64), size(len), size(budget));
         return Err(format!(
-            "claims {raw} once decompressed, more than reading a recording of {len} may take ({budget})"
+            "it claims {raw} once decompressed, more than reading a recording of {len} may take ({budget})"
         ));
     }
-    Ok(budget)
+    Ok(())
 }
 
 /// What the chunks of a recording claim, as its index lists them or as
 /// they are walked, held to what the writer makes: each chunk after the one
-/// before, and within what a chunk may claim (see [`claim`]); all of them
+/// before, and within what a chunk may claim (see [`claim`]); and all of them
 /// but captures of memory contents decompressing to no more than the
 /// file's budget together, so that reading the whole recording takes no
-/// more work than that; and the chunks of events numbering their events
-/// one after the other, as the player looks them up.
-struct Claims {
+/// more work than that.
+pub(crate) struct Claims {
     len: u64,
     budget: u64,
     /// Where the next chunk may start.
     at: u64,
-    /// What the chunks so far decompress to, but captures.
+    /// What the chunks so far decompress to, but captures and the index.
     raw: u64,
-    /// The first event of the next chunk of events.
-    next_event: Option<u64>,
 }
 
 impl Claims {
     /// For a file of `len` bytes whose chunks start at `start`.
-    fn new(len: u64, start: u64) -> Claims {
-        Claims { len, budget: crate::budget::of_file(len), at: start, raw: 0, next_event: None }
+    pub(crate) fn new(len: u64, start: u64) -> Claims {
+        Claims { len, budget: crate::budget::of_file(len), at: start, raw: 0 }
     }
 
-    /// Takes in `c`, which must end by `end`, or says why it cannot be.
-    fn admit(&mut self, c: &ChunkMeta, end: u64) -> Result<(), String> {
+    /// Whether `c`, which must end by `end`, can be, or why it cannot.
+    pub(crate) fn check(&self, c: &ChunkMeta, end: u64) -> Result<(), String> {
         let c_end = c.offset.checked_add(CHUNK_HEADER_LEN + c.comp_len as u64);
-        let Some(c_end) = c_end.filter(|&e| c.kind != ChunkKind::Index && c.offset >= self.at && e <= end) else {
-            return Err(format!("chunk at {} where none can be", c.offset));
-        };
-        claim(c, self.len).map_err(|why| format!("chunk at {} that {why}", c.offset))?;
-        if c.kind != ChunkKind::Contents {
-            self.raw += c.raw_len as u64;
-            if self.raw > self.budget {
-                let size = mlv_core::units::format_size;
-                return Err(format!(
-                    "chunk at {} past which the chunks claim {} once decompressed, more than reading a recording \
-                     of {} may take ({})",
-                    c.offset,
-                    size(self.raw),
-                    size(self.len),
-                    size(self.budget)
-                ));
-            }
+        if c.offset < self.at {
+            return Err("it begins before the one before it ends".into());
         }
-        if c.kind == ChunkKind::Events {
-            if let Some(next) = self.next_event.filter(|&n| n != c.first_index) {
-                return Err(format!("chunk at {} of events from {}, not {next}", c.offset, c.first_index));
-            }
-            let after = c.first_index.checked_add(c.count as u64);
-            self.next_event = Some(after.ok_or_else(|| format!("chunk at {} of events past any count", c.offset))?);
+        if c_end.is_none_or(|e| e > end) {
+            return Err("it is cut short: the file ends before it does".into());
         }
-        self.at = c_end;
+        claim(c, self.len)?;
+        let raw = self.raw + Claims::raw(c);
+        if raw > self.budget {
+            let size = mlv_core::units::format_size;
+            let (raw, len, budget) = (size(raw), size(self.len), size(self.budget));
+            return Err(format!(
+                "with it, the chunks claim {raw} once decompressed, more than reading a recording of {len} may take \
+                 ({budget})"
+            ));
+        }
+        if c.first_index.checked_add(c.count as u64).is_none() {
+            return Err("it is said to hold events past any count".into());
+        }
         Ok(())
+    }
+
+    /// Counts `c`, which [`Claims::check`] let pass.
+    pub(crate) fn take(&mut self, c: &ChunkMeta) {
+        self.raw += Claims::raw(c);
+        self.at = c.end();
+    }
+
+    fn raw(c: &ChunkMeta) -> u64 {
+        match c.kind {
+            ChunkKind::Contents | ChunkKind::Index => 0,
+            _ => c.raw_len as u64,
+        }
     }
 }
 
@@ -2204,17 +2244,7 @@ fn write_tail(
 ) -> Result<u64> {
     let put = |out: &mut dyn Write, kind: ChunkKind, count: usize, raw: &[u8], pos: u64| -> Result<ChunkMeta> {
         let compressed = codec::compress(raw)?;
-        let meta = ChunkMeta {
-            offset: pos,
-            kind,
-            first_index: 0,
-            count: count as u32,
-            t_first: 0,
-            t_last: 0,
-            raw_len: raw.len() as u32,
-            comp_len: compressed.len() as u32,
-            crc: crc32fast::hash(&compressed),
-        };
+        let meta = ChunkMeta { count: count as u32, ..ChunkMeta::new(kind, pos) }.holding(&compressed, raw.len());
         out.write_all(&meta.encode_header())?;
         out.write_all(&compressed)?;
         Ok(meta)

@@ -294,7 +294,7 @@ fn a_report_lists_the_sites_of_the_moment_asked_for() {
     let html = report::html(&mut replay(reader.reopen().unwrap()), &about, Some(S + 10 * S)).unwrap();
     assert!(html.contains("By what was live at +10.0s"), "{html}");
     assert!(html.contains("<td>100 KiB</td>"), "a hundred of its blocks by then: {html}");
-    assert!(html.contains("its last 5 B could not be read"), "{html}");
+    assert!(html.contains("closed properly: 5 B of it could not be read"), "{html}");
 }
 
 /// A recording of snapshots alone does not know what came between them: its

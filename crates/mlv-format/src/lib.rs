@@ -1,7 +1,8 @@
 //! The `.mlvr` recording format.
 //!
-//! - [`mod@file`]: the on-disk layout, the [`Writer`] and the [`Reader`],
-//!   including recovery of files whose writer crashed;
+//! - [`mod@file`]: the on-disk layout, the [`Writer`] and the [`Reader`];
+//! - [`damage`]: what is left of a recording whose writer crashed, or that was
+//!   damaged, and what it lacks;
 //! - [`codec`]: how events and keyframes are encoded and compressed;
 //! - [`origin`]: who wrote a recording, which every build reads whatever
 //!   the format version;
@@ -17,6 +18,7 @@
 pub mod biography;
 mod budget;
 pub mod codec;
+pub mod damage;
 pub mod export;
 pub mod file;
 pub mod flight;

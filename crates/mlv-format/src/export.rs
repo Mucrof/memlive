@@ -36,8 +36,8 @@ use crate::{codec, output};
 /// The events go through a writer as when they were recorded, which makes
 /// the snapshots between them, the list of what they touched, and the
 /// summary anew. Nothing of the file read is copied as it is, so nothing is
-/// left of what a redacted reader leaves out. The part written is removed if
-/// not all of it could be: it would pass for the whole.
+/// left of what a redacted reader leaves out, nor of what is damaged. The part
+/// written is removed if not all of it could be: it would pass for the whole.
 pub fn recording(reader: &mut Reader, header: &Header, path: &Path, cfg: WriterConfig) -> Result<u64> {
     let chunks = reader.chunks();
     let first = chunks.first().context("the recording is empty")?;
@@ -61,15 +61,43 @@ pub fn recording(reader: &mut Reader, header: &Header, path: &Path, cfg: WriterC
 }
 
 /// Records the events of `chunks` from where the first of them begins.
+///
+/// Where events are missing, the model the writer keeps does not know what
+/// they did. It goes on from the next snapshot read, which was made with them,
+/// as a replay does.
 fn copy_events(reader: &mut Reader, chunks: &[ChunkMeta], writer: &mut Writer) -> Result<u64> {
-    if let Some(first) = chunks.first().filter(|c| c.kind == ChunkKind::Keyframe) {
-        let mut model = reader.read_keyframe(first)?;
+    let snapshots = chunks.iter().filter(|c| c.kind == ChunkKind::Keyframe);
+    let mut snapshots = snapshots.peekable();
+    if chunks.first().is_some_and(|c| c.kind == ChunkKind::Keyframe) {
+        let mut model = reader.read_keyframe(snapshots.next().expect("the first chunk"))?;
         model.restart_count();
         writer.start_from(model)?;
     }
+    // Before the event at `at`, and after the last one.
+    let mut set_right = |reader: &mut Reader, writer: &mut Writer, at: u64| -> Result<()> {
+        let mut made_here = None;
+        while let Some(k) = snapshots.next_if(|k| k.first_index <= at) {
+            made_here = Some(k).filter(|k| k.first_index == at);
+        }
+        match made_here {
+            Some(k) if writer.model().ledger().in_gap().is_some() => match reader.read_keyframe(k) {
+                Ok(model) => writer.go_on_from(model),
+                // Damaged too: the next one will do.
+                Err(_) => Ok(()),
+            },
+            _ => Ok(()),
+        }
+    };
+    let mut at = 0;
     for c in chunks.iter().filter(|c| c.kind == ChunkKind::Events) {
-        reader.read_events(c)?.into_iter().try_for_each(|e| writer.push(e))?;
+        at = c.first_index;
+        for e in reader.read_events(c)? {
+            set_right(reader, writer, at)?;
+            writer.push(e)?;
+            at += 1;
+        }
     }
+    set_right(reader, writer, at)?;
     Ok(writer.events_written())
 }
 

@@ -138,6 +138,34 @@ fn the_golden_recordings_replay_what_the_program_did() {
     }
 }
 
+/// Each thread knows by itself which version it reads: a recording of the
+/// oldest and one of the newest, which have everything their versions store,
+/// are read at the same time, as the interface reads several recordings and
+/// searches them, and each thread gets what it gets alone.
+#[test]
+fn recordings_of_two_versions_are_read_at_once() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/types");
+    let read = |version: u32| {
+        let mut reader = Reader::open(&dir.join(format!("v{version}.mlvr"))).unwrap();
+        let mut held = Vec::new();
+        for c in reader.chunks() {
+            match c.kind {
+                ChunkKind::Events => held.push(serde_json::to_value(reader.read_events(&c).unwrap()).unwrap()),
+                ChunkKind::Keyframe => held.push(serde_json::to_value(reader.read_keyframe(&c).unwrap()).unwrap()),
+                _ => {}
+            }
+        }
+        held
+    };
+    let alone = [OLDEST, VERSION].map(|version| (version, read(version)));
+    assert!(OLDEST == VERSION || alone[0].1 != alone[1].1);
+    std::thread::scope(|s| {
+        for (version, alone) in &alone {
+            s.spawn(move || (0..50).for_each(|_| assert!(read(*version) == *alone, "format {version}")));
+        }
+    });
+}
+
 /// `pools` (crates/mlv-testbed/cpp/pools.c) marks "start", takes 64 KiB from
 /// malloc in `main`, cuts blocks of 100, 200 and 300 bytes from it for its
 /// pool "bump", frees the second, marks "pool ready", and ends with status 1

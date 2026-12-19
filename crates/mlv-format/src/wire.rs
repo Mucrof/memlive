@@ -126,11 +126,12 @@ pub struct Process {
 /// functions at its address with their files and lines; version 21, the leak
 /// scan at the program's exit, which the collector makes, as events and in the
 /// model, and the heap's peak there; version 22, the search for contents of
-/// memory.
+/// memory; version 23, where events are missing from a damaged recording, as
+/// events and in the model.
 /// New fields go into [`Process`], which comes after the version is
 /// checked, not into [`Hello`], whose fields an older or newer viewer must
 /// still decode to find the version.
-pub const VERSION: u32 = 22;
+pub const VERSION: u32 = 23;
 
 /// From the collector to the viewer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

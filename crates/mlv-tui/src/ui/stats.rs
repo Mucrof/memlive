@@ -1,6 +1,7 @@
 //! The Stats tab: the heap per arena, and what collection lost, with the
 //! layers the losses touched.
 
+use mlv_core::Gap;
 use mlv_core::units::format_size_short;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -275,6 +276,17 @@ fn loss_lines(app: &App) -> Vec<Line<'static>> {
             Span::styled(format!(" {} ", loss.count_of(t.count)), style.bold()),
             Span::raw(loss.describe()),
             Span::styled(format!("  ({when})"), dim()),
+        ]));
+    }
+    for gap in ledger.gaps() {
+        let right = match gap.right_ns {
+            Some(at) => format!("what happened there is known again from {} on", rel(at)),
+            None => "what happened there is unknown until the next snapshot".to_string(),
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {} ", Gap::count_of(gap.events)), Style::new().fg(Color::Red).bold()),
+            Span::raw("missing from the recording, which is damaged there"),
+            Span::styled(format!("  ({} to {}; {right})", rel(gap.from_ns), rel(gap.until_ns)), dim()),
         ]));
     }
     for (layer, st) in ledger.layers() {

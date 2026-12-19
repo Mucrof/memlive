@@ -58,6 +58,8 @@ pub fn touches(e: &Event, start: u64, end: u64) -> bool {
             let first = w.chunks.partition_point(|c| c.addr + c.size <= start);
             w.chunks.get(first).is_some_and(|c| c.addr < end)
         }
+        // Those missing may have changed anything.
+        Body::Gap { .. } => true,
         _ => false,
     }
 }
@@ -89,6 +91,7 @@ pub fn touched_ranges(e: &Event, mut f: impl FnMut(u64, u64)) {
                 f(first.addr, (last.addr + last.size).max(first.addr + 1));
             }
         }
+        Body::Gap { .. } => f(0, u64::MAX),
         _ => {}
     }
 }

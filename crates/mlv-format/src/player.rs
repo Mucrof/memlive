@@ -12,6 +12,11 @@
 //! `Writer::forget_oldest`): it then starts with a keyframe, and the player
 //! goes no further back than that. So does the recording of a forked child,
 //! which starts from its parent's model (`Writer::start_from`).
+//!
+//! Where a recording was damaged, events are missing, and one of their own
+//! says so (see `crate::damage`). What they did is unknown to the model the
+//! next events are applied to, until the next keyframe: it was made with them.
+//! So the player takes it as its model when it comes to it.
 
 use std::sync::Arc;
 
@@ -30,6 +35,8 @@ pub struct Player {
     /// and the touches written at the end hold none, so a search by position
     /// looks at these alone.
     events: Vec<usize>,
+    /// Where the keyframes are, in the order of their positions.
+    keyframes: Vec<usize>,
     model: Model,
     /// Decoded events of the chunk read last: (its offset, the index of
     /// its first event, events).
@@ -79,11 +86,12 @@ impl Player {
     pub fn new(reader: Reader) -> Player {
         let chunks = reader.chunks();
         let playhead = chunks.first().map_or(0, |c| c.t_first);
-        let events = event_chunks(&chunks);
+        let (events, keyframes) = (places(&chunks, ChunkKind::Events), places(&chunks, ChunkKind::Keyframe));
         Player {
             reader,
             chunks,
             events,
+            keyframes,
             model: Model::default(),
             cached: None,
             stepping: None,
@@ -100,7 +108,8 @@ impl Player {
     /// Picks up chunks a live writer has added since the last call.
     pub fn refresh(&mut self) {
         self.chunks = self.reader.chunks();
-        self.events = event_chunks(&self.chunks);
+        self.events = places(&self.chunks, ChunkKind::Events);
+        self.keyframes = places(&self.chunks, ChunkKind::Keyframe);
     }
 
     pub fn model(&self) -> &Model {
@@ -126,7 +135,7 @@ impl Player {
     }
 
     fn keyframes(&self) -> impl DoubleEndedIterator<Item = &ChunkMeta> {
-        self.chunks.iter().filter(|c| c.kind == ChunkKind::Keyframe)
+        self.keyframes.iter().map(|&i| &self.chunks[i])
     }
 
     /// Total number of events available (for snapshots, seen by the last
@@ -271,10 +280,30 @@ impl Player {
             && self.base != Some(k.offset)
     }
 
-    /// Applies events until `limit` says to stop. `on_event` sees the model
-    /// after each event and can stop the replay (watch-a-cell uses this).
+    /// Where events are missing before the position the model stands at, takes
+    /// the keyframe made there, if there is one, as the model: it was made
+    /// with them, and no later than `until`. Returns whether it did. One that
+    /// cannot be read changes nothing: the next will do.
+    fn set_right(&mut self, until: u64) -> bool {
+        let at = self.position();
+        let i = self.keyframes.partition_point(|&k| self.chunks[k].first_index <= at);
+        let Some(k) = i.checked_sub(1).map(|i| self.chunks[self.keyframes[i]]) else { return false };
+        if k.first_index != at || k.t_last > until || self.base == Some(k.offset) {
+            return false;
+        }
+        let Ok(model) = self.reader.read_keyframe(&k) else { return false };
+        self.model = model;
+        self.playhead = self.playhead.max(k.t_last);
+        self.base = Some(k.offset);
+        true
+    }
+
+    /// Applies events until `limit` says to stop, and none after `until`.
+    /// `on_event` sees the model after each event and can stop the replay
+    /// (watch-a-cell uses this).
     fn run(
         &mut self,
+        until: u64,
         limit: impl Fn(&Event, u64) -> bool,
         mut before: impl FnMut(&Model, &Event),
         mut on_event: impl FnMut(&Model, &Event) -> bool,
@@ -286,6 +315,9 @@ impl Player {
             if self.position() < self.earliest_index() || self.earliest().is_some_and(|k| self.starts_at(&k)) {
                 self.restart_from(self.earliest(), true)?;
             }
+            if self.model.ledger().in_gap().is_some() && self.set_right(until) {
+                continue;
+            }
             let pos = self.position();
             let Some(ev) = self.event_at(pos)? else {
                 if self.position() < self.earliest_index() {
@@ -293,7 +325,7 @@ impl Player {
                 }
                 return Ok(Stop::End);
             };
-            if limit(&ev, pos) {
+            if ev.ts_ns > until || limit(&ev, pos) {
                 return Ok(Stop::Target);
             }
             self.playhead = self.playhead.max(ev.ts_ns);
@@ -312,7 +344,7 @@ impl Player {
         let keyframe =
             self.chunks.iter().rev().find(|c| c.kind == ChunkKind::Keyframe && c.first_index <= index).copied();
         self.restart_from(keyframe, index < self.position())?;
-        self.run(|_, pos| pos >= index, |_, _| {}, |_, _| false)?;
+        self.run(u64::MAX, |_, pos| pos >= index, |_, _| {}, |_, _| false)?;
         Ok(())
     }
 
@@ -323,7 +355,7 @@ impl Player {
         let keyframe = self.chunks.iter().rev().find(|c| c.kind == ChunkKind::Keyframe && c.t_last <= t).copied();
         let going_back = t < self.playhead;
         self.restart_from(keyframe, going_back)?;
-        self.run(|ev, _| ev.ts_ns > t, |_, _| {}, |_, _| false)?;
+        self.run(t, |_, _| false, |_, _| {}, |_, _| false)?;
         self.playhead = t;
         Ok(())
     }
@@ -344,7 +376,7 @@ impl Player {
         on_event: impl FnMut(&Model, &Event) -> bool,
     ) -> Result<Stop> {
         self.stepping = None;
-        let stop = self.run(|ev, _| ev.ts_ns > t, before, on_event)?;
+        let stop = self.run(t, |_, _| false, before, on_event)?;
         if stop == Stop::Target {
             self.playhead = self.playhead.max(t);
         }
@@ -366,7 +398,7 @@ impl Player {
         if target > self.total_events() {
             return Ok(false);
         }
-        self.run(|_, pos| pos >= target, |_, _| {}, |_, _| false)?;
+        self.run(u64::MAX, |_, pos| pos >= target, |_, _| {}, |_, _| false)?;
         Ok(true)
     }
 
@@ -422,11 +454,11 @@ impl Player {
             }
             let at = target.saturating_sub(ANCHOR_SPAN / 2);
             if at > self.position() {
-                self.run(|_, pos| pos >= at, |_, _| {}, |_, _| false)?;
+                self.run(u64::MAX, |_, pos| pos >= at, |_, _| {}, |_, _| false)?;
             }
             stepping.anchor = Some((self.model.clone(), self.playhead, self.base));
         }
-        self.run(|_, pos| pos >= target, |_, _| {}, |_, _| false)?;
+        self.run(u64::MAX, |_, pos| pos >= target, |_, _| {}, |_, _| false)?;
         self.playhead = match target.checked_sub(1) {
             Some(i) => self.event_at(i)?.map_or(self.playhead, |e| e.ts_ns),
             None => self.time_range().map_or(0, |(t, _)| t),
@@ -489,7 +521,7 @@ impl Player {
     }
 }
 
-/// Where the chunks of events are among `chunks`.
-fn event_chunks(chunks: &[ChunkMeta]) -> Vec<usize> {
-    chunks.iter().enumerate().filter(|(_, c)| c.kind == ChunkKind::Events).map(|(i, _)| i).collect()
+/// Where the chunks of `kind` are among `chunks`.
+fn places(chunks: &[ChunkMeta], kind: ChunkKind) -> Vec<usize> {
+    chunks.iter().enumerate().filter(|(_, c)| c.kind == kind).map(|(i, _)| i).collect()
 }

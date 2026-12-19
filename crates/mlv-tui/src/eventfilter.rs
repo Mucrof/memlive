@@ -93,7 +93,7 @@ impl Kind {
             Body::ThreadStack { .. } => Kind::Stack,
             Body::Fork { .. } | Body::Exec { .. } | Body::Exit(_) => Kind::Process,
             Body::Mark { .. } => Kind::Mark,
-            Body::Lost { .. } => Kind::Lost,
+            Body::Lost { .. } | Body::Gap { .. } => Kind::Lost,
             Body::Warning { .. } | Body::Fault { .. } | Body::Collection { .. } => Kind::Message,
             Body::HeapTraced { .. } | Body::ExitScan(_) => Kind::Tracing,
             Body::Alloc { .. } => Kind::Alloc,

@@ -1031,11 +1031,37 @@ between them.
 - A recording ends with a summary of its timeline and of what each part
   touched, so that a replay opens at once and an address's history (`B`)
   reads only the parts that hold it.
-- Recordings survive a crash up to their last complete chunk.
+- A recording whose memlive was killed, or whose file was cut short or
+  damaged, still opens (see [A damaged recording](#a-damaged-recording)).
 - A recording opens in the memlive that made it and in every later one, from
   format version 32 on. An older memlive refuses it, and so does any for a
   format before 32; they name the version and commit of memlive that wrote
   it.
+
+### A damaged recording
+
+A recording is written in chunks of a few thousand events, each with a
+checksum. If memlive is killed, or the file cut short or damaged, every chunk
+that is still whole is found, and a replay shows it:
+
+- Where events are missing, the Events tab has a line that says how many, and
+  up to when. What they did is unknown to the replay: a block freed among them
+  looks live, and memory mapped among them is not on the map. The header says
+  `INCOMPLETE` meanwhile. The next snapshot in the recording, seconds later
+  in a busy program, was made with those events, and sets all of it right.
+- The Stats tab lists each such place, and since when what was missed is known
+  again.
+- What came after the last whole chunk is lost. The status line says how much
+  of the file could not be read.
+- A recording begins with what it is of and in which format. If that is
+  damaged, nothing can be read.
+
+Such a recording takes longer to open, as every event is read again for the
+timeline.
+
+A recording closed properly has an index, and opening it does not look at
+every chunk. If one is damaged all the same, the replay says so when it comes
+to it.
 
 ### What a recording holds
 

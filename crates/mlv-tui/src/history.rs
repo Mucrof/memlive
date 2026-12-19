@@ -16,7 +16,7 @@ use std::sync::mpsc::Sender;
 use mlv_core::heap::FastMap;
 use mlv_core::site::SiteRule;
 use mlv_core::stacks::NameId;
-use mlv_core::{Body, Event, Model, Source};
+use mlv_core::{Body, Event, Gap, Model, Source};
 use mlv_format::{Player, RecordingStats};
 
 /// What the interface shows.
@@ -836,6 +836,7 @@ pub fn describe(e: &Event) -> String {
             format!("thread {} reallocated {old:#x} to {size} bytes at {new:#x}", e.tid)
         }
         Body::ExitScan(scan) => scan.describe(),
+        Body::Gap { events, .. } => format!("{} missing from the recording", Gap::count_of(*events)),
         other => format!("{other:?}").chars().take(60).collect(),
     }
 }

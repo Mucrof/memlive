@@ -15,7 +15,7 @@ use mlv_core::heap::{StackId, Tally};
 use mlv_core::leaks::{ExitScan, Held, Leaks, Outcome};
 use mlv_core::text::printable;
 use mlv_core::units::format_size;
-use mlv_core::{Layer, Model};
+use mlv_core::{Gap, Layer, Model};
 
 use crate::heapview::{error_summary, site_name, site_text, stack_line};
 
@@ -132,6 +132,13 @@ impl HeapEnd {
                 "wrong frees: {wrong}, {which}at {}: {}, in {stack}",
                 at(e.ts_ns),
                 error_summary(e)
+            ));
+        }
+        if let Some(gap) = model.ledger().in_gap() {
+            end.lines.push(format!(
+                "{} missing from the recording after {}: these figures may be wrong",
+                Gap::count_of(gap.events),
+                at(gap.from_ns)
             ));
         }
         if let Some(st) = model.ledger().layer(Layer::Heap)

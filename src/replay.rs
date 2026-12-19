@@ -26,6 +26,7 @@ pub(super) fn export(
 ) -> Result<()> {
     use std::io::Write as _;
     let reader = Reader::open(file)?;
+    let damage = damage(&reader);
     // All that is read from here on is: no format has to leave anything out.
     let mut player = Player::new(if redact { reader.redacted() } else { reader });
     let (first, last) = player.time_range().context("the recording is empty")?;
@@ -120,7 +121,9 @@ pub(super) fn export(
     // Replaced if it is a file of the user's; under sudo, written as them.
     let owner = invoking_user();
     if format == ExportFormat::Recording {
-        return write_recording(player.reader(), &out, owner);
+        write_recording(player.reader(), &out, owner)?;
+        damage.iter().for_each(|said| eprintln!("{said}"));
+        return Ok(());
     }
     let sink: Box<dyn std::io::Write> = if to_stdout {
         Box::new(std::io::stdout().lock())
@@ -185,6 +188,7 @@ pub(super) fn export(
         Some(n) => eprintln!("wrote {name} ({size}, {n} events){when}"),
         None => eprintln!("wrote {name} ({size}){when}"),
     }
+    damage.iter().for_each(|said| eprintln!("{said}"));
     Ok(())
 }
 
@@ -266,7 +270,7 @@ pub(super) fn replay(files: &[PathBuf]) -> Result<()> {
     let mut boots = Vec::new();
     for file in files {
         let reader = Reader::open(file).with_context(|| format!("opening {}", file.display()))?;
-        let (recovered, unread) = (reader.was_recovered(), reader.unread_bytes());
+        let damage = damage(&reader);
         boots.push(boot_time_ns(reader.header()));
         let app = replaying(reader);
         // `g` finds functions by name in the program's files, read where
@@ -274,16 +278,7 @@ pub(super) fn replay(files: &[PathBuf]) -> Result<()> {
         #[cfg(feature = "collect")]
         let app = app.with_symbols(Arc::new(mlv_trace::inspect::ElfSymbols::new(None)));
         let mut app = app;
-        if recovered {
-            let status = match unread {
-                0 => format!("{} was not closed properly; every chunk was recovered", file.display()),
-                n => format!(
-                    "{} was not closed properly; recovered up to its last {} (a chunk cut short or damaged, and \
-                     what follows it), which could not be read",
-                    file.display(),
-                    mlv_core::units::format_size(n)
-                ),
-            };
+        if let Some(status) = damage {
             app.set_status(status);
         }
         // Nothing is collected while replaying: the channel has no sender.
@@ -314,6 +309,23 @@ pub(super) fn replay(files: &[PathBuf]) -> Result<()> {
         eprintln!("{line}");
     }
     result
+}
+
+/// What is wrong with the recording, if it had to be recovered: what is
+/// missing first, for the status line of a narrow terminal.
+fn damage(reader: &Reader) -> Option<String> {
+    if !reader.was_recovered() {
+        return None;
+    }
+    let gaps = reader.gaps().filter(|g| g.events > 0);
+    let (places, events) = gaps.fold((0, 0u64), |(n, events), g| (n + 1, events.saturating_add(g.events)));
+    let (unread, events) = (mlv_core::units::format_size(reader.unread_bytes()), mlv_core::Gap::count_of(events));
+    Some(match (places, reader.unread_bytes()) {
+        (0, 0) => "the recording was not closed properly, but all that was written is here".to_string(),
+        (0, _) => format!("the recording was not closed properly, and {unread} of it could not be read"),
+        (1, _) => format!("the recording is damaged: {events} missing in one place"),
+        (n, _) => format!("the recording is damaged: {events} missing in {n} places"),
+    })
 }
 
 /// When the machine that made a recording booted, in nanoseconds since

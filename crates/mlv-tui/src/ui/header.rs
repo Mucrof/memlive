@@ -2,6 +2,7 @@
 //! time, the layers a loss or a failure marked, the cost of tracing, and
 //! the messages not read yet.
 
+use mlv_core::Gap;
 use mlv_core::units::{format_size, format_size_short};
 use ratatui::Frame;
 use ratatui::crossterm::event::KeyCode;
@@ -233,10 +234,11 @@ fn unread_badge(app: &App) -> Vec<Span<'static>> {
 }
 
 /// The header's badges for the layers of the model shown that a loss made
-/// possibly wrong ("DEGRADED heap: 1204 records lost · W heals"), and for
+/// possibly wrong ("DEGRADED heap: 1204 records lost · W heals"), for
 /// those a collector's failure stopped, or the collector when it stopped
-/// none ("FAILED heap (the agent) · the heap walker"). Empty when all is
-/// whole.
+/// none ("FAILED heap (the agent) · the heap walker"), and for all of it while
+/// the replay does not know what events missing from the recording did
+/// ("INCOMPLETE: 4096 events missing"). Empty when all is whole.
 fn marked_layers(app: &App) -> Vec<Span<'static>> {
     let ledger = app.view().ledger();
     let badge = Style::new().fg(Color::Black).bg(Color::Red).bold();
@@ -261,6 +263,9 @@ fn marked_layers(app: &App) -> Vec<Span<'static>> {
         }
     }
     let mut spans = Vec::new();
+    if let Some(gap) = ledger.in_gap() {
+        spans.push(Span::styled(format!(" INCOMPLETE: {} missing ", Gap::count_of(gap.events)), badge));
+    }
     if !failed.is_empty() {
         spans.push(Span::styled(format!(" FAILED {} ", failed.join(" · ")), badge));
     }

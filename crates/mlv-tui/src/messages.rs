@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use mlv_core::leaks::Held;
 use mlv_core::text::printable;
-use mlv_core::{Event, Ledger};
+use mlv_core::{Event, Gap, Ledger};
 
 use crate::heap_end::{HeapEnd, LEAKED_MEANS};
 
@@ -153,8 +153,9 @@ pub fn exit_report(ends: &[SessionEnd]) -> String {
     out
 }
 
-/// What `l` says was lost, a line for each kind, and for each layer that may
-/// be wrong at the end; times count from `start_ns`.
+/// What `l` says was lost, a line for each kind, for the events a damaged
+/// recording lacks, and for each layer that may be wrong at the end; times count
+/// from `start_ns`.
 pub(crate) fn loss_lines(l: &Ledger, start_ns: u64) -> Vec<String> {
     let at = |ts: u64| format!("+{:.1}s", ts.saturating_sub(start_ns) as f64 / 1e9);
     let lost = l.losses().iter().map(|(loss, t)| format!("lost: {}: {}", loss.count_of(t.count), loss.describe()));
@@ -165,7 +166,23 @@ pub(crate) fn loss_lines(l: &Ledger, start_ns: u64) -> Vec<String> {
         };
         format!("at the end, {}: {state}", layer.name())
     });
-    lost.chain(marked).collect()
+    let missing = missing_events(l).zip(l.gaps().first().zip(l.gaps().last())).map(|(events, (first, last))| {
+        let (from, to) = (at(first.from_ns), at(last.until_ns));
+        format!("missing: {events}, from {from} to {to}: the recording is damaged there")
+    });
+    let wrong = l.in_gap().map(|_| "at the end, all of it: what the missing events did is not known".to_string());
+    lost.chain(missing).chain(wrong).chain(marked).collect()
+}
+
+/// How many events the recording lacks where it is damaged, as `l` says: "300
+/// events", or "1200 events in 3 places". `None` if it lacks none.
+pub(crate) fn missing_events(l: &Ledger) -> Option<String> {
+    let events = Gap::count_of(l.gaps().iter().fold(0, |n, g| n.saturating_add(g.events)));
+    match l.gaps().len() {
+        0 => None,
+        1 => Some(events),
+        places => Some(format!("{events} in {places} places")),
+    }
 }
 
 /// What the heaps of the programs of `ends` held, of those that have ended

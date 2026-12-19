@@ -5,6 +5,8 @@
 //! [`Body::Warning`], and [`Body::Collection`] for the collection method in
 //! force). The model applies them to its [`Ledger`], which keyframes carry,
 //! so that a replay shows at every moment what the live session showed then.
+//! Events that a damaged recording lacks are a [`Gap`], an event too
+//! ([`Body::Gap`]).
 //!
 //! The ledger also says which layer of the model each loss made wrong, and
 //! when that layer healed: the address space and the threads at a comparison
@@ -16,12 +18,14 @@
 //! [`Body::Fault`]: crate::Body::Fault
 //! [`Body::Warning`]: crate::Body::Warning
 //! [`Body::Collection`]: crate::Body::Collection
+//! [`Body::Gap`]: crate::Body::Gap
 
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::event::Source;
+use crate::event::{Body, Event, Source};
+use crate::stored;
 
 /// The parts of the model a loss can make wrong, or a failure stop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -470,6 +474,53 @@ impl LayerState {
     }
 }
 
+/// Events a recording lacks, because it is damaged: those after `from_ns`
+/// and up to `until_ns`.
+///
+/// The model that the events after them are applied to does not know what they
+/// did: a block freed among them looks live, memory mapped among them is not
+/// there. A snapshot made with them, the next one the recording holds, is
+/// right again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gap {
+    /// The last moment known before them.
+    pub from_ns: u64,
+    /// The first moment known after them.
+    pub until_ns: u64,
+    /// How many they are, as the numbers of the events around them say; 0 if
+    /// it was snapshots that were lost, in a recording of nothing else.
+    pub events: u64,
+    /// The moment of the snapshot that set the model right.
+    pub right_ns: Option<u64>,
+}
+
+impl Gap {
+    /// The event that stands for those missing.
+    pub fn event(&self) -> Event {
+        let body = Body::Gap { until_ns: self.until_ns, events: self.events };
+        Event::new(self.from_ns, Collector::Recorder.source(), body)
+    }
+
+    /// `events` of a gap, in words: "1 event", "4096 events", or "snapshots"
+    /// for 0.
+    pub fn count_of(events: u64) -> String {
+        if events == 0 { "snapshots".into() } else { counted(events, "events") }
+    }
+
+    /// What is missing, and what that makes of the model.
+    pub fn describe(&self) -> String {
+        let what = Gap::count_of(self.events);
+        let span = self.until_ns.saturating_sub(self.from_ns) as f64 / 1e9;
+        let missing = format!("{what} missing from the {span:.3} s after this, where the recording is damaged");
+        match self.events {
+            0 => missing,
+            _ => {
+                format!("{missing}: what happened there is unknown until the next snapshot (a block freed looks live)")
+            }
+        }
+    }
+}
+
 /// What a message is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NoteKind {
@@ -479,6 +530,8 @@ pub enum NoteKind {
     Loss(Loss),
     /// The collection method changed.
     Collection,
+    /// Events are missing from the recording.
+    Gap,
 }
 
 impl NoteKind {
@@ -499,6 +552,7 @@ impl NoteKind {
             NoteKind::Loss(Loss::ChildNotFollowed) => "the interface",
             NoteKind::Loss(_) => "eBPF",
             NoteKind::Collection => "collection",
+            NoteKind::Gap => "the recording",
         }
     }
 }
@@ -517,6 +571,9 @@ pub struct Note {
 /// The most distinct messages a ledger keeps; those beyond are counted.
 pub const MAX_NOTES: usize = 256;
 
+/// The most gaps a ledger keeps: those beyond count with the last.
+pub const MAX_GAPS: usize = 256;
+
 /// Losses, failures and messages so far (see the module's documentation).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ledger {
@@ -533,6 +590,9 @@ pub struct Ledger {
     more_last_ns: u64,
     /// The collection method in force, and since when.
     method: Option<(u64, Arc<str>)>,
+    /// Where events are missing, oldest first.
+    #[serde(deserialize_with = "stored::since::<33, _, _>")]
+    gaps: Vec<Gap>,
 }
 
 impl Ledger {
@@ -657,6 +717,40 @@ impl Ledger {
         self.heal(Layer::Heap, ts_ns, ts_ns, Heal::Walked);
     }
 
+    /// Events are missing: see [`Gap`].
+    pub fn missing(&mut self, gap: Gap) {
+        let notes = self.notes.len();
+        self.note(gap.from_ns, NoteKind::Gap, gap.describe().into());
+        // A snapshot made after the gap is told of it last, but its messages
+        // are in the order of their times.
+        if self.notes.len() > notes
+            && let Some(note) = self.notes.pop()
+        {
+            let at = self.notes.partition_point(|n| n.first_ns <= note.first_ns);
+            self.notes.insert(at, note);
+        }
+        let full = self.gaps.len() >= MAX_GAPS;
+        match self.gaps.last_mut().filter(|_| full) {
+            Some(last) => {
+                last.until_ns = last.until_ns.max(gap.until_ns);
+                last.events = last.events.saturating_add(gap.events);
+                last.right_ns = gap.right_ns;
+            }
+            None => self.gaps.push(gap),
+        }
+    }
+
+    /// Where events are missing, oldest first.
+    pub fn gaps(&self) -> &[Gap] {
+        &self.gaps
+    }
+
+    /// The latest gap, if the model still does not know what the events
+    /// missing there did: no snapshot made with them came since.
+    pub fn in_gap(&self) -> Option<&Gap> {
+        self.gaps.last().filter(|g| g.right_ns.is_none())
+    }
+
     fn heal(&mut self, layer: Layer, from_ns: u64, ts_ns: u64, how: Heal) {
         if let Some((_, st)) = self.layers.iter_mut().find(|(l, _)| *l == layer)
             && st.degraded_since.is_some()
@@ -709,6 +803,9 @@ impl Ledger {
         }
         if self.notes.len() > MAX_NOTES {
             return Err(format!("the ledger keeps {} messages, more than {MAX_NOTES}", self.notes.len()));
+        }
+        if self.gaps.len() > MAX_GAPS {
+            return Err(format!("the ledger keeps {} gaps, more than {MAX_GAPS}", self.gaps.len()));
         }
         Ok(())
     }
@@ -977,8 +1074,36 @@ mod tests {
         assert_eq!(Collector::named("nothing"), None);
     }
 
+    /// A gap leaves the model in doubt until a snapshot sets it right, and is
+    /// a message of the recording's. Beyond those kept, gaps count with the
+    /// last.
+    #[test]
+    fn gaps_are_kept_and_told_up_to_a_bound() {
+        let gap = |i: u64, right_ns| Gap { from_ns: 10 * i, until_ns: 10 * i + 5, events: i, right_ns };
+        let mut l = Ledger::default();
+        l.missing(gap(1, Some(16)));
+        assert_eq!(l.in_gap(), None);
+        l.missing(gap(2, None));
+        assert_eq!(l.in_gap(), Some(&gap(2, None)));
+        let said: Vec<(&str, &str)> = l.notes().iter().map(|n| (n.kind.source(), &*n.text)).collect();
+        assert!(said[0].1.starts_with("1 event missing from the 0.000 s after this, where the recording"), "{said:?}");
+        assert!(said[1].0 == "the recording" && said[1].1.starts_with("2 events missing"), "{said:?}");
+        let mut snapshot = Ledger::default();
+        snapshot.warning(5, Collector::Poller, "before".into());
+        snapshot.warning(100, Collector::Poller, "after".into());
+        snapshot.missing(gap(1, Some(100)));
+        assert_eq!(snapshot.notes().iter().map(|n| n.first_ns).collect::<Vec<_>>(), [5, 10, 100]);
+        for i in 3..1000 {
+            l.missing(gap(i, None));
+        }
+        assert_eq!(l.gaps().len(), MAX_GAPS);
+        assert_eq!(l.gaps().iter().map(|g| g.events).sum::<u64>(), (1..1000).sum());
+        assert_eq!(l.gaps().last().map(|g| (g.from_ns, g.until_ns)), Some((10 * MAX_GAPS as u64, 9995)));
+        l.check().unwrap();
+    }
+
     /// A ledger read from outside must hold together: each kind of loss
-    /// and each layer once, and no more messages than it keeps.
+    /// and each layer once, and no more messages and gaps than it keeps.
     #[test]
     fn a_ledger_read_from_outside_must_hold_together() {
         let mut l = Ledger::default();
@@ -996,5 +1121,8 @@ mod tests {
         let note = notes.notes[0].clone();
         notes.notes.resize(MAX_NOTES + 1, note);
         assert!(notes.check().unwrap_err().contains("messages, more than"));
+        let mut gaps = l.clone();
+        gaps.gaps = vec![Gap { from_ns: 1, until_ns: 2, events: 3, right_ns: None }; MAX_GAPS + 1];
+        assert!(gaps.check().unwrap_err().contains("gaps, more than"));
     }
 }

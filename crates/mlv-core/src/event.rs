@@ -523,6 +523,16 @@ pub enum Body {
     /// later, what the copy held. Shared, since it carries the copy until it
     /// is looked through (see [`crate::leaks`]).
     ExitScan(Arc<ExitScan>),
+    /// `events` events are missing here, of the time from this one's to
+    /// `until_ns`: the recording is damaged there. Nothing collects this: the
+    /// reader of a damaged recording puts it where they were, and a recording
+    /// made of that one keeps it. What the missing events did is unknown to
+    /// the model until a snapshot made with them takes its place (see
+    /// [`crate::Ledger::in_gap`]).
+    Gap {
+        until_ns: u64,
+        events: u64,
+    },
 }
 
 impl Body {

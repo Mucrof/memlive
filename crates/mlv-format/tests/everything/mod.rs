@@ -19,8 +19,8 @@ use mlv_core::leaks::{ExitScan, Held, Leaks};
 use mlv_core::pages::{PageFlags, PageRun, Sharers};
 use mlv_core::walk::{BinTally, Chunk, ChunkState, HeapWalk, MallocParams, TrimRange, WalkedArena, WalkedCache};
 use mlv_core::{
-    Body, Collector, Counters, Event, ExitInfo, FrameName, Layer, Layers, Loss, Model, Perms, Source, SourceLine, Vma,
-    VmaKind, VmaUsage,
+    Body, Collector, Counters, Event, ExitInfo, FrameName, Gap, Layer, Layers, Loss, Model, Perms, Source, SourceLine,
+    Vma, VmaKind, VmaUsage,
 };
 
 /// A text that names a home directory.
@@ -57,7 +57,7 @@ fn vma(start: u64, pages: u64, kind: VmaKind, name: Option<Arc<str>>) -> Vma {
 
 /// The model the recording starts from, in `version` of the format: the
 /// child's as it was forked, with its parent's memory.
-pub fn at_the_fork(_version: u32) -> Model {
+pub fn at_the_fork(version: u32) -> Model {
     let mut parent = Model::default();
     let bodies = [
         Body::Map { vma: Box::new(vma(ARENA, 1024, VmaKind::Malloc, None)), stack: 1 },
@@ -70,7 +70,13 @@ pub fn at_the_fork(_version: u32) -> Model {
     for (i, body) in (0..).zip(bodies) {
         parent.apply(Event { ts_ns: S + i, tid: FORKING, src: Source::Agent, body });
     }
-    parent.inherit(CHILD, FORKING, S + 10)
+    let mut child = parent.inherit(CHILD, FORKING, S + 10);
+    if version >= 33 {
+        // As if read from a recording that lacks events before it.
+        let applied = child.events_applied();
+        child.read_after([Gap { from_ns: S, until_ns: S + 9, events: 5, right_ns: Some(S + 10) }], applied);
+    }
+    child
 }
 
 /// What a heap walk found; `whole` if it left nothing out.
@@ -376,6 +382,12 @@ pub fn events(version: u32) -> Vec<Event> {
         (Walker, Body::HeapWalk(Arc::new(walk(false)))),
     ]);
     all.extend(Collector::ALL.map(|from| (from.source(), Body::Warning { from, text: text(from.name()) })));
+    if version >= 33 {
+        // Events missing from a recording that was damaged, with enough after
+        // them for a snapshot that knows of them.
+        all.push((Launcher, Body::Gap { until_ns: 3 * S, events: 601 }));
+        all.extend((0..60).map(|i| (Launcher, Body::Mark { label: format!("mark {i}").into() })));
+    }
     let events = all.into_iter().zip(0u64..).map(|((src, mut body), i)| {
         let ts_ns = S + 20 + i * 2_000_000;
         // A call that moves memory begins a little before it is told.

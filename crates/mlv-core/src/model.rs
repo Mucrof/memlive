@@ -9,7 +9,7 @@ use crate::contents::Capture;
 use crate::event::{AccessRound, Body, Counters, Event, ExitInfo, Source, VmaUsage};
 use crate::heap::{Heap, StackId};
 use crate::leaks::ExitScan;
-use crate::ledger::{Collector, Layer, Ledger};
+use crate::ledger::{Collector, Gap, Layer, Ledger};
 use crate::pages::{PageRun, Residency};
 use crate::site::SiteRule;
 use crate::stacks::SourceRef;
@@ -356,6 +356,23 @@ impl Model {
         self.applied = 0;
     }
 
+    /// Counts `applied` events as applied, and takes in the `gaps` of a
+    /// damaged recording before this snapshot of it. The snapshot was made
+    /// with the events missing there: it is right, but does not know that the
+    /// recording lacks them.
+    pub fn read_after(&mut self, gaps: impl IntoIterator<Item = Gap>, applied: u64) {
+        self.applied = applied;
+        for gap in gaps {
+            self.ledger.missing(gap);
+            // Where the event that stands for them would be in the log, if
+            // the log goes back that far.
+            let at = self.log.partition_point(|e| e.ts_ns <= gap.from_ns);
+            if at > 0 {
+                self.log.insert(at, gap.event());
+            }
+        }
+    }
+
     /// Applies one event.
     ///
     /// Events arrive in timestamp order, except for the rare one that was
@@ -674,6 +691,13 @@ impl Model {
                     self.counters.rss_peak = 0;
                 }
                 !seen
+            }
+            Body::Gap { until_ns, events } => {
+                self.ledger.missing(Gap { from_ns: ts, until_ns: *until_ns, events: *events, right_ns: None });
+                // Of a block whose allocation is missing, a free is no
+                // wrong one.
+                self.heap.stop_checks();
+                true
             }
             Body::Fork { child, name } => {
                 // eBPF reports a fork when it happens, and the next /proc
@@ -1622,6 +1646,38 @@ mod tests {
         assert_eq!((l.count(Loss::AgentRing), l.count(Loss::AgentUnknown)), (7, 0));
         let heap = l.layer(Layer::Heap).expect("the heap's state");
         assert_eq!((heap.degraded_since, heap.lost), (Some(25), 7));
+    }
+
+    /// After missing events, a free of a block not known is no wrong free: its
+    /// allocation may be among them. A snapshot made with those events knows
+    /// better, and is told what the recording lacks, in its ledger and at its
+    /// place in the log.
+    #[test]
+    fn missing_events_put_the_model_in_doubt_until_a_snapshot() {
+        let free = |ts| at(ts, Body::Free { addr: 0x50, size: None, stack: NO_STACK });
+        let gap = Gap { from_ns: 20, until_ns: 30, events: 7, right_ns: None };
+        let mut m = Model::default();
+        m.apply(at(5, Body::HeapTraced { from_start: true }));
+        m.apply(free(10));
+        assert_eq!(m.heap().error_count(), 1, "nothing was allocated there");
+        m.apply(gap.event());
+        m.apply(free(31));
+        assert_eq!(m.heap().error_count(), 1);
+        assert_eq!(m.ledger().in_gap(), Some(&gap));
+        assert!(matches!(m.event_log().back().unwrap().body, Body::Gap { until_ns: 30, events: 7 }));
+        let mut snapshot = Model::default();
+        for ts in [10, 25, 40] {
+            snapshot.apply(at(ts, Body::Mark { label: "m".into() }));
+        }
+        let right = Gap { right_ns: Some(40), ..gap };
+        snapshot.read_after([right], 2);
+        assert_eq!((snapshot.events_applied(), snapshot.last_ts_ns()), (2, 40));
+        assert_eq!((snapshot.ledger().gaps(), snapshot.ledger().in_gap()), (&[right][..], None));
+        let log: Vec<u64> = snapshot.event_log().iter().map(|e| e.ts_ns).collect();
+        assert_eq!(log, [10, 20, 25, 40]);
+        // One whose log does not go back that far says it in the ledger alone.
+        snapshot.read_after([Gap { from_ns: 9, ..right }], 3);
+        assert_eq!((snapshot.event_log().len(), snapshot.ledger().gaps().len()), (4, 2));
     }
 
     #[test]

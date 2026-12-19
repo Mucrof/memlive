@@ -1,7 +1,7 @@
 //! The Events tab: the event log through its filter.
 
 use mlv_core::units::format_size_short;
-use mlv_core::{Body, Event};
+use mlv_core::{Body, Event, Gap};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
@@ -107,6 +107,15 @@ pub(super) fn event_line(app: &App, e: &Event, places: Places) -> Line<'static> 
             ("lost  ", Color::DarkGray, format!("{count} {}", loss.describe()))
         }
         Body::Lost { loss, count } => ("LOST  ", Color::Red, format!("{count} {}", loss.describe())),
+        Body::Gap { until_ns, events } => (
+            "LOST  ",
+            Color::Red,
+            format!(
+                "{} missing up to +{:.3}s: the recording is damaged there",
+                Gap::count_of(*events),
+                app.timeline.rel(*until_ns)
+            ),
+        ),
         Body::Warning { from, text } => ("warn  ", Color::Yellow, format!("{}: {text}", from.describe())),
         Body::Fault { from, text, .. } => ("FAILED", Color::Red, format!("{} stopped: {text}", from.describe())),
         Body::Collection { method } => ("method", Color::Yellow, format!("collection now: {method}")),

@@ -389,7 +389,7 @@ fn record_says(said: &mut mlv_core::Ledger, e: &mlv_core::Event) -> Vec<String> 
             NoteKind::Warning(c) => format!("warning: {}: {}", c.describe(), n.text),
             NoteKind::Fault(c) => format!("{} failed: {}", c.describe(), n.text),
             NoteKind::Loss(_) => format!("lost: {}", n.text),
-            NoteKind::Collection => n.text.to_string(),
+            NoteKind::Collection | NoteKind::Gap => n.text.to_string(),
         })
         .collect()
 }

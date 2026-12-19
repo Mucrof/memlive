@@ -120,8 +120,10 @@ it, its CRC-32 is checked before it is decompressed, it must decompress
 to exactly what it claims, and what it decodes into is held to the same
 bound. What a chunk holds must agree with its header, and a keyframe's
 model must hold together as one made by applying events does. A damaged
-chunk is refused, and in a recording recovered without its index, what
-follows the first damaged chunk is counted as unread. Their text is
+chunk is refused. In a recording without its index, the
+chunks after it are looked for by the bytes they begin with; places that
+only look like chunks are read up to four times the file's length in all,
+and at least 64 MiB, then the rest is left unread. Their text is
 shown as a program's is. Otherwise, a crafted file is read as a genuine
 one: what its events claim, as the pages a scan found in RAM, can still
 make the replayed model large.

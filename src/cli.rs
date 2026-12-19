@@ -349,9 +349,9 @@ Examples:
     },
     /// Replay recordings made with --record or `memlive record`.
     ///
-    /// A recording cut short by a crash is recovered up to its last
-    /// complete chunk. Several recordings are shown as processes side by
-    /// side (P switches), as when their children were followed with -f.
+    /// A recording cut short by a crash, or damaged, is shown with what is
+    /// left of it. Several recordings are shown as processes side by side (P
+    /// switches), as when their children were followed with -f.
     Replay {
         /// The .mlvr files.
         #[arg(required = true)]

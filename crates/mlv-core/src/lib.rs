@@ -36,7 +36,7 @@ pub use event::{
     AccessRound, Body, Counters, Event, ExitInfo, MARK_NOT_SET, MAX_BATCH, Message, NOTHING_MORE, PIPELINE_DEPTH,
     PendingCall, PendingChange, Source, VmaSnapshot, VmaUsage, pipeline,
 };
-pub use ledger::{Collector, Layer, Layers, Ledger, Loss};
+pub use ledger::{Collector, Gap, Layer, Layers, Ledger, Loss};
 pub use model::{ChildProcess, Model};
 pub use stacks::{FrameName, SourceLine};
 pub use vma::{Perms, Vma, VmaKind};

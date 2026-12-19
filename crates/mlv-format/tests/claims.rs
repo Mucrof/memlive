@@ -3,7 +3,7 @@
 //! whose headers say what the test wants. What reading them takes is held
 //! to the file's budget before anything is made for it, a payload must
 //! decompress to what it claims and decode into what its header says, and
-//! recovery passes over nothing it should not.
+//! recovery takes nothing for a chunk that is none.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -35,17 +35,19 @@ fn start() -> Vec<u8> {
 
 /// What a chunk's header says, at `offset`.
 fn meta(offset: u64, kind: ChunkKind, count: u32, raw_len: u32, payload: &[u8]) -> ChunkMeta {
-    ChunkMeta {
-        offset,
-        kind,
-        first_index: 0,
-        count,
-        t_first: T,
-        t_last: T,
-        raw_len,
-        comp_len: payload.len() as u32,
-        crc: crc32fast::hash(payload),
-    }
+    let comp_len = payload.len() as u32;
+    let m = ChunkMeta { offset, kind, first_index: 0, count, t_first: T, t_last: T, raw_len, comp_len, crc: 0 };
+    summed(m, payload)
+}
+
+/// `m` with the checksum of its header and of `payload`.
+fn summed(m: ChunkMeta, payload: &[u8]) -> ChunkMeta {
+    ChunkMeta { crc: m.checksum(VERSION, payload), ..m }
+}
+
+/// `m`, a chunk of `file`, as if its header said so there.
+fn forged(file: &[u8], m: ChunkMeta) -> ChunkMeta {
+    summed(m, &file[m.offset as usize + 48..m.end() as usize])
 }
 
 /// A chunk as a recording holds it: its 48-byte header as the writer lays
@@ -112,7 +114,8 @@ fn a_chunk_that_claims_a_gigabyte_is_refused_before_it_is_read() {
     assert!(reader.chunks().is_empty());
     assert_eq!(reader.unread_bytes(), len - metas[0].offset);
     let refused = format!("{:#}", reader.read_events(&metas[0]).unwrap_err());
-    assert!(refused.starts_with(&format!("chunk at {} claims 1 GiB once decompressed", metas[0].offset)), "{refused}");
+    let why = format!("chunk at {} is damaged (it claims 1 GiB once decompressed", metas[0].offset);
+    assert!(refused.starts_with(&why), "{refused}");
     let mut player = Player::new(reader);
     let mut out = Vec::new();
     assert!(mlv_format::export::jsonl(&mut player, 0, u64::MAX, &mut out).is_err(), "nothing to export");
@@ -178,9 +181,11 @@ fn a_payload_decompresses_to_what_its_chunk_claims() {
     assert!(refused(3).contains("is damaged (it does not decompress"));
     assert!(refused(4).contains("is damaged (it does not decompress"));
     assert!(reader.read_events(&metas[5]).unwrap().is_empty(), "as claimed");
-    // Recovery, which does not decompress, finds what the first chunk's
-    // frame says against its claim: neither it nor any after it is taken.
-    assert!(reader.chunks().is_empty());
+    // Recovery, which does not decompress, finds what a frame says against
+    // the chunk's claim: the first three are taken for damage, the two that
+    // lie about their blocks only when they are read.
+    assert_eq!(reader.chunks(), metas[3..]);
+    assert_eq!(reader.unread_bytes(), metas[3].offset - metas[0].offset);
     std::fs::remove_file(&path).unwrap();
 }
 
@@ -203,7 +208,7 @@ fn a_payload_decodes_into_what_it_holds_within_the_budget() {
     let metas = write(&path, &chunks);
     let mut reader = Reader::open(&path).unwrap();
     let trailing = format!("{:#}", reader.read_events(&metas[0]).unwrap_err());
-    assert!(trailing.ends_with("(decoding events: 3 bytes follow what it holds)"), "{trailing}");
+    assert!(trailing.contains("(decoding events: 3 bytes follow what it holds)"), "{trailing}");
     let many = format!("{:#}", reader.read_events(&metas[1]).unwrap_err());
     assert!(many.contains("decoding events: it decodes into more than the"), "{many}");
     std::fs::remove_file(&path).unwrap();
@@ -224,8 +229,9 @@ fn a_chunk_holds_the_events_its_header_gives() {
         (ChunkKind::Events, 3, early.len() as u32, codec::compress(&early).unwrap()),
     ];
     let metas = write(&path, &chunks);
+    let file = std::fs::read(&path).unwrap();
     let mut reader = Reader::open(&path).unwrap();
-    let m = ChunkMeta { t_last: T + 5, ..metas[0] };
+    let m = forged(&file, ChunkMeta { t_last: T + 5, ..metas[0] });
     assert_eq!(reader.read_events(&m).unwrap(), events);
     let times = "its events are not at the times its header gives";
     for (wrong, why) in [
@@ -233,7 +239,7 @@ fn a_chunk_holds_the_events_its_header_gives() {
         (ChunkMeta { t_last: T + 9, ..m }, times),
         (ChunkMeta { t_first: T - 7, t_last: T + 5, ..metas[1] }, times),
     ] {
-        let refused = format!("{:#}", reader.read_events(&wrong).unwrap_err());
+        let refused = format!("{:#}", reader.read_events(&forged(&file, wrong)).unwrap_err());
         assert!(refused.contains(why), "{refused}");
     }
     std::fs::remove_file(&path).unwrap();
@@ -262,19 +268,20 @@ fn a_keyframe_holds_the_model_its_header_gives() {
     let path = temp_path("keyframe");
     let chunks = finished(&path, 1000);
     let k = *chunks.iter().rfind(|c| c.kind == ChunkKind::Keyframe && c.first_index > 0).unwrap();
+    let file = std::fs::read(&path).unwrap();
     let mut reader = Reader::open(&path).unwrap();
     assert_eq!(reader.read_keyframe(&k).unwrap().events_applied(), k.first_index);
     for wrong in [ChunkMeta { first_index: k.first_index + 1, ..k }, ChunkMeta { t_last: k.t_last + 1, ..k }] {
-        let refused = format!("{:#}", reader.read_keyframe(&wrong).unwrap_err());
+        let refused = format!("{:#}", reader.read_keyframe(&forged(&file, wrong)).unwrap_err());
         assert!(refused.contains("its model is the one after"), "{refused}");
     }
     std::fs::remove_file(&path).unwrap();
 }
 
-/// Recovery keeps every chunk before one that claims more than the file
-/// may take, and counts that one and what follows as unread.
+/// Recovery keeps every chunk but one that claims more than the file may
+/// take, and counts that one as unread.
 #[test]
-fn recovery_stops_at_a_chunk_that_claims_more_than_the_file_may_take() {
+fn recovery_leaves_out_a_chunk_that_claims_more_than_the_file_may_take() {
     let path = temp_path("recovery");
     let chunks = finished(&path, 1000);
     let index = chunks.last().unwrap().end();
@@ -284,7 +291,7 @@ fn recovery_stops_at_a_chunk_that_claims_more_than_the_file_may_take() {
     bytes.truncate(index as usize);
     let small = zeros(64);
     let m = ChunkMeta { first_index: 1000, ..meta(index, ChunkKind::Events, 0, GIB, &small) };
-    bytes.extend(chunk(&m, &small));
+    bytes.extend(chunk(&summed(m, &small), &small));
     std::fs::write(&path, &bytes).unwrap();
     let reader = Reader::open(&path).unwrap();
     assert!(reader.was_recovered());
@@ -309,12 +316,7 @@ fn an_index_that_does_not_hold_together_is_passed_over() {
     chunks[events[1]].first_index += 1;
     let raw = postcard::to_stdvec(&chunks).unwrap();
     let payload = codec::compress(&raw).unwrap();
-    let m = ChunkMeta {
-        count: chunks.len() as u32,
-        t_first: 0,
-        t_last: 0,
-        ..meta(index, ChunkKind::Index, 0, raw.len() as u32, &payload)
-    };
+    let m = meta(index, ChunkKind::Index, chunks.len() as u32, raw.len() as u32, &payload);
     bytes.extend(chunk(&m, &payload));
     bytes.extend(index.to_le_bytes());
     bytes.extend(b"MLVINDEX");
@@ -324,5 +326,53 @@ fn an_index_that_does_not_hold_together_is_passed_over() {
     assert_eq!(reader.unread_bytes(), 0, "every chunk found, the index last");
     let found = reader.chunks();
     assert_eq!(found[events[1]].first_index + 1, chunks[events[1]].first_index);
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// Contents changed by someone who made the checksums right again, in a
+/// recording that has everything its version can store: a chunk then decodes
+/// into something else, or is refused. Whatever it is, opening the recording,
+/// and replaying it come to an end, without a panic.
+#[test]
+fn contents_that_were_changed_are_read_or_refused() {
+    let path = temp_path("changed");
+    let golden = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/types/v{VERSION}.mlvr"));
+    let (bytes, chunks) = (std::fs::read(&golden).unwrap(), Reader::open(&golden).unwrap().chunks());
+    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+    let mut below = |n: usize| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        (rng % n as u64) as usize
+    };
+    let began = std::time::Instant::now();
+    let (mut read, mut refused) = (0, 0);
+    for _ in 0..1500 {
+        // Up to the index, so that each chunk is looked for.
+        let mut changed = bytes[..chunks[0].offset as usize].to_vec();
+        let which = below(chunks.len());
+        for (i, c) in chunks.iter().enumerate() {
+            let held = &bytes[c.offset as usize + 48..c.end() as usize];
+            let mut raw = codec::decompress(held, c.raw_len as usize).unwrap();
+            for _ in 0..if i == which { 1 + below(3) } else { 0 } {
+                let at = below(raw.len());
+                raw[at] = [raw[at].wrapping_add(1), raw[at] ^ 0x80, 0xff, 0, below(256) as u8][below(5)];
+            }
+            let payload = codec::compress(&raw).unwrap();
+            let m = ChunkMeta { offset: changed.len() as u64, comp_len: payload.len() as u32, ..*c };
+            changed.extend(chunk(&summed(m, &payload), &payload));
+        }
+        std::fs::write(&path, &changed).unwrap();
+        let replayed = |path: &Path| -> anyhow::Result<()> {
+            let mut player = Player::new(Reader::open(path)?);
+            let total = player.total_events();
+            player.seek_index(total)?;
+            player.seek_index(total / 2)?;
+            player.step_back().map(drop)
+        };
+        *if replayed(&path).is_ok() { &mut read } else { &mut refused } += 1;
+    }
+    assert!(read > 100 && refused > 100, "{read} read, {refused} refused");
+    assert!(began.elapsed() < std::time::Duration::from_secs(60), "{:?}", began.elapsed());
     std::fs::remove_file(&path).unwrap();
 }

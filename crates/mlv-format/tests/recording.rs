@@ -7,75 +7,14 @@ use std::time::{Duration, Instant};
 
 use mlv_core::contents::Capture;
 use mlv_core::ledger::NoteKind;
-use mlv_core::pages::{PAGE_SIZE, PageFlags, PageRun};
-use mlv_core::vma::classify;
-use mlv_core::{Body, Collector, Counters, Event, Message, Model, Perms, Source, Vma};
+use mlv_core::pages::PAGE_SIZE;
+use mlv_core::{Body, Collector, Counters, Event, Message, Model, Source};
 use mlv_format::flight::{FlightConfig, Trigger};
-use mlv_format::{
-    ChunkKind, Header, Origin, Player, Reader, Recorder, SaveRequest, Stop, Stopped, Writer, WriterConfig,
-};
+use mlv_format::{ChunkKind, Player, Reader, Recorder, SaveRequest, Stop, Stopped, Writer, WriterConfig};
 
-/// A small deterministic pseudo-random generator (no dependencies needed).
-struct Rng(u64);
+use crate::sessions::{BASE, Rng, header, session, vma};
 
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        self.0 >> 33
-    }
-
-    fn below(&mut self, n: u64) -> u64 {
-        self.next() % n
-    }
-}
-
-const BASE: u64 = 0x7f00_0000_0000;
-
-fn vma(start: u64, end: u64, perms: &str) -> Vma {
-    let perms = Perms::parse(perms).unwrap();
-    Vma { start, end, perms, offset: 0, dev: (0, 0), inode: 0, name: None, kind: classify(perms, 0, None) }
-}
-
-/// A session of `n` events over simulated time: mappings come and go, pages
-/// are scanned, threads start and stop, counters change, marks are set.
-fn session(n: usize, seed: u64) -> Vec<Event> {
-    let mut rng = Rng(seed);
-    let mut ts = 1_000_000_000u64;
-    let mut events = Vec::with_capacity(n);
-    for i in 0..n {
-        ts += rng.below(5_000_000); // up to 5 ms between events
-        let slot = rng.below(64);
-        let start = BASE + slot * 0x40_0000;
-        let len = (1 + rng.below(256)) * PAGE_SIZE;
-        let body = match rng.below(10) {
-            0..=2 => Body::map(vma(start, start + len, if rng.below(2) == 0 { "rw-p" } else { "r--p" })),
-            3 => Body::unmap(start, len),
-            4..=6 => {
-                let mut runs = Vec::new();
-                let mut p = start;
-                while p < start + len {
-                    let run = (1 + rng.below(8)) * PAGE_SIZE;
-                    if rng.below(2) == 0 {
-                        let flags = PageFlags(if rng.below(5) == 0 { PageFlags::SWAPPED } else { PageFlags::PRESENT });
-                        runs.push(PageRun { start: p, end: (p + run).min(start + len), flags });
-                    }
-                    p += run + PAGE_SIZE;
-                }
-                Body::PageRuns { start, end: start + len, runs }
-            }
-            7 => Body::ThreadStart { tid: 100 + rng.below(8) as u32, name: format!("t{}", rng.below(5)).into() },
-            8 => Body::ThreadExit { tid: 100 + rng.below(8) as u32 },
-            _ if i % 97 == 0 => Body::Mark { label: format!("mark {i}").into() },
-            _ => Body::Counters(Box::new(Counters {
-                rss: rng.below(1 << 30),
-                threads: rng.below(8) as u32,
-                ..Default::default()
-            })),
-        };
-        events.push(Event::new(ts, Source::ProcPoll, body));
-    }
-    events
-}
+mod sessions;
 
 /// A description of a model that two equal models share. (The model does
 /// not implement equality, and its hash maps serialize in arbitrary order.)
@@ -99,11 +38,6 @@ fn reference(events: &[Event], n: usize) -> String {
 
 fn temp_path(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("memlive-test-{}-{name}.mlvr", std::process::id()))
-}
-
-fn header() -> Header {
-    let origin = Origin { tool: "test".into(), ..Default::default() };
-    Header { version: mlv_format::file::VERSION, origin, target_pid: 42, ..Default::default() }
 }
 
 /// The writer's configuration for tests that count keyframes or seek: a
@@ -567,31 +501,6 @@ fn a_truncated_file_recovers_every_complete_chunk() {
         assert_eq!(fingerprint(player.model()), reference(&events, n as usize), "cut at {cut}");
         std::fs::remove_file(&cut_path).unwrap();
     }
-    std::fs::remove_file(&path).unwrap();
-}
-
-/// A damaged chunk in a file without its index ends what can be recovered,
-/// and what lies after it is counted as unread, not passed over in silence.
-#[test]
-fn a_damaged_chunk_is_counted_with_everything_after_it() {
-    let events = session(20_000, 7);
-    let path = temp_path("damaged");
-    write(&path, &events);
-    let mut bytes = std::fs::read(&path).unwrap();
-    let cut = bytes.len() - 16;
-    bytes.truncate(cut);
-    let middle = cut / 2;
-    bytes[middle] ^= 0x40;
-    std::fs::write(&path, &bytes).unwrap();
-    let reader = Reader::open(&path).unwrap();
-    assert!(reader.was_recovered());
-    let unread = reader.unread_bytes();
-    assert!(unread >= (cut - middle) as u64 && unread < cut as u64, "unread {unread} of {cut}");
-    let mut player = Player::new(reader);
-    let n = player.total_events();
-    assert!(n < events.len() as u64);
-    player.seek_index(n).unwrap();
-    assert_eq!(fingerprint(player.model()), reference(&events, n as usize));
     std::fs::remove_file(&path).unwrap();
 }
 

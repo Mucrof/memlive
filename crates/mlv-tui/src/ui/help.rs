@@ -8,6 +8,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::Paragraph;
 
 use crate::app::{App, Tab};
+use crate::messages::missing_events;
 use crate::ui::fit::wrapped;
 use crate::ui::{corefile, table_block};
 
@@ -51,6 +52,10 @@ fn session_lines(app: &App) -> Vec<Line<'static>> {
         ));
     }
     let mut states: Vec<String> = Vec::new();
+    if let Some(gap) = ledger.in_gap() {
+        let from = rel(gap.from_ns);
+        states.push(format!("INCOMPLETE since {from}: events are missing there"));
+    }
     for (layer, st) in ledger.layers() {
         states.push(match (st.stopped, st.degraded_since, st.healed) {
             (Some((at, by)), _, _) => format!("{}: stopped at {} ({} failed)", layer.name(), rel(at), by.describe()),
@@ -62,11 +67,14 @@ fn session_lines(app: &App) -> Vec<Line<'static>> {
         });
     }
     lines.push(field("layers", if states.is_empty() { "all whole".to_string() } else { states.join(" · ") }));
-    if ledger.losses().is_empty() {
-        lines.push(field("losses", "none".to_string()));
+    let lost = ledger.losses().iter().map(|(loss, t)| format!("{}: {}", loss.count_of(t.count), loss.describe()));
+    let missing =
+        missing_events(ledger).map(|events| format!("{events}: missing from the recording, which is damaged"));
+    let mut lost: Vec<String> = lost.chain(missing).collect();
+    if lost.is_empty() {
+        lost.push("none".to_string());
     }
-    for (i, (loss, t)) in ledger.losses().iter().enumerate() {
-        let what = format!("{}: {}", loss.count_of(t.count), loss.describe());
+    for (i, what) in lost.into_iter().enumerate() {
         lines.push(field(if i == 0 { "losses" } else { "" }, what));
     }
     if ledger.notes().is_empty() {
