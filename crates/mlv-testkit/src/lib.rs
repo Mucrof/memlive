@@ -321,6 +321,12 @@ pub mod programs {
         crate::built!("MLV_TWO_NAMES")
     }
 
+    /// `scopes.cpp`: C++ functions that no other file can call, whose debug
+    /// information has only the last part of their names.
+    pub fn scopes() -> Option<&'static str> {
+        crate::built!("MLV_SCOPES")
+    }
+
     /// `shared_names.S`: a program whose debug information leaves the names of
     /// its functions to the file beside it, `shared_part.S`.
     pub fn shared_names() -> Option<&'static str> {

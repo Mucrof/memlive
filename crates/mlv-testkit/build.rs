@@ -18,11 +18,16 @@ use std::process::Command;
 /// (aarch64-linux-gnu-gcc for aarch64-unknown-linux-gnu). MLV_TESTBED_SYSROOT
 /// names a root file system of the target to compile and link against.
 fn gcc() -> Command {
+    compiler("gcc")
+}
+
+/// The compiler for the target, `gcc` or `g++`.
+fn compiler(name: &str) -> Command {
     let target = env::var("TARGET").expect("set by cargo");
     let cross = env::var("HOST").is_ok_and(|host| host != target);
     let mut cmd = match target.split_once("-unknown-") {
-        Some((arch, os)) if cross => Command::new(format!("{arch}-{os}-gcc")),
-        _ => Command::new("gcc"),
+        Some((arch, os)) if cross => Command::new(format!("{arch}-{os}-{name}")),
+        _ => Command::new(name),
     };
     if let Some(root) = env::var_os("MLV_TESTBED_SYSROOT") {
         cmd.arg("--sysroot").arg(root);
@@ -35,9 +40,10 @@ fn gcc() -> Command {
 /// `var`, or why it is not; and warns then, so that the build says it too.
 fn build(var: &str, file: &str, source: &str, tries: &[&[&str]], out: &Path) {
     let path = out.join(file);
+    let name = if source.ends_with(".cpp") { "g++" } else { "gcc" };
     let mut why = String::new();
     for flags in tries {
-        match gcc().args(*flags).arg(source).arg("-o").arg(&path).output() {
+        match compiler(name).args(*flags).arg(source).arg("-o").arg(&path).output() {
             Ok(o) if o.status.success() => {
                 println!("cargo::rustc-env={var}={}", path.display());
                 return;
@@ -47,14 +53,14 @@ fn build(var: &str, file: &str, source: &str, tries: &[&[&str]], out: &Path) {
             Ok(o) => {
                 let stderr = String::from_utf8_lossy(&o.stderr);
                 let error = stderr.lines().find(|l| l.contains("error") || l.contains("cannot find")).unwrap_or("");
-                why = format!("gcc could not build it: {}", error.chars().take(160).collect::<String>());
+                why = format!("{name} could not build it: {}", error.chars().take(160).collect::<String>());
             }
-            Err(e) => why = format!("gcc for the target could not be run: {e}"),
+            Err(e) => why = format!("{name} for the target could not be run: {e}"),
         }
     }
     let why = format!("{file}: {why}").replace(['\n', '\r'], " ");
-    println!("cargo::rustc-env={var}_UNBUILT=gcc: {why}");
-    println!("cargo::warning={var} not built, its tests will skip [gcc]: {why}");
+    println!("cargo::rustc-env={var}_UNBUILT={name}: {why}");
+    println!("cargo::warning={var} not built, its tests will skip [{name}]: {why}");
 }
 
 /// Strips the program `from` of `out` as distributions strip theirs: `file` is
@@ -98,6 +104,7 @@ fn main() {
     build("MLV_SPLIT_CODE", "split-code", "programs/split_code.c", &[split], &out);
     strip("MLV_SPLIT_CODE_STRIPPED", "split-code", "split-code-stripped", &out);
     build("MLV_TWO_NAMES", "two-names", "programs/two_names.c", &[split], &out);
+    build("MLV_SCOPES", "scopes", "programs/scopes.cpp", &[&["-g", "-O2"]], &out);
     // A program that has its functions' names in another file, as dwz leaves
     // them: where each is there, and the build ID both agree on.
     let places = ["-nostdlib", "-DSHARED_WORK=12", "-DSHARED_STEP=25"];

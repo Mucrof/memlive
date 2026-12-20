@@ -178,7 +178,9 @@ impl CodeFile {
             (Some(debug), Some(table))
                 if debug.function().is_empty() || same_function(debug.function(), &table.original) =>
             {
-                debug.called(&table.original).name()
+                // The same name as where the function is inlined, if the debug
+                // information has the whole of it.
+                if debug.whole { debug.name() } else { debug.called(&table.original).name() }
             }
             (Some(debug), Some(table)) if !debug.sized && self.has(&debug.raw, table.start) => debug.name(),
             (_, Some(table)) => table.name(),
@@ -233,14 +235,23 @@ pub fn origins(pid: u32) -> io::Result<Vec<(PathBuf, Result<Origin, String>)>> {
 /// `table`, the symbol table's, name the same function: alike, or alike
 /// without parameters and template arguments, or the table's then ends with
 /// the other's, as for a member function the debug information names
-/// alone (`_M_run` for `std::thread::_State_impl<…>::_M_run()`).
+/// alone (`_M_run` for `std::thread::_State_impl<…>::_M_run()`). A lambda is
+/// told by its place in the one and by its number in the other, which are not
+/// compared.
 fn same_function(debug: &str, table: &str) -> bool {
-    let (debug, table) = (bare_name(debug), bare_name(table));
+    let bare = |name: &str| {
+        let name = bare_name(name);
+        let mut parts = name.split("{lambda");
+        let first = parts.next().unwrap_or_default().to_string();
+        parts.fold(first, |out, part| out + "{lambda" + part.split_once('}').map_or(part, |(_, rest)| rest))
+    };
+    let (debug, table) = (bare(debug), bare(table));
     table == debug || table.strip_suffix(&debug).is_some_and(|scope| scope.ends_with("::"))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::fs;
     use std::ops::Range;
 
@@ -293,9 +304,7 @@ mod tests {
 
         /// The offsets of its code.
         fn code(&self) -> Range<u64> {
-            let data = fs::read(&self.whole).unwrap();
-            let file = object::File::parse(&*data).unwrap();
-            let (start, size) = file.section_by_name(".text").expect("code").file_range().unwrap();
+            let (start, size) = section_range(&fs::read(&self.whole).unwrap(), ".text");
             start..start + size
         }
 
@@ -324,6 +333,12 @@ mod tests {
     /// The functions alone.
     fn functions(names: &[Option<FrameName>]) -> Vec<Option<String>> {
         names.iter().map(|n| n.as_ref().map(|n| n.function().to_string())).collect()
+    }
+
+    /// Where the section `name` is in the ELF file `data`, and its size.
+    fn section_range(data: &[u8], name: &str) -> (u64, u64) {
+        let file = object::File::parse(data).unwrap();
+        file.section_by_name(name).expect("a section").file_range().unwrap()
     }
 
     /// Where the function `name` of the program at `path` starts in its file.
@@ -598,6 +613,44 @@ mod tests {
         }
     }
 
+    /// C++ functions that no other file can call have their whole names, each
+    /// lambda another, also where they are inlined: without what they belong to,
+    /// every lambda of a program would be one `operator()`.
+    #[test]
+    fn functions_of_one_file_are_named_with_what_they_belong_to() {
+        /// The lines of `scopes.cpp` that have them.
+        const LAMBDAS: [u32; 2] = [55, 56];
+        let Some(path) = programs::scopes() else { return };
+        let path = Path::new(path);
+        let data = fs::read(path).unwrap();
+        let (start, size) = section_range(&data, ".text");
+        let named = names(&mut open(path, &Places::default()), start..start + size);
+        let inner: BTreeSet<&str> = named.iter().flatten().map(|n| &*n.lines()[0].function).collect();
+        let [first, second] =
+            LAMBDAS.map(|line| format!("app::Shop::open(int)::{{lambda at scopes.cpp:{line}}}::operator()"));
+        let whole = [
+            "app::(anonymous namespace)::Pool::get",
+            "app::(anonymous namespace)::hidden",
+            "app::Shop::open(int)",
+            &first,
+            &second,
+            "app::apart",
+            "app::inlined",
+            "lib::Box<app::(anonymous namespace)::Item>::make",
+            "main",
+            "take",
+        ];
+        let missing: Vec<&str> = whole.into_iter().filter(|name| !inner.contains(name)).collect();
+        assert!(missing.is_empty(), "missing {missing:?} among {inner:#?}");
+        let parts = ["get", "hidden", "operator()", "apart", "inlined", "make"];
+        assert!(!parts.iter().any(|part| inner.contains(part)), "{inner:#?}");
+        // Each in the function that it is inlined in.
+        for name in [&*first, "app::inlined"] {
+            let at = named.iter().flatten().find(|n| *n.lines()[0].function == *name).unwrap();
+            assert_eq!(&*at.lines()[1].function, "app::Shop::open(int)", "{at:?}");
+        }
+    }
+
     /// A C function has its own name, also one that stands for a type in C++'s
     /// mangled names, where `f` is `float`.
     #[test]
@@ -613,6 +666,9 @@ mod tests {
         assert!(same_function("make_vector(unsigned long)", "make_vector(unsigned long)"));
         let member = "std::thread::_State_impl<std::thread::_Invoker<std::tuple<main::{lambda()#1}> > >::_M_run()";
         assert!(same_function("_M_run", member));
+        let lambda = "app::work()::{lambda(int)#1}::operator()(int) const";
+        assert!(same_function("app::work()::{lambda at main.cpp:12}::operator()", lambda));
+        assert!(!same_function("app::rest()::{lambda at main.cpp:12}::operator()", lambda));
         assert!(!same_function("never_called", "_start") && !same_function("run", member));
     }
 }

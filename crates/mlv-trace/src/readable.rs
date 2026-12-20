@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use blazesym::helper::ElfResolver;
 use blazesym::inspect::{self, Inspector, SymInfo};
-use blazesym::symbolize::{CodeInfo, FindSymOpts, InlinedFn, Symbolize, Symbolizer};
+use blazesym::symbolize::{CodeInfo, FindSymOpts, InlinedFn, SrcLang, Symbolize, Symbolizer};
 use blazesym::symbolize::{Input, Symbolized, source};
 use mlv_core::fault::contained;
 use mlv_core::{FrameName, SourceLine};
@@ -35,7 +35,7 @@ use mlv_proc::elffile::{Contents, ElfHeaders, Section};
 use mlv_proc::mapped::{MAX_FILE_BYTES, MappedFile};
 
 use crate::demangle::{COPIED, SAME, demangle, without, without_version};
-use crate::dwarf::{Information, SharedNames};
+use crate::dwarf::{Information, Names};
 
 /// The symbol tables: of all functions, and of those that are exported.
 const TABLES: [&str; 4] = [".symtab", ".strtab", ".dynsym", ".dynstr"];
@@ -79,6 +79,12 @@ pub(crate) struct Answer {
     pub raw: String,
     /// The functions inlined at the address, innermost first, then itself.
     lines: Vec<SourceLine>,
+    /// A name among them may be only a part of the function's, or is missing:
+    /// see [`crate::dwarf`].
+    partial: bool,
+    /// The debug information has told the function's name with what it belongs
+    /// to.
+    pub whole: bool,
     /// Its name, or that of the function it is a copy of (see [`COPIED`]).
     pub original: String,
 }
@@ -94,6 +100,7 @@ impl Answer {
         start: u64,
         size: Option<usize>,
         name: &str,
+        lang: SrcLang,
         code: Option<&CodeInfo<'_>>,
         inlined: &[InlinedFn<'_>],
     ) -> Answer {
@@ -105,7 +112,10 @@ impl Answer {
         };
         let inner = inlined.iter().rev().map(|f| line(&f.name, f.code_info.as_ref()));
         let lines = inner.chain([line(name, code)]).collect();
-        Answer { start, sized: size.is_some(), raw: name.into(), lines, original: demangle(without(name, COPIED)) }
+        let raw = || inlined.iter().map(|f| &*f.name).chain([name]);
+        let partial = raw().any(str::is_empty) || lang == SrcLang::Cpp && !raw().all(is_linkage_name);
+        let original = demangle(without(name, COPIED));
+        Answer { start, sized: size.is_some(), raw: name.into(), lines, partial, whole: false, original }
     }
 
     /// Its name; empty where the file leaves it to another.
@@ -126,6 +136,12 @@ impl Answer {
     pub(crate) fn name(self) -> Option<FrameName> {
         FrameName::new(self.lines.into_iter().filter(|l| !l.function.is_empty()).collect())
     }
+}
+
+/// Whether `raw` names a function as the linker knows it, what it belongs to
+/// included: C++'s and Rust's names so.
+fn is_linkage_name(raw: &str) -> bool {
+    ["_Z", "_R"].iter().any(|prefix| raw.starts_with(prefix))
 }
 
 /// Bytes that the copies of files take now, all together.
@@ -187,9 +203,9 @@ pub(crate) struct Readable {
     /// Its debug information, parsed: none where it has none, or once reading it
     /// has failed.
     debug: RefCell<Option<ElfResolver>>,
-    /// The names that its debug information leaves to another file, and that
-    /// file.
-    shared: Option<(SharedNames, Plain)>,
+    /// The names that blazesym does not give whole, and the file that its debug
+    /// information shares parts with, which stays open for both.
+    names: Option<(Names, Option<Plain>)>,
     /// It has the table that names all its functions.
     symbols: bool,
 }
@@ -202,7 +218,7 @@ impl Readable {
         let file = Plain::of(file, headers, shared.as_ref()).map_err(|e| e.to_string())?;
         let symbols = headers.has_symbols();
         if !headers.has_debug_information() {
-            return Ok(Readable { file, debug: RefCell::new(None), shared: None, symbols });
+            return Ok(Readable { file, debug: RefCell::new(None), names: None, symbols });
         }
         let own = Information::of(&file.file).ok_or("it cannot be mapped")?;
         if reading(|| own.nests_too_deep())? {
@@ -211,8 +227,8 @@ impl Readable {
         // No directories to look for links in: there are no links.
         let parsed = reading(|| ElfResolver::open_with_debug_dirs(file.file.path(), [] as [&Path; 0]))?;
         let debug = RefCell::new(Some(parsed.map_err(|e| format!("{e:#}"))?));
-        let shared = shared.and_then(|s| Some((SharedNames::new(own, &s.file)?, s)));
-        Ok(Readable { file, debug, shared, symbols })
+        let names = Some((Names::new(own, shared.as_ref().map(|s| &*s.file)), shared));
+        Ok(Readable { file, debug, names, symbols })
     }
 
     /// The symbol tables of `file` alone.
@@ -220,7 +236,8 @@ impl Readable {
         let small = headers.has_small_table();
         let packed = TABLES.iter().any(|name| headers.section(name).is_some_and(is_packed));
         let file = if small || packed { Plain::copy(file, headers, &TABLES, None)? } else { Plain::as_it_is(file) };
-        Ok(Readable { file, debug: RefCell::new(None), shared: None, symbols: small || headers.has_symbols() })
+        let symbols = small || headers.has_symbols();
+        Ok(Readable { file, debug: RefCell::new(None), names: None, symbols })
     }
 
     /// Whether it has the table that names all its functions.
@@ -236,14 +253,15 @@ impl Readable {
         let Some(parsed) = asked.as_ref() else { return Ok(None) };
         let found = reading(|| {
             let sym = parsed.find_sym(address, &FindSymOpts::CodeInfoAndInlined).ok()?.ok()?;
-            Some(Answer::new(sym.addr, sym.size, sym.name, sym.code_info.as_deref(), &sym.inlined))
+            Some(Answer::new(sym.addr, sym.size, sym.name, sym.lang, sym.code_info.as_deref(), &sym.inlined))
         });
         drop(asked);
         let mut found = found.inspect_err(|_| drop(self.debug.take()))?;
-        if let (Some(answer), Some((shared, _))) = (&mut found, &self.shared)
-            && answer.lines.iter().any(|l| l.function.is_empty())
+        if let (Some(answer), Some((names, _))) = (&mut found, &self.names)
+            && answer.partial
         {
-            shared.fill(address, &mut answer.lines);
+            // Without them, the names stay as blazesym gave them.
+            answer.whole = reading(|| names.complete(address, &mut answer.lines)).unwrap_or(false);
         }
         Ok(found)
     }
@@ -255,7 +273,7 @@ impl Readable {
         elf.debug_syms = false;
         let asked = source::Source::Elf(elf);
         let found = reading(|| match symbolizer.symbolize_single(&asked, Input::VirtOffset(address)) {
-            Ok(Symbolized::Sym(sym)) => Some(Answer::new(sym.addr, sym.size, &sym.name, None, &[])),
+            Ok(Symbolized::Sym(sym)) => Some(Answer::new(sym.addr, sym.size, &sym.name, SrcLang::Unknown, None, &[])),
             _ => None,
         });
         found.ok().flatten()

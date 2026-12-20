@@ -129,7 +129,10 @@ pub fn bare_name(demangled: &str) -> String {
                 '(' => {
                     depth -= 1;
                     if depth == 0 {
-                        s = &s[..i];
+                        // `operator()` is a name, not a call.
+                        if !s[..i].ends_with("operator") {
+                            s = &s[..i];
+                        }
                         break;
                     }
                 }
@@ -139,7 +142,8 @@ pub fn bare_name(demangled: &str) -> String {
     }
     // Template arguments, and a return type before the name (a space
     // outside brackets), but not the spaces and angles of an operator's
-    // name (`operator new`, `operator<<`).
+    // name (`operator new`, `operator<<`), nor the spaces of a lambda's
+    // (`{lambda at main.cpp:12}`).
     let mut out = String::new();
     let (mut angle, mut paren) = (0i32, 0i32);
     for c in s.chars() {
@@ -149,8 +153,8 @@ pub fn bare_name(demangled: &str) -> String {
             '<' => angle += 1,
             '>' => angle -= 1,
             _ if angle > 0 => {}
-            '(' | ')' => {
-                paren += if c == '(' { 1 } else { -1 };
+            '(' | ')' | '{' | '}' => {
+                paren += if "({".contains(c) { 1 } else { -1 };
                 out.push(c);
             }
             ' ' if paren == 0 && out.ends_with("operator") => out.push(c),
@@ -178,10 +182,11 @@ pub fn qualified_name(demangled: &str) -> &str {
             '<' | '>' if angle == 0 && operator(&demangled[..i]) => {}
             '<' => angle += 1,
             '>' => angle -= 1,
-            // The parameter list, or a name that begins with a parenthesis
+            // The parameter list, a lambda's place (`{lambda at main.cpp:12}`),
+            // or a name that begins with a parenthesis
             // (`(anonymous namespace)::helper`): the qualified name has
             // started by then.
-            '(' if angle == 0 => break,
+            '(' | '{' if angle == 0 => break,
             ' ' if angle == 0 && !operator(&demangled[..i]) => start = i + 1,
             _ => {}
         }
@@ -243,6 +248,9 @@ mod tests {
         assert_eq!(bare_name("operator new(unsigned long)"), "operator new");
         assert_eq!(bare_name("operator<<(std::ostream&, int)"), "operator<<");
         assert_eq!(bare_name("Matrix::operator->() const"), "Matrix::operator->");
+        let lambda = "app::work::{lambda at main.cpp:12}::operator()";
+        assert_eq!(bare_name(lambda), lambda);
+        assert_eq!(bare_name("main::{lambda(int)#1}::operator()(int) const"), "main::{lambda(int)#1}::operator()");
     }
 
     #[test]
@@ -271,6 +279,7 @@ mod tests {
             "Foo::operator bool() const",
             "(anonymous namespace)::helper(char*)",
             "main::{lambda(int)#1}::operator()(int) const",
+            "app::work::{lambda at main.cpp:12}::operator()",
             "std::vector<int, std::allocator<int> >::push_back(int const&)",
             "0x7f12deadbeef",
         ] {
