@@ -33,7 +33,8 @@ pub struct Report {
 }
 
 fn check(label: &str, status: Status, detail: impl Into<String>) -> Check {
-    Check { label: label.to_string(), status, detail: detail.into() }
+    let detail = mlv_core::text::without_error_numbers(&detail.into()).into_owned();
+    Check { label: label.to_string(), status, detail }
 }
 
 fn read_trimmed(path: &str) -> Option<String> {

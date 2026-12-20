@@ -20,7 +20,7 @@ const MOST_PLACES: usize = 20;
 /// Writes what is left of the recording `file` to `output`, or beside it, or
 /// `in_place` of it, and says what is missing. A whole one is left as it is.
 pub(super) fn repair(file: &Path, output: Option<PathBuf>, in_place: bool) -> Result<()> {
-    let mut reader = Reader::open_to_repair(file).with_context(|| format!("cannot open {}", file.display()))?;
+    let mut reader = Reader::open_to_repair(file)?;
     if !reader.was_recovered() && reader.holes().is_empty() {
         eprintln!("{} is not damaged, so there is nothing to repair", file.display());
         return Ok(());

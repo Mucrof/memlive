@@ -638,7 +638,11 @@ impl Event {
 
     /// A collector's message at `ts_ns` (see [`Body::Warning`]).
     pub fn warning(ts_ns: u64, from: Collector, text: impl Into<Arc<str>>) -> Event {
-        Event::new(ts_ns, from.source(), Body::Warning { from, text: text.into() })
+        let mut text = text.into();
+        if let std::borrow::Cow::Owned(plain) = crate::text::without_error_numbers(&text) {
+            text = plain.into();
+        }
+        Event::new(ts_ns, from.source(), Body::Warning { from, text })
     }
 }
 

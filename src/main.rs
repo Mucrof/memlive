@@ -30,11 +30,12 @@ use crate::rewind::remove_stale_rewind_files;
 /// without a word to it, when the shell that leads its session ignores
 /// SIGHUP, and it goes on recording then; `serve` has to stop the program it
 /// started although the ssh connection its messages went through is gone;
-/// `main` prints its error.
+/// `main` prints its error. The numbers of the system's errors are left out.
 macro_rules! say {
     ($($arg:tt)*) => {{
         use std::io::Write as _;
-        let _ = writeln!(std::io::stderr(), $($arg)*);
+        let text = format!($($arg)*);
+        let _ = writeln!(std::io::stderr(), "{}", mlv_core::text::without_error_numbers(&text));
     }};
 }
 
@@ -98,7 +99,7 @@ fn main() -> std::process::ExitCode {
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            say!("Error: {}", mlv_core::text::printable_lines(&format!("{e:?}")));
+            say!("Error: {}", mlv_core::text::printable_lines(&format!("{e:#}")));
             std::process::ExitCode::FAILURE
         }
     }

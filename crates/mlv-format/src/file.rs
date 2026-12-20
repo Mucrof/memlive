@@ -1754,8 +1754,12 @@ impl Reader {
     /// A reader of the file at `path` that lists no chunk yet, and where the
     /// first one starts.
     fn start(path: &Path) -> Result<(Reader, u64)> {
-        let mut file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
-        let (header, data_start) = read_header(&mut file)?;
+        let open = || {
+            let mut file = File::open(path)?;
+            let (header, data_start) = read_header(&mut file)?;
+            anyhow::Ok((file, header, data_start))
+        };
+        let (file, header, data_start) = open().with_context(|| format!("cannot open {}", path.display()))?;
         let reader = Reader {
             path: path.to_path_buf(),
             file,

@@ -274,7 +274,7 @@ pub(super) fn replay(files: &[PathBuf]) -> Result<()> {
     let mut sessions = Vec::new();
     let mut boots = Vec::new();
     for file in files {
-        let reader = Reader::open(file).with_context(|| format!("cannot open {}", file.display()))?;
+        let reader = Reader::open(file)?;
         let damage = damage(file, &reader);
         boots.push(boot_time_ns(reader.header()));
         let app = replaying(reader);

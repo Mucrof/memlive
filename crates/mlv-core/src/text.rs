@@ -42,6 +42,24 @@ pub fn printable_lines(text: &str) -> Cow<'_, str> {
     escaped(text, true)
 }
 
+/// `text` without the numbers that Rust adds to the system's errors: "No
+/// such file or directory (os error 2)" ends after "directory".
+pub fn without_error_numbers(text: &str) -> Cow<'_, str> {
+    const START: &str = " (os error ";
+    if !text.contains(START) {
+        return Cow::Borrowed(text);
+    }
+    let mut parts = text.split(START);
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        match part.split_once(')') {
+            Some((number, rest)) if number.bytes().all(|b| b.is_ascii_digit()) => out.push_str(rest),
+            _ => out.extend([START, part]),
+        }
+    }
+    Cow::Owned(out)
+}
+
 fn escaped(text: &str, lines: bool) -> Cow<'_, str> {
     let escape = |c: char| is_unsafe(c) && !(lines && c == '\n');
     if !text.chars().any(escape) {
@@ -81,5 +99,17 @@ mod tests {
             "a\\u{1b}]0;title\\u{7}b\\u{1b}]52;c;cHduZWQ=\\u{1b}\\c\\u{9b}2Jd\\u{202e}txt.exe\\u{2066}e\\u{7f}\\u{d}\\u{a}\\u{9}"
         );
         assert_eq!(printable_lines("error: \u{1b}[2J\ncaused by: x\r"), "error: \\u{1b}[2J\ncaused by: x\\u{d}");
+    }
+
+    #[test]
+    fn the_numbers_of_system_errors_are_left_out() {
+        let said = std::io::Error::from_raw_os_error(2).to_string();
+        assert_eq!(said, "No such file or directory (os error 2)");
+        assert_eq!(without_error_numbers(&said), "No such file or directory");
+        let twice = "a: Operation not permitted (os error 1). b: Bad address (os error 14)";
+        assert_eq!(without_error_numbers(twice), "a: Operation not permitted. b: Bad address");
+        for other in ["nothing here", "one (os error x) two", "cut (os error 2"] {
+            assert_eq!(without_error_numbers(other), other);
+        }
     }
 }

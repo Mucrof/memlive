@@ -74,7 +74,9 @@ fn another_version_is_refused_naming_the_build_that_wrote_it() {
         assert_eq!(
             refused,
             format!(
-                "written by memlive 0.1.0 (commit 0123456789ab, x86_64) in format {version}, but this memlive reads {}",
+                "cannot open {}: written by memlive 0.1.0 (commit 0123456789ab, x86_64) in format {version}, but this \
+                 memlive reads {}",
+                path.display(),
                 read_here()
             )
         );
@@ -83,7 +85,7 @@ fn another_version_is_refused_naming_the_build_that_wrote_it() {
     let unknown = written("unknown", Origin { commit: "unknown".into(), ..author() });
     claim(&unknown, VERSION + 1);
     let refused = format!("{:#}", Reader::open(&unknown).err().expect("another version"));
-    assert!(refused.starts_with("written by memlive 0.1.0 (commit unknown, x86_64) in format"), "{refused}");
+    assert!(refused.contains(": written by memlive 0.1.0 (commit unknown, x86_64) in format"), "{refused}");
     std::fs::remove_file(&path).unwrap();
     std::fs::remove_file(&unknown).unwrap();
 }
@@ -97,7 +99,7 @@ fn a_prefix_too_long_is_damage() {
     bytes[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
     std::fs::write(&path, bytes).unwrap();
     let refused = format!("{:#}", Reader::open(&path).err().expect("damaged"));
-    assert!(refused.starts_with(&format!("the file header is damaged: in format {VERSION}")), "{refused}");
+    assert!(refused.contains(&format!(": the file header is damaged: in format {VERSION}")), "{refused}");
     std::fs::remove_file(&path).unwrap();
 }
 
@@ -239,8 +241,8 @@ fn every_golden_recording_names_its_writer_and_the_versions_not_read_are_refused
         if *version < OLDEST {
             let refused = format!("{:#}", Reader::open(path).err().expect("another version"));
             let said =
-                format!("written by {} in format {version}, but this memlive reads {}", origin.build(), read_here());
-            assert_eq!(refused, said);
+                format!(": written by {} in format {version}, but this memlive reads {}", origin.build(), read_here());
+            assert!(refused.starts_with("cannot open ") && refused.ends_with(&said), "{refused}");
         }
     }
 }
