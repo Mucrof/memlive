@@ -305,10 +305,12 @@ pub struct SiteSeries {
 /// How a site's live bytes went over its history up to a moment.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Trend {
-    /// No point lies below the highest before it by more than a 64th of
-    /// that, and the last is higher than the first: the sign of a leak.
+    /// It keeps growing, the sign of a leak: no point lies below the highest
+    /// before it by more than a 64th of that, and the last is higher than any
+    /// in the first half of the history. What a program loads as it starts,
+    /// and keeps, has stopped growing by then.
     pub only_grows: bool,
-    /// Bytes a second, from the first point to the last.
+    /// Bytes a second in the second half of the history.
     pub rate: f64,
 }
 
@@ -343,18 +345,27 @@ impl SiteSeries {
     /// [`TREND_MIN_NS`].
     pub fn trend(&self, t: u64) -> Option<Trend> {
         let upto = &self.points[..self.points.partition_point(|p| p.0 <= t)];
-        let (&(t0, first), &(_, last)) = (upto.first()?, upto.last()?);
+        let (&(t0, _), &(_, last)) = (upto.first()?, upto.last()?);
         let span = t.saturating_sub(t0);
         if span < TREND_MIN_NS {
             return None;
         }
-        let mut high = 0u64;
-        let mut dips = false;
-        for &(_, v) in upto {
+        let middle = t0 + span / 2;
+        let (mut high, mut high_by_middle, mut dips) = (0u64, 0, false);
+        for &(at, v) in upto {
             dips |= v < high - high / 64;
             high = high.max(v);
+            if at <= middle {
+                high_by_middle = high;
+            }
         }
-        Some(Trend { only_grows: !dips && last > first, rate: (last as f64 - first as f64) / (span as f64 / 1e9) })
+        // The middle of a history with few points lies between two of them.
+        let at = upto.partition_point(|p| p.0 <= middle);
+        let (before, after) = (upto[at - 1], upto.get(at).copied().unwrap_or((t, upto[at - 1].1)));
+        let part = (middle - before.0) as f64 / (after.0 - before.0).max(1) as f64;
+        let then = before.1 as f64 + (after.1 as f64 - before.1 as f64) * part;
+        let rate = (last as f64 - then) / ((t - middle) as f64 / 1e9);
+        Some(Trend { only_grows: !dips && last > high_by_middle, rate })
     }
 }
 
@@ -1080,11 +1091,32 @@ struct Timeline
         assert_eq!(tl.sites["load"].points, [(SAMPLE_NS, 96), (2 * SAMPLE_NS, 0)]);
     }
 
+    fn series(points: &[(u64, u64)]) -> SiteSeries {
+        SiteSeries { points: points.iter().map(|&(t, v)| (t * 1_000_000_000, v)).collect() }
+    }
+
+    /// What a program loads as it starts and keeps is no leak, however large it
+    /// is and however many samples it took: it has stopped growing. One that
+    /// leaks on after that is known by the leak's rate alone.
+    #[test]
+    fn a_site_that_grew_once_and_stopped_does_not_keep_growing() {
+        let seconds = |s: u64| s * 1_000_000_000;
+        let catalog = series(&[(1, 3000), (2, 6000), (3, 9400)]);
+        for later in [11, 60, 600] {
+            let t = catalog.trend(seconds(later)).unwrap();
+            assert_eq!((t.only_grows, t.rate), (false, 0.0), "after {later} s");
+        }
+        // Its size goes up and down a little, and it is no higher than before.
+        let wavers = series(&[(0, 6400), (4, 6350), (8, 6390), (12, 6400)]);
+        assert!(!wavers.trend(seconds(12)).unwrap().only_grows);
+        let leaks_too = series(&[(1, 9400), (11, 9420), (21, 9440), (31, 9460), (41, 9480)]);
+        let t = leaks_too.trend(seconds(41)).unwrap();
+        assert_eq!((t.only_grows, t.rate), (true, 2.0));
+    }
+
     #[test]
     fn a_site_that_only_grows_is_told_from_one_that_also_shrinks() {
-        let s = |points: &[(u64, u64)]| SiteSeries {
-            points: points.iter().map(|&(t, v)| (t * 1_000_000_000, v)).collect(),
-        };
+        let s = series;
         let leak = s(&[(0, 100), (4, 200), (8, 300), (12, 400)]);
         let t = leak.trend(12_000_000_000).unwrap();
         assert!(t.only_grows);
