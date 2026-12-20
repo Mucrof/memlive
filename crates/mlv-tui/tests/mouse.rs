@@ -347,7 +347,7 @@ fn a_question_takes_the_mouse() {
     app.tab = Tab::Mappings;
     press_key(&mut app, KeyCode::Char('/'));
     let screen = Screen::of(&mut app, SIZES[0]);
-    for at in [screen.at("lib05.so"), screen.at("3 Site"), screen.at("look for")] {
+    for at in [screen.at("lib05.so"), screen.at("3 Site"), screen.at("search (")] {
         assert!(!click(&mut app, at));
         assert!(!app.handle_mouse(mouse(MouseEventKind::ScrollDown, at)));
     }
@@ -401,7 +401,7 @@ fn a_click_presses_the_keys_named() {
         // One key that a stray click must not press.
         let screen = Screen::of(&mut app, size);
         click(&mut app, (screen.within(last, "q quit").0 + 2, last));
-        assert!(!app.quit && app.status().unwrap().contains("q quits"), "{:?}", app.status());
+        assert!(!app.quit && app.status().unwrap().contains("press q on the keyboard"), "{:?}", app.status());
     }
 }
 
@@ -452,7 +452,7 @@ fn a_click_on_a_columns_title_sorts_by_it() {
 #[test]
 fn a_click_on_the_unread_messages_shows_them() {
     let mut app = program();
-    let warning = Body::Warning { from: mlv_core::Collector::Walker, text: "the heap could not be walked".into() };
+    let warning = Body::Warning { from: mlv_core::Collector::Walker, text: "memlive could not walk the heap".into() };
     app.ingest(Message::Events(vec![Event::new(3 * S, Source::Walker, warning)]));
     app.clear_status();
     let at = Screen::of(&mut app, SIZES[1]).at("⚠ 1");
@@ -555,14 +555,14 @@ fn a_click_on_the_minimap_goes_there() {
         let mut last = 0;
         for (x, y) in [(0, 1), (9, 2), (3, 5)] {
             // What the inspector says above it takes more or fewer lines.
-            let title = Screen::of(&mut app, *size).at("minimap · a dot is ");
+            let title = Screen::of(&mut app, *size).at("minimap · 1 dot = ");
             assert!(click(&mut app, (title.0 + x, title.1 + y)), "{x}, {y} at {size:?}");
             let cursor = app.grid.cursor.unwrap();
             assert!(cursor >= last && app.view().vma_at(cursor).is_some(), "{cursor:#x} at {size:?}");
             last = cursor + 1;
             // The part of it that the map now shows is lighter.
             let shown = Screen::of(&mut app, *size);
-            let title = shown.at("minimap · a dot is ");
+            let title = shown.at("minimap · 1 dot = ");
             assert_ne!(shown.0[(title.0 + x, title.1 + y)].bg, Color::Reset, "{x}, {y} at {size:?}");
         }
     }

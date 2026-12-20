@@ -54,16 +54,16 @@ const RESTATED: &[&str] = &["sched_switch", "rss_stat", "task_rename"];
 
 /// The warning, given each time the count has grown: the ledger keeps it
 /// as one message, with how often it came and when it came last.
-pub const SKIPPED: &str = "the kernel skipped runs of memlive's eBPF programs, as it does while another eBPF program \
-                           runs or a system call uses an eBPF map on the same processor: changes to the program's \
-                           mappings and threads made then may be missing until the next comparison with /proc";
+pub const SKIPPED: &str = "the kernel sometimes did not run memlive's eBPF programs, because another eBPF program \
+                           was running or a system call was using an eBPF map on the same processor. Changes to \
+                           mappings and threads can be missing until the next comparison with /proc";
 
 /// The warning in state mode, whose reading of the live blocks uses a map
 /// so.
-pub const SKIPPED_STATE: &str = "the kernel skipped runs of memlive's eBPF programs, as it does while another eBPF \
-                                 program runs or a system call uses an eBPF map on the same processor (state mode \
-                                 reads the live blocks so, every second): changes to the program's mappings and \
-                                 threads made then may be missing until the next comparison with /proc";
+pub const SKIPPED_STATE: &str = "the kernel sometimes did not run memlive's eBPF programs, because another eBPF \
+                                 program was running or a system call was using an eBPF map on the same processor \
+                                 (with --alloc state, memlive itself does that every second). Changes to mappings \
+                                 and threads can be missing until the next comparison with /proc";
 
 /// The runs the kernel skipped of the programs whose runs report changes.
 pub(crate) struct Skips {

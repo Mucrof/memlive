@@ -448,7 +448,7 @@ fn a_program_executed_without_the_agent_is_said_to_be_untraced() {
         }
     }
     let said = said.expect("nothing said about the program executed without the agent");
-    assert!(said.contains("without the agent"), "{said}");
+    assert!(said.contains("did not load the agent"), "{said}");
     drop(reader);
 }
 
@@ -1270,7 +1270,7 @@ fn a_library_with_its_own_allocator_keeps_it_under_the_agent() {
     while warned.is_none() && Instant::now() < deadline {
         if let Ok(Message::Events(batch)) = rx.recv_timeout(Duration::from_millis(50)) {
             warned = batch.iter().find_map(|e| match &e.body {
-                Body::Warning { text, .. } if text.contains("another definition") => Some(text.to_string()),
+                Body::Warning { text, .. } if text.contains("call another allocator") => Some(text.to_string()),
                 _ => None,
             });
         }
@@ -3054,7 +3054,7 @@ fn a_load_with_no_thread_that_can_be_stopped_says_why() {
     });
     let e = Agent::inject(pid, &AgentConfig::default()).err().expect("the agent was loaded into a traced program");
     let text = format!("{e:#}");
-    assert!(text.contains("could be stopped") && text.contains("traced already"), "{text}");
+    assert!(text.contains("could not stop any thread") && text.contains("already traced"), "{text}");
 }
 
 /// Main computes for ever, in no system call; a second thread waits in

@@ -90,7 +90,10 @@ impl App {
     pub(super) fn offer_copies(&mut self) {
         let mut offers = self.offers();
         match offers.len() {
-            0 => self.set_status("nothing to copy here: y copies what the cursor is on, or the selected row of a list"),
+            0 => self.set_status(
+                "there is nothing to copy here. y copies what is under the cursor, or the selected \
+                                  row of a list",
+            ),
             1 => self.copy(offers.remove(0)),
             _ => self.prompt = Some(Prompt { kind: PromptKind::Copy(offers), input: String::new() }),
         }
@@ -240,7 +243,7 @@ impl App {
             offers.extend(at.map(|frame| Offer::new('i', "instruction", format!("{:#x}", frame.ip))));
             if !rows.is_empty() {
                 let cut = t.walked.get().and_then(|stack| stack.cut());
-                rows.extend(cut.map(|why| format!("… (no further: {why})")));
+                rows.extend(cut.map(|why| format!("… (the stack ends here: {why})")));
                 offers.push(Offer::new('s', "call stack", path_text(&rows)));
             }
             offers.push(nth(t.tid));

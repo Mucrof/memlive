@@ -111,14 +111,11 @@ impl<'a> Window<'a> {
         }
         match b.spent_at {
             None => Ok(()),
-            Some((at, Spent::Time)) if at == p => {
-                Err(format!("{DOES_NOT_FIT} {}: the time ran out at {p:#x}", b.time()))
-            }
+            Some((at, Spent::Time)) if at == p => Err(format!("{DOES_NOT_FIT} {} (memlive got to {p:#x})", b.time())),
             Some((at, Spent::Steps)) if at == p => Err(format!(
-                "damaged at {p:#x}, or searched too long: the walk's steps ran out there (twice as many as its memory \
-                 holds chunks)"
+                "it is damaged at {p:#x} (memlive gave up there after twice as many steps as there can be chunks)"
             )),
-            Some((at, _)) => Err(format!("{}, at {at:#x}", b.left_out())),
+            Some((at, _)) => Err(format!("{} (memlive got to {at:#x})", b.left_out())),
         }
     }
 

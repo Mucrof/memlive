@@ -12,7 +12,7 @@ use crate::heapview::call_site_name;
 use crate::ui::corefile::draw_nothing;
 use crate::ui::findings::{draw_biography, draw_findings};
 use crate::ui::header::exit_text;
-use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, addr_text, address_digits, dim, draw_lines, mapping_name};
+use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, addr_text, address_digits, dim, draw_lines, mapping_name, message};
 
 /// Seconds from where the timeline begins, as the timeline counts them.
 pub(super) fn rel_secs(app: &App, ts: u64) -> f64 {
@@ -61,14 +61,14 @@ pub(super) fn event_line(app: &App, e: &Event, places: Places) -> Line<'static> 
         Body::ThreadExit { tid } => ("thread", Color::Cyan, format!("{tid} exited")),
         Body::ThreadRename { tid, name } => ("thread", Color::Cyan, format!("{tid} renamed to {name}")),
         Body::Fork { child, name } => ("child ", Color::Cyan, format!("process {child} started ({name})")),
-        Body::Exec { name } => ("exec  ", Color::White, format!("executed {name}: a new epoch")),
+        Body::Exec { name } => ("exec  ", Color::White, format!("the process now runs {name}")),
         Body::Exit(_) => ("exit  ", Color::Red, exit_text(app).unwrap_or_default()),
         Body::Mark { label } => ("mark  ", Color::Yellow, label.to_string()),
         Body::Contents(c) => (
-            "kept  ",
+            "saved ",
             Color::Yellow,
             format!(
-                "{}      {:>7} contents at {}: {} in RAM, copied",
+                "{}      {:>7} contents saved at {}: {} in RAM",
                 places.range(c.start, c.end),
                 format_size_short(c.end - c.start),
                 c.label,
@@ -103,22 +103,20 @@ pub(super) fn event_line(app: &App, e: &Event, places: Places) -> Line<'static> 
         ),
         // The kernel's expected second report of a first free is listed,
         // but not in the color of a loss.
-        Body::Lost { loss, count } if !loss.noted() => {
-            ("lost  ", Color::DarkGray, format!("{count} {}", loss.describe()))
-        }
-        Body::Lost { loss, count } => ("LOST  ", Color::Red, format!("{count} {}", loss.describe())),
+        Body::Lost { loss, count } if !loss.noted() => ("lost  ", Color::DarkGray, loss.told(*count)),
+        Body::Lost { loss, count } => ("LOST  ", Color::Red, loss.told(*count)),
         Body::Gap { until_ns, events } => (
             "LOST  ",
             Color::Red,
             format!(
-                "{} missing up to +{:.3}s: the recording is damaged there",
+                "{} missing until +{:.3}s: the recording is damaged here",
                 Gap::count_of(*events),
                 app.timeline.rel(*until_ns)
             ),
         ),
         Body::Warning { from, text } => ("warn  ", Color::Yellow, format!("{}: {text}", from.describe())),
         Body::Fault { from, text, .. } => ("FAILED", Color::Red, format!("{} stopped: {text}", from.describe())),
-        Body::Collection { method } => ("method", Color::Yellow, format!("collection now: {method}")),
+        Body::Collection { method } => ("method", Color::Yellow, format!("data now comes from: {method}")),
         Body::Usage(_)
         | Body::Counters(_)
         | Body::PageRuns { .. }
@@ -181,9 +179,9 @@ pub(super) fn draw_events(f: &mut Frame, area: Rect, app: &mut App) {
     }
     if app.core.is_some() {
         let why = [
-            "A core file holds one moment: no events, and no history of an address.",
-            "p finds the pointers into the cursor's cell, the selection or a block of the hex view, and R the blocks \
-             that nothing points at. Both show here.",
+            "A core file shows a single moment, so there are no events and no history.",
+            "You can still press p to find pointers to the memory under the cursor, and R to find blocks that \
+             nothing points to. This tab then shows what memlive found.",
         ];
         return draw_nothing(f, area, "events", &why);
     }
@@ -195,33 +193,33 @@ pub(super) fn draw_events(f: &mut Frame, area: Rect, app: &mut App) {
     let end = shown.len().saturating_sub(app.events.scroll);
     let start = end.saturating_sub(height);
     let mut lines: Vec<Line> = shown[start..end].iter().map(|e| event_line(app, e, places)).collect();
-    let follow = if app.events.scroll == 0 { "following" } else { "scrolled (End to follow)" };
+    let follow = if app.events.scroll == 0 { "following" } else { "scrolled (End: follow again)" };
     let source = if app.view().is_traced() {
-        "traced through eBPF: every change, with the thread and code that made it"
+        "traced with eBPF: shows every change, and which thread and code made it"
     } else if app.view().calls_traced() {
-        "the program's own calls from the agent; the C library's from /proc snapshots"
+        "the program's own calls come from the agent, those of the C library from /proc"
     } else {
-        "from /proc snapshots: changes shorter than one poll are not seen"
+        "read from /proc: very short changes can be missed"
     };
     let title = if app.events.filter.is_empty() {
-        format!(" events · {} kept · {follow} · {source} · f filters ", log.len())
+        format!(" events · {} · {follow} · {source} · f: filter ", log.len())
     } else {
         // The log keeps no allocator calls: the recording has them, and B reads
         // them for a range.
         let range = app.events.filter.range_with(app.cursor_cell());
-        let hint = if range.is_some() { " · B: its whole history, allocations included" } else { "" };
+        let hint = if range.is_some() { " · B: full history, with allocations" } else { "" };
         format!(
-            " events · {} of {} kept · {} · {follow}{hint} · f, Esc clears ",
+            " events · {} of {} · {} · {follow}{hint} · f: filter · Esc: clear ",
             shown.len(),
             log.len(),
             filter_label(app)
         )
     };
     if shown.is_empty() && !app.events.filter.is_empty() {
-        lines.push(Line::styled(" nothing in the log passes the filter", dim()));
-        lines.push(Line::styled(
-            " the log keeps changes to mappings and threads, not allocator calls: B reads a range's whole history",
-            dim(),
+        lines.extend(message(area, "No event matches the filter."));
+        lines.extend(message(
+            area,
+            "This list only holds changes to mappings and threads. Press B to see the allocations in a range too.",
         ));
     }
     draw_lines(f, area, title, lines);

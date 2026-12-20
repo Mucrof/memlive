@@ -248,7 +248,7 @@ fn a_report_shows_the_programs_text_and_no_more() {
     let html = report(&recording(&dir, HOSTILE));
     only_has(&html, REPORT);
     assert!(html.contains("default-src 'none'"));
-    assert!(!html.contains(std::str::from_utf8(KEPT).unwrap()), "memory contents kept with X");
+    assert!(!html.contains(std::str::from_utf8(KEPT).unwrap()), "memory contents saved with X");
 }
 
 /// The figures of a report are those a replay shows: the report's at the
@@ -276,11 +276,11 @@ fn a_report_says_what_the_replay_shows() {
     }
     assert!(html.contains(&format!("<div>Allocations</div><strong>{}</strong>", heap.own_total().allocs)), "{html}");
     let in_ram = "<strong>2.7 MiB</strong><div>since it started; 2\u{a0}MiB at the end</div>";
-    assert!(html.contains(&format!("<div>Most in RAM (RSS)</div>{in_ram}")), "{html}");
+    assert!(html.contains(&format!("<div>Most memory in RAM (RSS)</div>{in_ram}")), "{html}");
     assert!(html.contains("<strong class=\"bad\">1</strong><div>double or invalid</div>"), "{html}");
-    assert!(html.contains("Double free: free(0x7f0000090000) of a block freed before"), "{html}");
+    assert!(html.contains("double free: free(0x7f0000090000), but this block was already freed"), "{html}");
     assert!(html.contains("The program <strong>exited with code 3</strong>"), "{html}");
-    let loss = html.find("lost: 12 records: allocator calls dropped by the agent").expect("the loss is said");
+    let loss = html.find("lost: 12 allocator calls were dropped").expect("the loss is said");
     assert!(loss < html.find("The heap at the end").unwrap(), "before the figures it makes doubtful");
     assert!(html.contains("grows demo") && html.contains("/s</td>"), "the site that only grows, with its rate");
 }
@@ -292,9 +292,9 @@ fn a_report_lists_the_sites_of_the_moment_asked_for() {
     let reader = Reader::open(&recording(&dir, "demo")).unwrap();
     let about = About { header: reader.header(), unread: Some(5), redacted: false };
     let html = report::html(&mut replay(reader.reopen().unwrap()), &about, Some(S + 10 * S)).unwrap();
-    assert!(html.contains("By what was live at +10.0s"), "{html}");
+    assert!(html.contains("Sites with the most memory at +10.0s"), "{html}");
     assert!(html.contains("<td>100 KiB</td>"), "a hundred of its blocks by then: {html}");
-    assert!(html.contains("closed properly: 5 B of it could not be read"), "{html}");
+    assert!(html.contains("was not closed properly, and memlive could not read 5 B of it"), "{html}");
 }
 
 /// A recording of snapshots alone does not know what came between them: its
@@ -303,19 +303,19 @@ fn a_report_lists_the_sites_of_the_moment_asked_for() {
 #[test]
 fn a_report_of_snapshots_tells_of_no_other_moment() {
     let dir = Dir::new("snapshots");
-    let of_the_peak = "Live at the peak, ";
+    let of_the_peak = "Sites with the most memory at the peak, ";
     assert!(report(&recording(&dir, "demo")).contains(of_the_peak));
     let every = Some(std::time::Duration::from_secs(5));
     let path = recorded(&dir, "demo", WriterConfig { snapshots_every: every, ..WriterConfig::default() });
     let html = report(&path);
-    assert!(html.contains("the recording holds 6 snapshots and no events"), "{html}");
+    assert!(html.contains("the recording only has 6 snapshots, so changes between them may be missing"), "{html}");
     assert!(html.contains("<code>grows demo</code>") && html.contains("<td>200 KiB</td>"), "{html}");
     assert!(!html.contains(of_the_peak), "the peak fell between two snapshots: {html}");
     let moment = S + 13 * S;
     let taken = Reader::open(&path).unwrap().chunks().iter().map(|c| c.t_last).filter(|&t| t <= moment).max().unwrap();
     assert!(taken < moment - S, "a snapshot right before it would tell nothing");
     let html = report_at(&path, Some(moment)).unwrap();
-    let said = format!("By what was live at the snapshot of +{:.1}s", (taken - S) as f64 / 1e9);
+    let said = format!("Sites with the most memory at the snapshot of +{:.1}s", (taken - S) as f64 / 1e9);
     assert!(html.contains(&said), "{said}: {html}");
 }
 
@@ -344,7 +344,7 @@ fn a_report_of_the_latest_part_tells_what_came_before() {
     assert!(html.contains("<div>before the recording starts</div>"), "{html}");
     let peak = format!("live at -{:.3}s;", (start - 3 * S) as f64 / 1e9);
     assert!(html.contains(&peak), "{peak}: {html}");
-    assert!(!html.contains("Live at the peak"), "{html}");
+    assert!(!html.contains("Sites with the most memory at the peak"), "{html}");
     let began = mlv_tui::messages::utc(1_000_000_000_000 + start / 1_000_000).replace('T', " ");
     assert!(html.contains(&format!("recorded from {} UTC", &began[..19])), "{began}: {html}");
 }
@@ -649,7 +649,7 @@ fn a_screen_is_saved_as_it_is() {
     only_has(&svg, PICTURE);
     press(&mut procs, KeyCode::Char('S'));
     type_name(&mut procs, "picture.png");
-    assert!(draw(&mut procs).contains("not as .png: nothing saved"), "{}", draw(&mut procs));
+    assert!(draw(&mut procs).contains("but not as .png"), "{}", draw(&mut procs));
     // What was saved is said again after the session, with the moment it
     // shows, though another is shown by the time it has a name.
     procs.list[0].app.follow_moment(Moment::At(S + 5 * S));
@@ -687,11 +687,11 @@ fn the_question_for_a_name_leaves_room_for_it() {
         for width in 60..=200 {
             let line = asked(&mut procs, width);
             assert!(line.starts_with("save ") && line.ends_with(": demo-7.svg█"), "at {width}: {line}");
-            assert_eq!(line.contains("kept with X"), left_out, "at {width}: {line}");
+            assert_eq!(line.contains("without"), left_out, "at {width}: {line}");
         }
         let at_80 = match left_out {
-            false => "save this screen as (.svg or .html; Esc: not saved): demo-7.svg█",
-            true => "save screen without contents kept with X as: demo-7.svg█",
+            false => "save this screen as (.svg or .html, Esc: cancel): demo-7.svg█",
+            true => "save screen without saved contents as: demo-7.svg█",
         };
         assert_eq!(asked(&mut procs, 80), at_80);
     }
@@ -714,13 +714,13 @@ fn a_saved_screen_leaves_out_memory_kept_in_a_recording() {
     let shown = draw(&mut procs);
     assert!(shown.contains(kept) && shown.contains(&number), "{shown}");
     press(&mut procs, KeyCode::Char('S'));
-    assert!(draw(&mut procs).contains("without the memory contents kept with X"), "{}", draw(&mut procs));
+    assert!(draw(&mut procs).contains("without the memory contents saved with X"), "{}", draw(&mut procs));
     let path = dir.0.join("hex.html");
     type_name(&mut procs, path.to_str().unwrap());
     let html = std::fs::read_to_string(&path).unwrap();
     let hex: String = KEPT.iter().map(|b| format!("{b:02x} ")).collect();
     assert!(!html.contains(kept) && !html.contains(hex.trim()) && !html.contains("6b 65 70"), "{html}");
     assert!(!html.contains(&number), "{html}");
-    assert!(html.contains("memory kept at demo"), "the hex view itself is there: {html}");
+    assert!(html.contains("memory saved at demo"), "the hex view itself is there: {html}");
     assert!(draw(&mut procs).contains(kept), "the terminal shows them on");
 }

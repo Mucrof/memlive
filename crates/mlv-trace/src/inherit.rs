@@ -149,7 +149,7 @@ pub fn offsets(path: &str, symbols: &[&str]) -> Result<Vec<Option<u64>>> {
     let mut elf = Elf::new(path);
     elf.debug_syms = false;
     let found = reading(|| inspector.lookup(&Source::Elf(elf), symbols));
-    let found = found.with_context(|| format!("reading {path}"))?.with_context(|| format!("reading {path}"))?;
+    let found = found.with_context(|| format!("cannot read {path}"))?.with_context(|| format!("cannot read {path}"))?;
     Ok(found.iter().map(|syms| syms.iter().find_map(|s| s.file_offset)).collect())
 }
 
@@ -233,9 +233,9 @@ impl InheritedProbes {
             None => format!("b{}_{name}{}", self.batch, if ret { "_r" } else { "" }),
         };
         let line = format!("{}:{}/{event} {path}:{offset:#x}\n", if ret { 'r' } else { 'p' }, self.group);
-        self.write_events(&line).with_context(|| format!("defining a uprobe at {path}:{offset:#x} in tracefs"))?;
+        self.write_events(&line).with_context(|| format!("cannot define a uprobe at {path}:{offset:#x} in tracefs"))?;
         if known.is_none() {
-            let program = program.try_clone_to_owned().context("keeping the program's descriptor")?;
+            let program = program.try_clone_to_owned().context("cannot keep the program's descriptor")?;
             self.events.push(event.clone());
             self.pending.push(Pending { key, name: event, program });
         }
@@ -253,7 +253,7 @@ impl InheritedProbes {
         for pending in std::mem::take(&mut self.pending) {
             let id_path = format!("{}/events/{}/{}/id", self.root, self.group, pending.name);
             let id: u64 = std::fs::read_to_string(&id_path)
-                .with_context(|| format!("reading {id_path}"))?
+                .with_context(|| format!("cannot read {id_path}"))?
                 .trim()
                 .parse()
                 .context("the event's id")?;
@@ -280,7 +280,7 @@ impl InheritedProbes {
                     }
                     // A thread that exited since it was listed.
                     Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {}
-                    Err(e) => return Err(e).with_context(|| format!("opening the uprobe event for thread {tid}")),
+                    Err(e) => return Err(e).with_context(|| format!("cannot open the uprobe event for thread {tid}")),
                 }
             }
             let Some(first) = first else { bail!("none of the target's threads exists any more") };
@@ -288,10 +288,10 @@ impl InheritedProbes {
             // its own, which no thread or process inherits.
             let carrier = PerfEventAttr { flags: FLAG_DISABLED, ..attr };
             let carrier =
-                open(&carrier, Whose::Thread(first)).context("opening the uprobe event that holds the program")?;
+                open(&carrier, Whose::Thread(first)).context("cannot open the uprobe event that holds the program")?;
             // SAFETY: a plain ioctl on our own descriptors.
             if unsafe { libc::ioctl(carrier.as_raw_fd(), PERF_EVENT_IOC_SET_BPF, pending.program.as_raw_fd()) } != 0 {
-                return Err(std::io::Error::last_os_error()).context("giving the uprobe event its eBPF program");
+                return Err(std::io::Error::last_os_error()).context("cannot give the uprobe event its eBPF program");
             }
             opened.push(carrier);
             self.fds.extend(opened);
@@ -315,7 +315,7 @@ impl InheritedProbes {
                 match open(attr, Whose::Thread(tid)) {
                     Ok(fd) => self.fds.push(fd),
                     Err(e) if e.raw_os_error() == Some(libc::ESRCH) => break,
-                    Err(e) => return Err(e).with_context(|| format!("opening the uprobe event for thread {tid}")),
+                    Err(e) => return Err(e).with_context(|| format!("cannot open the uprobe event for thread {tid}")),
                 }
             }
             self.covered.insert(tid);

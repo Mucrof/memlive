@@ -76,14 +76,14 @@ impl App {
             KeyCode::Char('T') => {
                 self.hold_timeline = !self.hold_timeline;
                 self.set_status(if self.hold_timeline {
-                    "while paused, the timeline holds still too (T: let it grow to the present)"
+                    "while paused, the timeline now stands still too (T: let it grow)"
                 } else {
-                    "while paused, the timeline grows to the present and counts the seconds behind live (T: hold it)"
+                    "while paused, the timeline keeps growing (T: hold it still)"
                 });
             }
             KeyCode::Char('t') => {
                 self.time_view = Some(TimeView::default());
-                self.set_status("the timeline, full screen: h l move its cursor, + - zoom, Enter shows that moment");
+                self.set_status("full-screen timeline (h l: move, + -: zoom, Enter: go to that moment, t: close)");
             }
             KeyCode::Char('w') => self.toggle_watch(),
             KeyCode::Char('W') => self.request_walk(WalkBound::Budget),
@@ -110,7 +110,7 @@ impl App {
             KeyCode::Esc if self.tab == Tab::Events && !self.events.filter.is_empty() => {
                 self.events.filter = EventFilter::default();
                 self.events.scroll = 0;
-                self.set_status("events: everything kept");
+                self.set_status("events: no filter");
             }
             KeyCode::Esc if self.tab == Tab::Help => self.tab = self.help.from,
             KeyCode::Esc if self.tab == Tab::Map && self.hex.is_none() && self.selection.is_some() => {
@@ -145,7 +145,7 @@ impl App {
         if let KeyCode::Char(c) = key.code
             && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
         {
-            self.set_status(format!("{c} does nothing here (? lists the keys)"));
+            self.set_status(format!("{c} does nothing here. Press ? for help"));
         }
     }
 
@@ -167,16 +167,16 @@ impl App {
         let named = format!("color by {} ({place} of {})", self.color_mode.label(), cycle.len());
         let why = match self.color_mode {
             ColorMode::Writes if self.focus.is_some() => {
-                ": memlive clears the program's soft-dirty bits every second, and its first write to each page after \
-                 that costs it a page fault"
+                ". memlive resets the soft-dirty bits every second, which costs the program a page fault for each \
+                 page that it then writes to"
             }
             ColorMode::Sharing if self.focus.is_some() => {
-                ": pages in RAM that share their frame with other mappings, scanned twice a second; after a fork, \
-                 the child's copy-on-write pages"
+                ": pages that are shared with other mappings, for example with a child after a fork (checked twice a \
+                 second)"
             }
             ColorMode::Accesses if self.focus.is_some() => {
-                ": every second memlive marks the pages in view idle and reads back which were used (needs root; \
-                 costs memlive about 1 µs per page in RAM)"
+                ": every second, memlive checks which of the pages in view were used (needs root, takes about 1 µs \
+                 per page)"
             }
             _ => "",
         };
@@ -230,43 +230,49 @@ impl App {
                 self.grid.flashes = !self.grid.flashes;
                 self.flashes.clear();
                 self.set_status(if self.grid.flashes {
-                    "flashes on: cells changed in the last second are brighter; ▏▕ outlines freed memory where \
-                     nothing lives now"
+                    "flashes on: cells that changed in the last second are brighter, ▏▕ marks memory that was just \
+                     freed"
                 } else {
                     "flashes off"
                 });
             }
             KeyCode::Char('b') => {
                 self.grid.borders = !self.grid.borders;
-                self.set_status(if self.grid.borders { "contours between mappings on" } else { "contours off" });
+                self.set_status(if self.grid.borders { "outlines on" } else { "outlines off" });
             }
             KeyCode::Char('o') => {
                 self.grid.shading = !self.grid.shading;
                 self.set_status(if self.grid.shading {
-                    "shades on: the less of a cell is in RAM, the darker its color"
+                    "shades on: the darker a cell, the less of it is in RAM"
                 } else {
-                    "shades off: every cell in its full color"
+                    "shades off: every cell has its full color"
                 });
             }
             KeyCode::Char('f') => {
                 self.grid.bars = !self.grid.bars;
                 self.set_status(if self.grid.bars {
-                    "bars on: a cell's bar is as high as its mapped share (in heaps: its live blocks)"
+                    "bars on: the height shows how much of a cell is mapped (in the heap: in live blocks)"
                 } else {
-                    "bars off: every cell drawn whole"
+                    "bars off: every cell is drawn full"
                 });
             }
             KeyCode::Char('u') => {
                 self.grid.true_scale = !self.grid.true_scale;
                 self.set_status(if self.grid.true_scale {
-                    "true scale: unmapped and reserved memory is drawn at its size, nothing folded (u folds it again)"
+                    "true scale: unmapped and reserved memory is drawn at its real size (u: fold it again)"
                 } else {
-                    "long stretches unmapped or without access folded into one line each (u: true scale)"
+                    "long unmapped or reserved stretches are now folded into one line each (u: true scale)"
                 });
             }
             KeyCode::Char('D') => {
                 self.grid.dense = !self.grid.dense;
-                self.set_status(if self.grid.dense { "dense mode: two cells per character" } else { "block mode" });
+                self.set_status(if self.grid.dense {
+                    "dense mode: two cells per character"
+                } else {
+                    "normal mode: \
+                                                                                                     one cell per \
+                                                                                                     character pair"
+                });
             }
             KeyCode::Char('#') => {
                 self.grid.hilbert = !self.grid.hilbert;
@@ -326,18 +332,19 @@ impl App {
                 }
                 (self.sites.selected, self.sites.open) = (0, None);
                 self.set_status(if by_line {
-                    "sites split by line: each line of a function that allocates is a site (L joins them)"
+                    "each line that allocates is now a site of its own (L: join them again)"
                 } else {
-                    "sites by function (L splits them by line)"
+                    "each function that allocates is one site (L: split by line)"
                 });
             }
             KeyCode::Char('s') => self.sort_by(Order::Sites(self.sites.sort.next())),
             KeyCode::Right | KeyCode::Char('l') => {
                 let Some(line) = self.sites_lines().into_iter().nth(self.sites.selected) else { return };
                 match line {
-                    SitesLine::Site(row) if row.stacks == 0 => {
-                        self.set_status("a pool's blocks are counted by pool: no call paths to show")
-                    }
+                    SitesLine::Site(row) if row.stacks == 0 => self.set_status(
+                        "memlive counts all blocks of a pool together, so there are no call paths to \
+                                         show",
+                    ),
                     SitesLine::Site(row) => {
                         self.sites.open = Some(row.name.clone());
                         // The site opened before closes: stay on this one.
@@ -347,7 +354,7 @@ impl App {
                             .position(|l| matches!(l, SitesLine::Site(r) if r.name == row.name))
                             .unwrap_or(0);
                         self.set_status(format!(
-                            "{}: its call paths, callers innermost first (h closes it)",
+                            "call paths of {}, innermost function first (h: close)",
                             heapview::short_name(&row.name)
                         ));
                     }
@@ -388,7 +395,7 @@ impl App {
                     Some(a) => self.jump_to(a),
                     None => self.show_map(),
                 }
-                self.set_status(format!("solo: {} (s on the map ends it)", heapview::short_name(&name)));
+                self.set_status(format!("solo: {} (press s on the map to end it)", heapview::short_name(&name)));
             }
             _ if !is_scroll_key(key) => self.unbound(key),
             _ => {
@@ -421,10 +428,10 @@ impl App {
             t.stack.map(|(_, end)| end - 1).or_else(|| (t.tid == self.target.pid).then(main_stack).flatten());
         match t.sp.or(stack_top) {
             Some(addr) if self.core.is_some() && self.view().vma_at(addr).is_none() => {
-                self.set_status(format!("this thread's stack pointer, {addr:#x}, points into no mapping"))
+                self.set_status(format!("the stack pointer of this thread, {addr:#x}, does not point into any mapping"))
             }
             Some(addr) => self.jump_to(addr),
-            None => self.set_status("this thread's stack is not known (thread creation is traced only with eBPF)"),
+            None => self.set_status("memlive does not know the stack of this thread (this needs eBPF)"),
         }
     }
 
@@ -476,7 +483,10 @@ impl App {
         if key.code == KeyCode::Char('B') {
             match self.events.filter.range_with(self.cursor_cell()) {
                 Some((start, end)) => self.open_biography_of(start, end),
-                None => self.set_status("B reads the history of a range: give the filter one (f), or `cell`"),
+                None => self.set_status(
+                    "B shows the history of a range. First add a range, or `cell`, to the filter \
+                                         (f)",
+                ),
             }
             return;
         }
@@ -514,7 +524,7 @@ impl App {
             self.prompt = None;
             match taken {
                 Some(offer) => self.copy(offer),
-                None => self.set_status("nothing copied"),
+                None => self.set_status("nothing was copied"),
             }
             return;
         }

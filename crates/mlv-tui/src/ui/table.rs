@@ -217,11 +217,16 @@ pub(super) fn draw_listing_with(f: &mut Frame, area: Rect, app: &App, listing: L
         };
         shown.iter().map(cell).map(Cell::from).collect()
     };
+    // What a title adds in parentheses stands whole or not at all.
+    let heading = |&(i, width): &(usize, u16)| match columns[i].title {
+        title if title.chars().count() <= usize::from(width) => title,
+        title => title.split(" (").next().unwrap_or(title),
+    };
     let table = Table::new(
         rows.iter_mut().map(|row| Row::new(cells(row)).style(row.style)).collect::<Vec<_>>(),
         shown.iter().map(|&(_, width)| Constraint::Length(width)),
     )
-    .header(Row::new(shown.iter().map(|&(i, _)| columns[i].title)).style(dim().bold()))
+    .header(Row::new(shown.iter().map(heading)).style(dim().bold()))
     .row_highlight_style(Style::new().bg(Color::Indexed(237)).bold());
     let first = match (list, selected, from) {
         (Some(list), Some(selected), None) => app.lists.borrow_mut().first_row(list, selected, visible, rows.len()),

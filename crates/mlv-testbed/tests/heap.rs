@@ -618,7 +618,7 @@ fn allocations_after_the_main_thread_ended_without_tracefs_are_said_untraced() {
     eprintln!("tracing started before the end: {warnings:?}");
     assert_eq!(blocks_of(&model, 4321), 0, "the blocks made after the end");
     assert_eq!(warnings.len(), 1, "{warnings:?}");
-    assert!(warnings[0].starts_with("allocations are not traced from here on:"), "{warnings:?}");
+    assert!(warnings[0].starts_with("allocations are no longer traced:"), "{warnings:?}");
     let (model, warnings) = after_the_main_thread(leader_exits, false, false, false);
     assert!(warnings.is_empty(), "tracing started after the end: {warnings:?}");
     assert_eq!(blocks_of(&model, 4321), AFTER_THE_END, "tracing started after the end: the blocks made after it");

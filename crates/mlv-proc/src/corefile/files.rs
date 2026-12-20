@@ -62,11 +62,11 @@ impl OnDisk {
     pub fn why_not(&self) -> Option<String> {
         match self {
             OnDisk::Same => None,
-            OnDisk::Another => Some("another file is at its path now".into()),
-            OnDisk::Gone => Some("no file is at its path here".into()),
-            OnDisk::NotRead(why) => Some(format!("the file at its path was not read: {why}")),
-            OnDisk::NoBuildId => Some("the core file holds no build ID to know the file by".into()),
-            OnDisk::Data => Some("a file of data has nothing to know it by".into()),
+            OnDisk::Another => Some("the file at its path is a different one".into()),
+            OnDisk::Gone => Some("there is no file at its path".into()),
+            OnDisk::NotRead(why) => Some(format!("memlive could not read the file at its path: {why}")),
+            OnDisk::NoBuildId => Some("the core file has no build ID to recognize the file".into()),
+            OnDisk::Data => Some("memlive cannot check whether this is the right data file".into()),
         }
     }
 }
@@ -92,7 +92,7 @@ impl FileInfo {
     pub fn why_not(&self) -> Option<String> {
         let why = self.on_disk.why_not()?;
         Some(match &self.elsewhere {
-            Some(other) => format!("{why}, and {} is another", other.display()),
+            Some(other) => format!("{why}, and {} is a different one", other.display()),
             None => why,
         })
     }

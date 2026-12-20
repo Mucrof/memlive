@@ -6,13 +6,13 @@
 
 use mlv_core::heap::{HeapErrorKind, TCACHE_STRUCT, WALKED};
 use mlv_core::pages::{PAGE_SIZE, PageFlags};
-use mlv_core::units::{format_size, format_size_short};
+use mlv_core::units::{counted, format_size, format_size_short};
 use mlv_core::walk::ChunkState;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, Clear, Paragraph};
 
 use crate::app::App;
 use crate::heapview::{
@@ -23,7 +23,7 @@ use crate::legend::{self, Legend};
 use crate::paint::{FillOf, Look, Seen};
 use crate::palette::{ColorMode, to_color};
 use crate::ui::corefile;
-use crate::ui::fit::drop_to_fit;
+use crate::ui::fit::{drop_to_fit, wrapped};
 use crate::ui::map::cell_style;
 use crate::ui::minimap::{MINIMAP_ROWS, draw_minimap_braille, draw_minimap_image};
 use crate::ui::{CURSOR_RGB, clip, dim, faint, thread_label};
@@ -70,10 +70,7 @@ const WHOLE: Limits = Limits { frames: usize::MAX, origin_frames: usize::MAX, bl
 /// The rows `lines` take in a panel `width` columns wide, wrapped as the
 /// inspector draws them.
 fn rows(lines: &[Line<'static>], width: usize) -> usize {
-    if lines.is_empty() {
-        return 0;
-    }
-    Paragraph::new(lines.to_vec()).wrap(Wrap { trim: false }).line_count(width.min(u16::MAX as usize) as u16)
+    lines.iter().map(|line| wrapped(line.clone(), width).len()).sum()
 }
 
 fn kv(key: &str, value: impl Into<String>) -> Line<'static> {
@@ -92,7 +89,7 @@ pub(super) fn draw_inspector(f: &mut Frame, area: Rect, beside: Option<Rect>, ap
         draw_legend(f, block.inner(beside), app, seen);
         f.render_widget(block, beside);
         let lines = description(app, seen, inner.width as usize, inner.height as usize, ALONE);
-        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+        f.render_widget(Paragraph::new(lines), inner);
         return;
     }
     let budget = inner.height.saturating_sub(INSPECTOR_MIN_LINES).max(6) as usize;
@@ -108,7 +105,7 @@ pub(super) fn draw_inspector(f: &mut Frame, area: Rect, beside: Option<Rect>, ap
         draw_minimap(f, map_area, app);
     }
     let lines = description(app, seen, inner.width as usize, top.height as usize, BESIDE);
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), top);
+    f.render_widget(Paragraph::new(lines), top);
     draw_legend_lines(f, bottom, app, legend);
 }
 
@@ -158,7 +155,7 @@ pub(super) fn draw_whole(f: &mut Frame, area: Rect, app: &mut App, seen: &Seen) 
         lines.push(Line::raw(""));
         lines.extend(legend::lines(app, seen, about.width as usize, usize::MAX, app.now()).lines);
     }
-    let total = rows(&lines, about.width as usize) as u16;
+    let total = lines.len() as u16;
     let last = total.saturating_sub(about.height);
     // Another cell is described from its first row on.
     let cursor = app.hex.as_ref().map(|h| h.cursor).or(app.grid.cursor);
@@ -175,11 +172,11 @@ pub(super) fn draw_whole(f: &mut Frame, area: Rect, app: &mut App, seen: &Seen) 
     drop_to_fit(&mut title, inner.width as usize, |parts| parts.iter().map(|(_, part)| part.chars().count()).sum());
     let title: String = title.into_iter().map(|(_, part)| part).collect();
     f.render_widget(Block::bordered().title(title).border_style(faint()), area);
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((view.scroll, 0)), about);
+    f.render_widget(Paragraph::new(lines).scroll((view.scroll, 0)), about);
 }
 
 /// What there is to say of the cursor's cell, or of the byte under the hex
-/// cursor, in lines of `width` columns. Of a call stack, as much as the
+/// cursor, in rows of `width` columns. Of a call stack, as much as the
 /// `height` rows there are for all of it leave (see [`stack_shown`]).
 fn description(app: &App, seen: &Seen, width: usize, height: usize, limits: Limits) -> Vec<Line<'static>> {
     let mut lines: Vec<Line> = Vec::new();
@@ -198,10 +195,10 @@ fn description(app: &App, seen: &Seen, width: usize, height: usize, limits: Limi
         if app.hex.is_some() {
             lines.extend(value_lines(app, &seen.hex_bytes, seen.hex_word, width));
         } else {
-            lines.push(kv("cell", format!("{} [{:#x} …", format_size(cell_bytes), cursor)));
-            lines.push(kv("", format!("…{cell_end:#x})")));
+            lines.push(kv("cell", format!("{} at {cursor:#x}", format_size(cell_bytes))));
+            lines.push(kv("", format!("…{cell_end:#x}")));
             if app.cursor_fold().is_some() {
-                lines.push(kv("folded", "into one line (u unfolds)"));
+                lines.push(kv("folded", "into one line (u: unfold)"));
             }
         }
         if let Some((start, end)) = app.selected_range().filter(|_| app.hex.is_none()) {
@@ -221,7 +218,7 @@ fn description(app: &App, seen: &Seen, width: usize, height: usize, limits: Limi
         match shown {
             Some(v) => {
                 if at_start.is_none() {
-                    lines.push(Line::styled(format!("(cell start {}; first mapping in it)", app.unmapped()), dim()));
+                    lines.push(Line::styled("(first mapping in this cell)", dim()));
                 }
                 lines.push(Line::from(vec![
                     Span::styled("mapping ", dim()),
@@ -276,12 +273,12 @@ fn description(app: &App, seen: &Seen, width: usize, height: usize, limits: Limi
                             lines.push(kv("THP", format_size_short(u.anon_huge)));
                         }
                     }
-                    None if app.view().has_usage() => lines.push(kv("RSS", "changed since last smaps sample")),
-                    None => lines.push(kv("RSS", "no smaps sample (disabled or pending)")),
+                    None if app.view().has_usage() => lines.push(kv("RSS", "not measured since it changed")),
+                    None => lines.push(kv("RSS", "not measured (off, or not yet)")),
                 }
             }
             None => {
-                lines.push(Line::styled(format!("nothing {} in this cell", app.mapped()), dim()));
+                lines.push(Line::styled(format!("nothing is {} in this cell", app.mapped()), dim()));
                 if let Some(p) = app.view().prev_vma(cursor) {
                     lines.push(kv("before", format!("{} ends", p.display_name())));
                     lines.push(kv("", format!("{} below", format_size(cursor.saturating_sub(p.end)))));
@@ -312,7 +309,7 @@ fn description(app: &App, seen: &Seen, width: usize, height: usize, limits: Limi
     } else {
         lines.push(Line::styled("no data yet", dim()));
     }
-    lines
+    lines.into_iter().flat_map(|line| wrapped(line, width)).collect()
 }
 
 /// The number in the first `n` of `bytes`, 8 at most, the least significant
@@ -375,7 +372,7 @@ pub(super) fn selection_totals(app: &App, start: u64, end: u64) -> [Option<Strin
     [
         Some(format!("{} mapped", format_size_short(mapped))),
         scanned.then(|| format!("{} in RAM", format_size_short(residency.resident_bytes(start, end)))),
-        blocks.map(|s| format!("heap {} in {} blocks", format_size_short(s.allocated), s.count)),
+        blocks.map(|s| format!("heap {} in {}", format_size_short(s.allocated), counted(s.count, "block"))),
     ]
 }
 
@@ -384,13 +381,13 @@ fn selection_lines(app: &App, start: u64, end: u64) -> Vec<Line<'static>> {
     let mark = Style::new().fg(to_color(CURSOR_RGB, app.truecolor)).bold();
     let mut lines = vec![
         Line::from(vec![Span::styled(format!("{:<8}", "select"), mark), Span::raw(format!("{start:#x}"))]),
-        kv("", format!("…{end:#x}) {}", format_size(end - start))),
+        kv("", format!("…{end:#x}  {}", format_size(end - start))),
     ];
     let [mapped, in_ram, heap] = selection_totals(app, start, end);
     lines.push(kv("", mapped.into_iter().chain(in_ram).collect::<Vec<_>>().join(", ")));
     lines.extend(heap.map(|total| kv("", total)));
-    lines.push(kv("keys", "Z fit · B its history"));
-    lines.push(kv("", "p who points in · v, Esc end"));
+    lines.push(kv("keys", "Z: fit to screen · B: history"));
+    lines.push(kv("", "p: pointers into it · Esc: end"));
     lines
 }
 
@@ -456,7 +453,7 @@ fn block_lines(app: &App, start: u64, end: u64, width: usize, room: usize, limit
     let blocks = if count == 1 { "1 block".to_string() } else { format!("{count} blocks") };
     lines.push(kv(
         "heap",
-        format!("{} in {blocks}, {} known free", format_size_short(s.allocated), format_size_short(s.known_free)),
+        format!("{} in {blocks}, {} free", format_size_short(s.allocated), format_size_short(s.known_free)),
     ));
     if end - start > BLOCK_LIST_MAX_CELL {
         lines.extend(mostly(app, start, end).map(|who| kv("mostly", clip(&who, width.saturating_sub(8)))));
@@ -468,7 +465,7 @@ fn block_lines(app: &App, start: u64, end: u64, width: usize, room: usize, limit
     // So many blocks at a time, the picked one among them.
     let first = (picked + 1).saturating_sub(limits.blocks);
     if first > 0 {
-        lines.push(Line::styled(format!("… {first} blocks before"), dim()));
+        lines.push(Line::styled(format!("… {first} more blocks before"), dim()));
     }
     for (i, b) in blocks.iter().enumerate().skip(first).take(limits.blocks) {
         // A block a heap walk found has no age, thread or site of its own.
@@ -479,10 +476,10 @@ fn block_lines(app: &App, start: u64, end: u64, width: usize, room: usize, limit
             }
             (Some(pool), _) => (format!("pool {pool} t{}", b.tid), site_text(heap, b.stack)),
             (None, WALKED) => {
-                (format!("found by the walk +{:.1}s", app.timeline.rel(b.born_ns)), site_name(heap, b.stack))
+                (format!("from the heap walk at +{:.1}s", app.timeline.rel(b.born_ns)), site_name(heap, b.stack))
             }
             (None, TCACHE_STRUCT) => (
-                format!("found by the walk +{:.1}s", app.timeline.rel(b.born_ns)),
+                format!("from the heap walk at +{:.1}s", app.timeline.rel(b.born_ns)),
                 format!("glibc's per-thread cache of thread {}", thread_label(app, b.tid)),
             ),
             (None, _) => {
@@ -513,7 +510,7 @@ fn block_lines(app: &App, start: u64, end: u64, width: usize, room: usize, limit
     let free: Vec<_> = heap.walked_free_in(start, end).collect();
     for &(s, e, state) in free.iter().take(2) {
         let walk = heap.last_walk.filter(|_| app.core.is_none());
-        let at = walk.map(|w| format!(", as the walk at +{:.1}s found it", app.timeline.rel(w.ts_ns)));
+        let at = walk.map(|w| format!(" at the heap walk (+{:.1}s)", app.timeline.rel(w.ts_ns)));
         lines.push(Line::from(vec![
             Span::styled(format!("{s:#x} "), Style::new().fg(Color::White)),
             Span::raw(format!("{} free", format_size_short(e - s))),
@@ -581,7 +578,7 @@ fn call_stack_lines(
     if let Some(end) = stack_end(&st, rows.len(), shown) {
         lines.push(Line::styled(clip(&end, width), dim()));
     } else if !st.is_named() {
-        lines.push(Line::styled("  (naming the frames…)", dim()));
+        lines.push(Line::styled("  (looking up the names…)", dim()));
     }
     lines
 }
@@ -616,9 +613,9 @@ fn stack_end(st: &mlv_core::stacks::Stack, rows: usize, shown: usize) -> Option<
     let n = st.frames.len();
     match (more, st.cut) {
         (0, false) => None,
-        (0, true) => Some(format!("  … cut at {n} frames: the callers above not kept")),
+        (0, true) => Some(format!("  … the stack is cut at {n} frames")),
         (more, false) => Some(format!("  … {more} more callers")),
-        (more, true) => Some(format!("  … {more} more callers, cut at {n} frames: those above not kept")),
+        (more, true) => Some(format!("  … {more} more callers, cut at {n} frames")),
     }
 }
 
@@ -646,7 +643,7 @@ fn origin_lines(app: &App, start: u64, end: u64, most: usize, width: usize, room
     ];
     let Some(st) = view.heap().stack(o.stack).filter(|st| most > 0 && !st.frames.is_empty()) else { return lines };
     if st.cut {
-        lines.push(kv("", format!("its stack cut at {} frames", st.frames.len())));
+        lines.push(kv("", format!("call stack cut at {} frames", st.frames.len())));
     }
     // The call site's row: the place of its function among the stack's.
     let site = view.call_site(o.stack).and_then(|site| st.lines().position(|l| l == site));
@@ -673,8 +670,8 @@ pub(super) fn free_chunk_place(app: &App, state: ChunkState) -> String {
     match state {
         ChunkState::Tcache { tid } if tid != 0 => format!("in the cache (tcache) of thread {}", thread_label(app, tid)),
         ChunkState::Tcache { .. } => "in a thread's cache (tcache)".into(),
-        ChunkState::Binned => "in a bin of its arena".into(),
-        ChunkState::Top => "the top of its arena, where new chunks are cut".into(),
+        ChunkState::Binned => "in a free list (bin) of its arena".into(),
+        ChunkState::Top => "at the top of its arena, where new blocks are taken from".into(),
         other => other.describe(),
     }
 }
@@ -687,7 +684,7 @@ fn stack_lines(app: &App, cursor: u64, v: &mlv_core::Vma) -> Vec<Line<'static>> 
         let t = app.view().threads().get(&tid)?;
         let now = t.sp.filter(|sp| *sp <= top).map(|sp| format_size_short(top - sp))?;
         let deepest = t.sp_lowest.filter(|sp| *sp <= top).map(|sp| format_size_short(top - sp)).unwrap_or_default();
-        Some(kv("depth", format!("{now} now, {deepest} deepest")))
+        Some(kv("depth", format!("{now} now, {deepest} at most")))
     };
     if v.name.as_deref() == Some("[stack]") {
         lines.push(kv("thread", format!("{} (main)", thread_label(app, app.target.pid))));
@@ -697,10 +694,10 @@ fn stack_lines(app: &App, cursor: u64, v: &mlv_core::Vma) -> Vec<Line<'static>> 
     let Some(st) = app.view().stack_in_mapping_of(cursor) else { return lines };
     let who = match st.owner {
         Some(tid) => thread_label(app, tid),
-        None => format!("none: cached by glibc (last {})", thread_label(app, st.last_owner)),
+        None => format!("none now, kept by glibc (was {})", thread_label(app, st.last_owner)),
     };
     if cursor >= st.end {
-        lines.push(kv("part", "thread descriptor and static TLS"));
+        lines.push(kv("part", "thread descriptor and TLS data"));
     } else if st.exact {
         lines.push(kv("part", format!("thread stack, {}", format_size_short(st.end - st.start))));
     } else {
@@ -720,14 +717,14 @@ fn held_lines(app: &App, v: &mlv_core::Vma) -> Vec<Line<'static>> {
     let Some(m) = app.core.as_ref().and_then(|c| c.mapping(v.start)) else { return Vec::new() };
     let mut lines = Vec::new();
     if m.as_loaded {
-        lines.push(kv("perm", "from its file's headers"));
+        lines.push(kv("perm", "from the file's headers"));
     } else if !m.access_known() {
-        lines.push(kv("perm", "? is not told by the core file"));
+        lines.push(kv("perm", "?: the core file does not say"));
     }
     if m.no_access() {
         return lines;
     }
-    let parts = [(m.held, "in the core file"), (m.from_file, "from the file mapped"), (m.unknown(), "not known:")];
+    let parts = [(m.held, "in the core file"), (m.from_file, "from the mapped file"), (m.unknown(), "not known:")];
     for (i, (bytes, what)) in parts.into_iter().filter(|(bytes, _)| *bytes > 0).enumerate() {
         lines.push(kv(if i == 0 { "bytes" } else { "" }, format!("{} {what}", format_size_short(bytes))));
     }
@@ -744,7 +741,7 @@ pub(super) fn page_state(app: &App, page: u64) -> String {
     } else if f.has(PageFlags::SWAPPED) {
         parts.push("swapped out");
     } else {
-        parts.push("not resident");
+        parts.push("not in RAM");
     }
     if f.has(PageFlags::FILE) {
         parts.push("file/shared");
@@ -767,7 +764,7 @@ fn page_lines(app: &App, start: u64, end: u64) -> Vec<Line<'static>> {
         let memory = app.memory.as_deref().filter(|_| end - start <= PAGE_SIZE && core.known_in(start, end) > 0);
         return match memory.and_then(|m| m.written(start, end)) {
             Some(parts) if parts.is_empty() => {
-                vec![kv("page", "zeros: a hole in the core file,"), kv("", "never touched, or a guard page")]
+                vec![kv("page", "zeros: not in the core file"), kv("", "(never used, or a guard page)")]
             }
             _ => Vec::new(),
         };
@@ -792,7 +789,7 @@ fn page_lines(app: &App, start: u64, end: u64) -> Vec<Line<'static>> {
         }
     }
     if c.known < mapped_pages {
-        extra.push(format!("{} unscanned", mapped_pages - c.known));
+        extra.push(format!("{} not scanned yet", mapped_pages - c.known));
     }
     if !extra.is_empty() {
         out.push(kv("", extra.join(", ")));
@@ -828,7 +825,7 @@ fn error_lines(app: &App, start: u64, end: u64, width: usize) -> Vec<Line<'stati
         }
         HeapErrorKind::DoubleFree { first: None } => {
             lines.push(Line::styled(
-                "the free before is older than the heap keeps: B tells the address's history",
+                "memlive no longer knows about the first free. Press B for the history of this address.",
                 dim(),
             ));
         }

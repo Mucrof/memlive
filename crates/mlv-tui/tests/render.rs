@@ -28,7 +28,7 @@ fn sample_app() -> App {
         cmdline: "./demo --level 3".into(),
         launched: true,
         residency: "PAGEMAP_SCAN".into(),
-        events: "polling /proc 10 Hz".into(),
+        events: "/proc, read 10 times per second".into(),
         parent: None,
         ..TargetSummary::default()
     });
@@ -90,7 +90,7 @@ fn a_cell_with_one_page_mapped_at_its_end_is_described_by_that_page() {
     }
     app.handle_key(KeyEvent::from(KeyCode::Enter));
     let screen = render(&mut app, 120, 30);
-    assert!(screen.contains("cell    8 KiB [0x70000000"), "a cell that begins a page before");
+    assert!(screen.contains("cell    8 KiB at 0x70000000"), "a cell that begins a page before");
     assert!(screen.contains("page    in RAM"));
 }
 
@@ -136,7 +136,7 @@ fn sixteen_bytes_a_cell_is_named_and_the_ruler_counts_bytes() {
         app.handle_key(KeyEvent::from(KeyCode::Char('+')));
     }
     let screen = render(&mut app, 120, 30);
-    assert!(screen.contains("cell 16 B (malloc granule)"));
+    assert!(screen.contains("cell 16 B (malloc alignment)"));
     assert!(screen.contains("+0x80") && screen.contains("+0x100"), "below a page: hex offsets");
 }
 
@@ -161,10 +161,13 @@ fn help_scrolls_to_its_end() {
     use ratatui::crossterm::event::{KeyCode, KeyEvent};
     let mut app = sample_app();
     app.tab = Tab::Help;
-    assert!(!render(&mut app, 120, 30).contains("quit (a launched program is terminated)"));
+    assert!(!render(&mut app, 120, 30).contains("Quit. If memlive started the program, the program ends too."));
     app.handle_key(KeyEvent::from(KeyCode::End));
     let screen = render(&mut app, 120, 30);
-    assert!(screen.contains("quit (a launched program is terminated)"), "the last line is reachable");
+    assert!(
+        screen.contains("Quit. If memlive started the program, the program ends too."),
+        "the last line is reachable"
+    );
     app.handle_key(KeyEvent::from(KeyCode::Home));
     assert!(render(&mut app, 120, 30).contains("Reading the map"));
 }
@@ -178,10 +181,10 @@ fn help_names_every_tab_by_its_number() {
     app.tab = Tab::Help;
     app.handle_key(KeyEvent::from(KeyCode::End));
     let screen = render(&mut app, 120, 30);
-    let tabs = "switch tabs: 1 Map, 2 Mappings, 3 Sites, 4 Threads, 5 Events, 6 Stats, 7 Malloc, 8 Help";
+    let tabs = "Switch tabs: 1 Map, 2 Mappings, 3 Sites, 4 Threads, 5 Events, 6 Stats, 7 Malloc, 8 Help";
     assert!(screen.contains(tabs), "the tabs are named");
     assert_eq!(Tab::ALL.len(), 8, "a new tab needs its name in this test");
-    assert!(screen.contains("? or Esc goes back to the tab it was opened from"));
+    assert!(screen.contains("Show this help. Press ? or Esc to go back."));
 }
 
 /// A busy header at 120 columns: the heap, the calls a second and what
@@ -200,7 +203,7 @@ fn a_busy_header_at_120_columns_shows_the_cost_per_call() {
     events.push(agent(1_000_000_000, cost(1_000_000)));
     events.push(agent(2_000_000_000, cost(2_200_000)));
     app.ingest(Message::Events(events));
-    app.target.events = "agent (malloc, mmap) + polling /proc 10 Hz (eBPF needs root)".into();
+    app.target.events = "agent (malloc, mmap) + /proc, read 10 times per second (eBPF needs root)".into();
     let screen = render(&mut app, 120, 44);
     let header = screen.lines().nth(1).unwrap();
     assert!(header.contains("heap ") && header.contains("in 2000 blocks"), "{header}");
@@ -627,7 +630,7 @@ fn the_inspector_counts_bytes_below_a_page() {
     app.grid.bytes_per_cell = 16;
     app.jump_to(arena + 0x40);
     let screen = render(&mut app, 140, 40);
-    assert!(screen.contains("16B in 1 block, 0B known free"), "the block that holds the cell");
+    assert!(screen.contains("16B in 1 block, 0B free"), "the block that holds the cell");
     assert!(screen.contains("0x7f0000000010 200B"), "and the inspector lists it");
     app.handle_key(KeyEvent::from(KeyCode::Char('v')));
     for _ in 0..3 {
@@ -659,7 +662,7 @@ fn the_inspector_says_that_a_stack_was_cut() {
     let screen = render(&mut app, 160, 50);
     assert!(screen.contains("stack   0x7f0000000010, cut at 16"), "said where the stack starts: {screen}");
     assert!(screen.contains("eval_frame_11"), "the frames shown");
-    assert!(screen.contains("… 4 more callers, cut at 16 frames: those above not kept"), "{screen}");
+    assert!(screen.contains("… 4 more callers, cut at 16 frames"), "{screen}");
     // A call path of the site in the Sites tab says so before its callers.
     app.tab = Tab::Sites;
     app.handle_key(ratatui::crossterm::event::KeyEvent::from(ratatui::crossterm::event::KeyCode::Char('l')));
@@ -802,7 +805,7 @@ fn the_whole_inspector_gives_the_map_back_as_it_was() {
     assert!(app.hex.is_some() && !app.inspector.open, "the hex view is not covered");
     press(&mut app, KeyCode::Char('e'));
     let screen = render(&mut app, 80, 24);
-    assert!(screen.contains("behind a byte:") && screen.contains("mapping "), "what the hex view shows: {screen}");
+    assert!(screen.contains("byte background:") && screen.contains("mapping "), "what the hex view shows: {screen}");
     press(&mut app, KeyCode::Char('x'));
     assert!(app.hex.is_none() && !app.inspector.open, "x closes the hex view to the map");
     // From another tab: Help goes back to the inspector, a mapping is shown
@@ -959,13 +962,13 @@ fn a_heap_walk_turns_unknown_memory_into_blocks_and_free_chunks() {
     let heap_row = screen.lines().find(|l| l.contains("555555570000 ")).expect("the brk heap's row");
     assert!(!heap_row.contains('╱'), "nothing in the brk heap is unknown any more: {heap_row}");
     assert!(screen.contains("blocks from before tracing (heap walk)"), "the legend's entry for them");
-    assert!(screen.contains("found by the walk") && screen.contains("(allocated before tracing)"));
+    assert!(screen.contains("from the heap walk at +") && screen.contains("(allocated before tracing)"));
     app.jump_to(heap + 0x2000);
     let screen = render(&mut app, 140, 40);
     assert!(screen.contains("in the cache (tcache) of thread 4242"), "where the free chunk is kept");
     app.tab = Tab::Stats;
     let screen = render(&mut app, 140, 30);
-    assert!(screen.contains("heap walk +") && screen.contains("1 block from before tracing found"));
+    assert!(screen.contains("heap walk at +") && screen.contains(" 1 block from before tracing,"));
     assert!(screen.contains("main arena (brk heap) ") && !screen.contains("main arena (brk heap) *"), "complete");
 }
 
@@ -976,7 +979,7 @@ fn the_minimap_shows_the_whole_space_in_braille() {
     let mut app = sample_app();
     app.handle_key(ratatui::crossterm::event::KeyEvent::from(ratatui::crossterm::event::KeyCode::Char('M')));
     let screen = render(&mut app, 160, 50);
-    assert!(screen.contains("minimap · a dot is"), "its title");
+    assert!(screen.contains("minimap · 1 dot = "), "its title");
     assert!(screen.contains("lit: mapped (no page scanned)"), "without residency, dots show mapped memory");
     assert!(screen.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c)), "lit braille dots");
     app.handle_key(ratatui::crossterm::event::KeyEvent::from(ratatui::crossterm::event::KeyCode::Char('M')));
@@ -1082,10 +1085,10 @@ fn the_sharing_view_tells_private_pages_from_shared_ones() {
     let screen = render(&mut app, 160, 40);
     for label in [
         "color: sharing (copy-on-write)",
-        "private: this process alone",
-        "shared with one other (fork, copy-on-write)",
-        "shared with more mappings",
-        "shared, how widely unknown",
+        "private: only in this process",
+        "shared with 1 other (after a fork)",
+        "shared with several mappings",
+        "shared, unknown with how many",
         "not in RAM, or not scanned yet",
     ] {
         assert!(screen.contains(label), "{label}");
@@ -1162,7 +1165,7 @@ fn what_a_heap_walk_left_out_is_logged_as_it_comes() {
     let path = std::env::temp_dir().join(format!("memlive-tui-test-{}-walk.log", std::process::id()));
     let log = mlv_tui::messages::MessageLog::new(std::fs::File::create(&path).unwrap(), || 0);
     let mut app = sample_app().with_log(log);
-    let part = "arena at 0x7f0000000000: a thread held its lock at every try; not walked";
+    let part = "the arena at 0x7f0000000000: a thread was using it at every try";
     let walk = mlv_core::walk::HeapWalk { skipped: vec![part.into()], ..Default::default() };
     app.ingest(Message::Events(vec![Event::new(5, Source::Walker, Body::HeapWalk(Arc::new(walk)))]));
     let logged = std::fs::read_to_string(&path).unwrap();
@@ -1181,11 +1184,15 @@ fn warnings_given_at_start_are_listed_in_help() {
     let mut app = sample_app();
     let start = 1_000_000_000;
     app.ingest(Message::Events(vec![
-        Event::new(start, Source::Launcher, Body::Collection { method: "agent (malloc) + polling /proc 10 Hz".into() }),
+        Event::new(
+            start,
+            Source::Launcher,
+            Body::Collection { method: "agent (malloc) + /proc, read 10 times per second".into() },
+        ),
         Event::warning(
             start,
             Collector::Setup,
-            "--alloc state needs eBPF (root); the agent reports every call instead",
+            "--alloc state needs eBPF (root), so the agent reports every call instead",
         ),
         Event::warning(start, Collector::Setup, "the agent reports every call: --min-alloc applies to eBPF"),
     ]));
@@ -1197,8 +1204,8 @@ fn warnings_given_at_start_are_listed_in_help() {
     app.tab = Tab::Help;
     let screen = render(&mut app, 220, 40);
     assert!(screen.contains("This session"), "{screen}");
-    assert!(screen.contains("collection     agent (malloc) + polling /proc 10 Hz"), "{screen}");
-    assert!(screen.contains("setting up: --alloc state needs eBPF (root); the agent reports every call instead"));
+    assert!(screen.contains("data from      agent (malloc) + /proc, read 10 times per second"), "{screen}");
+    assert!(screen.contains("setting up: --alloc state needs eBPF (root), so the agent reports every call instead"));
     assert!(screen.contains("setting up: the agent reports every call: --min-alloc applies to eBPF"), "{screen}");
     assert_eq!(app.unread(), 0, "opening Help read them");
     app.tab = Tab::Map;
@@ -1456,7 +1463,7 @@ fn reserved_memory_and_the_agents_rings_fold_into_a_line_each() {
     assert!(line(&screen, "┄ 63.8 MiB reserved, no access ┄").is_some(), "the arena's reservation is one line");
     app.jump_to(0x7f00_101a_0000);
     let screen = render(&mut app, 120, 40);
-    let agent = "380.5 MiB of memlive's agent, not the program's (112K in RAM)";
+    let agent = "380.5 MiB used by memlive's agent, not by the program (112K in RAM)";
     let y = line(&screen, agent).expect("the agent's rings are one line");
     assert!(!screen.contains("folded"), "the cursor is not on a fold");
     let hits = app.grid_hits.clone().expect("a map drawn");
@@ -1465,7 +1472,7 @@ fn reserved_memory_and_the_agents_rings_fold_into_a_line_each() {
     assert_eq!(app.grid.cursor, Some(rings));
     let screen = render(&mut app, 120, 40);
     assert!(screen.contains(&format!("[ {agent} ]")), "the fold under the cursor is bracketed");
-    assert!(screen.contains("folded  into one line (u unfolds)"));
+    assert!(screen.contains("folded  into one line (u: unfold)"));
     assert!(screen.contains("memlive-agent-rings"), "the inspector names the mapping");
     // The wheel zooms there too, and back.
     let turn = |app: &mut App, kind| {
@@ -1477,7 +1484,7 @@ fn reserved_memory_and_the_agents_rings_fold_into_a_line_each() {
     assert_eq!(turn(&mut app, MouseEventKind::ScrollUp), (4 << 10, Some(rings)));
     app.handle_key(KeyEvent::from(KeyCode::Char('u')));
     let screen = render(&mut app, 120, 40);
-    assert!(!screen.contains("not the program's") && !screen.contains("reserved, no access"), "nothing folds");
+    assert!(!screen.contains("not by the program") && !screen.contains("reserved, no access"), "nothing folds");
     assert!(screen.contains("7f0020000000"), "the rings' own rows");
 }
 
@@ -1502,12 +1509,12 @@ fn the_label_of_a_fold_fits_the_map() {
         folds.map(|l| l.split('│').nth(1).unwrap().trim_matches([' ', '┄']).to_string()).collect()
     };
     let shown = labels(200);
-    assert_eq!(shown[1], "512 MiB of memlive's agent, not the program's (112K in RAM)");
-    assert!(shown[2].ends_with("unmapped (end of user space; hole and kernel half)"), "{shown:?}");
+    assert_eq!(shown[1], "512 MiB used by memlive's agent, not by the program (112K in RAM)");
+    assert!(shown[2].ends_with("unmapped (end of user space, then the kernel's half)"), "{shown:?}");
     let shown = labels(110);
-    assert_eq!(shown[1], "512 MiB of memlive's agent (112K in RAM)");
+    assert_eq!(shown[1], "512 MiB used by memlive (112K in RAM)");
     assert!(shown[2].ends_with("unmapped (end of user space)"), "{shown:?}");
-    assert_eq!(labels(42)[1], "512 MiB of memlive's agent");
+    assert_eq!(labels(42)[1], "512 MiB used by memlive");
 }
 
 /// Text from the program reaches no cell with what a terminal would act on:
@@ -1523,7 +1530,7 @@ fn text_from_the_program_cannot_drive_the_terminal() {
         cmdline: format!("./{hostile} --level {hostile}"),
         launched: true,
         residency: "PAGEMAP_SCAN".into(),
-        events: "polling /proc 10 Hz".into(),
+        events: "/proc, read 10 times per second".into(),
         parent: None,
         ..TargetSummary::default()
     });

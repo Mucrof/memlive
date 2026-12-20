@@ -77,7 +77,7 @@ pub(super) fn set_up(servers: Vec<String>, awaited: Option<Awaited>) -> Result<(
     let fetched = cache_directory(user);
     let fetch = match &fetched {
         _ if servers.is_empty() => None,
-        None => bail!("no place for debug files fetched: your home directory is not known"),
+        None => bail!("memlive does not know your home directory, so it has no place for downloaded debug files"),
         Some(cache) => Some(FETCHER.get_or_init(|| Fetcher::new(servers, cache.clone(), user, awaited)) as &dyn Fetch),
     };
     DebugFiles { fetched, fetch }.set_for_process();
@@ -107,12 +107,12 @@ pub(super) fn servers(option: Option<&str>) -> Result<Vec<String>> {
     let servers = if urls.is_empty() { known_servers() } else { named(urls).context(by)? };
     if servers.is_empty() {
         bail!(
-            "{by}: which server to ask is not known: neither DEBUGINFOD_URLS nor /etc/debuginfod names one that \
-             speaks HTTPS; name one, as --debuginfod=https://debuginfod.elfutils.org"
+            "{by}: memlive does not know which server to ask. There is none with HTTPS in DEBUGINFOD_URLS or \
+             /etc/debuginfod. Give one, for example --debuginfod=https://debuginfod.elfutils.org"
         );
     }
     if !has_curl() {
-        bail!("{by}: memlive fetches debug files with curl, which is not installed");
+        bail!("{by}: memlive needs curl to download debug files, but curl is not installed");
     }
     Ok(servers)
 }
@@ -122,7 +122,10 @@ fn named(urls: &str) -> Result<Vec<String>> {
     let each = urls.split(|c: char| c.is_whitespace() || c == ',').filter(|url| !url.is_empty());
     each.map(|url| match is_safe(url) {
         true => Ok(url.trim_end_matches('/').to_string()),
-        false => bail!("takes URLs of servers, as https://HOST, or http:// on this machine alone, not {url}"),
+        false => bail!(
+            "{url} is not a server that memlive can use. Write https://HOST (http:// only works for this \
+                        machine)"
+        ),
     })
     .collect()
 }
@@ -222,7 +225,13 @@ impl Fetch for Fetcher {
                 Ok(_) => asked.threads += 1,
                 Err(e) if asked.threads == 0 => {
                     asked.queue.clear();
-                    asked.outcomes.insert(id.to_vec(), Some(Outcome::Failed(format!("no thread to fetch it: {e}"))));
+                    asked.outcomes.insert(
+                        id.to_vec(),
+                        Some(Outcome::Failed(format!(
+                            "cannot start a thread to \
+                                                                                     download it: {e}"
+                        ))),
+                    );
                 }
                 // Those that run take it.
                 Err(_) => {}
@@ -242,7 +251,7 @@ impl Fetch for Fetcher {
         let enough = || awaited.enough.load(Ordering::Relaxed);
         let since = self.waiting_since.get_or_init(|| {
             if !enough() {
-                say!("waiting for debug files from {}; Ctrl-C goes on without them", self.from);
+                say!("downloading debug files from {} (press Ctrl-C to continue without them)", self.from);
             }
             Instant::now()
         });
@@ -306,7 +315,7 @@ impl Fetcher {
     /// Whether `server` had the file, which is then in `dir`.
     fn fetch_from(&self, server: &str, name: &str, id: &[u8], dir: &Path) -> Result<bool> {
         let url = format!("{server}/buildid/{name}/debuginfo");
-        let part = Part::new(dir, self.owner).with_context(|| format!("writing to {}", dir.display()))?;
+        let part = Part::new(dir, self.owner).with_context(|| format!("cannot write to {}", dir.display()))?;
         for attempt in 1.. {
             match self.curl(&url, &part.file)? {
                 Got::All => break,
@@ -318,9 +327,9 @@ impl Fetcher {
         let file = MappedFile::of(part.file.try_clone()?)?;
         let is_it = ElfHeaders::read(&file).is_some_and(|h| h.build_id() == Some(id));
         if !is_it {
-            bail!("what debuginfod sent is another file");
+            bail!("debuginfod sent a different file");
         }
-        part.keep(&dir.join("debuginfo")).with_context(|| format!("keeping it in {}", dir.display()))?;
+        part.keep(&dir.join("debuginfo")).with_context(|| format!("cannot save it in {}", dir.display()))?;
         Ok(true)
     }
 
@@ -374,7 +383,7 @@ impl Fetcher {
                 }
             });
         }
-        let mut child = curl.spawn().context("starting curl")?;
+        let mut child = curl.spawn().context("cannot start curl")?;
         let status = self.status_of(&mut child)?;
         let mut said = String::new();
         if let Some(stderr) = child.stderr.take() {
@@ -384,17 +393,17 @@ impl Fetcher {
         // older ones. Nothing else of what it says is passed on: it names servers
         // and proxies.
         let answer = said.rsplit_once("error: ").and_then(|(_, code)| code.split_whitespace().next());
-        let answers = |code: &str| format!("debuginfod answers {code}");
+        let answers = |code: &str| format!("debuginfod answered {code}");
         Ok(match (status.code(), answer.unwrap_or_default()) {
             (Some(0), _) => Got::All,
             (Some(22), "404") => Got::NotThere,
             (Some(22), code @ ("408" | "425" | "429" | "500" | "502" | "503" | "504")) => Got::Busy(answers(code)),
             (Some(22), code) => Got::Nothing(answers(code)),
             (Some(63), _) => Got::Nothing(too_large(most)),
-            (Some(23), _) => Got::Nothing("it could not be written".into()),
+            (Some(23), _) => Got::Nothing("memlive could not save it".into()),
             (Some(code), _) => Got::Nothing(format!("debuginfod {} (curl: {code})", trouble(code))),
             (None, _) if status.signal() == Some(libc::SIGXFSZ) => Got::Nothing(too_large(most)),
-            (None, _) => Got::Nothing(format!("curl ended by {status}")),
+            (None, _) => Got::Nothing(format!("curl failed ({status})")),
         })
     }
 
@@ -436,9 +445,9 @@ fn trouble(code: i32) -> &'static str {
     match code {
         5..=7 => "cannot be reached",
         28 => "takes too long",
-        1 | 47 => "sends on to where memlive does not ask",
-        35 | 51 | 58..=60 | 77 | 80 | 83 | 90 | 91 => "gives no secure connection",
-        _ => "broke off",
+        1 | 47 => "redirects to an address that memlive does not use",
+        35 | 51 | 58..=60 | 77 | 80 | 83 | 90 | 91 => "has no secure connection",
+        _ => "closed the connection too early",
     }
 }
 
@@ -612,10 +621,10 @@ mod tests {
             ("none", vec![answer("404 Not Found", b"")], Ok(Outcome::None), 1),
             ("busy", vec![answer("503 Service Unavailable", b""), answer("200 OK", &file)], Ok(Outcome::Here), 2),
             ("stays-busy", vec![answer("503 Service Unavailable", b"")], failed("503"), 2),
-            ("another", vec![answer("200 OK", &other)], failed("another file"), 1),
-            ("text", vec![answer("200 OK", b"<html>log in first</html>")], failed("another file"), 1),
+            ("another", vec![answer("200 OK", &other)], failed("a different file"), 1),
+            ("text", vec![answer("200 OK", b"<html>log in first</html>")], failed("a different file"), 1),
             ("forbidden", vec![answer("403 Forbidden", b"")], failed("403"), 1),
-            ("plain-http-elsewhere", vec![answer(&moved, b"")], failed("sends on"), 1),
+            ("plain-http-elsewhere", vec![answer(&moved, b"")], failed("redirects"), 1),
         ];
         for (case, answers, wanted, requests) in cases {
             let server = Server::start(answers);

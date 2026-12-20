@@ -69,8 +69,7 @@ pub(super) fn draw_mappings(f: &mut Frame, area: Rect, app: &mut App) {
             ListRow { cells, style: Style::new() }
         })
         .collect();
-    let title =
-        format!(" mappings · {total} · sorted by {} (s) · Enter shows it on the map ", app.mappings.sort.label());
+    let title = format!(" mappings · {total} · sorted by {} (s) · Enter: show on map ", app.mappings.sort.label());
     let listing = Listing {
         title,
         list: Some(List::Mappings),

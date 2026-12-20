@@ -21,7 +21,7 @@ pub const ZOOM_FACTOR: u64 = 4;
 /// the name the header gives each: a huge page, a page, and the 16 bytes
 /// that glibc's malloc aligns blocks to, where a cell holds bytes of at
 /// most one of glibc's blocks.
-pub const ZOOM_STOPS: [(u64, &str); 3] = [(2 << 20, "huge page"), (4096, "page"), (16, "malloc granule")];
+pub const ZOOM_STOPS: [(u64, &str); 3] = [(2 << 20, "huge page"), (4096, "page"), (16, "malloc alignment")];
 
 /// The finest granularity `+` reaches: malloc's granule. `=` goes finer,
 /// down to [`MIN_BYTES_PER_CELL`].
@@ -80,8 +80,8 @@ impl Landing {
     pub fn note(self) -> Option<&'static str> {
         match self {
             Landing::Data => None,
-            Landing::Mapped => Some("zoom in to first mapped"),
-            Landing::Address => Some("zoom in keeps address"),
+            Landing::Mapped => Some("zoom in: first mapped"),
+            Landing::Address => Some("zoom in: same address"),
         }
     }
 
@@ -89,10 +89,11 @@ impl Landing {
     fn describe(self) -> &'static str {
         match self {
             Landing::Data => {
-                "zooming in lands on the cell's first data: a live block in the heap, mapped memory elsewhere"
+                "when you zoom in, the cursor goes to the first data in the cell: a live block in the heap, mapped \
+                 memory elsewhere"
             }
-            Landing::Mapped => "zooming in lands on the cell's first mapped byte, whatever the mapping holds",
-            Landing::Address => "zooming in keeps the cursor's address, whatever its new cell holds",
+            Landing::Mapped => "when you zoom in, the cursor goes to the first mapped byte in the cell",
+            Landing::Address => "when you zoom in, the cursor stays at its address",
         }
     }
 }
@@ -388,8 +389,8 @@ impl App {
     pub(super) fn next_match(&mut self, forward: bool) {
         let Some(search) = &self.search else {
             self.set_status(
-                "no search yet: / looks for a size (size 1K-4K, >1M), a thread (tid N), a name or contents \
-                 (\"text\", x:de ad, =42)",
+                "you have not searched for anything yet. Press / to search for a size (size 1K-4K, >1M), a thread \
+                 (tid N), a name or contents (\"text\", x:de ad, =42)",
             );
             return;
         };
@@ -692,7 +693,7 @@ impl App {
         self.scroll_to_cursor(&layout);
         if let Some((into, addr, what)) = moved {
             self.set_status(format!(
-                "cursor on the cell's first {}, {} in, at {addr:#x} (z changes where zooming in lands)",
+                "the cursor moved to the first {} in the cell, {} further on, at {addr:#x} (z: change this)",
                 what.phrase(),
                 format_size(into)
             ));
@@ -703,7 +704,7 @@ impl App {
     pub(super) fn zoom_in(&mut self) {
         if self.grid.bytes_per_cell <= FINEST_ZOOM {
             self.set_status(format!(
-                "+ goes down to {} a cell, malloc's granule: = sets finer ones down to 1 B, and x shows the bytes",
+                "+ stops at {} per cell. For smaller cells, down to 1 byte, press =. To see the bytes, press x",
                 format_size(FINEST_ZOOM)
             ));
             return;
@@ -713,7 +714,7 @@ impl App {
 
     pub(super) fn zoom_out(&mut self) {
         if self.grid.bytes_per_cell >= MAX_BYTES_PER_CELL {
-            self.set_status("already at the coarsest granularity");
+            self.set_status("you can't zoom out any further");
             return;
         }
         self.set_bytes_per_cell(zoomed_out(self.grid.bytes_per_cell), true, self.grid.landing);
@@ -722,14 +723,14 @@ impl App {
     pub(super) fn zoom_back(&mut self) {
         match self.grid.history.pop() {
             Some(b) => self.set_bytes_per_cell(b, false, self.grid.landing),
-            None => self.set_status("no earlier zoom level"),
+            None => self.set_status("there is no previous zoom level"),
         }
     }
 
     /// `z`: the next way for zooming in to place the cursor.
     pub(super) fn cycle_landing(&mut self) {
         self.grid.landing = self.grid.landing.next();
-        self.set_status(format!("{} (z changes it)", self.grid.landing.describe()));
+        self.set_status(format!("{} (z: change this)", self.grid.landing.describe()));
     }
 
     /// Where zooming in into `[start, end)` puts the cursor, the way
@@ -791,7 +792,7 @@ impl App {
     pub(super) fn fit_overview(&mut self) {
         self.grid.fit = true;
         self.grid.history.clear();
-        self.set_status("fit: the whole address space on one screen");
+        self.set_status("the whole address space now fits on the screen");
     }
 
     /// Zooms so that the mapping under the cursor fills the grid.
@@ -812,7 +813,10 @@ impl App {
         }
         let Some(cursor) = self.grid.cursor else { return };
         self.selection = Some(cursor);
-        self.set_status("selecting: move to the other end; Z fits it, B tells its biography, p who points into it; v or Esc ends it");
+        self.set_status(
+            "selecting: move the cursor to the other end (Z: fit to screen, B: history, p: pointers into \
+                         it, v or Esc: end)",
+        );
     }
 
     /// `Z` on memory that folds, where no size of cell would show more of it:
@@ -820,7 +824,7 @@ impl App {
     fn fit_is_folded(&mut self, spans: &[Span]) -> bool {
         let folded = !self.grid.true_scale && !spans.is_empty() && spans.iter().all(|s| s.fold.is_some());
         if folded {
-            self.set_status("the map folds this memory into one line: u draws it at its size, then Z fits it");
+            self.set_status("the map folds this memory into one line. Press u to unfold it, then Z to fit it");
         }
         folded
     }
@@ -851,7 +855,10 @@ impl App {
             self.place_top(&layout, line);
         }
         self.scroll_to_cursor(&layout);
-        self.set_status(format!("selection {start:#x}…{end:#x} ({}) fits the screen", format_size(end - start)));
+        self.set_status(format!(
+            "the selection {start:#x}…{end:#x} ({}) now fits on the screen",
+            format_size(end - start)
+        ));
     }
 
     pub(super) fn fit_vma(&mut self) {
@@ -860,7 +867,7 @@ impl App {
         let cell = self.grid.cursor.map(|c| (c, c.saturating_add(self.grid.bytes_per_cell)));
         let vma = cell.and_then(|(c, end)| self.view().vma_at(c).or_else(|| self.view().overlapping(c, end).next()));
         let Some(vma) = vma.cloned() else {
-            self.set_status("no mapping under the cursor");
+            self.set_status("there is no mapping under the cursor");
             return;
         };
         let span = span_of(&vma);
@@ -889,7 +896,7 @@ impl App {
         };
         match target {
             Some(addr) => self.jump_to(addr),
-            None => self.set_status(if forward { "no further mapping" } else { "no earlier mapping" }),
+            None => self.set_status(if forward { "this is the last mapping" } else { "this is the first mapping" }),
         }
     }
 
@@ -899,10 +906,8 @@ impl App {
         let latest = heapview::settled_errors(self.view().heap(), self.errors_now()).last().map(|e| e.addr);
         match latest {
             Some(addr) => self.jump_to(addr),
-            None if self.view().heap().checks_frees() => self.set_status("no wrong free so far"),
-            None => self.set_status(
-                "frees are checked when the heap is traced from the program's start (launch) and nothing was lost",
-            ),
+            None if self.view().heap().checks_frees() => self.set_status("there were no bad frees so far"),
+            None => self.set_status("memlive can only check frees if it started the program and no events were lost"),
         }
     }
 
@@ -997,8 +1002,8 @@ impl App {
         };
         if found.found.is_empty() {
             self.set_status(format!(
-                "no mapping, function or variable matches {input:?} (a function the compiler inlined everywhere has \
-                 no address of its own){skipped}"
+                "no mapping, function or variable matches {input:?} (a function that was inlined everywhere has no \
+                 address){skipped}"
             ));
             return;
         }
@@ -1015,7 +1020,7 @@ impl App {
         self.go_to_match(true, true);
         let mut notes = String::new();
         if !found.exact {
-            notes.push_str("; nothing is named so: these contain the name");
+            notes.push_str("; there is no exact match, but these names contain it");
         }
         if found.more > 0 {
             notes.push_str(&format!("; {} more not listed", found.more));
@@ -1032,7 +1037,7 @@ impl App {
                 self.set_bytes_per_cell(b, true, self.grid.landing);
                 if !(MIN_BYTES_PER_CELL..=MAX_BYTES_PER_CELL).contains(&b) {
                     self.set_status(format!(
-                        "granularity must be between {} and {}",
+                        "a cell must be between {} and {}",
                         format_size(MIN_BYTES_PER_CELL),
                         format_size(MAX_BYTES_PER_CELL)
                     ));
@@ -1043,7 +1048,7 @@ impl App {
                 format_size(b),
                 format_size(b.next_power_of_two())
             )),
-            None => self.set_status(format!("cannot read {input:?} as a size (examples: 16, 4K, 2M)")),
+            None => self.set_status(format!("{input:?} is not a size (examples: 16, 4K, 2M)")),
         }
     }
 
@@ -1082,18 +1087,18 @@ impl App {
         let Some(cursor) = self.grid.cursor else { return };
         let end = cursor.saturating_add(self.grid.bytes_per_cell);
         if end - cursor > heapview::BLOCK_LIST_MAX_CELL {
-            self.set_status("the inspector lists blocks in cells of 64 KiB or less: zoom in (+) to step through them");
+            self.set_status("zoom in first (+): memlive only lists the blocks in cells of 64 KiB or less");
             return;
         }
         let blocks = heapview::cell_blocks(self.view().heap(), cursor, end);
         let n = blocks.len();
         if n == 0 {
-            self.set_status("no traced block in this cell");
+            self.set_status("there is no traced block in this cell");
             return;
         }
         let next = (self.picked_block(cursor, &blocks) as i64 + step).rem_euclid(n as i64) as usize;
         self.picked = Some((cursor, next));
-        self.set_status(format!("block {} of {n} in this cell (i next, I previous)", next + 1));
+        self.set_status(format!("block {} of {n} in this cell (i: next, I: previous)", next + 1));
     }
 
     /// The index, among `blocks` (those of the cell at `cell`, as
@@ -1124,11 +1129,14 @@ impl App {
         let mut holders = Holders::new(self.view().heap(), by, None);
         let solo = match holders.count(cursor, cursor.saturating_add(self.grid.bytes_per_cell)).top {
             None => {
-                self.set_status("no traced block under the cursor to solo");
+                self.set_status("there is no traced block under the cursor to solo");
                 return;
             }
             Some((Holder::Untraced, _)) => {
-                self.set_status("a heap walk found these blocks, which tells no thread: s on a traced block");
+                self.set_status(
+                    "memlive does not know the thread of these blocks, because it found them with a heap \
+                                 walk. Press s on a traced block",
+                );
                 return;
             }
             Some((Holder::Thread(tid), _)) => Solo::Thread(tid),
@@ -1151,7 +1159,7 @@ impl App {
             Solo::Thread(t) => format!("thread {t}"),
         };
         self.solo = Some(solo);
-        self.set_status(format!("solo: {label} (s again ends it)"));
+        self.set_status(format!("solo: {label} (s: end)"));
     }
 
     /// `d`: take the current heap as the baseline to compare with, or drop it.
@@ -1160,18 +1168,19 @@ impl App {
             if self.color_mode == ColorMode::Diff {
                 self.color_mode = ColorMode::Site;
             }
-            self.set_status("diff off");
+            self.set_status("baseline removed");
             return;
         }
         if self.view().heap().since_ns.is_none() {
-            self.set_status("diff compares heaps: it needs allocation tracing (`memlive run`, or root)");
+            self.set_status("a baseline needs allocation tracing (use `memlive run`, or root)");
             return;
         }
         let ts = self.playhead();
         self.diff = Some(Baseline { heap: self.view().heap().clone(), ts_ns: ts });
         self.color_mode = ColorMode::Diff;
         self.set_status(format!(
-            "baseline taken at +{:.1}s: green grew, orange shrank since; Sites shows growth; d ends it",
+            "baseline set at +{:.1}s. Green has grown since then, orange has shrunk. The Sites tab shows the growth \
+             (d: end)",
             self.timeline.rel(ts)
         ));
     }
@@ -1198,7 +1207,7 @@ impl App {
             (None, false) => heap.prev_before(cursor),
         };
         let Some((a, al)) = next.map(|(a, al)| (a, *al)) else {
-            self.set_status("no more traced blocks in that direction");
+            self.set_status("there are no more traced blocks in this direction");
             return;
         };
         let of = match self.core {
@@ -1206,7 +1215,7 @@ impl App {
             None => format!(" of {}", heapview::short_name(&heapview::site_name(heap, al.stack))),
         };
         self.jump_to(a);
-        self.set_status(format!("{a:#x}: {} block{of} ({{ previous, }} next)", format_size(al.size)));
+        self.set_status(format!("{a:#x}: {} block{of} ({{: previous, }}: next)", format_size(al.size)));
     }
 }
 

@@ -140,7 +140,7 @@ fn pages_copied_after_a_fork_become_private() {
         match rx.recv_timeout(left) {
             Ok(mlv_core::Message::Events(batch)) => {
                 if let Some(w) = common::said(&batch) {
-                    assert!(w.contains("needs root"), "{w}");
+                    assert!(w.contains("without root, memlive only sees whether a page is shared"), "{w}");
                 }
                 p.feed(batch, false)
             }

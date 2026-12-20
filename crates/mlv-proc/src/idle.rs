@@ -591,7 +591,7 @@ fn watch_accesses(
                 Ok(i) => idle = Some(i),
                 Err(e) => {
                     failed = true;
-                    if !warn(format!("access heat is not available (it needs root): {e}")) {
+                    if !warn(format!("memlive cannot show recent accesses (this needs root): {e}")) {
                         return;
                     }
                     continue;
@@ -615,7 +615,8 @@ fn watch_accesses(
                 if r.capped && !said_capped {
                     said_capped = true;
                     let text = format!(
-                        "access heat watches the first {} MiB in RAM of the view only; zoom in to see the rest",
+                        "recent accesses: memlive only checks the first {} MiB of RAM in view. To see the rest, zoom \
+                         in",
                         (MAX_PAGES * PAGE_SIZE) >> 20
                     );
                     if !warn(text) {
@@ -633,7 +634,7 @@ fn watch_accesses(
             Err(e) if e.raw_os_error() == Some(libc::ESRCH) => idle = None,
             Err(e) => {
                 failed = true;
-                if !warn(format!("access heat stopped: {e}")) {
+                if !warn(format!("memlive can no longer show recent accesses: {e}")) {
                     return;
                 }
             }

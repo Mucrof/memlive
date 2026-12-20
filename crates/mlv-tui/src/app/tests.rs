@@ -65,7 +65,7 @@ fn what_stops_or_reads_the_program_is_refused_once_it_has_ended() {
         app.status = None;
         app.handle_key(key(KeyCode::Char(k)));
         let status = app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
-        assert!(status.starts_with("the program has ended: "), "{k}: {status}");
+        assert!(status.contains("the program has ended"), "{k}: {status}");
     }
     assert!(walks.try_recv().is_err(), "a walk was asked for");
     assert!(copies.try_recv().is_err(), "a copy was asked for");
@@ -193,7 +193,11 @@ fn a_jump_into_memory_without_access_shows_its_fold() {
     jump(&mut app);
     let (top, size) = (app.grid.top_line, app.grid.bytes_per_cell);
     app.handle_key(key(KeyCode::Char('Z')));
-    assert!(app.status().unwrap().contains("folds this memory into one line: u draws it"), "{:?}", app.status());
+    assert!(
+        app.status().unwrap().contains("folds this memory into one line. Press u to unfold it"),
+        "{:?}",
+        app.status()
+    );
     assert_eq!((app.grid.top_line, app.grid.bytes_per_cell), (top, size), "nothing moved");
     app.handle_key(key(KeyCode::Char('u')));
     let layout = app.prepare_grid(16, 10);
@@ -255,7 +259,7 @@ fn plus_goes_from_a_page_to_16_bytes_in_four_presses() {
         sizes.push(app.grid.bytes_per_cell);
     }
     assert_eq!(sizes, [4096, 1024, 256, 64, 16, 16]);
-    assert!(app.status().unwrap().contains("= sets finer ones down to 1 B"), "{:?}", app.status());
+    assert!(app.status().unwrap().contains("For smaller cells, down to 1 byte, press ="), "{:?}", app.status());
     assert_eq!(app.grid.cursor, Some(0x10040), "zoomed in around the address gone to");
 }
 
@@ -382,7 +386,7 @@ fn goto_finds_functions_by_name_and_n_goes_through_them() {
     assert_eq!(app.grid.cursor, Some(0x18000), "n goes to the next one");
     type_in(&mut app, "gmal");
     assert_eq!(app.grid.cursor, Some(0x14000));
-    assert!(app.status().unwrap().contains("these contain the name"), "{:?}", app.status());
+    assert!(app.status().unwrap().contains("these names contain it"), "{:?}", app.status());
     type_in(&mut app, "gnothing");
     assert!(app.status().unwrap().contains("no mapping, function or variable"), "{:?}", app.status());
 }
@@ -428,7 +432,7 @@ fn zooming_in_lands_on_the_first_data_of_the_cell() {
     assert_eq!(
         app.status(),
         Some(
-            "cursor on the cell's first mapped memory, 96 KiB in, at 0x62cd89398000 (z changes where zooming in lands)"
+            "the cursor moved to the first mapped memory in the cell, 96 KiB further on, at 0x62cd89398000 (z: change this)"
         )
     );
     app.handle_key(key(KeyCode::Char('-')));
@@ -445,7 +449,7 @@ fn zooming_in_lands_on_the_first_data_of_the_cell() {
     assert_eq!(app.grid.landing, Landing::Mapped);
     assert_eq!(
         app.status(),
-        Some("zooming in lands on the cell's first mapped byte, whatever the mapping holds (z changes it)")
+        Some("when you zoom in, the cursor goes to the first mapped byte in the cell (z: change this)")
     );
     assert_eq!(zoom_from_the_cell(&mut app), Some(heap));
     app.handle_key(key(KeyCode::Char('z')));
@@ -511,11 +515,17 @@ fn in_the_heap_zooming_in_lands_on_the_first_live_block() {
         app.grid.cursor
     };
     assert_eq!(zoom_at(&mut app), Some(0x428000), "past 32 KiB of free memory");
-    assert!(app.status().unwrap().starts_with("cursor on the cell's first live block, 32.0 KiB in"));
+    assert!(
+        app.status().unwrap().starts_with("the cursor moved to the first live block in the cell, 32.0 KiB further on")
+    );
     app.color_mode = ColorMode::Site;
     app.solo = Some(Solo::Site("Big::make()".into()));
     assert_eq!(zoom_at(&mut app), Some(0x438000), "the soloed site's block");
-    assert!(app.status().unwrap().starts_with("cursor on the cell's first soloed block, 96.0 KiB in"));
+    assert!(
+        app.status()
+            .unwrap()
+            .starts_with("the cursor moved to the first soloed block in the cell, 96.0 KiB further on")
+    );
     app.grid.landing = Landing::Mapped;
     assert_eq!(zoom_at(&mut app), Some(0x420000), "the heap is mapped from the cell's start");
 }
@@ -961,19 +971,18 @@ fn a_walks_the_whole_heap_and_a_walk_that_did_not_fit_says_so() {
     assert_eq!(rx.try_recv(), Ok(WalkBound::Whole));
     app.handle_key(key(KeyCode::Char('W')));
     assert_eq!(rx.try_recv(), Ok(WalkBound::Budget));
-    let part =
-        format!("main arena: {DOES_NOT_FIT} the 100 ms the walk may stop the program for: the time ran out at 0x10000");
+    let part = format!("the main arena: {DOES_NOT_FIT} the 100 ms that memlive may stop the program for");
     let walk = HeapWalk { skipped: vec![part.clone()], stopped_ns: 52_000_000, ..HeapWalk::default() };
     app.ingest(Message::Events(vec![Event::new(1, Source::Walker, Body::HeapWalk(Arc::new(walk)))]));
     let status = &app.status.as_ref().expect("the walk is announced").0;
-    assert!(status.contains("threads stopped 52.0 ms"), "{status}");
-    assert!(status.contains(&part) && status.contains("A walks the whole heap"), "{status}");
+    assert!(status.contains("the program was stopped for 52.0 ms"), "{status}");
+    assert!(status.contains(&part) && status.contains("A: walk the whole heap"), "{status}");
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let mut viewer = app_with(&[(0x10000, 0x30000, "")]).with_heap_walker(tx, false);
     viewer.handle_key(key(KeyCode::Char('A')));
     assert!(rx.try_recv().is_err(), "a viewer asked serve for a walk of the whole heap");
     let status = &viewer.status.as_ref().expect("A is answered").0;
-    assert!(status.contains("not possible through serve"), "{status}");
+    assert!(status.contains("memlive serve cannot do this"), "{status}");
 }
 
 /// `?` and Esc on Help go back to the tab Help was opened from, whichever
@@ -1058,7 +1067,7 @@ fn c_names_its_place_and_heat_waits_until_the_mode_is_shown() {
     }
     assert_eq!(app.color_mode, ColorMode::Writes);
     let status = app.status().unwrap_or_default().to_string();
-    assert!(status.starts_with("color by recent writes (5 of 7): "), "{status}");
+    assert!(status.starts_with("color by recent writes (5 of 7). "), "{status}");
     assert!(!focus.heat(), "not as soon as the mode is passed");
     // The frame that starts the collector is asked for.
     app.forget_chrome();
@@ -1072,7 +1081,7 @@ fn c_names_its_place_and_heat_waits_until_the_mode_is_shown() {
     assert_eq!(
         app.status(),
         Some(
-            "color by recent accesses (6 of 7): every second memlive marks the pages in view idle and reads back which were used (needs root; costs memlive about 1 µs per page in RAM)"
+            "color by recent accesses (6 of 7): every second, memlive checks which of the pages in view were used (needs root, takes about 1 µs per page)"
         )
     );
     // Without soft-dirty bits, recent writes are not among them.
@@ -1132,7 +1141,7 @@ fn keys_that_do_nothing_say_so() {
         app.tab = tab;
         app.clear_status();
         app.handle_key(key(KeyCode::Char('U')));
-        assert_eq!(app.status(), Some("U does nothing here (? lists the keys)"), "{tab:?}");
+        assert_eq!(app.status(), Some("U does nothing here. Press ? for help"), "{tab:?}");
         app.clear_status();
         app.handle_key(key(KeyCode::Down));
         assert_eq!(app.status(), None, "{tab:?}: Down moves");

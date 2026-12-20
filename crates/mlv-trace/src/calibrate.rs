@@ -113,7 +113,7 @@ pub fn measure(ebpf: &mut Ebpf) -> Result<UprobeCost, String> {
 }
 
 fn measure_now(ebpf: &mut Ebpf) -> Result<UprobeCost, String> {
-    let exe = std::fs::read_link("/proc/self/exe").map_err(|e| format!("finding memlive's own binary: {e}"))?;
+    let exe = std::fs::read_link("/proc/self/exe").map_err(|e| format!("cannot find memlive's own binary: {e}"))?;
     let pid = NonZeroU32::new(std::process::id()).ok_or("pid 0")?;
     let scope = UProbeScope::OneProcess(pid);
     let (bare_entry, bare_call) =

@@ -63,17 +63,17 @@ fn a_spent_budget_ends_the_walk_and_says_where() {
     // Ten steps: the walk ends at the tenth chunk.
     let mut w = Window::new(&mem, Budget::new(far(), 10));
     let e = chunks(&mut w, 0x1000, 0x2000, Some(0x1800)).unwrap_err();
-    assert!(e.contains("damaged at 0x1120, or searched too long"), "{e}");
+    assert!(e.contains("damaged at 0x1120 (memlive gave up there"), "{e}");
     let e = chunks(&mut w, 0x1800, 0x2000, Some(0x1800)).unwrap_err();
-    assert!(e.contains("not walked: the walk's steps had run out, at 0x1120"), "{e}");
+    assert!(e.contains("the walk took too many steps (memlive got to 0x1120)"), "{e}");
     // Past its deadline: the clock is read at the first step.
     let budget = Budget { limit: Some(Duration::from_millis(100)), ..Budget::new(Instant::now(), u64::MAX) };
     let mut w = Window::new(&mem, budget);
     let e = chunks(&mut w, 0x1000, 0x2000, Some(0x1800)).unwrap_err();
-    let time = "not walked: it does not fit in the 100 ms the walk may stop the program for";
-    assert_eq!(e, format!("{time}: the time ran out at 0x1000"));
+    let time = "this takes longer than the 100 ms that memlive may stop the program for";
+    assert_eq!(e, format!("{time} (memlive got to 0x1000)"));
     let e = chunks(&mut w, 0x1800, 0x2000, Some(0x1800)).unwrap_err();
-    assert_eq!(e, format!("{time}: the time had run out, at 0x1000"));
+    assert_eq!(e, format!("{time} (memlive got to 0x1000)"));
 }
 
 /// Memory whose reads are counted, and take as long as told.
@@ -126,7 +126,7 @@ fn a_walk_that_reads_at_every_step_ends_in_time() {
     let mut w = Window::new(&mem, Budget::new(Instant::now() + Duration::from_millis(10), u64::MAX));
     let end = start + n * size;
     let e = chunks(&mut w, start, end, Some(end - size)).unwrap_err();
-    assert!(e.contains("does not fit"), "{e}");
+    assert!(e.contains("takes longer"), "{e}");
     assert!(mem.reads.get() <= 6, "{} reads of 1 ms in 5 ms", mem.reads.get());
 }
 
@@ -168,12 +168,11 @@ fn a_walk_past_its_deadline_before_classifying_names_every_heap() {
         assert!(mapped.iter().all(|c| cut.regions.iter().any(|&(s, e)| (s..e).contains(&c.addr))));
         let heaps: usize = whole.arenas.iter().map(|a| a.heaps.len()).sum();
         assert!(heaps >= 2 && cut.arenas.iter().all(|a| a.heaps.is_empty()));
-        let named = "not walked: it does not fit in the time the walk may stop the program for: the time ran out \
-                     before its chunks were classified";
-        assert_eq!(cut.skipped.iter().filter(|m| m.ends_with(named)).count(), heaps, "{:?}", cut.skipped);
+        let named = "this takes longer than the time that memlive may stop the program for";
+        let of_heaps = cut.skipped.iter().filter(|m| m.starts_with("the main arena") || m.starts_with("the heap at "));
+        assert_eq!(of_heaps.filter(|m| m.ends_with(named)).count(), heaps, "{:?}", cut.skipped);
         assert!(cut.arenas.iter().all(|a| a.bins.is_empty() && a.fast.is_empty()) && cut.caches.is_empty());
-        let counts = "the heap walk left out some of glibc's bins and caches: not counted: the time the walk may \
-                      stop the program for ran out first";
+        let counts = format!("the heap walk left out some of the bins and caches: {named}");
         assert!(cut.left_out().any(|m| m == counts), "{:?}", cut.skipped);
     }
 }
@@ -201,21 +200,24 @@ fn a_walk_out_of_steps_names_each_part_it_had_not_reached() {
         let first = if scattered { h } else { img.parts[0].0 };
         let at = img.chunks.iter().map(|c| c.0).filter(|a| (first..first + IMAGE_BYTES / 2).contains(a)).nth(9);
         let at = at.expect("ten chunks in the heap");
-        let gone = format!("not walked: the walk's steps had run out, at {at:#x}");
-        let not_reached = match scattered {
-            false => format!("the heap walk left out blocks mapped on their own that it had not reached: {gone}"),
-            true => format!(
-                "the heap walk left out blocks mapped on their own and parts of the main arena that it had not \
-                 reached: {gone}"
-            ),
-        };
+        let gone = "the walk took too many steps";
+        let parts = if scattered { "blocks and parts of the main arena" } else { "blocks" };
+        let not_reached =
+            format!("the heap walk left out the remaining separately mapped {parts}, from {at:#x} on: {gone}");
         assert!(said.contains(&not_reached), "scattered {scattered}: {said:#?}");
         if !scattered {
             let main = format!(
-                "the heap walk left out main arena: damaged at {at:#x}, or searched too long: the walk's steps ran \
-                 out there (twice as many as its memory holds chunks)"
+                "the heap walk left out the main arena: it is damaged at {at:#x} (memlive gave up there after twice as \
+                 many steps as there can be chunks)"
             );
-            assert_eq!(said, [main, format!("the heap walk left out heap at {h:#x}: {gone}"), not_reached]);
+            assert_eq!(
+                said,
+                [
+                    main,
+                    format!("the heap walk left out the heap at {h:#x}: {gone} (memlive got to {at:#x})"),
+                    not_reached
+                ]
+            );
         }
     }
 }

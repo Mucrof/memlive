@@ -177,15 +177,15 @@ impl Collector {
     pub fn describe(self) -> &'static str {
         match self {
             Collector::Setup => "setting up",
-            Collector::Poller => "polling /proc",
+            Collector::Poller => "reading /proc",
             Collector::Pages => "the page scanner",
-            Collector::Access => "access heat",
+            Collector::Access => "the access scanner",
             Collector::Sharing => "the sharing scanner",
             Collector::Ebpf => "eBPF",
             Collector::Agent => "the agent",
             Collector::Symbols => "the symbol reader",
             Collector::Walker => "the heap walker",
-            Collector::Capture => "captures",
+            Collector::Capture => "saving contents",
             Collector::Sequencer => "the sequencer",
             Collector::Recorder => "the recorder",
             Collector::Interface => "the interface",
@@ -311,11 +311,6 @@ impl Loss {
         }
     }
 
-    /// `n` of what its count counts: "1 record", "3 records".
-    pub fn count_of(self, n: u64) -> String {
-        counted(n, self.unit())
-    }
-
     /// What its count counts, in the plural.
     pub fn unit(self) -> &'static str {
         match self {
@@ -335,81 +330,96 @@ impl Loss {
         }
     }
 
-    /// What happened, in a sentence without its count.
+    /// What happened to `n` of them: "1 child process was not followed, …".
+    pub fn told(self, n: u64) -> String {
+        let text = self.describe();
+        if n != 1 {
+            return format!("{n} {text}");
+        }
+        // Only the first noun, which says what was lost, and its verb.
+        let noun = ["records", "calls", "blocks", "frees", "processes", "functions"]
+            .into_iter()
+            .filter_map(|noun| Some((text.find(noun)?, noun)))
+            .min()
+            .map_or("", |(_, noun)| noun);
+        let one = noun.strip_suffix("es").filter(|_| noun == "processes").or(noun.strip_suffix('s')).unwrap_or(noun);
+        let text = text.replacen(noun, one, 1);
+        match text.contains(" were ") {
+            true => format!("1 {}", text.replacen(" were ", " was ", 1)),
+            false => format!("1 {}", text.replacen(" are ", " is ", 1)),
+        }
+    }
+
+    /// What happened, in a sentence that begins after its count.
     pub fn describe(self) -> String {
-        let of = |l: Layer| match l {
-            Layer::Mappings => "the address space",
-            Layer::Threads => "threads",
-            Layer::Heap => "the heap",
-            other => other.name(),
+        let calls = |l: Layer| match l {
+            Layer::Mappings => "mapping calls",
+            Layer::Heap => "allocator calls",
+            Layer::Threads => "thread calls",
+            _ => "calls",
         };
         match self {
-            Loss::EbpfRing(Layer::Threads) => {
-                "records of threads' starts, ends or execs did not fit in the eBPF ring buffer".into()
-            }
-            Loss::EbpfRing(l) => format!("records of {} did not fit in the eBPF ring buffer", of(l)),
+            Loss::EbpfRing(Layer::Mappings) => "records about mappings did not fit in the eBPF ring buffer".into(),
+            Loss::EbpfRing(Layer::Heap) => "records about the heap did not fit in the eBPF ring buffer".into(),
+            Loss::EbpfRing(Layer::Threads) => "records about threads did not fit in the eBPF ring buffer".into(),
+            Loss::EbpfRing(l) => format!("records about {} did not fit in the eBPF ring buffer", l.name()),
             Loss::EbpfThreadDetails => {
-                "records of threads' names, stacks or stack pointers did not fit in the eBPF ring buffer: the next \
-                 comparison with /proc corrects them"
+                "records about thread names or stacks did not fit in the eBPF ring buffer (the next comparison with \
+                 /proc corrects this)"
                     .into()
             }
             Loss::EbpfState(l) => {
                 format!(
-                    "calls of {} lost between entry and return: the eBPF programs' state map was full, or the kernel \
-                     did not run them at the call's entry or return",
-                    of(l)
+                    "{} got lost, because the eBPF state map was full or the kernel did not run the eBPF program",
+                    calls(l)
                 )
             }
             Loss::EbpfInFlight(l) => {
-                format!("calls of {} in flight when tracing started, seen only at their return", of(l))
+                format!("{} had already started when tracing began, so memlive only saw the end", calls(l))
             }
-            Loss::EbpfLive => "blocks not kept: the eBPF table of live blocks was full".into(),
+            Loss::EbpfLive => "blocks were not stored, because the eBPF table of live blocks was full".into(),
             Loss::EbpfUnmarked => {
-                "calls of threads the eBPF programs had no room to mark: their losses are not told from calls in \
-                 flight at the start"
+                "calls came from threads that the eBPF programs had no room for, so memlive cannot tell lost calls \
+                 from calls that had already started"
                     .into()
             }
             Loss::AgentRing => {
-                "allocator calls dropped by the agent: a ring was full (--on-full drop, or memlive read nothing for \
-                 over a second)"
+                "allocator calls were dropped, because the agent's ring buffer was full (--on-full drop, or memlive \
+                 did not read it for over a second)"
                     .into()
             }
             Loss::AgentDamaged => {
-                "agent records dropped as damaged: the program wrote over its rings (one for each place the reader \
-                 skipped to the ring's end)"
-                    .into()
+                "agent records were damaged, because the program wrote over the agent's ring buffers".into()
             }
             Loss::AgentBroken => {
-                "agent records dropped from rings two writers wrote: a process forked without the fork handlers wrote \
-                 into its parent's"
+                "agent records were dropped, because a forked process wrote into the ring buffers of its parent (its \
+                 fork did not run the fork handlers)"
                     .into()
             }
-            Loss::AgentUnknown => "agent records of a process memlive did not know".into(),
+            Loss::AgentUnknown => "agent records came from a process that memlive does not know".into(),
             Loss::AgentRefused => {
-                "agent records of processes memlive did not follow: records named them as the program's children, \
-                 which the kernel did not confirm"
+                "agent records came from processes that memlive does not follow, because the kernel did not confirm \
+                 that they are children of the program"
                     .into()
             }
             Loss::RepeatedFree => {
-                "frees dropped because they repeat the thread's previous free (a double free in a row looks so, and \
-                 so does the free of a block whose allocation did not fit in the eBPF ring)"
+                "frees were dropped, because the same thread had just freed the same address (a real double free, or \
+                 the allocation in between got lost)"
                     .into()
             }
             Loss::FirstFreeTwice => {
-                "frees dropped as the kernel's second report of a thread's first free (a double free right after it \
+                "frees were dropped, because the kernel reports the first free of a thread twice (a real double free \
                  would look the same)"
                     .into()
             }
-            Loss::ChildNotFollowed => "child processes not followed, for lack of room".into(),
+            Loss::ChildNotFollowed => "child processes were not followed, because there was no room for them".into(),
             Loss::AgentStopped => {
-                "allocator calls the agent recorded and memlive never read: the agent stopped by itself, memlive \
-                 having read nothing for 5 s, and allocations are no longer traced"
+                "allocator calls were never read: the agent stopped, because memlive had not read anything for 5 s, \
+                 and allocations are no longer traced"
                     .into()
             }
             Loss::AgentSealed => {
-                "allocator entry points of the program sealed (mseal) against the agent: calls through them are not \
-                 traced"
-                    .into()
+                "allocator functions are sealed (mseal), so the agent cannot trace the calls through them".into()
             }
         }
     }
@@ -511,11 +521,15 @@ impl Gap {
     pub fn describe(&self) -> String {
         let what = Gap::count_of(self.events);
         let span = self.until_ns.saturating_sub(self.from_ns) as f64 / 1e9;
-        let missing = format!("{what} missing from the {span:.3} s after this, where the recording is damaged");
+        let are = if self.events == 1 { "is" } else { "are" };
+        let missing = format!("{what} {are} missing in the next {span:.3} s, because the recording is damaged here");
         match self.events {
             0 => missing,
             _ => {
-                format!("{missing}: what happened there is unknown until the next snapshot (a block freed looks live)")
+                format!(
+                    "{missing}. Until the next snapshot, memlive does not know what happened in them, so \
+                         freed blocks can still look live"
+                )
             }
         }
     }
@@ -548,10 +562,9 @@ impl NoteKind {
                 | Loss::AgentStopped
                 | Loss::AgentSealed,
             ) => "the agent",
-            NoteKind::Loss(Loss::RepeatedFree | Loss::FirstFreeTwice) => "the translator",
             NoteKind::Loss(Loss::ChildNotFollowed) => "the interface",
             NoteKind::Loss(_) => "eBPF",
-            NoteKind::Collection => "collection",
+            NoteKind::Collection => "memlive",
             NoteKind::Gap => "the recording",
         }
     }
@@ -685,7 +698,7 @@ impl Ledger {
             return;
         }
         if self.method.is_some() {
-            self.note(ts_ns, NoteKind::Collection, format!("collection now: {method}").into());
+            self.note(ts_ns, NoteKind::Collection, format!("data now comes from: {method}").into());
         }
         self.method = Some((ts_ns, method));
     }
@@ -909,11 +922,7 @@ impl Ledger {
     /// The losses in a line, for reports ("3 records of the heap did not
     /// fit…; …"), empty without any.
     pub fn summary(&self) -> String {
-        self.losses
-            .iter()
-            .map(|(l, t)| format!("{}: {}", l.count_of(t.count), l.describe()))
-            .collect::<Vec<_>>()
-            .join("; ")
+        self.losses.iter().map(|(l, t)| l.told(t.count)).collect::<Vec<_>>().join("; ")
     }
 }
 
@@ -1061,9 +1070,9 @@ mod tests {
         l.collection(1, "eBPF + malloc + /proc each 1s".into());
         l.collection(2, "eBPF + malloc + /proc each 1s".into());
         assert!(l.notes().is_empty());
-        l.collection(3, "polling /proc 10 Hz".into());
-        assert_eq!(l.method(), Some((3, "polling /proc 10 Hz")));
-        assert_eq!(&*l.notes()[0].text, "collection now: polling /proc 10 Hz");
+        l.collection(3, "/proc, read 10 times per second".into());
+        assert_eq!(l.method(), Some((3, "/proc, read 10 times per second")));
+        assert_eq!(&*l.notes()[0].text, "data now comes from: /proc, read 10 times per second");
     }
 
     #[test]
@@ -1086,8 +1095,8 @@ mod tests {
         l.missing(gap(2, None));
         assert_eq!(l.in_gap(), Some(&gap(2, None)));
         let said: Vec<(&str, &str)> = l.notes().iter().map(|n| (n.kind.source(), &*n.text)).collect();
-        assert!(said[0].1.starts_with("1 event missing from the 0.000 s after this, where the recording"), "{said:?}");
-        assert!(said[1].0 == "the recording" && said[1].1.starts_with("2 events missing"), "{said:?}");
+        assert!(said[0].1.starts_with("1 event is missing in the next 0.000 s, because the recording"), "{said:?}");
+        assert!(said[1].0 == "the recording" && said[1].1.starts_with("2 events are missing"), "{said:?}");
         let mut snapshot = Ledger::default();
         snapshot.warning(5, Collector::Poller, "before".into());
         snapshot.warning(100, Collector::Poller, "after".into());

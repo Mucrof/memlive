@@ -2,7 +2,7 @@
 //! lifetimes, and the call paths of an open site.
 
 use mlv_core::heap::{Lifetimes, StackId};
-use mlv_core::units::format_size_short;
+use mlv_core::units::{counted, format_size_short};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
@@ -15,7 +15,7 @@ use crate::history::Trend;
 use crate::lists::List;
 use crate::spots::Spot;
 use crate::ui::corefile::draw_nothing;
-use crate::ui::fit::{cuts_a_number, first_parts_of};
+use crate::ui::fit::{cuts_a_number, first_parts_of, indented};
 use crate::ui::table::{Column, ListRow, Listing, draw_listing};
 use crate::ui::threads::{SPARK_COLUMNS, SPARK_STEP_NS};
 use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, count_text, dim, signed_size, table_block};
@@ -48,7 +48,7 @@ fn trend_cell(series: Option<&crate::history::SiteSeries>, playhead: u64, trend:
 /// longest, with the median and the temporary allocations of `allocs`.
 fn lifetime_line(l: &Lifetimes, allocs: u64) -> Line<'static> {
     let Some(median) = l.median_bucket() else {
-        return Line::styled(" lifetimes: none of its blocks has been freed yet", dim());
+        return Line::styled(" lifetimes: no block has been freed yet", dim());
     };
     let first = l.buckets.iter().position(|&b| b > 0).unwrap_or(0);
     let last = l.buckets.iter().rposition(|&b| b > 0).unwrap_or(first);
@@ -63,7 +63,7 @@ fn lifetime_line(l: &Lifetimes, allocs: u64) -> Line<'static> {
         return Line::from(vec![
             Span::styled(" lifetimes ", dim()),
             Span::raw(match l.count() {
-                1 => format!("its one freed block lived {}{temporary}", lifetime_range(first)),
+                1 => format!("the only freed block lived {}{temporary}", lifetime_range(first)),
                 n => format!("all {n} freed blocks lived {}{temporary}", lifetime_range(first)),
             }),
         ]);
@@ -105,7 +105,7 @@ fn columns(narrow: bool, growth: bool, leaked: bool) -> Vec<Column> {
     if leaked {
         columns.push(Column::new(1, "leaked", 9, 7));
     }
-    let title = if narrow { "site" } else { "site (first frame outside the allocator)" };
+    let title = if narrow { "site" } else { "site (the function that allocated)" };
     columns.push(Column::names(title, 20, 24));
     columns
 }
@@ -113,9 +113,9 @@ fn columns(narrow: bool, growth: bool, leaked: bool) -> Vec<Column> {
 pub(super) fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
     if app.core.is_some() {
         let why = [
-            "Which code allocated a block, which thread, and when, is not in a core file.",
-            "The blocks themselves are: the Stats tab counts them per arena, the Malloc tab shows glibc's own records \
-             of them, and on the map c colors them by arena and by size.",
+            "A core file does not say which code allocated a block, which thread, or when.",
+            "You can still look at the blocks: the Stats tab counts them per arena, and the Malloc tab shows \
+             malloc's own records. On the map, press c to color them by arena or by size.",
         ];
         return draw_nothing(f, area, "sites", &why);
     }
@@ -128,12 +128,14 @@ pub(super) fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
     if heap.since_ns.is_none() {
         let text = vec![
             Line::raw(""),
-            Line::raw("  Allocations are not traced in this session."),
+            Line::raw("  memlive is not tracing allocations in this session."),
             Line::styled(
-                "  Start the program with `memlive run`, or attach as root; the Help tab says why not.",
+                "  To trace them, start the program with `memlive run`, or attach as root. The Help tab says what \
+                 went wrong.",
                 dim(),
             ),
         ];
+        let text = indented(text, area.width.saturating_sub(2));
         f.render_widget(Paragraph::new(text).block(table_block(" sites ".into(), area.width)), area);
         return;
     }
@@ -236,7 +238,7 @@ pub(super) fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
     let since = app.diff.as_ref().map(|b| format!(" · growth since +{:.1}s", app.timeline.rel(b.ts_ns)));
     let scan = scanned.as_ref().map(|(_, which)| which.as_str());
     let (baseline, scan_key) = (" · d: baseline", " · R: leak scan");
-    let totals = format!(" · {} live in {} blocks", size(total.live_bytes), total.live_count);
+    let totals = format!(" · {} live in {}", size(total.live_bytes), counted(total.live_count, "block"));
     let sort = format!(" · by {} (s)", app.sites.sort.label());
     let title = if narrow {
         // The header has the totals as well. What growth and leaks are
@@ -249,7 +251,7 @@ pub(super) fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
         let since = since.unwrap_or(baseline.into());
         let leaked = scan.map_or(scan_key.into(), |which| format!(" · leaked: {which}"));
         let split = if mlv_core::site::SiteRule::by_line() { " · split by line (L)" } else { " · L: by line" };
-        format!(" sites · {n}{totals}{sort}{since}{leaked}{split} · l: call paths · Enter: on the map ")
+        format!(" sites · {n}{totals}{sort}{since}{leaked}{split} · l: call paths · Enter: show on map ")
     };
     let columns = columns(narrow, show_growth, show_leaked);
     let names = columns.len() - 1;

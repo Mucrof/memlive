@@ -206,7 +206,7 @@ impl PageScanner {
     /// works.
     pub fn open(pid: u32) -> Result<PageScanner> {
         let path = crate::target::memory_file(pid, "pagemap");
-        let file = File::open(&path).with_context(|| format!("opening {}", path.display()))?;
+        let file = File::open(&path).with_context(|| format!("cannot open {}", path.display()))?;
         let mut scanner = PageScanner {
             file,
             method: Method::Scan,
@@ -220,7 +220,7 @@ impl PageScanner {
         if let Err(e) = scanner.scan_ioctl(0, PAGE_SIZE, 0, &mut probe) {
             match e.raw_os_error() {
                 Some(libc::ENOTTY) | Some(libc::EINVAL) | Some(libc::EOPNOTSUPP) => scanner.method = Method::Read,
-                _ => return Err(anyhow::Error::from(e).context("probing PAGEMAP_SCAN")),
+                _ => return Err(anyhow::Error::from(e).context("cannot test PAGEMAP_SCAN")),
             }
         }
         Ok(scanner)

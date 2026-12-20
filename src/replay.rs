@@ -38,18 +38,18 @@ pub(super) fn export(
     let window = range.map(|(a, b)| (a.map_or(first.saturating_sub(1), moment), b.map_or(last, moment)));
     if window.is_some() && !matches!(format, ExportFormat::Pprof | ExportFormat::Jsonl | ExportFormat::Cast) {
         bail!(
-            "--range applies to pprof, jsonl and cast: chrome, html and recording export the whole session, csv one \
-             moment (--at)"
+            "--range only works with pprof, jsonl and cast. chrome, html and recording always export the whole \
+             session, and csv a single moment (--at)"
         );
     }
     if format == ExportFormat::Recording && !redact {
-        bail!("a recording as it is needs no export: --redact makes one to send to others");
+        bail!("--format recording only works with --redact. To share the recording as it is, just copy the file");
     }
     if drawn.any() && format != ExportFormat::Cast {
-        bail!("--size, --speed, --tab and --color say how a cast is drawn: give them with --format cast");
+        bail!("--size, --speed, --tab and --color only work with --format cast");
     }
     if at.is_some() && format == ExportFormat::Cast {
-        bail!("a cast shows a stretch of time, not a moment: give it with --range T1..T2");
+        bail!("--at does not work with a cast. To choose a part of the session, use --range T1..T2");
     }
     let ext = match format {
         ExportFormat::Html => "html",
@@ -71,24 +71,28 @@ pub(super) fn export(
         _ => file.with_extension(ext),
     });
     if to_stdout && format == ExportFormat::Recording {
-        bail!("a recording is written to a file, not to standard output: name one with -o");
+        bail!("memlive cannot write a recording to standard output. Give a file with -o");
     }
     if to_stdout {
         if format == ExportFormat::Pprof && std::io::stdout().is_terminal() {
-            bail!("pprof is gzipped binary data: redirect standard output to a file, or name one with -o");
+            bail!(
+                "a pprof file is binary data, so memlive does not write it to a terminal. Redirect the output to a \
+                   file, or give a file with -o"
+            );
         }
         // Appended to (`>>`), the recording would grow as it is read.
         if same_file(file, Path::new("/dev/stdout")) {
-            bail!("standard output is the recording exported: name another file with -o");
+            bail!("standard output is the recording that you are exporting. Give another file with -o");
         }
     } else if same_file(file, &out) {
-        bail!("{} is the recording exported: name another file with -o", out.display());
+        bail!("{} is the recording that you are exporting. Give another file with -o", out.display());
     }
     // The recording's times count from the machine's boot; pprof wants
     // the Unix time.
     let boot = boot_time_ns(player.reader().header());
     let unix_ns = |t: u64| (boot + t as i128).max(0) as u64;
-    let no_heap = "this recording has no allocations (traced with eBPF as root, or by `memlive run`)";
+    let no_heap = "this recording has no allocations. To trace them, start the program with `memlive run`, or attach \
+                   as root";
     // A profile and a report are small and made first; the other formats grow
     // with the recording or the heap, and are written as they are made, once
     // nothing can refuse them any more.
@@ -165,11 +169,11 @@ pub(super) fn export(
         // The program reading closed the pipe (`| head`): it has what it
         // wanted, as when SIGPIPE ends a program that writes to it.
         Err(e) if to_stdout && broken_pipe(&e) => return Ok(()),
-        Err(e) if to_stdout => return Err(e).with_context(|| format!("writing {name}")),
+        Err(e) if to_stdout => return Err(e).with_context(|| format!("cannot write {name}")),
         Err(e) => {
             // Part of an export would pass for all of it.
             let _ = mlv_format::output::as_owner(owner, || std::fs::remove_file(&out));
-            return Err(e).with_context(|| format!("writing {name} (removed)"));
+            return Err(e).with_context(|| format!("cannot write {name} (memlive removed it)"));
         }
     }
     let bytes = writer.get_ref().bytes;
@@ -178,9 +182,9 @@ pub(super) fn export(
         (ExportFormat::Chrome, _) => String::new(),
         (ExportFormat::Html, _) if at.is_none() => String::new(),
         (ExportFormat::Cast, _) => played.map_or(String::new(), |p| {
-            format!(", {:.1} s at ×{} (asciinema plays it, agg makes a GIF of it)", p.seconds, p.speed)
+            format!(", {:.1} s at ×{} (play it with asciinema, or make a GIF with agg)", p.seconds, p.speed)
         }),
-        (_, Some((from, to))) => format!(" for the window after +{:.3}s up to +{:.3}s", rel(from), rel(to)),
+        (_, Some((from, to))) => format!(" from +{:.3}s to +{:.3}s", rel(from), rel(to)),
         (ExportFormat::Jsonl, None) => " for the whole recording".to_string(),
         _ => format!(" at +{:.1}s", rel(t)),
     };
@@ -198,10 +202,10 @@ fn write_recording(reader: &Reader, out: &Path, owner: Option<(u32, u32)>) -> Re
     let summarizer = Some(mlv_tui::history::summarizer as mlv_format::SummarizerFactory);
     let cfg = WriterConfig { owner, summarizer, ..WriterConfig::default() };
     let kept = mlv_format::export::recording(&mut reader.reopen()?, &written_anew(reader.header()), out, cfg)
-        .with_context(|| format!("writing {}", out.display()))?;
+        .with_context(|| format!("cannot write {}", out.display()))?;
     let size = mlv_core::units::format_size(std::fs::metadata(out)?.len());
     let what = if Player::new(reader.reopen()?).snapshots_only() { "snapshots" } else { "events" };
-    eprintln!("wrote {} ({size}, {kept} {what}); replay with: memlive replay {}", out.display(), out.display());
+    eprintln!("wrote {} ({size}, {kept} {what}). To replay it: memlive replay {}", out.display(), out.display());
     Ok(())
 }
 
@@ -270,7 +274,7 @@ pub(super) fn replay(files: &[PathBuf]) -> Result<()> {
     let mut sessions = Vec::new();
     let mut boots = Vec::new();
     for file in files {
-        let reader = Reader::open(file).with_context(|| format!("opening {}", file.display()))?;
+        let reader = Reader::open(file).with_context(|| format!("cannot open {}", file.display()))?;
         let damage = damage(file, &reader);
         boots.push(boot_time_ns(reader.header()));
         let app = replaying(reader);
@@ -291,11 +295,14 @@ pub(super) fn replay(files: &[PathBuf]) -> Result<()> {
     procs.shared_clock = same_boot(&boots);
     if n > 1 {
         let text = if procs.shared_clock {
-            format!("{n} recordings on one clock: P shows the next at the same moment, and time moves for all")
+            format!(
+                "{n} recordings with the same clock, so you move through time in all of them at once (P: next \
+                     recording)"
+            )
         } else {
             format!(
-                "{n} recordings made on different boots of the machine: their clocks have nothing in common, so each \
-                 keeps a timeline of its own (P switches)"
+                "{n} recordings from different boots of the machine: their clocks do not match, so each has its own \
+                 timeline (P: next recording)"
             )
         };
         procs.shown().set_status(text);
@@ -319,18 +326,18 @@ fn damage(file: &Path, reader: &Reader) -> Option<String> {
         return None;
     }
     if written_still(file) {
-        return Some("the recording is still being written: this is what it holds so far".into());
+        return Some("memlive is still recording to this file, so you only see the part so far".into());
     }
     let gaps = reader.gaps().filter(|g| g.events > 0);
     let (places, events) = gaps.fold((0, 0u64), |(n, events), g| (n + 1, events.saturating_add(g.events)));
     let (unread, events) = (mlv_core::units::format_size(reader.unread_bytes()), mlv_core::Gap::count_of(events));
     let what = match (places, reader.unread_bytes()) {
-        (0, 0) => "the recording was not closed properly, but all that was written is here".to_string(),
-        (0, _) => format!("the recording was not closed properly, and {unread} of it could not be read"),
+        (0, 0) => "the recording was not closed properly, but memlive could read everything in it".to_string(),
+        (0, _) => format!("the recording was not closed properly, and memlive could not read {unread} of it"),
         (1, _) => format!("the recording is damaged: {events} missing in one place"),
         (n, _) => format!("the recording is damaged: {events} missing in {n} places"),
     };
-    Some(format!("{what}; `memlive repair {}` makes a whole one of it", file.display()))
+    Some(format!("{what}. To repair it: memlive repair {}", file.display()))
 }
 
 /// When the machine that made a recording booted, in nanoseconds since

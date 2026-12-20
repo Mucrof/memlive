@@ -224,14 +224,14 @@ fn crashed() -> App {
         regs: (0..16).map(|i| ARENA + 0x1100 + i).collect(),
         ..CoreThread::default()
     };
-    let why = "the stack at 0x7f0000008400 is not in the core file, which ends before it";
+    let why = "the core file does not have the stack at 0x7f0000008400, because it ends before that";
     t.walked.set(CoreStack::new(frames, Some(why.into()))).expect("followed once");
     app.with_core(CoreView {
         file: "core.4242".into(),
         writer: "the kernel",
         signal: Some("SIGSEGV at 0x10".into()),
         what: "SIGSEGV (11) at 0x10 ended the program: no memory is mapped there (SEGV_MAPERR)".into(),
-        start: Some((ARENA + 0x2000, "the thread's stack pointer: nothing is mapped at 0x10".into())),
+        start: Some((ARENA + 0x2000, "the stack pointer of the thread, because nothing is mapped at 0x10".into())),
         threads: vec![t],
         registers: &[
             "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11", "r12", "r13", "r14",
@@ -280,7 +280,7 @@ fn a_narrow_map_describes_the_cursors_cell_under_it() {
     press(&mut app, "v");
     app.jump_to(EXE + 0x6000);
     let [place, contents] = strip(&mut app, 80);
-    assert_eq!(place, ["0x55555555a000", "nothing mapped in this cell"]);
+    assert_eq!(place, ["0x55555555a000", "nothing is mapped in this cell"]);
     assert_eq!(contents, ["demo ends 4 KiB below", "[anon] starts 41.7 TiB above"]);
     // The byte under the hex view's cursor.
     app.jump_to(ARENA + 0x1100);
@@ -292,7 +292,7 @@ fn a_narrow_map_describes_the_cursors_cell_under_it() {
     // One where nothing is mapped has no page to speak of.
     press(&mut app, "g55555555a000");
     app.handle_key(KeyEvent::from(KeyCode::Enter));
-    assert_eq!(strip(&mut app, 80), [vec!["0x55555555a000", "nothing mapped here"], vec![""]]);
+    assert_eq!(strip(&mut app, 80), [vec!["0x55555555a000", "nothing is mapped here"], vec![""]]);
 }
 
 /// Narrower still, the lines lose whole parts, the least useful first: what
@@ -508,18 +508,18 @@ fn a_narrow_terminal_shows_what_is_typed_and_whole_messages() {
     let mut app = with_blocks();
     let press = |app: &mut App, keys: &str| keys.chars().for_each(|c| app.handle_key(KeyEvent::from(KeyCode::Char(c))));
     press(&mut app, "/");
-    assert_eq!(rows(&mut app, 80, 24)[23].trim_end(), "look for (name, size, tid N, \"text\", x:ff, =42): █");
-    assert_eq!(rows(&mut app, 60, 24)[23].trim_end(), "look for: █");
+    assert_eq!(rows(&mut app, 80, 24)[23].trim_end(), "search (name, size, tid N, \"text\", x:ff, =42): █");
+    assert_eq!(rows(&mut app, 60, 24)[23].trim_end(), "search: █");
     let name = "a_function_whose_name_is_longer_than_the_columns_that_are_left_for_it";
     press(&mut app, name);
     let line = rows(&mut app, 80, 24)[23].clone();
     assert!(line.ends_with("_columns_that_are_left_for_it█") && line.contains(": …"), "{line}");
     app.handle_key(KeyEvent::from(KeyCode::Esc));
-    // "true scale: … nothing folded (u folds it again)": 98 columns.
+    // "true scale: … at its real size (u: fold it again)": 88 columns.
     press(&mut app, "u");
     let screen = rows(&mut app, 80, 24);
     let message = format!("{} {}", screen[22].trim(), screen[23].trim());
-    assert!(message.starts_with("true scale: ") && message.ends_with("(u folds it again)"), "{message}");
+    assert!(message.starts_with("true scale: ") && message.ends_with("(u: fold it again)"), "{message}");
 }
 
 /// At every width, a message is whole, over as many rows as it takes, and
@@ -611,7 +611,7 @@ fn the_timeline_cuts_no_number_short() {
             }
         }
     }
-    assert!(without_peak.contains(&70) && !without_peak.contains(&100), "{without_peak:?}");
+    assert!(without_peak.contains(&60) && !without_peak.contains(&100), "{without_peak:?}");
 }
 
 /// Help says the same at every width: where one of its lines does not fit,
@@ -637,7 +637,10 @@ fn help_says_the_same_at_every_width() {
     // two rows of the text on reading the map are full.
     for (w, full) in [(80, 65), (120, 105)] {
         let rows = text(&mut app, w);
-        let at = rows.iter().position(|r| r.contains("Each row starts at the address")).expect("the text on the map");
+        let at = rows
+            .iter()
+            .position(|r| r.contains("Each row of the map starts at the address"))
+            .expect("the text on the map");
         assert!(rows[at..at + 2].iter().all(|r| r.trim().chars().count() > full), "at {w}: {:#?}", &rows[at..at + 2]);
     }
 }

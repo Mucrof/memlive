@@ -112,16 +112,13 @@ fn executions(built: &Built) -> usize {
 
 /// What memlive says of the agent for a program on the stand-in loader.
 fn not_used(built: &Built) -> String {
-    let tail = if is_root() {
-        "its allocations are traced with uprobes"
+    let loader = built.loader.display();
+    let why = format!("the agent only works with glibc, but the program uses another dynamic loader, {loader}");
+    if is_root() {
+        format!("memlive uses uprobes instead of the agent to trace allocations: {why}")
     } else {
-        "allocations are not traced, since uprobes need root"
-    };
-    format!(
-        "the preload agent is not used: it is built for glibc, and the program's dynamic loader, {}, is not glibc's; \
-         {tail}",
-        built.loader.display()
-    )
+        format!("allocations are not traced: {why}, and uprobes need root")
+    }
 }
 
 /// A process killed and reaped when dropped.

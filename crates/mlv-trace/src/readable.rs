@@ -348,7 +348,8 @@ fn copy(
     if let Some(section) = headers.small_table() {
         let stream = xz2::stream::Stream::new_stream_decoder(XZ_MEMORY, 0)?;
         let inner = memory_file(&mut xz2::read::XzDecoder::new_stream(Contents::of(section, file), stream), &mut left)?;
-        let headers = ElfHeaders::read(&inner).ok_or_else(|| damaged("its compressed symbol table is no ELF file"))?;
+        let headers =
+            ElfHeaders::read(&inner).ok_or_else(|| damaged("its compressed symbol table is not an ELF file"))?;
         for name in [".symtab", ".strtab"] {
             if let Some(section) = headers.section(name) {
                 out.add(name, section.kind, &mut Contents::of(section, &inner), &mut left)?;

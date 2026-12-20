@@ -166,12 +166,12 @@ fn read_list(pid: u32, file: &str) -> io::Result<String> {
 /// can do about it.
 fn explain(pid: u32, file: &str, err: io::Error) -> anyhow::Error {
     match err.kind() {
-        io::ErrorKind::NotFound => anyhow!("no process with pid {pid}"),
+        io::ErrorKind::NotFound => anyhow!("there is no process with ID {pid}"),
         io::ErrorKind::PermissionDenied => anyhow!(
-            "permission denied reading /proc/{pid}/{file}: the process belongs to another user \
-             (run memlive as that user, or with sudo)"
+            "permission denied for /proc/{pid}/{file}: the process belongs to another user. Run memlive as that \
+             user, or with sudo"
         ),
-        _ => anyhow!(err).context(format!("reading /proc/{pid}/{file}")),
+        _ => anyhow!(err).context(format!("cannot read /proc/{pid}/{file}")),
     }
 }
 
@@ -199,8 +199,8 @@ pub fn check_page_size() -> Result<()> {
     let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     if size != mlv_core::pages::PAGE_SIZE as libc::c_long {
         bail!(
-            "this kernel uses pages of {} KiB, and memlive counts in pages of 4 KiB: it cannot watch programs here \
-             (replaying recordings works)",
+            "this kernel uses pages of {} KiB, but memlive only supports pages of 4 KiB, so it cannot watch programs \
+             here. You can still replay recordings",
             size / 1024
         );
     }
@@ -210,11 +210,11 @@ pub fn check_page_size() -> Result<()> {
 pub fn inspect(pid: u32) -> Result<TargetInfo> {
     let status = read_status(pid)?;
     if status.tgid != 0 && status.tgid != pid {
-        bail!("{pid} is a thread of process {}; attach to the process instead", status.tgid);
+        bail!("{pid} is a thread of process {}. Attach to the process instead", status.tgid);
     }
     let maps = read_list(pid, "maps").map_err(|e| explain(pid, "maps", e))?;
     if maps.trim().is_empty() && !matches!(status.state, 'Z' | 'X') {
-        bail!("{pid} ({}) is a kernel thread and has no user address space", status.name);
+        bail!("{pid} ({}) is a kernel thread, so it has no memory of its own to show", status.name);
     }
     // The arguments are in the program's memory: read through a thread
     // that shows it.
@@ -663,7 +663,7 @@ pub fn unstoppable(pid: u32) -> Option<String> {
         .iter()
         .filter_map(std::sync::Weak::upgrade)
         .any(|p| p.pid == pid && p.ended())
-        .then(|| format!("process {pid} has ended, and its pid may name another process"))
+        .then(|| format!("process {pid} has ended, and another process may have its ID now"))
 }
 
 /// When process `pid` started, in clock ticks since boot (field 22 of its

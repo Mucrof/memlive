@@ -51,7 +51,7 @@ unsafe impl Send for Ring {}
 
 impl Ring {
     pub(crate) fn new(map: MapData) -> Result<Ring> {
-        let size = map.info().context("reading the ring buffer's size")?.max_entries() as u64;
+        let size = map.info().context("cannot read the ring buffer's size")?.max_entries() as u64;
         if !size.is_power_of_two() {
             bail!("the ring buffer's size, {size}, is no power of two");
         }

@@ -54,7 +54,7 @@ impl App {
                 }
                 timeline.add(sample);
             }
-            self.set_status("a recording of snapshots: , and . step from one snapshot to the next");
+            self.set_status("this recording consists of snapshots: , and . go from one to the next");
         } else if let Ok(reader) = player.reader().reopen() {
             // The heap curve and the threads' rates need the model over
             // time: another player reads them meanwhile.
@@ -73,8 +73,8 @@ impl App {
         let (held, bytes) = player.contents_held();
         if held > 0 {
             self.set_status(format!(
-                "this recording holds memory contents, kept at {held} mark{} ({}): ' goes to the next mark, x shows \
-                 them in the hex view",
+                "this recording has saved memory contents, at {held} mark{} ({}). Press ' to go to the next mark, \
+                 and x to see them",
                 if held == 1 { "" } else { "s" },
                 format_size(bytes)
             ));
@@ -96,7 +96,7 @@ impl App {
     /// Says in the status line that the recording could not be read, and
     /// keeps the first reason (see [`App::read_whole`]).
     fn reading_failed(&mut self, e: &anyhow::Error) {
-        let why = format!("reading the recording: {e:#}");
+        let why = format!("could not read the recording: {e:#}");
         self.unreadable.get_or_insert_with(|| why.clone());
         self.set_status(why);
     }
@@ -239,7 +239,7 @@ impl App {
             return true;
         }
         let Some(player) = self.player.as_mut() else {
-            self.set_status("no recording in this session: start without --no-dvr to move through time");
+            self.set_status("this session has no recording. To move through time, start memlive without --no-dvr");
             return false;
         };
         player.refresh();
@@ -279,7 +279,7 @@ impl App {
         } else {
             self.mode = Mode::Live;
             self.held_at = None;
-            self.set_status("following the present again");
+            self.set_status("back to live");
         }
     }
 
@@ -299,7 +299,7 @@ impl App {
         };
         if t < from.0 {
             let text = format!(
-                "the rewind buffer keeps its latest part only: +{:.1}s is the earliest moment it holds",
+                "this is the oldest moment in the rewind buffer, +{:.1}s. Everything before it was dropped",
                 self.timeline.rel(from.0)
             );
             self.set_status(text);
@@ -327,16 +327,15 @@ impl App {
             Mode::Live if self.player.is_some() => {
                 self.enter_history();
                 self.set_status(
-                    "paused: collection and recording continue; space plays, $ returns to live, T holds the timeline \
-                     still too",
+                    "paused, but memlive keeps recording (space: play, $: back to live, T: hold the timeline still)",
                 );
             }
             Mode::Live => {
                 self.held_at = Some(self.shared_present());
                 self.mode = Mode::Frozen(Box::new(self.live.clone()));
                 self.set_status(
-                    "paused: display frozen, data still collected (no recording, so no rewind); T holds the timeline \
-                     still too",
+                    "paused, but memlive keeps collecting data. There is no recording, so you can't go back in time \
+                     (T: hold the timeline still)",
                 );
             }
             Mode::Frozen(_) => {
@@ -362,7 +361,7 @@ impl App {
         let pos = self.player.as_ref().map_or(0, |p| p.position());
         let last = self.view().event_log().back().map(describe).unwrap_or_default();
         let note = if jumped {
-            " (the moment shown was no longer in the rewind buffer, which keeps its latest part: this is its earliest)"
+            " (the rewind buffer dropped the moment you were at, so this is the oldest one it has)"
         } else {
             ""
         };
@@ -384,7 +383,7 @@ impl App {
             let text = format!("playback speed ×{speed}");
             self.set_status(text);
         } else {
-            self.set_status("speed applies to playback: pause first (space)");
+            self.set_status("pause first (space): the speed only applies when you play the past");
         }
     }
 
@@ -407,18 +406,21 @@ impl App {
                     self.marks_pending += 1;
                     self.set_status(format!("{label} set"))
                 }
-                Err(_) => self.set_status("busy catching up with the program: set the mark again in a moment"),
+                Err(_) => self.set_status(
+                    "memlive is still catching up with the program. Set the mark again in a \
+                                           moment",
+                ),
             }
         } else {
             let t = self.playhead();
             self.timeline.marks.push(Mark { t, label: label.clone(), own: true, session: true });
-            self.set_status(format!("{label} set at +{:.1}s (kept for this session only)", self.timeline.rel(t)));
+            self.set_status(format!("{label} set at +{:.1}s (for this session only)", self.timeline.rel(t)));
         }
     }
 
     pub(super) fn jump_to_next_mark(&mut self) {
         let Some((t, what)) = self.timeline.next_mark(self.playhead()) else {
-            self.set_status("no marks yet: m sets one");
+            self.set_status("there are no marks yet (m: set one)");
             return;
         };
         if self.enter_history() {
@@ -429,9 +431,12 @@ impl App {
 
     /// Says that the moment shown is that of the mark `what`, at `t`.
     fn say_mark(&mut self, t: u64, what: &str) {
-        let kept = self.view().captures().iter().find(|(at, _)| *at == t).map(|(_, c)| {
-            format!(", with the contents of {:#x}-{:#x} it kept (x at the cursor shows them)", c.start, c.end)
-        });
+        let kept = self
+            .view()
+            .captures()
+            .iter()
+            .find(|(at, _)| *at == t)
+            .map(|(_, c)| format!(", with the contents of {:#x}-{:#x} (x: show them)", c.start, c.end));
         self.set_status(format!("{what} at +{:.1}s{}", self.timeline.rel(t), kept.unwrap_or_default()));
     }
 
@@ -478,7 +483,7 @@ impl App {
         if let Some(view) = self.time_view.as_mut() {
             view.set_cursor(t, start, present);
         }
-        self.set_status(format!("{what} at +{:.3}s: Enter shows that moment", self.timeline.rel(t)));
+        self.set_status(format!("{what} at +{:.3}s (Enter: go to that moment)", self.timeline.rel(t)));
     }
 
     /// Keys of the full-screen timeline (`t`). Returns false for those it
@@ -532,9 +537,9 @@ impl App {
             KeyCode::Char('a') => {
                 view.fitted = !view.fitted;
                 let text = if view.fitted {
-                    "each curve scaled from its lowest value in view to its highest (a: from zero)"
+                    "each curve now starts at its lowest value in view (a: start at zero)"
                 } else {
-                    "each curve scaled from zero to its highest value in view"
+                    "each curve now starts at zero"
                 };
                 self.set_status(text);
             }
@@ -546,16 +551,14 @@ impl App {
                 };
                 match found {
                     Some((t, what)) => self.show_mark_in_time_view(t, &what),
-                    None => self.set_status("no marks yet: m sets one"),
+                    None => self.set_status("there are no marks yet (m: set one)"),
                 }
             }
             KeyCode::Enter if view.cursor.is_none() => {
-                self.set_status("the cursor is at the moment shown: h l move it, Enter then shows its moment")
+                self.set_status("you are already looking at this moment. Move the cursor with h l, then press Enter")
             }
             KeyCode::Enter => self.go_to_time(cursor),
-            _ => {
-                self.set_status("in the timeline: h l move, + - zoom, Enter shows the cursor's moment; t or Esc closes")
-            }
+            _ => self.set_status("timeline (h l: move, + -: zoom, Enter: go to the cursor's moment, t or Esc: close)"),
         }
         true
     }
@@ -572,19 +575,19 @@ impl App {
         if let Some(v) = self.time_view.as_mut() {
             v.cursor = None;
         }
-        self.set_status(format!("showing +{:.3}s, paused: space plays, $ returns to live", self.timeline.rel(t)));
+        self.set_status(format!("at +{:.3}s, paused (space: play, $: back to live)", self.timeline.rel(t)));
         self.say_if_forgotten(t);
     }
 
     pub(super) fn toggle_watch(&mut self) {
         if self.watch.take().is_some() {
-            self.set_status("watch removed");
+            self.set_status("stopped watching");
             return;
         }
         let Some(cursor) = self.grid.cursor else { return };
         let len = self.grid.bytes_per_cell;
         self.watch = Some(Watch::new(self.view(), cursor, len));
-        self.set_status(format!("watching {cursor:#x} ({}): playback stops when it changes", format_size(len)));
+        self.set_status(format!("watching {cursor:#x} ({}). Playback stops when it changes", format_size(len)));
     }
 
     pub(super) fn tick_playback(&mut self, elapsed: Duration) -> bool {
@@ -625,12 +628,12 @@ impl App {
             Ok(_) if hit.is_some() => {
                 self.mode = Mode::History { playing: false, speed };
                 let t = self.timeline.rel(self.playhead());
-                self.set_status(format!("watched cell changed at +{t:.3}s: {}", hit.unwrap_or_default()));
+                self.set_status(format!("the watched cell changed at +{t:.3}s: {}", hit.unwrap_or_default()));
             }
             Ok(_) if at_end && !self.replay => {
                 // Caught up with the present.
                 self.mode = Mode::Live;
-                self.set_status("caught up: following the present again");
+                self.set_status("caught up, back to live");
             }
             Ok(_) if at_end => {
                 self.mode = Mode::History { playing: false, speed };

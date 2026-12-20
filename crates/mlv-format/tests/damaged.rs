@@ -221,7 +221,10 @@ fn a_damaged_chunk_loses_its_own_events_alone() {
         let ledger = player.model().ledger();
         assert_eq!(ledger.in_gap().map(|g| (g.from_ns, g.events)), Some((gap.from_ns, 300)));
         let note = ledger.notes().last().unwrap();
-        assert!(note.kind == NoteKind::Gap && note.text.starts_with("300 events missing from the 0."), "{note:?}");
+        assert!(
+            note.kind == NoteKind::Gap && note.text.starts_with("300 events are missing in the next 0."),
+            "{note:?}"
+        );
     }
 }
 
@@ -365,7 +368,7 @@ fn a_repaired_recording_replays_what_was_left() {
     let (left, mut kept) = (events_of(&mut damaged), events_of(&mut whole));
     let cut = kept.pop().unwrap();
     let Body::Warning { from: Collector::Recorder, text } = &cut.body else { panic!("{cut:?}") };
-    assert_eq!(&**text, "the recording was cut short here: what came after is lost");
+    assert_eq!(&**text, "the recording was cut short here, so everything after this is lost");
     assert!(kept == left);
     assert_eq!(kept.iter().filter(|e| matches!(e.body, Body::Gap { .. })).count(), 2);
     assert_eq!(whole.summary(), Some(format!("{} events", kept.len() + 1).into_bytes()));
@@ -400,10 +403,7 @@ fn a_damaged_chunk_behind_a_whole_index_is_found_by_repair() {
     let refused = format!("{:#}", reader.read_events(&damaged).unwrap_err());
     assert_eq!(
         refused,
-        format!(
-            "chunk at {} is damaged (checksum mismatch); `memlive repair` makes a recording of the rest",
-            damaged.offset
-        )
+        format!("the chunk at {} is damaged (checksum mismatch). `memlive repair` can save the rest", damaged.offset)
     );
     let reader = Reader::open_to_repair(&path).unwrap();
     assert_eq!(holes(&reader), [(damaged.offset, damaged.end())]);
@@ -481,7 +481,7 @@ fn memory_contents_are_kept_by_a_repair() {
     player.seek_index(player.total_events()).unwrap();
     assert_eq!(player.model().captures().len(), 2, "both were taken");
     let last = player.model().ledger().notes().last().unwrap().text.to_string();
-    assert!(last.ends_with("; the memory contents kept at a mark were damaged, and are lost"), "{last}");
+    assert!(last.ends_with("; the memory contents saved at a mark were damaged and are lost"), "{last}");
 }
 
 /// A recording of an older version, written anew or repaired, comes out in the

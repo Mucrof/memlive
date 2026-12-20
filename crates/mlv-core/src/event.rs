@@ -197,7 +197,7 @@ impl ExitInfo {
             }
             (None, Some(sig)) => format!("killed by {} ({sig}){core}", signal_name(sig)),
             (None, None) if self.oom_killed => "chosen by the out-of-memory killer (status unknown)".to_string(),
-            (None, None) => "ended (how is unknown)".to_string(),
+            (None, None) => "ended (memlive does not know how)".to_string(),
         }
     }
 
@@ -717,7 +717,7 @@ mod tests {
         let oom = ExitInfo { oom_killed: true, ..ExitInfo::from_wait_status(9) };
         assert_eq!(oom.describe(), "killed by the out-of-memory killer (SIGKILL)");
         assert!(!ExitInfo::from_wait_status(0x137f).known(), "stopped by SIGSTOP: not an end");
-        assert_eq!(ExitInfo::default().sentence(), "ended (how is unknown)");
+        assert_eq!(ExitInfo::default().sentence(), "ended (memlive does not know how)");
         assert_eq!(
             (signal_name(1), signal_name(31), signal_name(0), signal_name(64)),
             ("SIGHUP", "SIGSYS", "signal", "signal")

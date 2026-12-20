@@ -34,7 +34,7 @@ fn a_cache_whose_structure_lies_in_a_heap_left_out_still_tells_its_chunks() {
         img.mem.put_u64(tc - CHUNK_HDR + l.tcache_struct_chunk + 8, 0xffff_ffff_ffff_ffc1);
         let glibc = Glibc::with_layout("libc.so.6", l);
         let walk = walk(&img.mem, &img.maps, &img.threads, &glibc, false, far()).unwrap().unwrap();
-        let damaged = format!("heap at {h:#x}: damaged at");
+        let damaged = format!("the heap at {h:#x}: it is damaged at");
         assert!(walk.skipped.iter().any(|m| m.starts_with(&damaged)), "{l:?}: {:?}", walk.skipped);
         assert!(!walk.skipped.iter().any(|m| m.contains("cache")), "{l:?}: {:?}", walk.skipped);
         let (b, e) = img.parts[0];
@@ -72,8 +72,8 @@ fn chunks_a_cache_not_read_could_hold_are_left_unknown() {
         let walk = walk(&img.mem, &img.maps, &img.threads, &glibc, false, far()).unwrap().unwrap();
         let said: Vec<String> = walk.left_out().collect();
         assert_eq!(said.len(), 1, "{l:?}: {said:?}");
-        assert!(said[0].starts_with("the heap walk left out a thread's cache: not read (thread 42: "), "{said:?}");
-        assert!(said[0].ends_with("chunks that could be in it are left unknown"), "{said:?}");
+        assert!(said[0].starts_with("the heap walk left out a thread's cache: the cache structure at "), "{said:?}");
+        assert!(said[0].ends_with(" chunks could be in it, so memlive left them out too"), "{said:?}");
         let covered = |a: u64| walk.regions.iter().any(|&(s, e)| (s..e).contains(&a));
         let (mut unknown, mut cached) = (0, 0);
         for &(addr, made) in &img.chunks {
@@ -94,7 +94,10 @@ fn chunks_a_cache_not_read_could_hold_are_left_unknown() {
             }
         }
         assert!(cached > 0, "{l:?}: no cached chunk in the image");
-        assert!(said[0].contains(&format!(": {unknown} chunks")), "{l:?}: {unknown} left unknown: {said:?}");
+        assert!(
+            said[0].contains(&format!(" (thread 42). {unknown} chunks could be in it")),
+            "{l:?}: {unknown} left unknown: {said:?}"
+        );
     }
 }
 
@@ -194,8 +197,7 @@ fn a_chunk_whose_key_cannot_be_read_again_is_left_unknown() {
     assert!(walk.chunks.iter().all(|c| c.addr != cached), "{cached:#x} kept");
     assert!(!walk.regions.iter().any(|&(s, e)| (s..e).contains(&cached)), "its memory taken as known");
     assert!(walk.chunks.iter().any(|c| matches!(c.state, ChunkState::Tcache { .. })), "no chunk cached");
-    let said = "the heap walk left out a chunk: not classified: the word that says whether it is cached could not \
-                be read again";
+    let said = "the heap walk left out a chunk: memlive could not read whether it is in a thread's cache";
     assert!(walk.left_out().any(|m| m == said), "{:?}", walk.skipped);
 }
 
@@ -211,11 +213,8 @@ fn a_cache_not_read_beside_one_that_gives_the_key_leaves_no_chunk_unknown() {
     let glibc = Glibc::with_layout("libc.so.6", L);
     let walk = walk(&img.mem, &img.maps, &img.threads, &glibc, false, far()).unwrap().unwrap();
     let said: Vec<String> = walk.left_out().collect();
-    let why = "thread 43: its storage could not be read";
-    let line = format!(
-        "the heap walk left out a thread's cache: not read ({why}): the chunks in it are told by the key that marks \
-         cached chunks, but not whose they are"
-    );
+    let line = "the heap walk left out a thread's cache: memlive could not read the thread's storage (thread 43). \
+                memlive knows which chunks are in it, but not which thread they belong to";
     assert_eq!(said, [line]);
     for &(addr, made) in &img.chunks {
         let found = walk.chunks.iter().find(|c| c.addr == addr).map(|c| c.state);

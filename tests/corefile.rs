@@ -207,7 +207,7 @@ fn the_program_is_looked_for_where_the_user_says() {
     let refused = Command::new(MEMLIVE).arg("core").args(options).stdin(Stdio::null()).output().unwrap();
     let said = String::from_utf8_lossy(&refused.stderr);
     assert_eq!(refused.status.code(), Some(1), "{said}");
-    assert!(said.contains("--files takes directories, and ") && said.contains("build/prog is none"), "{said}");
+    assert!(said.contains("--files needs a directory, but ") && said.contains("build/prog is not one"), "{said}");
 }
 
 /// Clears the signal of every thread.
@@ -224,7 +224,7 @@ fn refusal(file: &Path) -> String {
         Command::new(MEMLIVE).arg("core").arg(file).stdin(Stdio::null()).output().unwrap();
     let said = String::from_utf8_lossy(&stderr).into_owned();
     assert_eq!((status.code(), stdout.len()), (Some(1), 0), "{said}");
-    assert!(said.starts_with("Error: opening "), "{said}");
+    assert!(said.starts_with("Error: cannot open "), "{said}");
     said
 }
 
@@ -237,7 +237,7 @@ fn other_files_are_refused_with_a_message() {
     assert!(refusal(&dir.0).contains("not a regular file"));
     assert!(refusal(Path::new("/dev/zero")).contains("not a regular file"));
     assert!(refusal(&dir.file("empty", b"")).contains("empty"));
-    assert!(refusal(&dir.file("text", b"hello, this is no core file at all")).contains("not an ELF file"));
+    assert!(refusal(&dir.file("text", b"hello, this is no core file at all")).contains("it is not a core file"));
     assert!(refusal(Path::new(MEMLIVE)).contains("not a core file"));
     let packed = refusal(&dir.file("core.zst", b"\x28\xb5\x2f\xfd and what follows"));
     assert!(packed.contains("zstd -d") && packed.contains("core.zst"), "{packed}");

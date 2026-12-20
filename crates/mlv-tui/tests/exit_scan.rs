@@ -70,7 +70,7 @@ fn said(app: &App) -> Option<String> {
     app.end().heap.map(|h| h.lines[0].clone())
 }
 
-const SAID: &str = "leaked: 200 B in 1 block that nothing points to any more, of 300 B in 2 blocks still live";
+const SAID: &str = "leaked: 200 B in 1 block that nothing points to any more, out of 300 B in 2 blocks still live";
 
 /// The interface looks through the copy beside its frames, and puts what it
 /// found into the stream, whence its model takes it, as a replay's does.

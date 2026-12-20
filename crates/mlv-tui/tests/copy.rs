@@ -107,10 +107,10 @@ fn y_asks_what_to_copy_of_a_block() {
     let mut app = program();
     app.jump_to(NODE);
     press(&mut app, 'y');
-    let question = " copy  a address  b block  s call stack  g gdb watchpoint  Esc nothing";
+    let question = " copy  a address  b block  s call stack  g gdb watchpoint  Esc cancel";
     assert_eq!([120, 80, 60, 20].map(|w| last_line(&mut app, w))[..2], [question, question]);
     assert_eq!(last_line(&mut app, 58), " copy  a address  b block  s call stack  g gdb watchpoint");
-    assert_eq!(last_line(&mut app, 50), " copy  a  b  s  g  Esc nothing", "every key at every width");
+    assert_eq!(last_line(&mut app, 50), " copy  a  b  s  g  Esc cancel", "every key at every width");
     press(&mut app, 'b');
     let block = "0x7f0000001010, 24 bytes, make_node (inlined) node.h:12, thread 101 worker";
     assert_eq!(app.status(), Some(format!("copied the block: {block}").as_str()));
@@ -140,7 +140,7 @@ fn y_asks_only_where_there_is_a_choice() {
         app.tab = tab;
         press(&mut app, 'y');
         assert!(app.prompt.is_none() && app.take_copied().is_none(), "{tab:?}");
-        assert!(app.status().unwrap().starts_with("nothing to copy here"), "{tab:?}: {:?}", app.status());
+        assert!(app.status().unwrap().starts_with("there is nothing to copy here"), "{tab:?}: {:?}", app.status());
     }
     app.tab = Tab::Map;
     press(&mut app, 't');
@@ -157,7 +157,7 @@ fn another_key_copies_nothing() {
         press(&mut app, 'y');
         app.handle_key(KeyEvent::from(key));
         assert_eq!(app.take_copied(), None, "{key:?}");
-        assert_eq!(app.status(), Some("nothing copied"), "{key:?}");
+        assert_eq!(app.status(), Some("nothing was copied"), "{key:?}");
         assert!(!app.quit && app.tab == Tab::Map && app.prompt.is_none(), "{key:?}");
     }
 }

@@ -208,7 +208,7 @@ pub(crate) fn take_terminal() -> Result<(DefaultTerminal, Arc<Hook>)> {
         Err(e) => {
             ratatui::restore();
             give_back_hook(before);
-            Err(anyhow::Error::new(e).context("taking the terminal"))
+            Err(anyhow::Error::new(e).context("cannot prepare the terminal"))
         }
     }
 }
@@ -239,8 +239,8 @@ fn event_loop(
     procs: &mut Processes,
     mut follow: Option<&mut dyn Follow>,
 ) -> Result<()> {
-    let bell = bell::Bell::get().context("making the interface's wake-up")?;
-    procs.relay().context("passing the collectors' streams on to the interface")?;
+    let bell = bell::Bell::get().context("cannot set up the interface")?;
+    procs.relay().context("cannot connect the collectors to the interface")?;
     let mut drawn: Option<Drawn> = None;
     let mut last_draw: Option<Instant> = None;
     let mut dirty = true;

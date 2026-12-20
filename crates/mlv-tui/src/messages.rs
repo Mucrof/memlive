@@ -115,10 +115,10 @@ pub fn heap_report<'a>(ends: impl IntoIterator<Item = (u32, &'a str, &'a HeapEnd
         let leaked: Vec<_> = rest.iter().filter_map(|(_, _, h)| h.leaks).filter(|(l, _)| l.blocks > 0).collect();
         let bytes = leaked.iter().map(|(l, _)| l.bytes).sum();
         let n = rest.len();
-        out.push_str(&format!("memlive: the heaps of {n} more program{}", if n == 1 { "" } else { "s" }));
+        out.push_str(&format!("memlive: {n} more program{} ended", if n == 1 { "" } else { "s" }));
         out.push_str(&match leaked.len() {
-            0 => ", none of which is known to have leaked\n".to_string(),
-            l => format!(", {l} of which leaked {} in all\n", mlv_core::units::format_size(bytes)),
+            0 => ", with no known leaks\n".to_string(),
+            l => format!(", {l} of them with leaks, {} in total\n", mlv_core::units::format_size(bytes)),
         });
     }
     if ends.iter().any(|(_, _, h)| h.leaks.is_some()) {
@@ -136,7 +136,7 @@ pub fn exit_report(ends: &[SessionEnd]) -> String {
     let mut out = String::new();
     for end in ends.iter().filter(|e| !e.ledger.is_empty()) {
         let l = &end.ledger;
-        out.push_str(&format!("memlive: what collection said, pid {} ({}):\n", end.pid, printable(&end.name)));
+        out.push_str(&format!("memlive: messages about pid {} ({}):\n", end.pid, printable(&end.name)));
         let at = |ts: u64| format!("+{:.1}s", ts.saturating_sub(end.start_ns) as f64 / 1e9);
         for n in l.notes() {
             let times =
@@ -145,7 +145,7 @@ pub fn exit_report(ends: &[SessionEnd]) -> String {
         }
         let (more, _) = l.more();
         if more > 0 {
-            out.push_str(&format!("  and {more} more messages, not kept\n"));
+            out.push_str(&format!("  and {more} more messages\n"));
         }
         loss_lines(l, end.start_ns).iter().for_each(|line| out.push_str(&format!("  {line}\n")));
     }
@@ -158,11 +158,11 @@ pub fn exit_report(ends: &[SessionEnd]) -> String {
 /// from `start_ns`.
 pub(crate) fn loss_lines(l: &Ledger, start_ns: u64) -> Vec<String> {
     let at = |ts: u64| format!("+{:.1}s", ts.saturating_sub(start_ns) as f64 / 1e9);
-    let lost = l.losses().iter().map(|(loss, t)| format!("lost: {}: {}", loss.count_of(t.count), loss.describe()));
+    let lost = l.losses().iter().map(|(loss, t)| format!("lost: {}", loss.told(t.count)));
     let marked = l.marked().map(|(layer, st)| {
         let state = match st.stopped {
             Some((_, by)) => format!("stopped: {} failed", by.describe()),
-            None => format!("degraded, {} lost since {}", l.lost_since(layer), at(st.degraded_since.unwrap_or(0))),
+            None => format!("degraded since {}, {} lost", at(st.degraded_since.unwrap_or(0)), l.lost_since(layer)),
         };
         format!("at the end, {}: {state}", layer.name())
     });
@@ -170,7 +170,8 @@ pub(crate) fn loss_lines(l: &Ledger, start_ns: u64) -> Vec<String> {
         let (from, to) = (at(first.from_ns), at(last.until_ns));
         format!("missing: {events}, from {from} to {to}: the recording is damaged there")
     });
-    let wrong = l.in_gap().map(|_| "at the end, all of it: what the missing events did is not known".to_string());
+    let wrong =
+        l.in_gap().map(|_| "at the end, everything: memlive does not know what the missing events did".to_string());
     lost.chain(missing).chain(wrong).chain(marked).collect()
 }
 
@@ -225,12 +226,12 @@ mod tests {
         ];
         let report = exit_report(&ends);
         let lines: Vec<&str> = report.lines().collect();
-        assert_eq!(lines[0], "memlive: what collection said, pid 7 (demo):");
+        assert_eq!(lines[0], "memlive: messages about pid 7 (demo):");
         assert_eq!(lines[1], "  +0.5s setting up: --alloc state needs eBPF (root)");
         assert_eq!(lines[2], "  +0.5s setting up: the agent reports every call: --min-alloc \\u{1b}[31m");
-        assert!(lines[3].starts_with("  +3.0s the agent: allocator calls dropped by the agent"), "{report}");
-        assert!(lines[4].starts_with("  lost: 15 records: allocator calls dropped by the agent"), "{report}");
-        assert_eq!(lines[5], "  at the end, heap: degraded, 15 records lost since +3.0s");
+        assert!(lines[3].starts_with("  +3.0s the agent: allocator calls were dropped, because "), "{report}");
+        assert!(lines[4].starts_with("  lost: 15 allocator calls were dropped, because "), "{report}");
+        assert_eq!(lines[5], "  at the end, heap: degraded since +3.0s, 15 records lost");
         assert_eq!(lines.len(), 6, "{report}");
         assert!(exit_report(&ends[1..]).is_empty());
     }
@@ -255,7 +256,7 @@ mod tests {
         let said: Vec<&str> = report.lines().collect();
         assert_eq!(said[..2], ["memlive: the heap of pid 3 (demo), which exited with code 0:", "  9 B leaked"]);
         assert_eq!(said[8..10], ["memlive: the heap of pid 1 (demo), which exited with code 0:", "  3 B leaked"]);
-        assert_eq!(said[10], "memlive: the heaps of 3 more programs, 1 of which leaked 2 B in all");
+        assert_eq!(said[10], "memlive: 3 more programs ended, 1 of them with leaks, 2 B in total");
         assert_eq!(said.len(), 12, "and what leaked means: {report}");
         let mut kept = Vec::new();
         ends.into_iter().for_each(|e| keep_heap(&mut kept, e));
@@ -272,8 +273,8 @@ mod tests {
         ledger.lost(2_000_000_000, Loss::ChildNotFollowed, 1);
         let ends = [SessionEnd { pid: 7, name: "demo".into(), ledger, start_ns: 0, saved: Vec::new(), heap: None }];
         let report = exit_report(&ends);
-        assert!(report.contains("\n  lost: 1 record: "), "{report}");
-        assert!(report.contains("\n  lost: 1 child: "), "{report}");
-        assert!(report.contains("\n  at the end, heap: degraded, 1 record lost since +1.0s\n"), "{report}");
+        assert!(report.contains("\n  lost: 1 allocator call was dropped, "), "{report}");
+        assert!(report.contains("\n  lost: 1 child process was not followed, "), "{report}");
+        assert!(report.contains("\n  at the end, heap: degraded since +1.0s, 1 record lost\n"), "{report}");
     }
 }

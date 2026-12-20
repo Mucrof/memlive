@@ -64,7 +64,7 @@ fn run(scenario: &'static Scenario, program: &mut Program) -> Result<(bool, Stri
     let Command::Run { poll, session, launch, command, .. } = Cli::try_parse_from(args)?.command else {
         unreachable!("parsed from a command line of `run`")
     };
-    let (input, acts) = std::io::pipe().context("creating a pipe")?;
+    let (input, acts) = std::io::pipe().context("cannot create a pipe")?;
     let held = prepare_launch(&command, ProgramIo::Asked(&input), &poll, &launch)?;
     drop(input);
     if let Some(why) = held.without_agent() {
@@ -121,18 +121,18 @@ impl Program {
             bail!("programs cannot run from there (it is mounted noexec)");
         }
         let dir = parent.join(format!("{PREFIX}{}", std::process::id()));
-        DirBuilder::new().mode(0o700).create(&dir).context("creating a directory")?;
+        DirBuilder::new().mode(0o700).create(&dir).context("cannot create a directory")?;
         // Removed again if writing the file fails.
         let program = Program { path: dir.join("demo"), dir };
         let mut file = OpenOptions::new().write(true).create_new(true).mode(0o700).open(&program.path)?;
-        file.write_all(mlv_demo::PROGRAM).context("writing the program")?;
+        file.write_all(mlv_demo::PROGRAM).context("cannot write the program")?;
         Ok(program)
     }
 
     /// Its path, with `name` for the file's: what the header shows.
     fn named(&mut self, name: &str) -> Result<PathBuf> {
         let path = self.dir.join(name);
-        std::fs::rename(&self.path, &path).context("renaming the demo's program")?;
+        std::fs::rename(&self.path, &path).context("cannot rename the demo's program")?;
         self.path.clone_from(&path);
         Ok(path)
     }

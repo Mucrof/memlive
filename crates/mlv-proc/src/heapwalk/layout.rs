@@ -183,7 +183,7 @@ impl Glibc {
             Some(layout) => {
                 Ok(Glibc { file: name.to_string(), version: Some(v), is_static: false, layouts: vec![layout] })
             }
-            None => bail!("the heap walker knows the malloc of glibc {GLIBC}; this program's C library is glibc {v}"),
+            None => bail!("memlive can walk the heap of glibc {GLIBC}, but this program uses glibc {v}"),
         }
     }
 
@@ -198,8 +198,8 @@ impl Glibc {
             at += n as u64;
             Ok(n)
         };
-        if !holds(read, MALLOC_MESSAGE).with_context(|| format!("reading {name}"))? {
-            bail!("the program is linked statically without glibc's malloc; the heap walker reads glibc's malloc");
+        if !holds(read, MALLOC_MESSAGE).with_context(|| format!("cannot read {name}"))? {
+            bail!("memlive can only walk the heap of glibc's malloc, but this program is statically linked without it");
         }
         Ok(Glibc::statically_linked(name))
     }
@@ -218,13 +218,13 @@ impl Glibc {
 
 /// Why a program that uses musl's C library cannot be walked.
 pub(crate) fn uses_musl(name: &str) -> String {
-    format!("the program's C library is musl ({name}); the heap walker reads glibc's malloc")
+    format!("memlive can only walk the heap of glibc's malloc, but this program uses musl ({name})")
 }
 
 /// Why a program that maps a dynamic loader but no C library known cannot be
 /// walked.
 pub(crate) const OTHER_C_LIBRARY: &str =
-    "the program does not use glibc's C library; the heap walker reads glibc's malloc";
+    "memlive can only walk the heap of glibc's malloc, but this program does not use glibc";
 
 /// How well the records of a program linked statically fit layout `l`
 /// (its arenas were found with it): 2 for finding malloc's parameters, 1
@@ -287,7 +287,7 @@ fn holds(mut read: impl FnMut(&mut [u8]) -> std::io::Result<usize>, needle: &[u8
 /// `crate::mapped`.
 pub fn check_glibc(pid: u32, maps: &[Vma]) -> Result<Glibc> {
     // Read again as bytes: a path need not be UTF-8.
-    let files = mapped::read(pid).with_context(|| format!("reading the mappings of process {pid}"))?;
+    let files = mapped::read(pid).with_context(|| format!("cannot read the mappings of process {pid}"))?;
     if let Some(m) = files.iter().find(|m| m.is_file() && mapped::is_libc(m.file_name())) {
         let libc = m.name();
         if mapped::is_musl(m.file_name()) {
@@ -295,7 +295,7 @@ pub fn check_glibc(pid: u32, maps: &[Vma]) -> Result<Glibc> {
         }
         let file = mapped::open(pid, m, mapped::MAX_FILE_BYTES)
             .and_then(|f| f.read())
-            .with_context(|| format!("reading {libc}, the program's C library"))?;
+            .with_context(|| format!("cannot read {libc}, the program's C library"))?;
         return Glibc::of_library(&libc, &file);
     }
     // No shared C library: a program linked statically carries glibc's
@@ -308,7 +308,7 @@ pub fn check_glibc(pid: u32, maps: &[Vma]) -> Result<Glibc> {
         bail!(OTHER_C_LIBRARY);
     }
     let exe = mapped::open_exe(pid, mapped::MAX_FILE_BYTES)
-        .with_context(|| format!("reading the executable of process {pid}"))?;
+        .with_context(|| format!("cannot read the executable of process {pid}"))?;
     let inode = exe.id().1;
     let name = maps
         .iter()

@@ -61,17 +61,17 @@ impl ExitScan {
     pub fn describe(&self) -> String {
         match &self.outcome {
             Outcome::Copied => format!(
-                "leak scan at the exit: {} copied, the program's threads stopped for {:.1} ms",
+                "leak scan at exit: {} copied, the program was stopped for {:.1} ms",
                 format_size(self.copied_bytes),
                 self.stopped_ns as f64 / 1e6
             ),
             Outcome::Found(l) if l.leaked.blocks == 0 => {
-                format!("leak scan at the exit: nothing leaked, {} still live", l.live.words())
+                format!("leak scan at exit: nothing leaked, {} still live", l.live.words())
             }
             Outcome::Found(l) => {
-                format!("leak scan at the exit: {} leaked, of {} still live", l.leaked.words(), l.live.words())
+                format!("leak scan at exit: {} leaked, out of {} still live", l.leaked.words(), l.live.words())
             }
-            Outcome::Nothing(why) => format!("no leak scan at the exit: {why}"),
+            Outcome::Nothing(why) => format!("no leak scan at exit: {why}"),
         }
     }
 }

@@ -127,7 +127,7 @@ fn a_program_with_file_capabilities_is_executed_once_and_said_untraced() {
     let printed = reader.join().unwrap();
     let executions = std::fs::read_to_string(&log).map_or(0, |s| s.lines().count());
     assert_eq!(executions, 1, "the program was executed {executions} times:\n{printed}");
-    let said = "warning: setting up: allocations are not traced: the program has file capabilities (setcap), so for a \
-                user without them the loader runs it in secure mode, which ignores LD_PRELOAD, and uprobes need root";
+    let said = "warning: setting up: allocations are not traced: the program has file capabilities (setcap), so the \
+                loader ignores LD_PRELOAD for users who don't have them, and uprobes need root";
     assert!(printed.contains(said), "memlive did not say {said:?}:\n{printed}");
 }

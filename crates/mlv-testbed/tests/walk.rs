@@ -379,7 +379,7 @@ fn a_large_heap_is_walked_within_the_budget_and_says_what_it_left() {
         assert!(walk.stopped_ns <= budget.as_nanos() as u64, "budget {ms} ms: threads stopped {} ns", walk.stopped_ns);
         let walked = heaps(&walk);
         for &(main, (start, _)) in all.iter().filter(|h| !walked.contains(h)) {
-            let name = if main { "main arena".to_string() } else { format!("heap at {start:#x}") };
+            let name = if main { "the main arena".to_string() } else { format!("the heap at {start:#x}") };
             assert!(
                 walk.skipped.iter().any(|m| m.starts_with(&name) && m.contains(mlv_core::walk::DOES_NOT_FIT)),
                 "budget {ms} ms: {name} not walked and not named: {:?}",
@@ -517,7 +517,7 @@ fn a_heap_too_large_for_the_walk_at_attach_is_left_out_and_walked_whole_on_deman
     );
     assert!(still <= ATTACH_BUDGET, "the program stood still {still:?} at attach");
     assert!(at_attach.stopped_ns <= ATTACH_BUDGET.as_nanos() as u64, "threads stopped {} ns", at_attach.stopped_ns);
-    let why = format!("main arena: {DOES_NOT_FIT} the 100 ms the walk may stop the program for");
+    let why = format!("the main arena: {DOES_NOT_FIT} the 100 ms that memlive may stop the program for");
     assert!(at_attach.skipped.iter().any(|s| s.starts_with(&why)), "{why:?} not said: {:?}", at_attach.skipped);
     assert!(at_attach.arenas.iter().all(|a| a.heaps.is_empty()), "the main arena was not left out");
     // `A`: the whole heap, however long it takes. How much the walker's
@@ -700,8 +700,7 @@ fn a_program_of_too_many_threads_to_stop_at_attach_is_not_walked_and_said_so() {
     assert!(said <= ATTACH_BUDGET, "threads stopped {said:?}");
     assert!(still <= ATTACH_BUDGET, "the program stood still {still:?} at attach");
     if !walk.skipped.is_empty() {
-        let why =
-            format!("the heap: {DOES_NOT_FIT} the 100 ms the walk may stop the program for: stopping the program's");
+        let why = format!("the heap: {DOES_NOT_FIT} the 100 ms that memlive may stop the program for (");
         assert!(walk.skipped.len() == 1 && walk.skipped[0].starts_with(&why), "{:?}", walk.skipped);
         assert!(walk.chunks.is_empty() && walk.arenas.is_empty());
     }
@@ -764,7 +763,7 @@ fn every_try_of_the_walk_at_attach_counts_against_its_bound() {
     assert!(walk.retries > 0, "the walk did not try again");
     assert!(still <= ATTACH_BUDGET, "the program stood still {still:?} in all");
     assert!(said <= ATTACH_BUDGET, "threads stopped {said:?} in all");
-    let why = format!("arena at {locked:#x}: a thread held its lock");
+    let why = format!("the arena at {locked:#x}: a thread was using it");
     assert!(walk.skipped.iter().any(|s| s.starts_with(&why)), "{why:?} not said: {:?}", walk.skipped);
     assert_eq!(walk.skipped.len(), 1, "{:?}", walk.skipped);
     writeln!(stdin, "unlock").expect("asking heap-cases to unlock the arena");

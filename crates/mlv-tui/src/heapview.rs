@@ -26,11 +26,11 @@ pub enum Solo {
 /// its lines is a site of its own (see `mlv_core::site`).
 pub fn site_name(heap: &Heap, stack: StackId) -> String {
     match heap.stack(stack) {
-        None if stack == mlv_core::heap::NO_STACK => "(no stack captured)".into(),
+        None if stack == mlv_core::heap::NO_STACK => "(no call stack)".into(),
         None if stack == mlv_core::heap::WALKED => "(allocated before tracing)".into(),
         None if stack == mlv_core::heap::TCACHE_STRUCT => "(glibc's per-thread caches)".into(),
         Some(st) if st.site().is_some() => st.site_label().map(String::from).unwrap_or_default(),
-        Some(st) if !st.frames.is_empty() && !st.is_named() => format!("(stack #{stack}, naming…)"),
+        Some(st) if !st.frames.is_empty() && !st.is_named() => format!("(stack #{stack}, looking up names…)"),
         _ => format!("(stack #{stack})"),
     }
 }
@@ -366,9 +366,9 @@ impl<'h> Holders<'h> {
 /// file and line, or what else is known.
 pub fn call_site_name(model: &Model, stack: StackId) -> String {
     match model.heap().stack(stack) {
-        None if stack == mlv_core::heap::NO_STACK => "(no stack captured)".into(),
+        None if stack == mlv_core::heap::NO_STACK => "(no call stack)".into(),
         None => format!("(stack #{stack})"),
-        Some(st) if !st.is_named() => format!("(stack #{stack}, naming…)"),
+        Some(st) if !st.is_named() => format!("(stack #{stack}, looking up names…)"),
         Some(_) => match (model.call_site(stack), call_site_key(model, stack)) {
             (Some(site), Some(_)) if !site.function.starts_with("0x") => line_text(site, true),
             (_, Some(name)) => short_name(&name).to_string(),
@@ -475,11 +475,13 @@ pub fn settled_error_count(heap: &Heap, now: u64) -> u64 {
 pub fn error_summary(e: &HeapError) -> String {
     let call = if e.realloc { "realloc" } else { "free" };
     match &e.kind {
-        HeapErrorKind::DoubleFree { .. } => format!("double free: {call}({:#x}) of a block freed before", e.addr),
+        HeapErrorKind::DoubleFree { .. } => {
+            format!("double free: {call}({:#x}), but this block was already freed", e.addr)
+        }
         HeapErrorKind::Inside { block, .. } => {
             format!("invalid free: {call}({:#x}), {} bytes inside the block at {block:#x}", e.addr, e.addr - block)
         }
-        HeapErrorKind::NotABlock => format!("invalid free: {call}({:#x}) of an address that is no block", e.addr),
+        HeapErrorKind::NotABlock => format!("invalid free: {call}({:#x}), but no block starts at this address", e.addr),
     }
 }
 
@@ -487,7 +489,7 @@ pub fn error_summary(e: &HeapError) -> String {
 /// with its file and line where known.
 pub fn stack_line(heap: &Heap, stack: StackId, n: usize) -> String {
     match heap.stack(stack) {
-        None => "(stack not captured)".to_string(),
+        None => "(no call stack)".to_string(),
         Some(st) if !st.is_named() => {
             st.frames.iter().take(n).map(|f| format!("{f:#x}")).collect::<Vec<_>>().join(" ← ")
         }
@@ -552,8 +554,8 @@ impl SiteSort {
             SiteSort::Count => "live blocks",
             SiteSort::Churn => "allocations",
             SiteSort::Temporary => "temporary allocations",
-            SiteSort::Growth => "growth since baseline",
-            SiteSort::GrowthRate => "growth rate, sites that only grow first",
+            SiteSort::Growth => "growth since the baseline",
+            SiteSort::GrowthRate => "growth rate, sites that keep growing first",
         }
     }
 }

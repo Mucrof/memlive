@@ -38,7 +38,7 @@ pub(crate) fn copy(out: &mut impl Write, text: &str) -> io::Result<Option<&'stat
     let in_screen = tmux::in_screen();
     out.write_all(sequence(&text, in_screen).as_bytes())?;
     out.flush()?;
-    Ok((between && !in_screen).then_some("tmux may keep it back: `set -s set-clipboard on` there lets it through"))
+    Ok((between && !in_screen).then_some("tmux may block it: to allow it, run `set -s set-clipboard on` in tmux"))
 }
 
 /// The sequence that has a terminal keep `text`. GNU screen drops it

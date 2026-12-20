@@ -272,7 +272,7 @@ pub fn line(app: &App, seen: &Seen, width: usize, now: Instant) -> Line<'static>
     let mut memory = app.legend.borrow_mut();
     let hues: Vec<Hue> = listed(app, &mut memory, seen, now).into_iter().map(|(hue, _)| hue).collect();
     let title = match app.color_mode {
-        ColorMode::Object => " object (c)  ".to_string(),
+        ColorMode::Object => " file (c)  ".to_string(),
         ColorMode::Sharing => " sharing (c)  ".to_string(),
         ColorMode::Site => " site (c)  ".to_string(),
         ColorMode::Thread => " thread (c)  ".to_string(),
@@ -437,13 +437,13 @@ fn footer(app: &App, seen: &Seen, hues: &[&Hue], width: usize, shading: bool, de
         if let HexSource::Captured { ts, capture } = app.hex_source() {
             let before = app.playhead().saturating_sub(ts) as f64 / 1e9;
             if before >= 0.001 {
-                footer.push(note(&format!("bytes: kept at {}, {before:.1}s before;", capture.label)));
-                footer.push(note("  colors: blocks at this moment"));
+                footer.push(note(&format!("bytes: saved at {}, {before:.1}s earlier", capture.label)));
+                footer.push(note("colors: the blocks at this moment"));
             }
         }
-        footer.push(note("behind a byte: its block's color, dark"));
+        footer.push(note("byte background: its block's color"));
         footer.push(note("underlined: a pointer, in the color of"));
-        footer.push(note("  what it points to (f follows it)"));
+        footer.push(note("  what it points to (f: follow)"));
         if seen.chunk_headers {
             footer.push(note("dim: glibc's chunk headers"));
         }
@@ -470,17 +470,17 @@ fn footer(app: &App, seen: &Seen, hues: &[&Hue], width: usize, shading: bool, de
             spans.push(Span::styled(" (o)", dim()));
             footer.push(Line::from(spans));
         } else if app.core.is_some() {
-            footer.push(note("in RAM: not in a core file, no shades"));
+            footer.push(note("in RAM: a core file does not say"));
         } else if !app.grid.shading {
-            footer.push(note("in RAM: not shown (o shows it)"));
+            footer.push(note("in RAM: hidden (o: show)"));
         } else {
-            footer.push(note("in RAM: not known, no page scanned yet"));
+            footer.push(note("in RAM: not known yet"));
         }
     }
     if dense {
-        footer.push(note("dense: color only, no bars or contours (D)"));
+        footer.push(note("dense: no bars or outlines (D: end)"));
         if seen.steps.contains(&InRam::Unscanned) {
-            footer.push(note("darkest also: pages not scanned yet"));
+            footer.push(note("darkest: also pages not scanned yet"));
         }
     } else if bars_shown(app) {
         let mut spans = vec![Span::styled("mapped", dim())];
@@ -492,16 +492,16 @@ fn footer(app: &App, seen: &Seen, hues: &[&Hue], width: usize, shading: bool, de
         spans.push(Span::styled(" · none (f)", dim()));
         footer.push(Line::from(spans));
         if seen.heap_glyphs {
-            footer.push(note("  in heaps: share in live blocks"));
+            footer.push(note("  in the heap: share in live blocks"));
         }
         if let Some(solo) = app.solo.as_ref().filter(|_| seen.solo_glyphs) {
             footer.push(note(&format!("  solo: share in blocks of {}", solo_name(solo))));
         }
     } else {
-        footer.push(note("mapped: not shown (f shows it)"));
+        footer.push(note("mapped: hidden (f: show)"));
     }
     if let Some(solo) = &app.solo {
-        footer.push(note(&format!("solo: {} (s ends it)", solo_name(solo))));
+        footer.push(note(&format!("solo: {} (s: end)", solo_name(solo))));
     }
     if !dense {
         if seen.hatched && !seen.hues.contains_key(&Hue::UnknownHeap) {
@@ -532,7 +532,7 @@ fn footer(app: &App, seen: &Seen, hues: &[&Hue], width: usize, shading: bool, de
             footer.push(note("brighter: changed in last second (F)"));
         } else {
             footer.push(note("brighter: changed in the last second"));
-            footer.push(note(&format!("{}{} freed lately, nothing there now (F)", GHOST.0, GHOST.1)));
+            footer.push(note(&format!("{}{} just freed (F)", GHOST.0, GHOST.1)));
         }
     }
     footer
@@ -677,7 +677,7 @@ mod tests {
         let anon = [(Hue::Kind(VmaKind::Anon), 4)];
         let text = |lines: &[Line]| -> Vec<String> { text(lines).iter().map(|l| l.trim_end().to_string()).collect() };
         let out = text(&lines(&app, &seen(&anon), 40, 20, Instant::now()));
-        assert!(out.contains(&"in RAM: not known, no page scanned yet".to_string()), "{out:?}");
+        assert!(out.contains(&"in RAM: not known yet".to_string()), "{out:?}");
         assert!(out.contains(&"mapped █ all ▆ ¾ ▄ ½ ▂ less · none (f)".to_string()), "{out:?}");
         let runs = vec![PageRun { start: 0x10000, end: 0x11000, flags: PageFlags(PageFlags::PRESENT) }];
         app.apply_live(Event::new(1, Source::PageScan, Body::PageRuns { start: 0x10000, end: 0x20000, runs }));
@@ -687,7 +687,7 @@ mod tests {
         app.grid.shading = false;
         app.grid.bars = false;
         let out = text(&lines(&app, &seen(&anon), 40, 20, Instant::now()));
-        assert!(out.contains(&"in RAM: not shown (o shows it)".to_string()), "{out:?}");
-        assert!(out.contains(&"mapped: not shown (f shows it)".to_string()), "{out:?}");
+        assert!(out.contains(&"in RAM: hidden (o: show)".to_string()), "{out:?}");
+        assert!(out.contains(&"mapped: hidden (f: show)".to_string()), "{out:?}");
     }
 }

@@ -613,7 +613,7 @@ impl<'a> CoreUnwinder<'a> {
                 // Each is on a stack in use: a second one at the same place
                 // can only be the first again.
                 if signals.contains(&frame.sp) || signals.len() == MAX_SIGNALS {
-                    break Some("its signals' frames lead back to each other: the stack is damaged".into());
+                    break Some("the stack is damaged: its signal frames point back to each other".into());
                 }
                 signals.push(frame.sp);
             }
@@ -631,10 +631,12 @@ impl<'a> CoreUnwinder<'a> {
     fn limit(&mut self, frames: usize) -> Option<String> {
         self.left = self.left.saturating_sub(1);
         if frames == MAX_FRAMES || self.left == 0 {
-            return Some(format!("memlive follows {MAX_FRAMES} frames of a stack, and {MAX_FRAMES_IN_ALL} of all"));
+            return Some(format!(
+                "memlive reads {MAX_FRAMES} frames per stack at most, and {MAX_FRAMES_IN_ALL} in total"
+            ));
         }
         let late = Instant::now() >= self.until;
-        late.then(|| format!("the stacks took longer than {} seconds to follow", TIME.as_secs()))
+        late.then(|| format!("reading the stacks took longer than {} seconds", TIME.as_secs()))
     }
 
     /// The registers of the caller of the function with registers `at`, whose
@@ -654,7 +656,8 @@ impl<'a> CoreUnwinder<'a> {
                 return Ok(Some((interrupted, FrameKind::Stopped)));
             }
         };
-        let not_known = || format!("the unwind information of {} needs a value that is not known", self.name(at.ip));
+        let not_known =
+            || format!("the unwind information of {} needs a value that memlive does not know", self.name(at.ip));
         let cfa = match rules.cfa {
             CfaRule::RegisterAndOffset { register, offset } => {
                 at.get(register.0).map(|r| r.wrapping_add_signed(offset))
@@ -702,15 +705,13 @@ impl<'a> CoreUnwinder<'a> {
         // A function that calls nothing can do without a frame: its return
         // address is in a register then.
         if sp < frame.sp || sp == frame.sp && frame.returns_at != 0 {
-            return Err("the next frame would not lie above this one: the stack is damaged".into());
+            return Err("the stack is damaged: the next frame would not be above this one".into());
         }
         frame.end = sp;
         match caller.ip {
-            0 => {
-                Err("the return address is 0: a first function that does not say it is one, or a damaged stack".into())
-            }
+            0 => Err("the return address is 0, so this is the first function, or the stack is damaged".into()),
             ip if !self.can_be_code(ip - 1) => {
-                Err(format!("the return address, {ip:#x}, is not in code: the stack is damaged"))
+                Err(format!("the stack is damaged: the return address, {ip:#x}, is not in code"))
             }
             _ => Ok(Some((caller, FrameKind::Called))),
         }
@@ -782,7 +783,7 @@ impl<'a> CoreUnwinder<'a> {
         // from.
         if returns == at.ip || !self.follows_a_call(returns) {
             frame.returns_at = 0;
-            return Err(format!("no code is at {:#x}, and nothing says what led there", at.ip));
+            return Err(format!("there is no code at {:#x}, and nothing shows how the program got there", at.ip));
         }
         frame.end = caller.sp().unwrap_or(0);
         caller.ip = returns;
@@ -884,10 +885,10 @@ impl<'a> CoreUnwinder<'a> {
     /// Why the stack at `addr` cannot be read.
     fn why_not_read(&self, addr: u64) -> String {
         let why = match self.core.mapping(addr).map(|m| m.missing) {
-            None => return format!("the stack pointer leads to {addr:#x}, where nothing is mapped"),
+            None => return format!("the stack pointer points to {addr:#x}, where nothing is mapped"),
             Some(Some(Missing::Lost)) => "gdb could not read it and wrote zeros",
-            Some(Some(Missing::CutOff)) => "the file ends before it",
-            Some(_) => "it was left out",
+            Some(Some(Missing::CutOff)) => "the file is cut short",
+            Some(_) => "the file does not have it",
         };
         format!("the stack at {addr:#x} is not in the core file: {why}")
     }
@@ -1119,20 +1120,24 @@ mod tests {
         let keeps = [frame(24), frame_by_pointer(), vec![0x0f, 3, 0x2f, 0xfd, 0xff], by_first_register];
         type Change = fn(&mut Image);
         let cases: [(Change, usize, &str); 10] = [
-            (|i| put_word(i, TOP + 16, 0x4141_4141_4141_4141), 1, "0x4141414141414141, is not in code: the stack is"),
+            (
+                |i| put_word(i, TOP + 16, 0x4141_4141_4141_4141),
+                1,
+                "the return address, 0x4141414141414141, is not in code",
+            ),
             (|i| put_word(i, TOP + 16, HEAP + 8), 1, "0x555510000008, is not in code"),
             (|i| put_word(i, TOP + 16, 0), 1, "the return address is 0"),
             (|i| put_word(i, TOP + 16, inside(7)), 2, "prog has no unwind information for this code"),
             // The frame pointer saved points below the frame.
-            (|i| put_word(i, TOP + 16, inside(1)), 2, "would not lie above this one"),
+            (|i| put_word(i, TOP + 16, inside(1)), 2, "would not be above this one"),
             // An expression that goes round for ever.
             (|i| put_word(i, TOP + 16, inside(2)), 2, "the unwind information of prog needs a value"),
             // A register that the function called may have changed since.
             (|i| put_word(i, TOP + 16, inside(3)), 2, "the unwind information of prog needs a value"),
             // The vdso of this file is no program.
             (|i| put_word(i, TOP + 16, VDSO + 8), 2, "[vdso] has no unwind information"),
-            (|i| i.loads.last_mut().unwrap().bytes.truncate(PAGE as usize), 1, "it was left out"),
-            (|i| i.loads[0].bytes.clear(), 1, "prog: the core file holds no build ID to know the file by"),
+            (|i| i.loads.last_mut().unwrap().bytes.truncate(PAGE as usize), 1, "the file does not have it"),
+            (|i| i.loads[0].bytes.clear(), 1, "prog: the core file has no build ID to recognize the file"),
         ];
         for (change, frames, why) in cases {
             let mut image = program_of(&keeps, function(0));
@@ -1184,7 +1189,10 @@ mod tests {
         for before in [&[0xc3; 4][..], &[0x90, 0xff, 0xe0, 0x90], &[0x55, 0x48, 0x89, 0xe5]] {
             let (stack, _) = bad_jump(before, 0x1234);
             assert_eq!(stack.frames.len(), 1);
-            assert_eq!(stack.cut.as_deref(), Some("no code is at 0x1234, and nothing says what led there"));
+            assert_eq!(
+                stack.cut.as_deref(),
+                Some("there is no code at 0x1234, and nothing shows how the program got there")
+            );
         }
     }
 
@@ -1284,7 +1292,7 @@ mod tests {
             put_word(&mut image, signal + saved(SP), at);
             put_word(&mut image, signal + saved(RETURNS), inside(1));
             let stack = walk(&image);
-            assert!(stack.cut.unwrap().contains("lead back to each other"));
+            assert!(stack.cut.unwrap().contains("point back to each other"));
             assert_eq!(stack.frames.len(), 6);
         }
     }
@@ -1309,7 +1317,7 @@ mod tests {
         assert_eq!(stack.cut, None);
         assert_eq!(places(&stack), [(CODE, TOP, TOP + 24), (inside(2), TOP + 24, TOP + 32)]);
         let stack = walk(&image(Path::new("/no/such/prog")));
-        assert!(stack.cut.unwrap().starts_with("prog: no file is at its path here"));
+        assert!(stack.cut.unwrap().starts_with("prog: there is no file at its path"));
         assert_eq!(stack.frames.len(), 1);
     }
 
@@ -1334,7 +1342,7 @@ mod tests {
             let stack = unwinder.walk(&core.threads[0]);
             assert_eq!(stack.frames.len(), frames);
             assert_eq!((stack.frames[0].ip, stack.frames[0].sp), (function(0), start));
-            assert!(stack.cut.unwrap().contains("frames of a stack"));
+            assert!(stack.cut.unwrap().contains("frames per stack"));
         }
         // Nor is there once the time is up.
         let mut late = CoreUnwinder { until: Instant::now(), ..CoreUnwinder::new(&core) };

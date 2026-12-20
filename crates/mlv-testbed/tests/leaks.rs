@@ -107,7 +107,7 @@ impl Run {
             let run = Run::ended(&dir, out);
             // The exit is held for a tenth of a second at most, which a
             // machine that gives memlive no processor may take up.
-            let late = run.why().is_some_and(|w| w.contains("longer") || w.contains("did not come to it"));
+            let late = run.why().is_some_and(|w| w.contains("longer") || w.contains("did not get to it"));
             tries -= 1;
             if !late || tries == 0 {
                 return run;
@@ -231,11 +231,11 @@ fn without_a_leak_scan_the_report_says_why() {
     let Some(program) = program() else { return };
     let off: &[&str] = &["--no-leak-scan"];
     for (how, options, why) in [
-        ("_exit", &[][..], "it ended without its exit handlers, by _exit or quick_exit"),
-        ("quick_exit", &[], "it ended without its exit handlers, by _exit or quick_exit"),
+        ("_exit", &[][..], "it ended with _exit or quick_exit, which skip the exit handlers"),
+        ("quick_exit", &[], "it ended with _exit or quick_exit, which skip the exit handlers"),
         ("abort", &[], "SIGABRT ended it"),
         ("segv", &[], "SIGSEGV ended it"),
-        ("exit", off, "--no-leak-scan was given"),
+        ("exit", off, "you used --no-leak-scan"),
     ] {
         let run = Run::of(how.trim_start_matches('_'), program, options, &[how]);
         assert!(run.printed.contains(&format!("; no leak scan: {why}\n")), "{how}\n{}", run.printed);
@@ -305,7 +305,7 @@ fn a_program_attached_to_is_scanned_where_the_agent_is_in_it() {
         said.push(Run::ended(&dir, std::process::Output { stderr: printed.into_bytes(), ..out }));
     }
     let [uprobes, agent] = &said[..] else { unreachable!() };
-    let why = "its allocations were traced with uprobes, and only the agent holds a program at its exit";
+    let why = "memlive traced the allocations with uprobes, and only the agent can stop a program at its exit";
     assert_eq!(uprobes.why(), Some(why), "{}", uprobes.printed);
     // The thread that keeps a block runs on the stack of the one that leaked
     // five and ended: in its frames lie words the other left there, which no
@@ -325,8 +325,9 @@ fn a_program_replaced_by_another_is_told_too() {
     let counted = held(&run.counted("leaked")).0 + held(&run.counted("kept")).0;
     let replaced: Vec<u64> = run.model.heap().replaced().map(|r| r.total.live_bytes).collect();
     assert!(replaced.len() == 1 && replaced[0] >= counted, "{replaced:?} of {counted}");
-    let line = run.printed.lines().find(|l| l.trim_start().starts_with("before: ")).expect("the first program's line");
-    assert!(line.contains(&format_size(replaced[0])) && line.contains("as it executed"), "{line}");
+    let line =
+        run.printed.lines().find(|l| l.trim_start().starts_with("before that: ")).expect("the first program's line");
+    assert!(line.contains(&format_size(replaced[0])) && line.contains("when it executed"), "{line}");
 }
 
 /// The program waits for the copy of its memory, and for nothing else of
@@ -455,7 +456,7 @@ fn a_program_under_a_debugger_is_not_scanned() {
     }
     let run = Run::ended(&dir, memlive.wait_with_output().unwrap());
     let why = run.why().expect("no leak scan");
-    assert!(why.starts_with("its threads could not be stopped: "), "{why}");
+    assert!(why.starts_with("memlive could not stop its threads: "), "{why}");
 }
 
 /// What the streams of the children a program forked brought, by child: the

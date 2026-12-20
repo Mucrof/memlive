@@ -56,10 +56,10 @@ pub const ATTACH_BUDGET: Duration = Duration::from_millis(100);
 pub const WALK_BUDGET: Duration = Duration::from_secs(1);
 
 /// What the message of a part left out because the walk's time ran out
-/// says, after the part's name: "main arena: not walked: it does not fit
-/// in the 100 ms the walk may stop the program for: …". The interface
-/// then offers a walk of the whole heap.
-pub const DOES_NOT_FIT: &str = "not walked: it does not fit in";
+/// says, after the part's name: "the main arena: this takes longer than the
+/// 100 ms that memlive may stop the program for". The interface then offers
+/// a walk of the whole heap.
+pub const DOES_NOT_FIT: &str = "this takes longer than";
 
 /// Size of a chunk's header: the previous chunk's size (used only while
 /// that chunk is free) and this chunk's size with three flag bits. The
@@ -120,11 +120,11 @@ impl ChunkState {
     pub fn describe(self) -> String {
         match self {
             ChunkState::InUse => "in use".into(),
-            ChunkState::Mapped => "in use, mapped on its own".into(),
-            ChunkState::Binned => "free, in a bin of its arena".into(),
+            ChunkState::Mapped => "in use, mapped separately".into(),
+            ChunkState::Binned => "free, in a free list (bin) of its arena".into(),
             ChunkState::Tcache { tid: 0 } => "free, in a thread's cache (tcache)".into(),
             ChunkState::Tcache { tid } => format!("free, in the cache (tcache) of thread {tid}"),
-            ChunkState::Top => "free, the top of its arena".into(),
+            ChunkState::Top => "free, at the top of its arena".into(),
             ChunkState::TcacheStruct { tid: 0 } => "glibc's per-thread cache of a thread".into(),
             ChunkState::TcacheStruct { tid } => format!("glibc's per-thread cache of thread {tid}"),
         }

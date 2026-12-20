@@ -229,7 +229,7 @@ impl CoreFile {
         let headers = elf::headers(&src)?.map_err(anyhow::Error::msg)?;
         let notes = Notes::read(&src, &headers.notes)?;
         if let Some(size) = notes.aux(AT_PAGESZ).filter(|&s| s != 4096) {
-            bail!("the program's pages have {size} bytes, and memlive reads programs with pages of 4096 bytes only");
+            bail!("the program used pages of {size} bytes, but memlive only supports pages of 4096 bytes");
         }
         Ok(build(Arc::new(src), &headers, notes, Search::new(named, path)))
     }
@@ -794,7 +794,8 @@ fn find_glibc(
         }
         return match &on_disk[i] {
             Some(file) => {
-                let contents = file.read().with_context(|| format!("reading {}, the program's C library", names[i]))?;
+                let contents =
+                    file.read().with_context(|| format!("cannot read {}, the program's C library", names[i]))?;
                 Glibc::of_library(&names[i], &contents)
             }
             None => Ok(Glibc::of_unknown_version(&names[i])),
@@ -838,11 +839,7 @@ fn missing(
     };
     if let Some(end) = headers.short {
         let (n, bytes) = of(Missing::CutOff);
-        let is = format!(
-            "cut short: the file ends at {} of the {} its headers name",
-            format_size(src.size()),
-            format_size(end)
-        );
+        let is = format!("the file is cut short: it has only {} of {}", format_size(src.size()), format_size(end));
         out.push(match n {
             0 => is,
             1 => format!("{is}, and {} of one mapping are missing", format_size(bytes)),
@@ -858,29 +855,29 @@ fn missing(
             n => format!("the stacks of {n} threads"),
         };
         out.push(format!(
-            "gdb could not read {} of the program and wrote zeros instead: {whose} among them",
+            "gdb could not read {} of the program and wrote zeros instead, also for {whose}",
             format_size(bytes)
         ));
     }
     if headers.damaged + headers.too_many > 0 {
         out.push(format!(
-            "{} of its program headers cannot be right and were left out: the file is damaged",
+            "the file is damaged: memlive left out {} of its program headers, because they make no sense",
             headers.damaged + headers.too_many
         ));
     }
     if notes.threads_left > 0 {
         out.push(format!(
-            "{} threads were left out: memlive reads at most {}",
+            "memlive left out {} threads, because it reads {} at most",
             notes.threads_left,
             notes.threads.len()
         ));
     }
     if !notes.any {
-        out.push("it has no notes: the threads, the signal and the files mapped are not known".into());
+        out.push("it has no notes, so the threads, the signal and the mapped files are not known".into());
     } else if notes.threads.is_empty() {
-        out.push("it holds no threads: their registers and the signal are not known".into());
+        out.push("it has no threads, so their registers and the signal are not known".into());
     } else if !notes.whole {
-        out.push("its notes end early: some threads or files may be missing".into());
+        out.push("its notes are cut short, so some threads or files may be missing".into());
     }
     // Programs and libraries alone: a file of data has no code to miss.
     let mut not_here =
@@ -889,12 +886,12 @@ fn missing(
         let name = String::from_utf8_lossy(files::file_name(first.name.as_bytes()));
         out.push(match not_here.count() {
             0 => format!(
-                "the code of {name} is not known: {}; --files DIR looks for it in DIR",
+                "memlive does not have the code of {name}: {}. To look for it in DIR, use --files DIR",
                 first.why_not().unwrap_or_default()
             ),
             n => format!(
-                "the code of {name} and {n} other{} is not known: their files here are others, or not there; --files DIR \
-                 looks for them in DIR",
+                "memlive does not have the code of {name} and {n} other{}: the files on this machine are different \
+                 or missing. To look for them in DIR, use --files DIR",
                 if n == 1 { "" } else { "s" }
             ),
         });

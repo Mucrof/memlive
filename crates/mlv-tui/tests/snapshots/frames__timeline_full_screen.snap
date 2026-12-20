@@ -45,12 +45,12 @@ styles, 256 colors:
 02| 1 Map │ 2 Mappings │ 3 Sites │ 4 Threads │ 5 Events │ 6 Stats │ 7 Malloc │ 8 Help
   24  7a69×1 abf8×5 7a69×114
   256 7a69×1 abf8×5 7a69×114
-03|┌ timeline · ● LIVE +55.0s · +29.06s to +30.78s of 55.0s · 16 ms a column ─────────────────────────────────────────────┐
+03|┌ timeline · ● LIVE +55.0s · +29.06s to +30.78s of 55.0s · 1 column = 16 ms ───────────────────────────────────────────┐
   24  50a4×120
   256 50a4×120
-04|│ cursor +30.047s · the view shows +55.000s: Enter shows the cursor's moment · nearest mark phase 0 done at +30.000s   │
-  24  50a4×1 7a69×8 3e3c×8 7a69×75 e9f3×12 7a69×12 d245×3 50a4×1
-  256 50a4×1 7a69×8 3e3c×8 7a69×75 e9f3×12 7a69×12 d245×3 50a4×1
+04|│ cursor +30.047s · the other tabs show +55.000s · Enter: go to the cursor · nearest mark phase 0 done at +30.000s     │
+  24  50a4×1 7a69×8 3e3c×8 7a69×73 e9f3×12 7a69×12 d245×5 50a4×1
+  256 50a4×1 7a69×8 3e3c×8 7a69×73 e9f3×12 7a69×12 d245×5 50a4×1
 05|│ RSS memory in RAM · 3M at the cursor · peak in view 3M                                                               │
   24  50a4×1 e9a1×5 7a69×16 63dd×2 7a69×32 d245×63 50a4×1
   256 50a4×1 e9a1×5 7a69×16 63dd×2 7a69×32 d245×63 50a4×1
@@ -117,9 +117,9 @@ styles, 256 colors:
 26|│    0B ┤██████████████████████████████████████████████████████████████████████████████████████████████████████████████│
   24  50a4×1 7a69×8 1026×63 3e3c×1 1026×46 50a4×1
   256 50a4×1 7a69×8 1026×63 3e3c×1 1026×46 50a4×1
-27|│ ev/s events a second, of every kind · 0 at the cursor · peak in view 64                                              │
-  24  50a4×1 3026×6 7a69×33 63dd×1 7a69×32 d245×46 50a4×1
-  256 50a4×1 3026×6 7a69×33 63dd×1 7a69×32 d245×46 50a4×1
+27|│ ev/s all events per second · 0 at the cursor · peak in view 64                                                       │
+  24  50a4×1 3026×6 7a69×24 63dd×1 7a69×32 d245×55 50a4×1
+  256 50a4×1 3026×6 7a69×24 63dd×1 7a69×32 d245×55 50a4×1
 28|│    64 ┤                                                            █  │            █               █               █ │
   24  50a4×1 7a69×8 d245×60 fe34×1 d245×2 63dd×1 d245×12 fe34×1 d245×15 fe34×1 d245×15 fe34×1 d245×1 50a4×1
   256 50a4×1 7a69×8 d245×60 fe34×1 d245×2 63dd×1 d245×12 fe34×1 d245×15 fe34×1 d245×15 fe34×1 d245×1 50a4×1
@@ -165,6 +165,6 @@ styles, 256 colors:
 42|└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
   24  50a4×120
   256 50a4×120
-43| phase 0 done at +30.000s: Enter shows that moment
-  24  e9f3×50 d245×70
-  256 e9f3×50 d245×70
+43| phase 0 done at +30.000s (Enter: go to that moment)
+  24  e9f3×52 d245×68
+  256 e9f3×52 d245×68

@@ -781,7 +781,7 @@ impl Out {
                 index.chunks.splice(0..0, chunks);
                 index.touches.extend(touches);
             }
-            return Err(e).context("giving back the oldest part of the recording");
+            return Err(e).context("cannot give back the oldest part of the recording");
         }
         // Their entries leave the end, and the room it needs.
         let (chunks, touches) = taken;
@@ -814,7 +814,8 @@ impl Out {
         match copy {
             Ok(copy) => self.copies.push(copy),
             Err(e) => {
-                let _ = told.send(Err(anyhow::Error::new(e).context("starting the thread that copies the recording")));
+                let _ =
+                    told.send(Err(anyhow::Error::new(e).context("cannot start the thread that copies the recording")));
             }
         }
     }
@@ -839,7 +840,7 @@ impl Out {
             touches.sort_unstable_by_key(|(o, _)| *o);
             (start, chunks, touches)
         };
-        let file = self.file.try_clone().context("opening the recording to copy it")?;
+        let file = self.file.try_clone().context("cannot open the recording to copy it")?;
         Ok(KeptPart { file, header_len: self.header_len, start, end: self.pos, chunks, touches })
     }
 
@@ -999,7 +1000,7 @@ impl Room {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::FileTooLarge,
                 format!(
-                    "the file would pass {}, the largest this process may write (RLIMIT_FSIZE, set with ulimit -f)",
+                    "the file would be larger than {}, the limit for this process (RLIMIT_FSIZE, set with ulimit -f)",
                     mlv_core::units::format_size(limit)
                 ),
             ));
@@ -1134,7 +1135,7 @@ impl Writer {
         let thread = std::thread::Builder::new()
             .name("mlv-writer".into())
             .spawn(move || out.run(rx))
-            .context("starting the thread that writes the recording")?;
+            .context("cannot start the thread that writes the recording")?;
         Ok(Writer {
             sink: Some(Sink { jobs, thread, state }),
             index,
@@ -1655,7 +1656,7 @@ pub struct Reader {
 /// returns where the first chunk starts.
 fn write_header(out: &mut impl Write, header: &Header) -> Result<u64> {
     let header = Header { version: VERSION, ..header.clone() };
-    let rest = postcard::to_stdvec(&header).context("encoding the header")?;
+    let rest = postcard::to_stdvec(&header).context("cannot encode the header")?;
     out.write_all(FILE_MAGIC)?;
     out.write_all(&VERSION.to_le_bytes())?;
     let prefix = origin::write(out, &header.origin)?;
@@ -1669,7 +1670,7 @@ fn read_header(file: &mut File) -> Result<(Header, u64)> {
     let (version, origin, raw, data_start) = read_header_bytes(file)?;
     let header: Header = crate::budget::decode(&raw, version, crate::budget::of_file(file.metadata()?.len()))
         .map_err(anyhow::Error::msg)
-        .context("decoding the file header")?;
+        .context("cannot decode the file header")?;
     Ok((Header { version, origin, ..header }, data_start))
 }
 
@@ -1683,15 +1684,15 @@ fn read_header_bytes(file: &mut File) -> Result<(u32, Origin, Vec<u8>, u64)> {
         bail!(origin::refusal(version, &origin));
     }
     let mut len = [0u8; 4];
-    file.read_exact(&mut len).context("reading the file header")?;
+    file.read_exact(&mut len).context("cannot read the file header")?;
     let len = u32::from_le_bytes(len);
     // Within the file, before anything is made for it.
     let data_start = 12 + prefix + 4 + len as u64;
     if len > MAX_CHUNK_BYTES || data_start > file.metadata()?.len() {
-        bail!("damaged file header");
+        bail!("the file header is damaged");
     }
     let mut raw = vec![0u8; len as usize];
-    file.read_exact(&mut raw).context("reading the file header")?;
+    file.read_exact(&mut raw).context("cannot read the file header")?;
     Ok((version, origin, raw, data_start))
 }
 
@@ -1753,7 +1754,7 @@ impl Reader {
     /// A reader of the file at `path` that lists no chunk yet, and where the
     /// first one starts.
     fn start(path: &Path) -> Result<(Reader, u64)> {
-        let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let mut file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
         let (header, data_start) = read_header(&mut file)?;
         let reader = Reader {
             path: path.to_path_buf(),
@@ -1792,7 +1793,7 @@ impl Reader {
     /// Another reader of the same recording, with a position of its own,
     /// for reading it in another thread.
     pub fn reopen(&self) -> Result<Reader> {
-        let file = File::open(&self.path).with_context(|| format!("opening {}", self.path.display()))?;
+        let file = File::open(&self.path).with_context(|| format!("cannot open {}", self.path.display()))?;
         let index = match &self.index {
             IndexSource::Fixed(c) => IndexSource::Fixed(c.clone()),
             IndexSource::Live(shared) => IndexSource::Live(shared.clone()),
@@ -2095,7 +2096,7 @@ pub struct Damaged {
 impl std::fmt::Display for Damaged {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Damaged { offset, why } = self;
-        write!(f, "chunk at {offset} is damaged ({why}); `memlive repair` makes a recording of the rest")
+        write!(f, "the chunk at {offset} is damaged ({why}). `memlive repair` can save the rest")
     }
 }
 
@@ -2119,10 +2120,10 @@ fn damaged(meta: &ChunkMeta, why: impl std::fmt::Display) -> anyhow::Error {
 pub(crate) fn whole_chunk(file: &File, version: u32, meta: &ChunkMeta, len: u64) -> Result<Vec<u8>, String> {
     claim(meta, len)?;
     if meta.offset.checked_add(CHUNK_HEADER_LEN + meta.comp_len as u64).is_none_or(|end| end > len) {
-        return Err("it is cut short: the file ends before it does".into());
+        return Err("it is cut short by the end of the file".into());
     }
     let mut compressed = vec![0u8; meta.comp_len as usize];
-    file.read_exact_at(&mut compressed, meta.offset + CHUNK_HEADER_LEN).map_err(|e| format!("reading it: {e}"))?;
+    file.read_exact_at(&mut compressed, meta.offset + CHUNK_HEADER_LEN).map_err(|e| format!("cannot read it: {e}"))?;
     if meta.checksum(version, &compressed) != meta.crc {
         return Err("checksum mismatch".into());
     }
@@ -2185,7 +2186,7 @@ impl Claims {
             return Err("it begins before the one before it ends".into());
         }
         if c_end.is_none_or(|e| e > end) {
-            return Err("it is cut short: the file ends before it does".into());
+            return Err("it is cut short by the end of the file".into());
         }
         claim(c, self.len)?;
         let raw = self.raw + Claims::raw(c);
@@ -2230,7 +2231,7 @@ pub fn can_punch_holes(dir: &Path) -> Result<()> {
         Ok(())
     })();
     let _ = std::fs::remove_file(&probe);
-    result.with_context(|| format!("giving back part of a file in {}", dir.display()))
+    result.with_context(|| format!("cannot give back part of a file in {}", dir.display()))
 }
 
 /// What a recording keeps at one moment, to copy into a recording of its
@@ -2305,7 +2306,7 @@ fn copy_range(src: &File, from: u64, to: u64, dst: &mut impl Write) -> Result<()
     let mut at = from;
     while at < to {
         let n = (to - at).min(buf.len() as u64) as usize;
-        src.read_exact_at(&mut buf[..n], at).context("reading the recording to copy it")?;
+        src.read_exact_at(&mut buf[..n], at).context("cannot read the recording to copy it")?;
         dst.write_all(&buf[..n])?;
         at += n as u64;
     }
@@ -2329,12 +2330,12 @@ fn write_tail(
         Ok(meta)
     };
     if !touches.is_empty() {
-        let raw = postcard::to_stdvec(touches).context("encoding what the chunks touched")?;
+        let raw = postcard::to_stdvec(touches).context("cannot encode what the chunks touched")?;
         let meta = put(out, ChunkKind::Touches, touches.len(), &raw, pos)?;
         pos = meta.end();
         chunks.push(meta);
     }
-    let raw = postcard::to_stdvec(&chunks).context("encoding the index")?;
+    let raw = postcard::to_stdvec(&chunks).context("cannot encode the index")?;
     let index_offset = pos;
     pos = put(out, ChunkKind::Index, chunks.len(), &raw, pos)?.end();
     out.write_all(&index_offset.to_le_bytes())?;

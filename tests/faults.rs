@@ -60,7 +60,7 @@ fn a_fault_that_stops_every_layer_fails_the_recording() {
     let printed = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
     assert!(!out.status.success(), "{printed}");
     assert!(printed.contains("the sequencer failed: panicked at "), "record prints the fault:\n{printed}");
-    assert!(printed.contains("a fault stopped every layer"), "record says why it failed:\n{printed}");
+    assert!(printed.contains("every collector failed"), "record says why it failed:\n{printed}");
     let model = replayed(&path);
     let ledger = model.ledger();
     assert_eq!(ledger.failed(), [Collector::Sequencer]);

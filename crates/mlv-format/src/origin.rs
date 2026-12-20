@@ -39,7 +39,7 @@ pub struct Origin {
     /// The page size of that machine, in bytes.
     pub page_size: u64,
     /// How changes were collected: "eBPF + agent + /proc each 1s", or
-    /// "polling /proc 10 Hz" and why not eBPF.
+    /// "/proc, read 10 times per second" and why not eBPF.
     pub collection: String,
 }
 
@@ -117,7 +117,7 @@ pub(crate) fn write(out: &mut impl Write, origin: &Origin) -> Result<u64> {
     let text = origin.encode();
     // A reader refuses a larger one as damaged.
     if text.len() > MAX_BYTES as usize {
-        bail!("who wrote the recording takes {} bytes, more than a recording can hold", text.len());
+        bail!("the part about who wrote the recording takes {} bytes, which is more than it may", text.len());
     }
     out.write_all(&(text.len() as u32).to_le_bytes())?;
     out.write_all(&text)?;
@@ -129,31 +129,29 @@ pub(crate) fn write(out: &mut impl Write, origin: &Origin) -> Result<u64> {
 /// took.
 pub(crate) fn read_start(input: &mut impl Read) -> Result<(u32, Origin, u64)> {
     let mut start = [0u8; 12];
-    input.read_exact(&mut start).context("reading the file header")?;
+    input.read_exact(&mut start).context("cannot read the file header")?;
     if start.starts_with(b"\x7fELF") {
-        bail!(
-            "not a memlive recording but a program or a core file: `memlive core` shows a core file, and S saves its screen"
-        );
+        bail!("this is a program or a core file, not a memlive recording. To look at a core file, use `memlive core`");
     }
     if &start[0..8] != FILE_MAGIC {
-        bail!("not a memlive recording (bad magic number)");
+        bail!("this is not a memlive recording");
     }
     let version = u32::from_le_bytes(start[8..12].try_into().expect("4 bytes"));
     let mut len = [0u8; 4];
-    input.read_exact(&mut len).context("reading who wrote the recording")?;
+    input.read_exact(&mut len).context("cannot read who wrote the recording")?;
     let len = u32::from_le_bytes(len);
     if len > MAX_BYTES {
-        bail!("damaged file header (format {version}, who wrote it said to take {len} bytes)");
+        bail!("the file header is damaged: in format {version}, it cannot hold {len} bytes about who wrote it");
     }
     let mut text = vec![0u8; len as usize];
-    input.read_exact(&mut text).context("reading who wrote the recording")?;
+    input.read_exact(&mut text).context("cannot read who wrote the recording")?;
     Ok((version, Origin::decode(&text), 4 + len as u64))
 }
 
 /// The format version of the recording at `path`, and who wrote it, which
 /// every build reads whatever the version.
 pub fn of_recording(path: &Path) -> Result<(u32, Origin)> {
-    let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
     let (version, origin, _) = read_start(&mut file)?;
     Ok((version, origin))
 }
@@ -161,7 +159,7 @@ pub fn of_recording(path: &Path) -> Result<(u32, Origin)> {
 /// Why this build does not read a recording of `version`, which `origin`
 /// wrote: it names that build, which does, and the versions this one reads.
 pub(crate) fn refusal(version: u32, origin: &Origin) -> String {
-    format!("written by {}, format {version}; this build reads {}", origin.build(), formats(OLDEST, VERSION))
+    format!("written by {} in format {version}, but this memlive reads {}", origin.build(), formats(OLDEST, VERSION))
 }
 
 /// The versions from `oldest` to `newest`, in words.
@@ -188,7 +186,7 @@ mod tests {
     fn a_core_file_is_refused_with_the_command_for_it() {
         let refused = |start: &[u8]| read_start(&mut &*start).unwrap_err().to_string();
         assert!(refused(b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0\x04\0").contains("`memlive core`"));
-        assert_eq!(refused(b"GNU ld script"), "not a memlive recording (bad magic number)");
+        assert_eq!(refused(b"GNU ld script"), "this is not a memlive recording");
     }
 
     #[test]

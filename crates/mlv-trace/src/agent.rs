@@ -191,7 +191,7 @@ fn memfd(name: &CStr) -> Result<OwnedFd> {
     // SAFETY: valid name; the result is checked.
     let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
     if fd < 0 {
-        return Err(std::io::Error::last_os_error()).context("creating a memory file");
+        return Err(std::io::Error::last_os_error()).context("cannot create a memory file");
     }
     // SAFETY: a fresh descriptor that nothing else owns.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
@@ -207,7 +207,7 @@ fn check_empty_memfd(fd: &OwnedFd, what: &str) -> Result<()> {
     let (st, seals) = unsafe {
         let mut st: libc::stat = std::mem::zeroed();
         if libc::fstat(fd.as_raw_fd(), &mut st) != 0 {
-            return Err(std::io::Error::last_os_error()).with_context(|| format!("examining {what}"));
+            return Err(std::io::Error::last_os_error()).with_context(|| format!("cannot check {what}"));
         }
         (st, libc::fcntl(fd.as_raw_fd(), libc::F_GET_SEALS))
     };
@@ -229,7 +229,7 @@ fn seal(fd: &OwnedFd, len: u64, what: &str) -> Result<()> {
     unsafe {
         let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
         if libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, seals) != 0 {
-            return Err(std::io::Error::last_os_error()).with_context(|| format!("sealing {what}"));
+            return Err(std::io::Error::last_os_error()).with_context(|| format!("cannot seal {what}"));
         }
         // Sized as it is now for good: check that this is `len`, which
         // another of the program's threads could have changed before.
@@ -274,7 +274,7 @@ impl Agent {
     /// program the agent is loaded into (see [`Agent::inject`]).
     fn in_files(cfg: &AgentConfig, rings: OwnedFd, library: OwnedFd) -> Result<Agent> {
         if !built_in() {
-            bail!("this memlive was built without the preload agent");
+            bail!("this memlive was built without the agent");
         }
         let sizes = [cfg.ring_bytes, cfg.small_ring_bytes, cfg.fallback_bytes];
         if sizes.iter().any(|&b| !b.is_power_of_two() || b < MIN_RING_BYTES) {
@@ -289,12 +289,12 @@ impl Agent {
         };
         check_empty_memfd(&rings, "the memory file for the agent's rings")?;
         check_empty_memfd(&library, "the memory file for the agent's library")?;
-        std::fs::File::from(library.try_clone()?).write_all(LIBRARY).context("writing the agent library")?;
+        std::fs::File::from(library.try_clone()?).write_all(LIBRARY).context("cannot write the agent library")?;
         seal(&library, LIBRARY.len() as u64, "the agent's library")?;
         let len = layout.total_bytes();
         // SAFETY: plain calls on our own descriptor; results are checked.
         if unsafe { libc::ftruncate(rings.as_raw_fd(), len as libc::off_t) } != 0 {
-            return Err(std::io::Error::last_os_error()).context("sizing the agent's rings");
+            return Err(std::io::Error::last_os_error()).context("cannot set the size of the agent's rings");
         }
         seal(&rings, len as u64, "the agent's rings")?;
         // SAFETY: a plain call on our own descriptor; the result is checked.
@@ -309,7 +309,7 @@ impl Agent {
             )
         };
         if ptr == libc::MAP_FAILED {
-            return Err(std::io::Error::last_os_error()).context("mapping the agent's rings");
+            return Err(std::io::Error::last_os_error()).context("cannot map the agent's rings");
         }
         // Left out of memlive's core dumps, as the program's mapping is out
         // of the program's: a dump reads every page of the file, and so
@@ -372,7 +372,7 @@ impl Agent {
         if let Some(why) = seccomp_blocker(pid) {
             bail!("{why}{SECCOMP_REFUSED}");
         }
-        let c = ProgramLibrary::find(pid, "libc.so").context("finding the program's C library")?;
+        let c = ProgramLibrary::find(pid, "libc.so").context("cannot find the program's C library")?;
         let need = |name: &str| c.symbol(name).with_context(|| format!("the program's C library has no {name}"));
         let calls = LoadCalls {
             dlopen: need("dlopen")?,
@@ -386,7 +386,7 @@ impl Agent {
                 need("mmap")?,
                 need("pause")?,
                 need("munmap")?,
-                mlv_proc::inject::signal_return(pid).context("finding the code of rt_sigreturn in the program")?,
+                mlv_proc::inject::signal_return(pid).context("cannot find the code of rt_sigreturn in the program")?,
             ),
         };
         let (memfd_create, close) = (need("memfd_create")?, need("close")?);
@@ -400,7 +400,7 @@ impl Agent {
             bail!("{why}{SECCOMP_REFUSED}");
         }
         let (mmap, pause, munmap, sigreturn) = calls.park;
-        thread.prepare(mmap, pause, munmap, sigreturn).context("preparing a thread of the program for calls")?;
+        thread.prepare(mmap, pause, munmap, sigreturn).context("cannot prepare a thread of the program for calls")?;
         // Not closed on exec: a program the target executes preloads the
         // agent from them. Sealed once sized.
         let sealing = libc::MFD_ALLOW_SEALING as u64;
@@ -582,7 +582,7 @@ impl Agent {
                 };
                 crate::guard_reader(Collector::Agent, stops, clock, &fault_tx, children, failed, || reader.run());
             })
-            .context("spawning the agent reader thread")?;
+            .context("cannot start the agent reader thread")?;
         Ok(AgentReader {
             stop,
             thread: Some(thread),
@@ -654,7 +654,7 @@ impl ProgramLibrary {
     /// dynamic loader's list tells.
     fn find(pid: u32, prefix: &str) -> Result<ProgramLibrary> {
         use mlv_proc::mapped;
-        let maps = mapped::read(pid).context("reading the program's mappings")?;
+        let maps = mapped::read(pid).context("cannot read the program's mappings")?;
         let c_library = prefix == "libc.so";
         let loads =
             loads(&maps, |name| if c_library { mapped::is_libc(name) } else { name.starts_with(prefix.as_bytes()) });
@@ -666,7 +666,7 @@ impl ProgramLibrary {
             })?,
         };
         if c_library && mapped::is_musl(m.file_name()) {
-            bail!("the program's C library is musl ({}), and the agent is built for glibc's", m.name());
+            bail!("the program uses musl ({}), but the agent only works with glibc", m.name());
         }
         ProgramLibrary::read(pid, m)
     }
@@ -678,7 +678,7 @@ impl ProgramLibrary {
         let name = m.name();
         let data = mapped::open(pid, m, mapped::MAX_FILE_BYTES)
             .and_then(|f| f.read())
-            .with_context(|| format!("{name} cannot be confirmed as the file the program maps"))?;
+            .with_context(|| format!("memlive cannot confirm that {name} is the file that the program uses"))?;
         let file = object::File::parse(&*data).context("not an ELF file")?;
         let first = file.segments().map(|s| s.address()).min().unwrap_or(0);
         let symbols = file
@@ -730,14 +730,14 @@ fn base_namespace<'a>(
 fn objects(pid: u32, maps: &[mlv_proc::mapped::Mapping]) -> Result<Vec<&mlv_proc::mapped::Mapping>> {
     use mlv_core::memory::MemoryReader;
     let loader = match self::loads(maps, |name| name.starts_with(b"ld-linux")).as_slice() {
-        [one] => ProgramLibrary::read(pid, one).context("reading the dynamic loader")?,
+        [one] => ProgramLibrary::read(pid, one).context("cannot read the dynamic loader")?,
         _ => bail!("the dynamic loader is not mapped once"),
     };
     let r_debug = loader.symbol("_r_debug").context("the dynamic loader has no _r_debug")?;
     let memory = mlv_proc::ProcessMemory::new(pid);
     let word = |at: u64| {
         let mut b = [0u8; 8];
-        (memory.read(at, &mut b) == Ok(8)).then(|| u64::from_ne_bytes(b)).context("reading the loader's list")
+        (memory.read(at, &mut b) == Ok(8)).then(|| u64::from_ne_bytes(b)).context("cannot read the loader's list")
     };
     let mut found = Vec::new();
     // struct r_debug: an int (padded), then the first entry. struct
@@ -760,7 +760,7 @@ fn objects(pid: u32, maps: &[mlv_proc::mapped::Mapping]) -> Result<Vec<&mlv_proc
 /// Why a program whose executable defines malloc (tcmalloc linked in)
 /// cannot have the agent loaded: its own calls reach that malloc directly,
 /// through no slot the agent could take over.
-pub const OWN_MALLOC: &str = "its executable defines malloc, which its own calls reach directly";
+pub const OWN_MALLOC: &str = "the program has its own malloc and calls it directly";
 
 /// Whether the executable of process `pid` defines malloc itself (see
 /// [`OWN_MALLOC`]).
@@ -842,10 +842,11 @@ fn agent_mapped_at(pid: u32, addr: u64) -> bool {
 /// library that provides the program's malloc when it is not the C library
 /// (see [`malloc_library_code`]).
 fn avoided_code(pid: u32, c: &ProgramLibrary) -> Result<Vec<(u64, u64)>> {
-    let maps = mlv_proc::mapped::read(pid).context("reading the program's mappings")?;
+    let maps = mlv_proc::mapped::read(pid).context("cannot read the program's mappings")?;
     let mut avoid: Vec<(u64, u64)> = UNSAFE_FUNCTIONS.iter().filter_map(|n| c.range(n)).collect();
     avoid.extend(loader_code(pid));
-    avoid.extend(malloc_library_code(pid, &maps).context("finding the library that provides the program's malloc")?);
+    avoid
+        .extend(malloc_library_code(pid, &maps).context("cannot find the library that provides the program's malloc")?);
     Ok(avoid)
 }
 
@@ -866,7 +867,7 @@ fn malloc_library_code(pid: u32, maps: &[mlv_proc::mapped::Mapping]) -> Result<V
         if mlv_proc::mapped::is_libc(load.file_name()) {
             return Ok(Vec::new());
         }
-        let library = ProgramLibrary::read(pid, load).with_context(|| format!("reading {}", load.name()))?;
+        let library = ProgramLibrary::read(pid, load).with_context(|| format!("cannot read {}", load.name()))?;
         if library.symbol("malloc").is_some() {
             let code = maps.iter().filter(|m| m.executable() && m.same_file(load));
             return Ok(code.map(|m| (m.start, m.end)).collect());
@@ -915,8 +916,8 @@ pub fn load_blocker(pid: u32) -> Option<String> {
         {
             let name = std::fs::read_to_string(format!("/proc/{tracer}/comm")).unwrap_or_default();
             return Some(format!(
-                "thread {tid} of the program is traced already, by {} (thread {tracer}): a debugger or strace, say, \
-                 and a thread can have only one tracer",
+                "thread {tid} of the program is already traced by {} (thread {tracer}), for example a debugger or \
+                 strace, and Linux allows only one at a time",
                 mlv_core::text::printable(name.trim_end())
             ));
         }
@@ -925,8 +926,8 @@ pub fn load_blocker(pid: u32) -> Option<String> {
 }
 
 /// Said after the reason a program's seccomp state rules the agent out.
-const SECCOMP_REFUSED: &str = ": such a program is refused even when the agent is asked for by name, since a \
-                               seccomp filter could kill it at a system call the injection or the agent makes";
+const SECCOMP_REFUSED: &str = ". memlive never loads the agent into such a program, because the seccomp filter could \
+                               kill it";
 
 /// Why the program's seccomp state rules the agent out, if it does: a thread
 /// under seccomp (mode 1, strict, or 2, a filter), whose filter may kill the
@@ -939,7 +940,7 @@ const SECCOMP_REFUSED: &str = ": such a program is refused even when the agent i
 fn seccomp_blocker(pid: u32) -> Option<String> {
     let tasks = match std::fs::read_dir(format!("/proc/{pid}/task")) {
         Ok(tasks) => tasks,
-        Err(e) => return Some(format!("the program's threads could not be listed ({e})")),
+        Err(e) => return Some(format!("memlive could not list the program's threads ({e})")),
     };
     tasks.filter_map(|t| t.ok()?.file_name().to_str()?.parse::<u32>().ok()).find_map(|tid| thread_seccomp(pid, tid))
 }
@@ -950,14 +951,14 @@ fn thread_seccomp(pid: u32, tid: u32) -> Option<String> {
     let status = match std::fs::read(format!("/proc/{pid}/task/{tid}/status")) {
         Ok(status) => status,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH) => return None,
-        Err(e) => return Some(format!("the seccomp mode of thread {tid} of the program could not be read ({e})")),
+        Err(e) => return Some(format!("memlive could not read the seccomp mode of thread {tid} of the program ({e})")),
     };
     let field = status.split(|&b| b == b'\n').find_map(|l| l.strip_prefix(b"Seccomp:"));
     match field.map(|v| std::str::from_utf8(v).ok().and_then(|v| v.trim().parse::<u32>().ok())) {
         // A kernel without seccomp, or no filter.
         None | Some(Some(0)) => None,
         Some(Some(mode)) => Some(format!("thread {tid} of the program runs under seccomp (Seccomp: {mode})")),
-        Some(None) => Some(format!("the seccomp mode of thread {tid} of the program could not be read")),
+        Some(None) => Some(format!("memlive could not read the seccomp mode of thread {tid} of the program")),
     }
 }
 
@@ -1021,12 +1022,14 @@ fn safe_thread(pid: u32, avoid: &[(u64, u64)]) -> Result<mlv_proc::inject::Threa
             }
         }
         if Instant::now() >= deadline {
-            const UNSAFE: &str = "no thread of the program was at a safe point (blocked in a system call that \
-                                  waits, outside malloc and the dynamic loader), with stack to spare, to load the \
-                                  agent";
+            const UNSAFE: &str = "no thread of the program was at a safe point to load the agent (waiting in a \
+                                  system call, outside malloc and the dynamic loader, with enough free stack)";
             return Err(match (stopped, refused) {
-                (false, Some(why)) => why.context("no thread of the program could be stopped to load the agent"),
-                (true, Some(why)) => anyhow::anyhow!("{UNSAFE}; and a thread could not be stopped: {why:#}"),
+                (false, Some(why)) => why.context("memlive could not stop any thread of the program to load the agent"),
+                (true, Some(why)) => anyhow::anyhow!(
+                    "{UNSAFE}. memlive also could not stop one of the threads: \
+                                                      {why:#}"
+                ),
                 (_, None) => anyhow::anyhow!("{UNSAFE}"),
             });
         }
@@ -1477,13 +1480,13 @@ impl Share {
 
 /// Why no program is copied when the user asked for that, in the words of
 /// [`ExitScan::nothing`].
-const SCAN_OFF: &str = "--no-leak-scan was given";
+const SCAN_OFF: &str = "you used --no-leak-scan";
 
 /// Why a child is not: every place is taken.
-const NO_PLACE: &str = "memlive follows more programs at once than it can copy as they exit";
+const NO_PLACE: &str = "memlive follows too many programs at once to copy them all when they exit";
 
 /// Why no program is any more.
-const AGENT_STOPPED: &str = "the agent, which holds a program at its exit, had stopped before";
+const AGENT_STOPPED: &str = "the agent, which stops the program at its exit, had already stopped working";
 
 /// The event that says that no leak scan will be made at the exit, and why.
 fn no_scan(ts: u64, why: impl Into<Arc<str>>) -> Event {
@@ -1699,8 +1702,9 @@ impl Reader {
             send_waiting(&p.tx, Message::Events(lost), &shared, clock, &stop);
         }
         let warning = format!(
-            "the agent stopped recording by itself: memlive read nothing for over {} s (it was stopped, or short of \
-             processor time); {count} allocator calls it had recorded were lost, and allocations are no longer traced",
+            "the agent stopped recording by itself, because memlive had not read anything for over {} s (it was \
+             stopped, or did not get enough CPU time). {count} allocator calls were lost, and allocations are no \
+             longer traced",
             SILENT_NS / 1_000_000_000
         );
         send_waiting(&p.tx, Message::warning(clock(), Collector::Agent, warning), &shared, clock, &stop);
@@ -2187,7 +2191,7 @@ impl Reader {
             return;
         }
         if self.is_refused(parent) {
-            return self.refuse(child, format!("its parent, process {parent}, was not followed either"));
+            return self.refuse(child, format!("memlive did not follow its parent, process {parent}, either"));
         }
         if !self.procs.contains_key(&parent) {
             return self.ignore(child);
@@ -2253,7 +2257,7 @@ impl Reader {
         }
         self.ignored.remove(pid);
         if self.is_refused(parent) {
-            return self.refuse(pid, format!("its parent, process {parent}, was not followed either"));
+            return self.refuse(pid, format!("memlive did not follow its parent, process {parent}, either"));
         }
         if !self.procs.contains_key(&parent) {
             return self.ignore(pid);
@@ -2308,14 +2312,14 @@ impl Reader {
     /// refused too.
     fn unconfirmed(&self, child: u32, parent: u32, writer: u32) -> Option<String> {
         if writer != child {
-            return Some(format!("the record that names it is process {writer}'s"));
+            return Some(format!("the record about it comes from process {writer}"));
         }
         let Some(kin) = kin(child) else { return Some("there is no such process".into()) };
         if kin.parent != parent {
             return Some(format!("its parent is process {}, not {parent}", kin.parent));
         }
         if !self.alive(parent) {
-            return Some(format!("its parent, process {parent}, is not the process followed"));
+            return Some(format!("memlive does not follow its parent, process {parent}"));
         }
         if kin.started < self.shared.made {
             return Some("it started before the program's agent".into());
@@ -2323,8 +2327,11 @@ impl Reader {
         match (self.owner, kin.owner) {
             (Some(0), _) => None,
             (Some(program), Some(owner)) if owner == program => None,
-            (Some(program), Some(owner)) => Some(format!("it is user {owner}'s, the program user {program}'s")),
-            _ => Some("who owns it is not known".into()),
+            (Some(program), Some(owner)) => Some(format!(
+                "it belongs to user {owner}, but the program belongs to \
+                                                          user {program}"
+            )),
+            _ => Some("memlive does not know who owns it".into()),
         }
     }
 
@@ -2426,7 +2433,7 @@ impl Reader {
         self.warned_exec = true;
         if let Some(p) = self.procs.get(&self.pid) {
             let text = format!(
-                "the program executed {program} without the agent loaded into it: its allocations are no longer traced"
+                "the program executed {program}, which did not load the agent, so its allocations are no longer traced"
             );
             let warning = Message::warning((self.clock)(), Collector::Agent, text);
             send_waiting(&p.tx, warning, &self.shared, self.clock, &self.stop);
@@ -2499,8 +2506,8 @@ impl Reader {
                 let warning = Message::warning(
                     (self.clock)(),
                     Collector::Agent,
-                    "the preload agent has not started in the program: it may not use the C library's malloc yet, \
-                     or ignore LD_PRELOAD (setuid programs do)",
+                    "the agent has not started in the program yet. Maybe the program has not used malloc so far, or \
+                     it ignores LD_PRELOAD (as setuid programs do)",
                 );
                 send_waiting(&target.tx, warning, &self.shared, self.clock, &self.stop);
             }
@@ -2535,8 +2542,8 @@ impl Reader {
             if let Some(p) = self.procs.get_mut(&self.pid) {
                 p.held.push(Event::new(now, Source::Agent, Body::Lost { loss: Loss::AgentSealed, count }));
                 let warning = format!(
-                    "{skipped} of the program's allocator entry points are sealed (mseal) and could not be \
-                     redirected to the agent: calls through them are not traced"
+                    "{skipped} of the program's allocator functions are sealed (mseal), so the agent cannot trace \
+                     the calls through them"
                 );
                 send_waiting(
                     &p.tx,
@@ -2560,9 +2567,8 @@ impl Reader {
             let now = (self.clock)();
             if let Some(p) = self.procs.get(&self.pid) {
                 let warning = format!(
-                    "{foreign} of the program's slots for the functions the agent takes over are bound to another \
-                     definition than the program's (an allocator of a library's own, or a C library of another \
-                     namespace), and keep it: calls through them are not traced"
+                    "{foreign} places in the program's files call another allocator (one that a library has itself, \
+                     or a C library in another namespace), so memlive does not trace these calls"
                 );
                 send_waiting(
                     &p.tx,
@@ -2597,12 +2603,12 @@ impl Reader {
             named.push(format!("{more} more"));
         }
         let warning = if refusals.is_empty() {
-            format!("memlive dropped {count} more records of processes it did not follow")
+            format!("memlive dropped {count} more records of processes that it does not follow")
         } else {
             format!(
-                "memlive did not follow processes that the program's records named as its children: {}; it dropped \
-                 their {count} records. It follows such a process only once the kernel shows it to be the \
-                 program's, since the program can write anything into the agent's memory",
+                "memlive does not follow these processes, which the agent reported as children of the program: {}. \
+                 It dropped their {count} records. memlive only follows a process if the kernel confirms that it is \
+                 a child, because the program can write anything into the agent's memory",
                 named.join(", ")
             )
         };
@@ -2624,7 +2630,7 @@ pub fn self_test() -> Result<String> {
     let program = ["/usr/bin/true", "/bin/true"]
         .into_iter()
         .find(|p| std::path::Path::new(p).exists())
-        .context("no `true` program to try the agent with")?;
+        .context("there is no `true` program to test the agent with")?;
     let mut cmd = std::process::Command::new(program);
     for (k, v) in agent.env() {
         cmd.env(k, v);
@@ -2656,11 +2662,11 @@ pub fn self_test() -> Result<String> {
             Ok(())
         });
     }
-    let status = cmd.status().context("running the test program")?;
+    let status = cmd.status().context("cannot run the test program")?;
     let images = agent.shared.header().images.load(Ordering::Relaxed);
     match (status.success(), images) {
-        (true, 1) => Ok(format!("started inside {program}")),
-        (false, _) => bail!("{program} failed with the agent loaded ({status})"),
+        (true, 1) => Ok(format!("tested with {program}")),
+        (false, _) => bail!("{program} failed with the agent in it ({status})"),
         (true, _) => bail!("{program} ran, but the agent did not start in it"),
     }
 }

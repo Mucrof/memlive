@@ -74,7 +74,7 @@ const SHOWN: &[(&str, &[&[Seen]])] = &[
     (
         "leak",
         &[
-            &[Text("9.4M in 1 blocks")],
+            &[Text("9.4M in 1 block")],
             &[Text("9.4M"), Text("load_catalog")],
             &[Text("by live bytes"), Text("start_session")],
             &[Text("by growth rate"), Text("↗"), Text("start_session")],
@@ -99,13 +99,13 @@ const SHOWN: &[(&str, &[&[Seen]])] = &[
     (
         "use-after-free",
         &[
-            &[Text("48B in 1 blocks")],
+            &[Text("48B in 1 block")],
             &[Text("match 1 of 1 for log_in"), Text("48 B")],
             &[Text("alice"), Text("u64 100"), Text("0x64")],
             &[Text("alice"), Text("0B in 0 blocks")],
-            &[Text("a piano"), Text("48B in 1 blocks")],
+            &[Text("a piano"), Text("48B in 1 block")],
             &[Text("log_in"), Text("free"), Text("place_order")],
-            &[Text("2 pointers")],
+            &[Text("2 found")],
         ],
     ),
     (
@@ -144,7 +144,7 @@ const SHOWN: &[(&str, &[&[Seen]])] = &[
     (
         "fork",
         &[
-            &[Text("8M in 1 blocks")],
+            &[Text("8M in 1 block")],
             &[Text("match 1 of 1 for load_prices")],
             &[Text(" KiB per cell")],
             &[Text("color by sharing")],
@@ -156,7 +156,7 @@ const SHOWN: &[(&str, &[&[Seen]])] = &[
     (
         "secret",
         &[
-            &[Text("64B in 1 blocks")],
+            &[Text("64B in 1 block")],
             &[Text("of 2 for \"correct horse\""), Text("ask_password")],
             &[Text("of 2 for \"correct horse\""), Text("[heap]")],
             &[Text("0B in 0 blocks")],

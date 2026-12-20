@@ -282,7 +282,7 @@ fn attached_end(pid: u32, exit: Option<&ExitWatch>) -> (ExitInfo, Option<String>
         Some(w) => w.info(None),
         None => (ExitInfo::default(), None),
     };
-    (info, why.map(|why| format!("pid {pid} ended, and how is unknown: {why}")))
+    (info, why.map(|why| format!("process {pid} ended, but memlive does not know how: {why}")))
 }
 
 /// The end of a process memlive attached to, as a tick.
@@ -446,7 +446,8 @@ fn poll(
         if st.throttled_ticks >= THROTTLE_WARN_AFTER && !st.warned_throttle {
             st.warned_throttle = true;
             let msg = format!(
-                "a /proc snapshot takes about {:.0} ms; polling slowed to about {:.1} Hz to stay below {:.0}% of a core",
+                "reading /proc takes about {:.0} ms. memlive now does it only {:.1} times a second, to stay below \
+                 {:.0}% of a core",
                 st.avg_busy * 1000.0,
                 1.0 / st.avg_period,
                 MAX_DUTY_CYCLE * 100.0

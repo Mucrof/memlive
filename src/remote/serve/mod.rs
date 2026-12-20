@@ -69,7 +69,7 @@ extern "C" fn on_interrupt(_: libc::c_int) {
 const MAX_PROCESSES: usize = mlv_tui::sessions::MAX_PROCESSES;
 
 /// Why serve follows no more children (see [`MAX_PROCESSES`]).
-const FOLLOWS_ENOUGH: &str = "serve collects from as many processes as the interface shows already";
+const FOLLOWS_ENOUGH: &str = "memlive serve already collects from as many processes as a viewer can show";
 
 /// The most viewers serve serves at once: each has threads of its own and
 /// an outbox, and may make serve stop the program for its scans.
@@ -110,7 +110,7 @@ impl Server {
     /// past [`MAX_VIEWERS`] is told why it is refused, if it reads.
     fn welcome(self: &Arc<Server>, stream: UnixStream, peer: u32) -> Result<()> {
         if self.connected() >= MAX_VIEWERS {
-            let text = format!("serve has {MAX_VIEWERS} viewers already, the most it serves at once");
+            let text = format!("memlive serve already has {MAX_VIEWERS} viewers, and cannot take more");
             if stream.set_nonblocking(true).is_ok() {
                 let _ = wire::write_frame(&mut &stream, &ToViewer::Warning { pid: 0, text: text.clone() });
             }
@@ -175,7 +175,13 @@ impl Server {
         match request {
             ToServer::For { pid, request } => match self.find(pid) {
                 Some(p) => p.handle(viewer, request),
-                None => refuse(viewer, pid, request, "serve does not serve this process (any more)"),
+                None => refuse(
+                    viewer,
+                    pid,
+                    request,
+                    "memlive serve does not collect from this process, or no longer \
+                                                      does",
+                ),
             },
             ToServer::Follow { child, parent } => self.follow(viewer, child, parent),
             ToServer::Decline(child) => {
@@ -216,7 +222,7 @@ impl Server {
             // starting a tracer of its own would bring back what following
             // from the fork saves.
             if !family.followable(child) {
-                refuse("its parent's tracer had no room for it at its fork");
+                refuse("the tracer of its parent had no room for it");
                 return;
             }
             // As many as the interface shows, the target with them: each has
@@ -253,7 +259,7 @@ impl Server {
                 // process once the child has been reaped.
                 if !pin.holds() {
                     c.stop();
-                    bail!("it ended as serve started following it");
+                    bail!("it ended before memlive serve could follow it");
                 }
                 let from_fork = inherited.is_some();
                 Process::spawn(&server, c, target, pin, inherited.unwrap_or_default(), from_fork, || {})
@@ -291,12 +297,12 @@ impl Server {
     /// pin is asked whether it holds.
     fn confirm(&self, child: u32, parent: u32) -> Result<target::Pin, String> {
         let Some(p) = self.find(parent) else {
-            return Err(format!("its parent, process {parent}, is not one serve collects from"));
+            return Err(format!("memlive serve does not collect from its parent, process {parent}"));
         };
         let pin = target::Pin::new(child).map_err(|e| match e.raw_os_error() {
             Some(libc::ESRCH) => "there is no such process".to_string(),
             Some(libc::EINVAL | libc::ENOENT) => "it is a thread of a process, not a process".to_string(),
-            _ => format!("serve cannot hold it: {e}"),
+            _ => format!("memlive serve cannot open it: {e}"),
         })?;
         let named = target::read_status(child).map(|s| s.ppid).map_err(|e| format!("{e:#}"))?;
         if !pin.holds() {
@@ -315,8 +321,11 @@ impl Server {
         match (self.owner, pin.owner()) {
             (Some(0), _) => Ok(pin),
             (Some(program), Some(owner)) if owner == program => Ok(pin),
-            (Some(program), Some(owner)) => Err(format!("it is user {owner}'s, the program user {program}'s")),
-            _ => Err("who owns it is not known".into()),
+            (Some(program), Some(owner)) => Err(format!(
+                "it belongs to user {owner}, but the program belongs to user \
+                                                         {program}"
+            )),
+            _ => Err("memlive serve does not know who owns it".into()),
         }
     }
 
@@ -350,7 +359,7 @@ fn listen(path: &Path) -> std::io::Result<UnixListener> {
     mlv_format::output::as_owner(invoking_user(), || {
         if let Ok(m) = std::fs::symlink_metadata(path) {
             if !m.file_type().is_socket() {
-                return Err(std::io::Error::other(format!("{} exists and is not a socket", path.display())));
+                return Err(std::io::Error::other(format!("{} already exists and is not a socket", path.display())));
             }
             std::fs::remove_file(path)?;
         }
@@ -385,14 +394,17 @@ fn admitted(stream: &UnixStream) -> Result<u32, String> {
         )
     };
     if status != 0 {
-        return Err(format!("refused a viewer: who it is is unknown ({})", std::io::Error::last_os_error()));
+        return Err(format!(
+            "refused a viewer, because memlive serve could not find out who runs it ({})",
+            std::io::Error::last_os_error()
+        ));
     }
     // SAFETY: geteuid has no preconditions.
     let user = invoking_user().map_or_else(|| unsafe { libc::geteuid() }, |(uid, _)| uid);
     if cred.uid == user || cred.uid == 0 {
         Ok(cred.pid as u32)
     } else {
-        Err(format!("refused a viewer run by user {} (pid {}): only user {user} and root may view", cred.uid, cred.pid))
+        Err(format!("refused a viewer of user {} (pid {}): only user {user} and root can connect", cred.uid, cred.pid))
     }
 }
 
@@ -423,7 +435,7 @@ fn first_to_connect(listener: &UnixListener) -> Result<Option<(UnixStream, u32)>
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
-            Err(e) => return Err(e).context("waiting for a viewer"),
+            Err(e) => return Err(e).context("cannot wait for a viewer"),
         }
     }
 }
@@ -503,7 +515,7 @@ fn serve_on(wire: Option<Wire>, what: Served, poll: &PollArgs, args: ServeArgs) 
     // Pinned from now on: the pid names another process once this one has
     // ended and been reaped, and the first viewer may take a while. Nothing
     // stops a thread by the pid once it has ended (see `Pin::guard`).
-    let pin = Arc::new(target::Pin::new(pid).with_context(|| format!("holding process {pid}"))?);
+    let pin = Arc::new(target::Pin::new(pid).with_context(|| format!("cannot hold process {pid}"))?);
     pin.guard();
     // Until the first viewer is there, or serve is told to stop, a program
     // serve starts is held still, and one that runs is left alone.
@@ -515,23 +527,31 @@ fn serve_on(wire: Option<Wire>, what: Served, poll: &PollArgs, args: ServeArgs) 
         Some(wire) => match wire.greet(follow_forks)? {
             Greeted::Viewer { viewer, stream, first } => (First::Greeted { viewer, stream, first }, None),
             left => {
-                let why = if matches!(left, Greeted::Left) { "the viewer left at the greeting" } else { "interrupted" };
+                let why = if matches!(left, Greeted::Left) {
+                    "the viewer left before anything started"
+                } else {
+                    "interrupted"
+                };
                 say!("{why}; {untouched}");
                 return Ok(());
             }
         },
         None => {
             let path = socket.unwrap_or_else(|| default_socket(pid));
-            let listener = listen(&path).with_context(|| format!("listening on {}", path.display()))?;
+            let listener = listen(&path).with_context(|| format!("cannot listen on {}", path.display()))?;
             if started {
                 say!(
-                    "memlive serves {}: it starts once a viewer connects, and keeps this terminal. From another \
-                     one:\n  memlive view {}",
+                    "memlive starts {} in this terminal as soon as a viewer connects. In another terminal, run:\n  \
+                     memlive view {}",
                     mlv_core::text::printable(&target.name),
                     path.display()
                 );
             } else {
-                say!("memlive serves pid {pid}; view it as yourself with:\n  memlive view {}", path.display());
+                say!(
+                    "memlive collects from process {pid}. To see it, run this in another terminal (not as root):\n  \
+                      memlive view {}",
+                    path.display()
+                );
             }
             let Some((stream, peer)) = first_to_connect(&listener)? else {
                 forget(&path);
@@ -554,17 +574,17 @@ fn serve_on(wire: Option<Wire>, what: Served, poll: &PollArgs, args: ServeArgs) 
     // its pid to another, root's maybe, which collecting by the pid would stop
     // for a heap walk, and load the agent into: nothing starts.
     if pin.ended() {
-        bail!("process {pid} ended before collection started");
+        bail!("process {pid} ended before memlive could collect anything");
     }
     // Nor for one that came to run as another user meanwhile, which its own may
     // not read.
     if pin.changed_owner() {
-        bail!("process {pid} came to run as another user before collection started: {ANOTHER_USER}");
+        bail!("process {pid} changed to another user before memlive could collect anything: {ANOTHER_USER}");
     }
     let c = Collectors::start(pid, poll, &mut target, launch, false, family.as_ref(), None)?;
     if !pin.holds() {
         c.stop();
-        bail!("process {pid} ended before collection started");
+        bail!("process {pid} ended before memlive could collect anything");
     }
     let server = Arc::new(Server {
         poll: poll.clone(),
@@ -649,14 +669,14 @@ fn serve_on(wire: Option<Wire>, what: Served, poll: &PollArgs, args: ServeArgs) 
         unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &settings) };
     }
     match (INTERRUPTED.load(Ordering::Relaxed), running) {
-        (true, _) => say!("interrupted; collection stopped"),
+        (true, _) => say!("interrupted, so memlive serve stopped"),
         // What serve prints reaches the one who just quit, as after `run`.
         _ if stdio => {}
         (false, true) => {
             let name = mlv_core::text::printable(&target.name);
-            say!("the last viewer went away; {name} was stopped, and collection with it")
+            say!("the last viewer quit, so memlive serve stopped, and {name} with it")
         }
-        (false, false) => say!("the last viewer went away; collection stopped"),
+        (false, false) => say!("the last viewer quit, so memlive serve stopped"),
     }
     Ok(())
 }

@@ -168,9 +168,78 @@ pub(super) fn wrapped(mut line: Line<'static>, width: usize) -> Vec<Line<'static
     std::iter::once(line).chain(rest).collect()
 }
 
+/// `lines`, each on as many rows of `width` columns as it takes (see
+/// [`wrapped`]).
+pub(crate) fn indented(lines: Vec<Line<'static>>, width: u16) -> Vec<Line<'static>> {
+    lines.into_iter().flat_map(|line| wrapped(line, usize::from(width))).collect()
+}
+
+/// `line` on as many rows of `width` columns as it takes, wrapped between
+/// words whatever their styles. The rows after the first start `indent`
+/// columns in.
+pub(super) fn flowed(line: Line<'static>, width: usize, indent: usize) -> Vec<Line<'static>> {
+    if line.width() <= width || width <= indent {
+        return vec![line];
+    }
+    let wide = |c: char| Span::raw(c.to_string()).width();
+    let text: Vec<(char, Style)> =
+        line.spans.iter().flat_map(|span| span.content.chars().map(|c| (c, span.style))).collect();
+    let mut rows: Vec<Line> = Vec::new();
+    let mut from = 0;
+    while from < text.len() {
+        let first = rows.is_empty();
+        let room = if first { width } else { width - indent };
+        // As many characters as fit, one at least.
+        let mut used = 0;
+        let fitting = text[from..].iter().take_while(|(c, _)| {
+            used += wide(*c);
+            used <= room
+        });
+        let end = from + fitting.count().max(1);
+        // Up to the last space before a word that does not fit whole. One
+        // longer than a row breaks at the row's end.
+        let spaces = (from..end).rev().filter(|&at| text[at].0 == ' ');
+        let between = spaces.into_iter().find(|&at| text[from..at].iter().any(|(c, _)| *c != ' '));
+        let stop = match text.get(end) {
+            Some((c, _)) if *c != ' ' => between.unwrap_or(end),
+            _ => end,
+        };
+        let shown = from..stop - text[from..stop].iter().rev().take_while(|(c, _)| *c == ' ').count();
+        let mut spans: Vec<Span> = Vec::new();
+        if !first {
+            spans.push(Span::raw(" ".repeat(indent)));
+        }
+        for same in text[shown].chunk_by(|a, b| a.1 == b.1) {
+            spans.push(Span::styled(same.iter().map(|(c, _)| c).collect::<String>(), same[0].1));
+        }
+        rows.push(Line::from(spans).style(line.style));
+        from = stop + text[stop..].iter().take_while(|(c, _)| *c == ' ').count();
+    }
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_of_several_styles_flows_on() {
+        let red = Style::new().fg(ratatui::style::Color::Red);
+        let line =
+            || Line::from(vec![Span::styled(" 12 ", red), Span::raw("events are missing"), Span::raw("  (+1s)")]);
+        let text = |width| -> Vec<String> { flowed(line(), width, 1).iter().map(Line::to_string).collect() };
+        assert_eq!(text(40), [" 12 events are missing  (+1s)"]);
+        assert_eq!(text(28), [" 12 events are missing", " (+1s)"]);
+        assert_eq!(text(14), [" 12 events are", " missing", " (+1s)"]);
+        assert_eq!(text(5), [" 12", " even", " ts", " are", " miss", " ing", " (+1s", " )"]);
+        assert_eq!(flowed(line(), 14, 1)[0].spans[0], Span::styled(" 12 ", red), "the styles stay");
+        for width in 2..40 {
+            let rows = text(width);
+            let all: String = rows.iter().flat_map(|row| row.chars()).filter(|c| *c != ' ').collect();
+            assert_eq!(all, "12eventsaremissing(+1s)", "nothing is lost at {width}");
+            assert!(rows.iter().all(|row| row.chars().count() <= width), "{width}: {rows:?}");
+        }
+    }
 
     #[test]
     fn a_title_loses_its_last_parts() {

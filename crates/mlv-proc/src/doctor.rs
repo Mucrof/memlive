@@ -80,7 +80,11 @@ pub fn run(pid: Option<u32>) -> Report {
         vec![
             check("kernel", Status::Info, format!("{release} ({})", std::env::consts::ARCH)),
             check("glibc", Status::Info, glibc_version().unwrap_or_else(|| "not found".into())),
-            check("running as root", yes_no(root), if root { "all collectors can be used" } else { "no eBPF tracing" }),
+            check(
+                "running as root",
+                yes_no(root),
+                if root { "memlive can use everything" } else { "memlive can't use eBPF without root" },
+            ),
         ],
     ));
 
@@ -94,21 +98,26 @@ pub fn run(pid: Option<u32>) -> Report {
                 "kernel.yama.ptrace_scope",
                 Status::Info,
                 match ptrace_scope.as_deref() {
-                    Some("0") => "0: memory contents of any same-user process are readable".to_string(),
-                    Some("1") => "1: memory contents only of our own children (or as root); maps and pagemap of any same-user process".to_string(),
-                    Some(v) => format!("{v}: memory contents need root"),
-                    None => "Yama not enabled: same-user processes are fully readable".to_string(),
+                    Some("0") => "0: memlive can read the memory of all your processes".to_string(),
+                    Some("1") => "1: memlive can show the mappings of all your processes, but only read the memory \
+                                  of programs that it started (as root: of all)"
+                        .to_string(),
+                    Some(v) => format!("{v}: memlive needs root to read memory contents"),
+                    None => "not set: memlive can read the memory of all your processes".to_string(),
                 },
             ),
             check(
                 "perf_event_paranoid",
                 Status::Info,
-                format!("{}: eBPF tracing needs root unless this is at most 1", paranoid.as_deref().unwrap_or("?")),
+                format!("{}: eBPF tracing needs root, unless this is 1 or less", paranoid.as_deref().unwrap_or("?")),
             ),
             check(
                 "unprivileged_bpf_disabled",
                 Status::Info,
-                format!("{}: non-zero means BPF programs need root or CAP_BPF", unpriv_bpf.as_deref().unwrap_or("?")),
+                format!(
+                    "{}: BPF programs need root or CAP_BPF, unless this is 0",
+                    unpriv_bpf.as_deref().unwrap_or("?")
+                ),
             ),
         ],
     ));
@@ -119,35 +128,40 @@ pub fn run(pid: Option<u32>) -> Report {
             check(
                 "BTF (/sys/kernel/btf/vmlinux)",
                 yes_no(Path::new("/sys/kernel/btf/vmlinux").exists()),
-                "eBPF type information",
+                "type information for eBPF",
             ),
-            check("uprobes", by_config("UPROBES"), "malloc tracing on attach"),
+            check("uprobes", by_config("UPROBES"), "to trace malloc in a running program"),
             check(
                 "PAGEMAP_SCAN ioctl",
                 by_version(at_least(6, 7)),
-                "fast page residency scans; judged by kernel version",
+                "to see quickly which pages are in RAM (based on the kernel version)",
             ),
             check(
                 "PROCMAP_QUERY ioctl",
                 by_version(at_least(6, 11)),
-                "VMA lookups and build-IDs; judged by kernel version",
+                "to look up mappings and build IDs (based on the kernel version)",
             ),
             check(
                 "soft-dirty bits",
                 yes_no(crate::pagemap::soft_dirty_supported()),
-                "write-heat overlay; a page memlive writes must read soft-dirty (none on arm64 so far)",
+                "to color the map by recent writes (arm64 does not have them so far)",
             ),
             check(
                 "pages of 4 KiB",
                 yes_no(crate::target::check_page_size().is_ok()),
-                "memlive counts in them; it does not watch programs on kernels with larger pages",
+                "memlive does not work on kernels with larger pages",
             ),
             check(
                 "idle page tracking",
                 yes_no(Path::new("/sys/kernel/mm/page_idle").exists()),
-                "access-heat overlay (root)",
+                "to color the map by recent accesses (needs root)",
             ),
-            check("DAMON", yes_no(Path::new("/sys/kernel/mm/damon").exists()), "alternative access-heat engine"),
+            check(
+                "DAMON",
+                yes_no(Path::new("/sys/kernel/mm/damon").exists()),
+                "another way to track accesses \
+                                                                                (memlive does not use it)",
+            ),
         ],
     ));
 
@@ -162,13 +176,13 @@ pub fn run(pid: Option<u32>) -> Report {
                 // The program's own text, which may hold escape sequences.
                 let (name, cmdline) = (printable(&info.name), printable(&cmdline));
                 checks.push(check("process", Status::Info, format!("{name} ({cmdline})")));
-                checks.push(check("maps / threads readable", Status::Yes, "the address-space map works"));
+                checks.push(check("maps / threads readable", Status::Yes, "the map works"));
                 match target::can_read_memory(pid) {
-                    Ok(()) => checks.push(check("memory contents readable", Status::Yes, "hex view works")),
+                    Ok(()) => checks.push(check("memory contents readable", Status::Yes, "the hex view works")),
                     Err(e) => checks.push(check(
                         "memory contents readable",
                         Status::No,
-                        format!("{e}; needs root, or launching the program with `memlive run`"),
+                        format!("{e}. This needs root, or a program that you started with `memlive run`"),
                     )),
                 }
             }

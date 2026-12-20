@@ -362,7 +362,7 @@ pub fn on_tracer_thread<T: Send>(work: impl FnOnce() -> T + Send) -> Result<T> {
                 // SAFETY: gettid has no preconditions.
                 (out, unsafe { libc::gettid() } as u32, HELD.take())
             })
-            .context("starting a thread to make calls into the program")?;
+            .context("cannot start a thread to make calls into the program")?;
         let (out, tracer, held) =
             tracer.join().map_err(|_| anyhow!("the thread that made calls into the program panicked"))?;
         let _lock = wait_lock();
@@ -386,8 +386,8 @@ impl std::fmt::Display for JobStopped {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "the program is stopped, by SIGSTOP or Ctrl-Z in its terminal, and calls into it would set one of its \
-             threads running"
+            "the program is stopped (by SIGSTOP, or by Ctrl-Z in its terminal), and memlive would have to run one of \
+             its threads"
         )
     }
 }
@@ -486,7 +486,7 @@ impl Thread {
             _lock: lock,
         };
         thread.wait_stop(limit)?;
-        thread.saved = regs::get(tid).with_context(|| format!("reading the registers of thread {tid}"))?;
+        thread.saved = regs::get(tid).with_context(|| format!("cannot read the registers of thread {tid}"))?;
         // Asked again with the thread held: had the process ended before it
         // was stopped, it may be another process's, let go at once as
         // `thread` is dropped.
@@ -526,8 +526,8 @@ impl Thread {
         // The frame, below the red zone, the calls' stack below it: the
         // thread's registers set to make its system call again, its
         // floating-point and vector registers, and its signal mask.
-        let mask = get_sigmask(self.tid).context("reading the thread's signal mask")?;
-        let vectors = vectors::get(self.tid).context("reading the thread's floating-point registers")?;
+        let mask = get_sigmask(self.tid).context("cannot read the thread's signal mask")?;
+        let vectors = vectors::get(self.tid).context("cannot read the thread's floating-point registers")?;
         let sp = regs::sp(&self.saved);
         let resume = regs::resume(&self.saved);
         let frame = (sp - BELOW_STACK - regs::frame_len(&vectors) as u64) & !63;
@@ -535,7 +535,7 @@ impl Thread {
             bail!("the thread's floating-point registers take more than the {FRAME_ROOM} bytes kept for them");
         }
         let bytes = regs::frame(&resume, mask, &vectors, frame, sigreturn);
-        self.write(frame, &bytes).context("writing the signal frame")?;
+        self.write(frame, &bytes).context("cannot write the signal frame")?;
         self.frame = Some((frame, resume));
         self.vectors = Some(vectors);
         // One readable, writable and executable page, its return the libc
@@ -572,7 +572,7 @@ impl Thread {
         put(page::FRAME, frame);
         put(page::MUNMAP, munmap);
         put(page::SIGRETURN, sigreturn);
-        self.write_code(page, &image).context("writing the parking stub")?;
+        self.write_code(page, &image).context("cannot write the parking stub")?;
         let at = |off: usize| page + off as u64;
         self.park = Some(Park {
             page,
@@ -585,7 +585,7 @@ impl Thread {
             munmap,
             sigreturn,
         });
-        self.make_pipe().context("making the pipe the parked thread waits on")?;
+        self.make_pipe().context("cannot create the pipe the parked thread waits on")?;
         // A child the program forks gets no copy of the page.
         self.system_call(libc::SYS_madvise, &[page, len, libc::MADV_DONTFORK as u64]).context("madvise")?;
         // The stub takes the thread back by itself from here: SIGSETXID is
@@ -610,7 +610,7 @@ impl Thread {
         // or not.
         self.write(park.page + page::PFD as u64, &(read_end as u32 as u64).to_ne_bytes())?;
         let copy = copy_fd(self.pid, self.tid, write_end);
-        self.system_call(libc::SYS_close, &[write_end as u64]).context("closing the pipe's write end")?;
+        self.system_call(libc::SYS_close, &[write_end as u64]).context("cannot close the pipe's write end")?;
         self.hangup = Some(copy?);
         Ok(())
     }
@@ -1019,7 +1019,7 @@ impl Thread {
             // A little time to make progress, then a look.
             std::thread::sleep(Duration::from_micros(200));
             self.interrupt()?;
-            let now = regs::get(self.tid).context("reading the registers during the call")?;
+            let now = regs::get(self.tid).context("cannot read the registers during the call")?;
             let pc = regs::pc(&now);
             if (park.loop_start..park.loop_end).contains(&pc) {
                 let [result, _] =
@@ -1029,8 +1029,8 @@ impl Thread {
             if Instant::now() >= deadline {
                 self.stranded = true;
                 bail!(
-                    "the call into the program did not return in {} s; thread {} is left to finish it and park, and \
-                     the program may be wedged meanwhile",
+                    "a call into the program did not return within {} s. Thread {} is still finishing it, and the \
+                     program may hang until then",
                     limit.as_secs_f64(),
                     self.tid
                 );
@@ -1067,8 +1067,8 @@ impl Thread {
                 self.running = false;
                 let pc = regs::get(self.tid).map(|r| regs::pc(&r)).unwrap_or(0);
                 bail!(
-                    "the call into the program faulted (signal {sig}) at {pc:#x}; the program may be wedged if it \
-                     held a lock there"
+                    "a call into the program failed with signal {sig} at {pc:#x}. The program may hang if it held a \
+                     lock there"
                 );
             }
             if sig != 0 {

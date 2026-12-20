@@ -22,7 +22,7 @@ fn answer(pid: u32) -> (String, Option<String>) {
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     let line = |label: &str| text.lines().find(|l| l.contains(label)).map(str::to_string);
     (
-        line("allocations, attached as root").unwrap_or_else(|| panic!("no answer for {pid}:\n{text}")),
+        line("allocations, if you attach as root").unwrap_or_else(|| panic!("no answer for {pid}:\n{text}")),
         line("frame pointers"),
     )
 }
@@ -63,7 +63,7 @@ fn sleep() -> Command {
 fn cannot_take_the_agent(pid: u32, why: &str, what: &str) {
     let (line, frame_pointers) = answer(pid);
     assert!(line.contains(why), "{what}: {line}");
-    if line.contains("eBPF uprobes on its allocator") {
+    if line.contains("traced with eBPF uprobes") {
         assert!(frame_pointers.is_some(), "{what}: uprobes walk stacks by frame pointers, which doctor checks");
     } else {
         assert!(line.contains("built without eBPF, which uprobes need"), "{what}: {line}");
@@ -78,7 +78,7 @@ fn doctor_names_how_attaching_traces_six_programs() {
     // Linked with glibc: the agent.
     let plain = Running::new(sleep());
     let (line, _) = answer(plain.pid());
-    assert!(line.contains("the preload agent, loaded into it"), "glibc: {line}");
+    assert!(line.contains("traced with the agent, which memlive loads into the program"), "glibc: {line}");
 
     // Statically linked: no loader to open the agent with.
     if let Some(program) = built!("MLV_HEAP_CASES_STATIC") {
@@ -102,7 +102,7 @@ fn doctor_names_how_attaching_traces_six_programs() {
         let mut cmd = Command::new(program);
         cmd.arg(&report);
         let p = Running::new(cmd);
-        cannot_take_the_agent(p.pid(), "mimalloc is linked into the program", "a Rust allocator crate");
+        cannot_take_the_agent(p.pid(), "the program has mimalloc linked into it", "a Rust allocator crate");
         drop(p);
         let _ = std::fs::remove_file(report);
     }
@@ -112,14 +112,14 @@ fn doctor_names_how_attaching_traces_six_programs() {
     // SAFETY: a signal to our own child.
     unsafe { libc::kill(stopped.pid() as i32, libc::SIGSTOP) };
     std::thread::sleep(Duration::from_millis(100));
-    cannot_take_the_agent(stopped.pid(), "the program is stopped, by SIGSTOP or Ctrl-Z", "stopped");
+    cannot_take_the_agent(stopped.pid(), "the program is stopped (by SIGSTOP, or by Ctrl-Z", "stopped");
 
     // Traced by another tracer, here this test, as a debugger would.
     let traced = Running::new(sleep());
     // SAFETY: attaching to our own child, without stopping it.
     let seized = unsafe { libc::ptrace(libc::PTRACE_SEIZE, traced.pid() as i32, 0, 0) };
     assert_eq!(seized, 0, "tracing the child: {}", std::io::Error::last_os_error());
-    cannot_take_the_agent(traced.pid(), "is traced already, by", "traced");
+    cannot_take_the_agent(traced.pid(), "is already traced by", "traced");
     // The test's own end lets go of it, killed by `Running`.
     let _ = std::io::stdout().flush();
 }

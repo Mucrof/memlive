@@ -203,7 +203,7 @@ fn machine_name(machine: u16) -> String {
         183 => "64-bit ARM (aarch64)".into(),
         243 => "RISC-V".into(),
         258 => "LoongArch".into(),
-        n => format!("a machine memlive does not know (ELF machine {n})"),
+        n => format!("an unknown architecture (ELF machine {n})"),
     }
 }
 
@@ -219,7 +219,7 @@ pub(super) fn headers(src: &Source) -> io::Result<Result<Headers, Refusal>> {
     let mut h = [0u8; HEADER];
     let n = src.read(0, &mut h)?;
     if n < 4 || &h[..4] != b"\x7fELF" {
-        return Ok(Err(if n == 0 { "it is empty".into() } else { "it is not an ELF file".into() }));
+        return Ok(Err(if n == 0 { "it is empty".into() } else { "it is not a core file".into() }));
     }
     if n < HEADER {
         return Ok(Err("it ends within its header".into()));
@@ -227,7 +227,8 @@ pub(super) fn headers(src: &Source) -> io::Result<Result<Headers, Refusal>> {
     let (class, order) = (h[4], h[5]);
     if order != 1 {
         return Ok(Err(format!(
-            "it is of a big-endian machine, and memlive, built for {}, reads core files of that machine only",
+            "it is from a big-endian machine, but this memlive was built for {} and only reads core files from such \
+             machines",
             machine_name(MACHINE)
         )));
     }
@@ -243,8 +244,8 @@ pub(super) fn headers(src: &Source) -> io::Result<Result<Headers, Refusal>> {
     if class != 2 || machine != MACHINE {
         let of = if class != 2 && machine == MACHINE { "a 32-bit program".into() } else { machine_name(machine) };
         return Ok(Err(format!(
-            "it is a core file of {of}, and memlive, built for {}, reads core files of that machine's 64-bit programs \
-             only",
+            "it is a core file from {of}, but this memlive was built for {} and only reads core files of 64-bit \
+             programs from such machines",
             machine_name(MACHINE)
         )));
     }
@@ -254,7 +255,7 @@ pub(super) fn headers(src: &Source) -> io::Result<Result<Headers, Refusal>> {
         // The first section header's `sh_info`.
         match sections_at.checked_add(44).map(|at| src.bytes::<4>(at)).transpose()?.flatten() {
             Some(b) => count = u64::from(u32::from_le_bytes(b)),
-            None => return Ok(Err("it ends before the number of its program headers".into())),
+            None => return Ok(Err("it ends before its program headers".into())),
         }
     }
     if entry != PROGRAM_HEADER {

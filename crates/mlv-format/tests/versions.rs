@@ -24,7 +24,7 @@ fn author() -> Origin {
         commit: "0123456789abcdef0123456789abcdef01234567".into(),
         arch: "x86_64".into(),
         page_size: 4096,
-        collection: "agent + polling /proc 10 Hz".into(),
+        collection: "agent + /proc, read 10 times per second".into(),
     }
 }
 
@@ -74,7 +74,7 @@ fn another_version_is_refused_naming_the_build_that_wrote_it() {
         assert_eq!(
             refused,
             format!(
-                "written by memlive 0.1.0 (commit 0123456789ab, x86_64), format {version}; this build reads {}",
+                "written by memlive 0.1.0 (commit 0123456789ab, x86_64) in format {version}, but this memlive reads {}",
                 read_here()
             )
         );
@@ -83,7 +83,7 @@ fn another_version_is_refused_naming_the_build_that_wrote_it() {
     let unknown = written("unknown", Origin { commit: "unknown".into(), ..author() });
     claim(&unknown, VERSION + 1);
     let refused = format!("{:#}", Reader::open(&unknown).err().expect("another version"));
-    assert!(refused.starts_with("written by memlive 0.1.0 (commit unknown, x86_64), format"), "{refused}");
+    assert!(refused.starts_with("written by memlive 0.1.0 (commit unknown, x86_64) in format"), "{refused}");
     std::fs::remove_file(&path).unwrap();
     std::fs::remove_file(&unknown).unwrap();
 }
@@ -97,7 +97,7 @@ fn a_prefix_too_long_is_damage() {
     bytes[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
     std::fs::write(&path, bytes).unwrap();
     let refused = format!("{:#}", Reader::open(&path).err().expect("damaged"));
-    assert!(refused.starts_with(&format!("damaged file header (format {VERSION}")), "{refused}");
+    assert!(refused.starts_with(&format!("the file header is damaged: in format {VERSION}")), "{refused}");
     std::fs::remove_file(&path).unwrap();
 }
 
@@ -238,7 +238,8 @@ fn every_golden_recording_names_its_writer_and_the_versions_not_read_are_refused
         assert!(!origin.arch.is_empty() && origin.page_size > 0 && !origin.collection.is_empty(), "{origin:?}");
         if *version < OLDEST {
             let refused = format!("{:#}", Reader::open(path).err().expect("another version"));
-            let said = format!("written by {}, format {version}; this build reads {}", origin.build(), read_here());
+            let said =
+                format!("written by {} in format {version}, but this memlive reads {}", origin.build(), read_here());
             assert_eq!(refused, said);
         }
     }

@@ -44,6 +44,11 @@ pub fn format_size_short(bytes: u64) -> String {
     }
 }
 
+/// "1 block", "12 blocks": `n` of `what`, in the plural but for one.
+pub fn counted(n: u64, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+
 /// Parses sizes such as `4096`, `16K`, `16k`, `16KiB`, `2M`, `1G`, `0x1000`.
 pub fn parse_size(input: &str) -> Option<u64> {
     let s = input.trim();

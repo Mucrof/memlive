@@ -78,20 +78,20 @@ impl Carrier {
         let (program, args) = command.split_first().context("no command given")?;
         if listens(command) {
             bail!(
-                "`memlive serve` without --stdio waits there for a viewer at a socket of its own: put --stdio after \
-                 serve in the command"
+                "without --stdio, `memlive serve` would wait for a viewer at its own socket. Add --stdio after serve \
+                 in the command"
             );
         }
         let name = Path::new(program).file_name().unwrap_or(program).to_string_lossy().into_owned();
         let name = printable(&name).into_owned();
-        let (ours, theirs) = UnixStream::pair().context("making the command's connection")?;
+        let (ours, theirs) = UnixStream::pair().context("cannot create a connection for the command")?;
         let mut cmd = plain(program, args);
         cmd.stdin(Stdio::from(OwnedFd::from(theirs.try_clone()?)));
         cmd.stdout(Stdio::from(OwnedFd::from(theirs)));
         cmd.stderr(Stdio::piped());
         let mut child = match cmd.spawn() {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!("{name}: command not found"),
-            child => child.with_context(|| format!("starting {name}"))?,
+            child => child.with_context(|| format!("cannot start {name}"))?,
         };
         // It holds the other end, whose closing tells that the command ended.
         drop(cmd);
@@ -127,7 +127,7 @@ impl Carrier {
         let mut said = lock(&self.0.said);
         said.quiet = false;
         if said.left_out > 0 {
-            say!("({} said {} more lines before these)", self.0.name, said.left_out);
+            say!("({} printed {} more lines before these)", self.0.name, said.left_out);
             said.left_out = 0;
         }
         print(&std::mem::take(&mut said.kept));
@@ -142,11 +142,11 @@ impl Carrier {
         if self.0.ends_within(Duration::from_secs(2)).is_some() {
             return;
         }
-        say!("waiting for {name} to end (Ctrl-C ends it here)");
+        say!("waiting for {name} to end (press Ctrl-C to stop it)");
         if self.0.ends_within(PATIENCE).is_some() {
             return;
         }
-        say!("{name} goes on although its connection is closed: stopping it");
+        say!("{name} is still running after its connection was closed, so memlive stops it");
         let pid = lock(&self.0.child).id();
         // SAFETY: plain signal delivery to our own child, not waited for yet,
         // so that the pid is still its.
@@ -154,7 +154,7 @@ impl Carrier {
         if self.0.ends_within(Duration::from_secs(2)).is_none() {
             let _ = lock(&self.0.child).kill();
             if self.0.ends_within(Duration::from_secs(1)).is_none() {
-                say!("{name} (pid {pid}) could not be stopped");
+                say!("memlive could not stop {name} (pid {pid})");
             }
         }
     }
@@ -167,7 +167,7 @@ impl Carrier {
         let status = self.0.ends_within(Duration::ZERO);
         let advice = advice(status, &lock(&self.0.said).latest);
         let advice = advice.map(|a| format!("\n\n{a}")).unwrap_or_default();
-        anyhow!("{} before memlive served anything{advice}", self.0.described(status))
+        anyhow!("{} before memlive could collect anything there{advice}", self.0.described(status))
     }
 }
 
@@ -261,24 +261,27 @@ fn advice(status: Option<ExitStatus>, said: &str) -> Option<&'static str> {
     // Memlive's own word on a process it may not read names sudo too.
     if says(&["belongs to another user"]) {
         return Some(
-            "As root, memlive reads any process: put `sudo -n` before memlive in the command. sudo has no terminal \
-             there to ask for a password on; \"As root there\" in MANUAL.md has a rule that needs none.",
+            "memlive needs root to watch the processes of other users. Put `sudo -n` before memlive in the command. \
+             sudo can't ask for a password there: see \"Root on the other machine\" in MANUAL.md.",
         );
     }
     if said.contains("sudo") && says(&["password", "authentication", "terminal"]) {
         return Some(
-            "sudo cannot ask for a password there: it has no terminal, and one that `ssh -t` gives would garble the \
-             connection. \"As root there\" in MANUAL.md has a rule for sudo that needs no password.",
+            "sudo can't ask for a password there, because it has no terminal (and `ssh -t` would break the \
+             connection). See \"Root on the other machine\" in MANUAL.md for a sudo rule that needs no password.",
         );
     }
     if says(&["unexpected argument '--stdio'"]) {
-        return Some("The memlive there is older than this one and has no --stdio: install this one's version there.");
+        return Some(
+            "The memlive on the other side is too old and does not have --stdio. Install the same version on \
+                     both sides.",
+        );
     }
     let missing = said.lines().any(|line| line.contains("memlive") && line.contains("not found"));
     if missing || status.and_then(|s| s.code()) == Some(127) {
         return Some(
-            "memlive has to be installed there too. If it is, name it by its path, as /usr/local/bin/memlive: what \
-             ssh and sudo start often gets a shorter PATH than a login.",
+            "memlive must be installed on the other side too. If it is, use its full path in the command, for \
+             example /usr/local/bin/memlive: ssh and sudo often look in fewer directories than your shell.",
         );
     }
     None
@@ -416,18 +419,18 @@ mod tests {
             "sudo: interactive authentication is required\n",
             "sudo: A terminal is required to authenticate\n",
         ] {
-            assert!(ended(1, said).contains("cannot ask for a password"), "{said}");
+            assert!(ended(1, said).contains("can't ask for a password"), "{said}");
         }
-        let refused = "Error: permission denied reading /proc/1/maps: the process belongs to another user (run memlive \
-                       as that user, or with sudo)\n";
-        assert!(ended(1, refused).contains("put `sudo -n` before memlive"));
-        assert!(ended(127, "bash: line 1: memlive: command not found\n").contains("by its path"));
-        assert!(ended(1, "sudo: memlive: command not found\n").contains("by its path"));
-        assert!(ended(1, "sudo: 'memlive': command not found\n").contains("by its path"));
-        assert!(ended(127, "sh: 1: memlive: not found\n").contains("by its path"));
-        assert!(ended(2, "error: unexpected argument '--stdio' found\n").contains("older"));
+        let refused = "Error: permission denied for /proc/1/maps: the process belongs to another user. Run memlive as \
+                       that user, or with sudo\n";
+        assert!(ended(1, refused).contains("Put `sudo -n` before memlive"));
+        assert!(ended(127, "bash: line 1: memlive: command not found\n").contains("full path"));
+        assert!(ended(1, "sudo: memlive: command not found\n").contains("full path"));
+        assert!(ended(1, "sudo: 'memlive': command not found\n").contains("full path"));
+        assert!(ended(127, "sh: 1: memlive: not found\n").contains("full path"));
+        assert!(ended(2, "error: unexpected argument '--stdio' found\n").contains("too old"));
         assert_eq!(ended(255, "ssh: connect to host box port 22: Connection refused\n"), "");
-        assert_eq!(ended(1, "Error: no process with pid 1234\n"), "");
+        assert_eq!(ended(1, "Error: there is no process with ID 1234\n"), "");
         assert_eq!(ended(1, "Error: the-program: command not found\n"), "");
     }
 }

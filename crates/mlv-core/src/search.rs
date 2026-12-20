@@ -94,9 +94,9 @@ impl Pattern {
     /// Why it cannot be looked for: it has no bytes, or too many.
     fn check(&self) -> Result<(), String> {
         match self.longest() {
-            0 => Err("nothing to look for".into()),
+            0 => Err("there is nothing to search for".into()),
             1..=MAX_PATTERN => Ok(()),
-            n => Err(format!("{n} bytes are too many to look for: at most {MAX_PATTERN}")),
+            n => Err(format!("{n} bytes are too many to search for (at most {MAX_PATTERN})")),
         }
     }
 
@@ -167,11 +167,20 @@ impl Pattern {
 fn bytes_of_hex(hex: &str) -> Result<Vec<u8>, String> {
     let mut digits = Vec::with_capacity(hex.len());
     for c in hex.chars().filter(|c| !c.is_whitespace()) {
-        digits.push(c.to_digit(16).ok_or_else(|| format!("{c:?} is no hex digit: bytes are given as x:de ad be ef"))?);
+        digits.push(c.to_digit(16).ok_or_else(|| {
+            format!(
+                "{c:?} is not a hex digit. Write bytes like this: x:de ad \
+                                                          be ef"
+            )
+        })?);
     }
     let (pairs, rest) = digits.as_chunks::<2>();
     if !rest.is_empty() {
-        return Err(format!("{} hex digits: each byte takes two, as in x:de ad be ef", digits.len()));
+        return Err(format!(
+            "{} hex digits do not make whole bytes. Write two digits for each byte, like this: x:de \
+                            ad be ef",
+            digits.len()
+        ));
     }
     Ok(pairs.iter().map(|[high, low]| (high << 4 | low) as u8).collect())
 }
@@ -181,7 +190,7 @@ impl Number {
     /// `1e9`.
     fn parse(value: &str) -> Result<Number, String> {
         let not_one =
-            || format!("{value:?} is no number: a number is given as =42, =-1, =0x7f3a2c04c010 or, with a point, =2.5");
+            || format!("{value:?} is not a number. Write numbers like this: =42, =-1, =0x7f3a2c04c010 or =2.5");
         let (negative, digits) = match value.strip_prefix('-') {
             Some(digits) => (true, digits),
             None => (false, value.strip_prefix('+').unwrap_or(value)),
@@ -193,7 +202,7 @@ impl Number {
         if hex.is_none() && is_decimal && digits.contains(['.', 'e', 'E']) {
             let double: f64 = value.parse().map_err(|_| not_one())?;
             if !double.is_finite() {
-                return Err(format!("{value} is more than a double can hold"));
+                return Err(format!("{value} is too large for a double"));
             }
             // The float nearest to it, unless it is out of a float's range.
             let float = double as f32;
@@ -204,7 +213,7 @@ impl Number {
         if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
             return Err(not_one());
         }
-        let out_of_range = || format!("{value} does not fit a word of 8 bytes");
+        let out_of_range = || format!("{value} is too large for 8 bytes");
         let size = u64::from_str_radix(digits, radix).map_err(|_| out_of_range())?;
         if !negative {
             return Ok(Number { wide: size, narrow: u32::try_from(size).ok(), float: false });
@@ -537,7 +546,7 @@ mod tests {
         assert_eq!(Pattern::parse("\"say \"hi\"\""), bytes(b"say \"hi\""));
         assert_eq!(Pattern::parse("\"żółw"), bytes("żółw".as_bytes()));
         for none in ["\"", "\"\""] {
-            assert_eq!(Pattern::parse(none), Some(Err("nothing to look for".into())));
+            assert_eq!(Pattern::parse(none), Some(Err("there is nothing to search for".into())));
         }
         let long = format!("\"{}\"", "x".repeat(MAX_PATTERN + 1));
         assert!(Pattern::parse(&long).unwrap().unwrap_err().contains("too many"));
@@ -548,8 +557,8 @@ mod tests {
         for typed in ["x:de ad be ef", "x:deadbeef", "x: DE ad  beef ", "x:d e a d be ef"] {
             assert_eq!(Pattern::parse(typed), bytes(&[0xde, 0xad, 0xbe, 0xef]), "{typed}");
         }
-        assert!(Pattern::parse("x:dea").unwrap().unwrap_err().contains("each byte takes two"));
-        assert!(Pattern::parse("x:0xde").unwrap().unwrap_err().contains("'x' is no hex digit"));
+        assert!(Pattern::parse("x:dea").unwrap().unwrap_err().contains("two digits for each byte"));
+        assert!(Pattern::parse("x:0xde").unwrap().unwrap_err().contains("'x' is not a hex digit"));
         assert!(Pattern::parse("x:").unwrap().is_err());
         assert_eq!(Pattern::parse("x::grow"), None, "a name");
     }
@@ -564,10 +573,10 @@ mod tests {
         assert_eq!(Pattern::parse("=-9223372036854775808"), number(1 << 63, None, false));
         assert_eq!(Pattern::parse("=18446744073709551615"), number(u64::MAX, None, false));
         for far in ["=18446744073709551616", "=-9223372036854775809", "=0x10000000000000000"] {
-            assert!(Pattern::parse(far).unwrap().unwrap_err().contains("does not fit"), "{far}");
+            assert!(Pattern::parse(far).unwrap().unwrap_err().contains("too large for 8 bytes"), "{far}");
         }
         for none in ["=", "=-", "=0x", "=4 2", "=--1", "=0x-1", "=x", "=12K", "=1.2.3", "=inf", "=e5", "=-nan", "=."] {
-            assert!(Pattern::parse(none).unwrap().unwrap_err().contains("is no number"), "{none}");
+            assert!(Pattern::parse(none).unwrap().unwrap_err().contains("is not a number"), "{none}");
         }
     }
 
@@ -580,7 +589,7 @@ mod tests {
         assert_eq!(Pattern::parse("=1e300"), number(1e300f64.to_bits(), None, true), "no float is as large");
         assert_eq!(Pattern::parse("=1e-300"), number(1e-300f64.to_bits(), None, true), "nor as small");
         assert_eq!(Pattern::parse("=0.0"), number(0, Some(0), true));
-        assert!(Pattern::parse("=1e999").unwrap().unwrap_err().contains("more than a double can hold"));
+        assert!(Pattern::parse("=1e999").unwrap().unwrap_err().contains("too large for a double"));
     }
 
     #[test]
@@ -668,9 +677,9 @@ mod tests {
         let mut mem = Pages { bytes: &bytes, state: &state, read_at_most: usize::MAX, pages_at_once: 1024 };
         let maps = [(BASE, BASE + (bytes.len() / PAGE * PAGE) as u64)];
         let mut look = |what: &Pattern| step(&mut mem, maps, what, 0, usize::MAX, || false);
-        assert_eq!(look(&Pattern::Bytes(Vec::new())), Err("nothing to look for".into()));
+        assert_eq!(look(&Pattern::Bytes(Vec::new())), Err("there is nothing to search for".into()));
         let long = Pattern::Bytes(vec![0; MAX_PATTERN + 1]);
-        assert_eq!(look(&long), Err("1025 bytes are too many to look for: at most 1024".into()));
+        assert_eq!(look(&long), Err("1025 bytes are too many to search for (at most 1024)".into()));
         let full = look(&Pattern::parse("=0").unwrap().unwrap()).unwrap();
         assert_eq!((full.hits.len(), full.next), (MAX_HITS, Some(BASE + 8 * MAX_HITS as u64)));
     }

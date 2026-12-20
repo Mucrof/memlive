@@ -377,7 +377,8 @@ impl EndWatch {
         // descriptor or -1.
         let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
         if fd < 0 {
-            return Err(std::io::Error::last_os_error()).context("making the eventfd that stops the watch of the end");
+            return Err(std::io::Error::last_os_error())
+                .context("cannot create the eventfd that stops the watch of the end");
         }
         // SAFETY: a descriptor just made, which nothing else owns.
         let stop = unsafe { OwnedFd::from_raw_fd(fd) };
@@ -422,7 +423,7 @@ impl EndWatch {
                     let _ = targets.remove(&pid);
                 }
             })
-            .context("spawning the thread that watches for the program's end")?;
+            .context("cannot start the thread that watches for the program's end")?;
         Ok(EndWatch { stop, thread: Some(thread) })
     }
 }
@@ -442,7 +443,7 @@ impl Drop for EndWatch {
 /// thread: the kernel's map, through a second descriptor.
 fn map_handle(ebpf: &Ebpf, name: &str) -> Result<HashMap<MapData, u32, u32>> {
     let Some(aya::maps::Map::HashMap(data)) = ebpf.map(name) else { bail!("{name}: no such hash map") };
-    let fd = data.fd().as_fd().try_clone_to_owned().with_context(|| format!("duplicating the {name} map"))?;
+    let fd = data.fd().as_fd().try_clone_to_owned().with_context(|| format!("cannot duplicate the {name} map"))?;
     Ok(HashMap::try_from(aya::maps::Map::HashMap(MapData::from_fd(fd)?))?)
 }
 
@@ -938,7 +939,7 @@ fn attach_allocator(
         }
     }
     if probed.is_empty() {
-        return Err(first_error.unwrap_or_else(|| "no allocator to probe".to_string()));
+        return Err(first_error.unwrap_or_else(|| "memlive found no allocator in the program".to_string()));
     }
     let mut shown = probed.join(" and ");
     if let Some(program) = program {
@@ -1062,12 +1063,12 @@ impl ProbeSet {
         let ended = format!("thread {tid}, which has ended, and the kernel removes such probes then");
         Some(match &self.why_not {
             Some(why) => format!(
-                "allocations are not traced from here on: memlive's uprobes were tied to {ended} (tracefs, which \
-                 ties them to every thread, cannot be used: {why})"
+                "allocations are no longer traced: memlive's uprobes belonged to {ended} (tracefs, which would avoid \
+                 this, does not work: {why})"
             ),
             None => format!(
-                "calls to {} are not traced from here on: their uprobes were tied to {ended} (tracefs, which ties \
-                 them to every thread, needs offsets their files do not give)",
+                "calls to {} are no longer traced: their uprobes belonged to {ended} (tracefs, which would avoid \
+                 this, needs offsets that their files do not have)",
                 what.join(", ")
             ),
         })
@@ -1394,7 +1395,7 @@ impl Tracer {
             let attached = (|| -> Result<()> {
                 let p: &mut TracePoint = ebpf.program_mut(prog).context("missing from the object")?.try_into()?;
                 p.load().with_context(|| format!("the kernel rejected {prog}"))?;
-                p.attach(cat, tp).with_context(|| format!("attaching to {cat}:{tp}"))?;
+                p.attach(cat, tp).with_context(|| format!("cannot attach to {cat}:{tp}"))?;
                 Ok(())
             })();
             match attached {
@@ -1414,7 +1415,7 @@ impl Tracer {
             let sizes = (|| -> Result<()> {
                 let p: &mut KProbe = ebpf.program_mut("segment_size").context("missing from the object")?.try_into()?;
                 p.load().context("the kernel rejected it")?;
-                p.attach("shm_mmap", 0).context("attaching to shm_mmap")?;
+                p.attach("shm_mmap", 0).context("cannot attach to shm_mmap")?;
                 Ok(())
             })();
             if let Err(e) = sizes {
@@ -1612,7 +1613,7 @@ impl Tracer {
                 let failed = || failed_flag.store(true, Ordering::Release);
                 guard_reader(Collector::Ebpf, stops, mlv_core_clock, &fault_tx, children, failed, || reader.run(&flag));
             })
-            .context("spawning the eBPF reader thread")?;
+            .context("cannot start the eBPF reader thread")?;
         Ok(Tracer {
             stop,
             thread: Some(thread),
@@ -2363,8 +2364,8 @@ impl Reader {
                 let path = probe_path(self.pid, &m);
                 if path.is_none() {
                     let text = format!(
-                        "the program's C library, {}, cannot be confirmed as the file it maps: its allocations are \
-                         not traced",
+                        "allocations are not traced: memlive cannot confirm that {} is the C library that the \
+                         program uses",
                         m.name()
                     );
                     let _ = self.tx.send(Message::warning(mlv_core_clock(), Collector::Ebpf, text));
@@ -2398,8 +2399,8 @@ impl Reader {
                     self.probed = Some(Probed { path: target, file });
                     self.probed_files.push(file);
                     format!(
-                        "the program's allocator is in {shown}, not in {was}, which was probed: allocations are traced \
-                     from now on, and earlier ones were missed"
+                        "the program's allocator is in {shown}, not in {was} as expected. Allocations are traced \
+                         from now on, but memlive missed the earlier ones"
                     )
                 }
                 Err(why) => format!("allocations are not traced: the program's allocator is in {shown} ({why})"),
@@ -2435,11 +2436,14 @@ impl Reader {
                 &mut self.probes,
             ) {
                 Ok(_) => format!(
-                    "the program maps {shown}, a malloc library that was not probed: its allocations are traced from \
-                     now on, and earlier ones were missed"
+                    "the program loaded {shown}, another malloc library. Its allocations are traced from now on, but \
+                     memlive missed the earlier ones"
                 ),
                 Err(why) => {
-                    format!("allocations through {shown}, a malloc library the program maps, are not traced ({why})")
+                    format!(
+                        "allocations through {shown}, another malloc library in the program, are not traced \
+                             ({why})"
+                    )
                 }
             };
             let _ = self.tx.send(Message::warning(mlv_core_clock(), Collector::Ebpf, text));
@@ -2532,8 +2536,8 @@ impl Reader {
             let n = std::mem::take(&mut self.after_end);
             self.stats.after_end.fetch_add(n, Ordering::Relaxed);
             let text = format!(
-                "{n} records under the program's pid came stamped after its end and were dropped: another process \
-                 may have been given the pid"
+                "memlive dropped {n} records that came after the program had ended: another process may have got its \
+                 ID"
             );
             let _ = self.tx.send(Message::warning(now, Collector::Ebpf, text));
         }

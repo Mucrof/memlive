@@ -1,18 +1,18 @@
 //! The Malloc tab: how glibc's malloc keeps each arena's memory, and what
 //! `malloc_trim(0)` would give back.
 
-use mlv_core::units::format_size_short;
+use mlv_core::units::{counted, format_size_short};
 use mlv_core::walk::{MallocReport, WalkedArena};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::widgets::Paragraph;
 
 use crate::app::App;
 use crate::lists::List;
 use crate::ui::corefile::NOT_WALKED;
-use crate::ui::fit::{cuts_a_number, joined};
+use crate::ui::fit::{cuts_a_number, indented, joined};
 use crate::ui::table::{Column, ListRow, Listing, draw_listing};
 use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, count_text, dim, table_block};
 
@@ -74,11 +74,11 @@ pub(super) fn draw_malloc(f: &mut Frame, area: Rect, app: &mut App) {
         let why = if app.core.is_some() {
             NOT_WALKED
         } else if app.replay {
-            "No heap walk before this moment of the recording."
+            "There was no heap walk before this moment of the recording."
         } else {
-            "No heap walk yet. W walks the heap: memlive stops the program's threads while it reads glibc's own \
-             records of its memory, 1 s at most (A: for as long as the whole heap takes). It needs root, or a \
-             program started with `memlive run`."
+            "No heap walk yet. Press W to walk the heap: memlive stops the program for 1 second at most and reads \
+             malloc's own records of its memory. If the heap is too large for that, press A to read all of it. This \
+             needs root, or a program that you started with `memlive run`."
         };
         let text = vec![
             Line::raw(""),
@@ -86,31 +86,24 @@ pub(super) fn draw_malloc(f: &mut Frame, area: Rect, app: &mut App) {
             Line::raw(""),
             Line::styled(
                 " This tab then shows what those records said: malloc's thresholds, how much memory each arena took \
-                 from the system,",
+                 from the system, its free chunks by size (its bins), the chunks each thread keeps for itself (its \
+                 cache), and what a call to malloc_trim(0) would give back to the system.",
                 dim(),
             ),
-            Line::styled(
-                " its free chunks by size (its bins), the chunks each thread keeps for itself (its cache), and what a \
-                 call to malloc_trim(0)",
-                dim(),
-            ),
-            Line::styled(" would give back to the system.", dim()),
         ];
-        f.render_widget(
-            Paragraph::new(text).wrap(Wrap { trim: false }).block(table_block(" malloc ".into(), area.width)),
-            area,
-        );
+        let text = indented(text, area.width.saturating_sub(2));
+        f.render_widget(Paragraph::new(text).block(table_block(" malloc ".into(), area.width)), area);
         return;
     };
     let title = if app.core.is_some() {
-        format!(" malloc · glibc {} · its records in the core file ", report.glibc)
+        format!(" malloc · glibc {} · from the core file ", report.glibc)
     } else {
         format!(
-            " malloc · glibc {} · walk at +{:.1}s, threads stopped {:.1} ms{} ",
+            " malloc · glibc {} · heap walk at +{:.1}s, program stopped for {:.1} ms{} ",
             report.glibc,
             app.timeline.rel(report.ts_ns),
             report.stopped_ns as f64 / 1e6,
-            if app.replay { "" } else { " · W walks again" }
+            if app.replay { "" } else { " · W: walk again" }
         )
     };
     // malloc's parameters, in words: on a narrow terminal, their values alone.
@@ -134,8 +127,11 @@ pub(super) fn draw_malloc(f: &mut Frame, area: Rect, app: &mut App) {
                     part(2, format!("up to {}", size(p.tcache_max_bytes))),
                 ],
                 vec![
-                    part(0, format!("mapped on their own: {} blocks, {}", p.mapped, size(p.mapped_bytes))),
-                    part(1, format!("most {}, {}", p.mapped_peak, size(p.mapped_bytes_peak))),
+                    part(
+                        0,
+                        format!("mapped separately: {}, {}", counted(p.mapped.into(), "block"), size(p.mapped_bytes)),
+                    ),
+                    part(1, format!("peak {}, {}", p.mapped_peak, size(p.mapped_bytes_peak))),
                     part(2, format!("limit {}", p.mapped_limit)),
                 ],
             ];
@@ -144,9 +140,9 @@ pub(super) fn draw_malloc(f: &mut Frame, area: Rect, app: &mut App) {
         }
         Some(p) => {
             let threshold = if p.dynamic_threshold {
-                "it moves up to 32M as mapped blocks are freed"
+                "it grows, up to 32M, when mapped blocks are freed"
             } else {
-                "fixed by the program"
+                "set by the program"
             };
             let arenas = match p.arena_max {
                 0 => "up to 8 per core".to_string(),
@@ -155,13 +151,13 @@ pub(super) fn draw_malloc(f: &mut Frame, area: Rect, app: &mut App) {
             vec![
                 Line::from(vec![
                     Span::raw(format!(" mmap threshold {}", size(p.mmap_threshold))),
-                    Span::styled(format!(": requests from it get a mapping of their own ({threshold})"), dim()),
+                    Span::styled(format!(": larger blocks get their own mapping ({threshold})"), dim()),
                 ]),
                 Line::raw(format!(
-                    " trim threshold {} · top pad {} · mapped on their own: {} blocks, {} (most {}, {}; limit {})",
+                    " trim threshold {} · top pad {} · mapped separately: {}, {} (peak {}, {}; limit {})",
                     size(p.trim_threshold),
                     size(p.top_pad),
-                    p.mapped,
+                    counted(p.mapped.into(), "block"),
                     size(p.mapped_bytes),
                     p.mapped_peak,
                     size(p.mapped_bytes_peak),
@@ -178,17 +174,17 @@ pub(super) fn draw_malloc(f: &mut Frame, area: Rect, app: &mut App) {
         }
         None => vec![
             Line::raw(format!(
-                " {} blocks mapped on their own, {} · malloc's parameters (mp_) were not found: its thresholds are \
-                 not known",
-                report.mapped,
+                " {} mapped separately, {} · memlive did not find malloc's parameters (mp_), so its \
+                 thresholds are not known",
+                counted(report.mapped, "block"),
                 size(report.mapped_bytes)
             )),
             Line::raw(""),
         ],
     };
     // As tall as its lines need, wrapped in a narrow terminal.
-    let inner = area.width.saturating_sub(2).max(1) as usize;
-    let params_height = params.iter().map(|l| l.width().div_ceil(inner).max(1)).sum::<usize>() as u16 + 2;
+    let params = indented(params, area.width.saturating_sub(2));
+    let params_height = params.len() as u16 + 2;
     let arenas_height = (report.arenas.len() as u16 + 3).min(area.height / 3).max(4);
     // A narrow terminal is most often a low one too: the notes get rows there
     // once the tables have ten.
@@ -200,10 +196,7 @@ pub(super) fn draw_malloc(f: &mut Frame, area: Rect, app: &mut App) {
         Constraint::Length(notes_height),
     ])
     .areas(area);
-    f.render_widget(
-        Paragraph::new(params).wrap(Wrap { trim: false }).block(table_block(title, area.width)),
-        params_area,
-    );
+    f.render_widget(Paragraph::new(params).block(table_block(title, area.width)), params_area);
     let arenas = in_order(&report);
     let selected = app.malloc.selected.min(arenas.len().saturating_sub(1));
     let arena_name = |a: &WalkedArena| match (a.main, a.heaps.first()) {
@@ -249,7 +242,7 @@ pub(super) fn draw_malloc(f: &mut Frame, area: Rect, app: &mut App) {
         Column::new(if app.core.is_some() { 9 } else { 3 }, "trim", 9, 7),
     ];
     let listing = Listing {
-        title: " arenas · ↑ ↓ choose the one whose bins are shown ".into(),
+        title: " arenas · ↑ ↓: choose one to see its bins ".into(),
         list: Some(List::Arenas),
         columns,
         rows,
@@ -289,7 +282,7 @@ pub(super) fn draw_malloc(f: &mut Frame, area: Rect, app: &mut App) {
             Column::rest(3, "share", 4),
         ];
         let (hold, free) = match empty {
-            true => ("none holds a chunk".to_string(), "none holds a chunk".to_string()),
+            true => ("all empty".to_string(), "all empty".to_string()),
             false => (format!("{} free in them", size(total)), format!("{} free", size(total))),
         };
         let title = format!(" bins of the {}: {hold} ", arena_name(a));
@@ -326,28 +319,25 @@ pub(super) fn draw_malloc(f: &mut Frame, area: Rect, app: &mut App) {
         Column::new(0, "bytes", 8, 7),
         Column::rest(2, "chunks per size", 15),
     ];
-    let title = format!(" threads' caches (tcache): {} ", report.caches.len());
+    let title = format!(" thread caches (tcache): {} ", report.caches.len());
     draw_listing(f, caches_area, app, Listing { title, list: None, columns, rows, selected: None });
     let text = vec![
         Line::styled(
-            " bins: free chunks by size, to give out again · unsorted: freed lately · small: one size each · large: \
-             a range each",
+            " bins: free chunks, sorted by size · unsorted: freed recently · small: one size each · large: several \
+             sizes each",
             dim(),
         ),
         Line::styled(
-            " fast bins (before glibc 2.43): small chunks kept unmerged · caches: chunks a thread keeps for itself, \
-             without a lock",
+            " fast bins (before glibc 2.43): small chunks that are not merged · caches: chunks that a thread can \
+             reuse without a lock",
             dim(),
         ),
         Line::styled(
-            " top: the arena's end, where new chunks are cut · from system: what it took with brk or mmap",
+            " top: the end of the arena, where new chunks are taken from · from system: memory that it got with brk \
+             or mmap",
             dim(),
         ),
-        Line::styled(
-            " trim: what malloc_trim(0) would give back of what is in RAM: whole pages inside free chunks, and the top's \
-             end",
-            dim(),
-        ),
+        Line::styled(" trim: how much RAM malloc_trim(0) would give back to the system", dim()),
     ];
-    f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), notes);
+    f.render_widget(Paragraph::new(indented(text, notes.width)), notes);
 }

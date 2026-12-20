@@ -47,10 +47,10 @@ styles, 256 colors:
 02| 1 Map │ 2 Mappings │ 3 Sites │ 4 Threads │ 5 Events │ 6 Stats │ 7 Malloc │ 8 Help
   24  7a69×22 abf8×7 7a69×221
   256 7a69×22 abf8×7 7a69×221
-03|┌ sites · 3 · 71.5K live in 48 blocks · by live bytes (s) · d: baseline · R: leak scan · L: by line · l: call paths · Enter: on the map ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+03|┌ sites · 3 · 71.5K live in 48 blocks · by live bytes (s) · d: baseline · R: leak scan · L: by line · l: call paths · Enter: show on map ────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
   24  50a4×250
   256 50a4×250
-04|│live      share  trend              blocks   allocs    frees     total     temp  lifetime     site (first frame outside the allocator)                                                                                                                  │
+04|│live      share  trend              blocks   allocs    frees     total     temp  lifetime     site (the function that allocated)                                                                                                                        │
   24  50a4×1 82f8×248 50a4×1
   256 50a4×1 82f8×248 50a4×1
 05|│29.7K     42%       ▂▄▆████████████ 14       17        3         32.9K     0%    4.3s–8.6s    ▸ Image::decode()                                                                                                                                         │

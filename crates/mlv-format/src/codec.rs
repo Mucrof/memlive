@@ -271,7 +271,7 @@ fn unpack_runs(start: u64, packed: &[(u64, u64, u8)]) -> Option<Vec<PageRun>> {
 /// Encodes events (in order) relative to `t_first`, the timestamp of the
 /// first one, and returns the uncompressed payload.
 pub fn encode_events(events: &[Event], t_first: u64) -> Result<Vec<u8>> {
-    postcard::to_stdvec(&store(events, t_first)).context("encoding events")
+    postcard::to_stdvec(&store(events, t_first)).context("cannot encode events")
 }
 
 /// Encodes chunks of events into what [`encode_events`] makes of them, in
@@ -363,7 +363,7 @@ impl EventEncoder {
             other => StoredBodyOut::Plain(other),
         };
         let stored = StoredEventOut { dt, tid: e.tid, src: e.src, body };
-        self.events = postcard::to_extend(&stored, std::mem::take(&mut self.events)).context("encoding events")?;
+        self.events = postcard::to_extend(&stored, std::mem::take(&mut self.events)).context("cannot encode events")?;
         Ok(())
     }
 
@@ -473,7 +473,7 @@ impl EventEncoder {
         self.events.clear();
         self.count = 0;
         self.touches = crate::biography::Touches::default();
-        chunk.context("encoding events")
+        chunk.context("cannot encode events")
     }
 }
 
@@ -494,13 +494,13 @@ pub(crate) fn decode_events_redacted(
 ) -> Result<Vec<Event>> {
     let (stored, left): (StoredEvents, u64) = budget::decode_redacted(raw, version, budget, redaction)
         .map_err(anyhow::Error::msg)
-        .context("decoding events")?;
+        .context("cannot decode events")?;
     // The events are made while what they are made from is still held.
     if restored_size(&stored) > left {
         return Err(anyhow::anyhow!("it decodes into more than the {budget} bytes it may take"))
-            .context("decoding events");
+            .context("cannot decode events");
     }
-    restore(stored, t_first).map_err(anyhow::Error::msg).context("decoding events")
+    restore(stored, t_first).map_err(anyhow::Error::msg).context("cannot decode events")
 }
 
 /// What making events of `stored` takes beyond what decoding it took: the
@@ -541,7 +541,7 @@ pub mod batch {
 }
 
 pub fn encode_model(model: &Model) -> Result<Vec<u8>> {
-    postcard::to_stdvec(model).context("encoding a keyframe")
+    postcard::to_stdvec(model).context("cannot encode a keyframe")
 }
 
 /// The model a keyframe holds, stored in `version` of the format, decoded in
@@ -561,14 +561,14 @@ pub(crate) fn decode_model_redacted(
 ) -> Result<Model> {
     let (model, _): (Model, u64) = budget::decode_redacted(raw, version, budget, redaction)
         .map_err(anyhow::Error::msg)
-        .context("decoding a keyframe")?;
-    model.check().map_err(anyhow::Error::msg).context("decoding a keyframe")?;
+        .context("cannot decode a keyframe")?;
+    model.check().map_err(anyhow::Error::msg).context("cannot decode a keyframe")?;
     Ok(model)
 }
 
 /// A capture of memory contents, with its bytes, for a chunk of its own.
 pub fn encode_capture(capture: &Capture) -> Result<Vec<u8>> {
-    postcard::to_stdvec(capture).context("encoding a capture of memory contents")
+    postcard::to_stdvec(capture).context("cannot encode a capture of memory contents")
 }
 
 /// The capture a chunk holds, stored in `version` of the format, decoded in
@@ -592,7 +592,7 @@ pub fn decode<'de, T: Deserialize<'de>>(raw: &'de [u8], budget: u64) -> Result<T
 }
 
 pub fn compress(raw: &[u8]) -> Result<Vec<u8>> {
-    zstd::bulk::compress(raw, ZSTD_LEVEL).context("compressing a chunk")
+    zstd::bulk::compress(raw, ZSTD_LEVEL).context("cannot compress a chunk")
 }
 
 /// The bytes of a chunk whose header says they decompress to `raw_len`,
@@ -608,7 +608,7 @@ pub fn compress(raw: &[u8]) -> Result<Vec<u8>> {
 /// less or more than it claims is refused.
 pub fn decompress(compressed: &[u8], raw_len: usize) -> Result<Vec<u8>> {
     frame_fits(compressed, raw_len as u64).map_err(anyhow::Error::msg)?;
-    let mut decoder = zstd::stream::read::Decoder::with_buffer(compressed).context("decompressing a chunk")?;
+    let mut decoder = zstd::stream::read::Decoder::with_buffer(compressed).context("cannot decompress a chunk")?;
     let mut raw = vec![0u8; raw_len];
     match decoder.read_exact(&mut raw) {
         Ok(()) => {}

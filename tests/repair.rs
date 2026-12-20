@@ -61,7 +61,7 @@ fn a_damaged_recording_is_made_whole_beside_it() {
     let file = dir.0.join("s.mlvr");
     write_marks(&file, 950);
     let whole = repair(&file, &[]);
-    assert_eq!(whole, (true, format!("{} is whole: nothing to repair\n", file.display())));
+    assert_eq!(whole, (true, format!("{} is not damaged, so there is nothing to repair\n", file.display())));
     assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1, "nothing written");
 
     let chunks = Reader::open(&file).unwrap().chunks();
@@ -72,14 +72,17 @@ fn a_damaged_recording_is_made_whole_beside_it() {
     let (done, said) = repair(&file, &[]);
     assert!(done, "{said}");
     let said: Vec<&str> = said.lines().collect();
-    assert!(said[0].contains("s.mlvr is damaged: ") && said[0].ends_with(" in 1 place cannot be read:"), "{said:?}");
+    assert!(
+        said[0].contains("s.mlvr is damaged. memlive cannot read ") && said[0].ends_with(" in 1 place:"),
+        "{said:?}"
+    );
     let place = format!(" at byte {}: events: checksum mismatch", chunk.offset);
     assert!(said[1].ends_with(&place), "{said:?}");
     // Marks 201 to 300, between those before and after them.
     assert_eq!(said[2], "missing: 100 events from +200.000s to +301.000s");
     let repaired = dir.0.join("s-repaired.mlvr");
     assert!(said[3].starts_with(&format!("wrote {} (", repaired.display())), "{said:?}");
-    assert!(said[3].contains(", 851 events); replay with: memlive replay ") && said.len() == 4, "{said:?}");
+    assert!(said[3].contains(", 851 events). To replay it: memlive replay ") && said.len() == 4, "{said:?}");
     assert_eq!(std::fs::read(&file).unwrap(), bytes, "the damaged one is as it was");
     let reader = Reader::open(&repaired).unwrap();
     assert!(!reader.was_recovered() && reader.holes().is_empty());
@@ -90,7 +93,7 @@ fn a_damaged_recording_is_made_whole_beside_it() {
     // Never over the one it is made from, unless told; then under its name,
     // with its permissions.
     let (done, said) = repair(&file, &["-o", file.to_str().unwrap()]);
-    assert!(!done && said.contains("is the recording to repair"), "{said}");
+    assert!(!done && said.contains("is the recording that you want to repair"), "{said}");
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
     let (done, said) = repair(&file, &["--in-place"]);
     assert!(done && said.contains(&format!("wrote {} (", file.display())), "{said}");
@@ -129,15 +132,15 @@ fn a_recording_is_made_whole_once_its_memlive_was_killed() {
     recorder.kill().unwrap();
     recorder.wait().unwrap();
     assert!(held >= 10, "{held} events after {:?}", began.elapsed());
-    assert!(written.0 && written.1.contains("it is still being written"), "{}", written.1);
+    assert!(written.0 && written.1.contains("memlive is still recording to it"), "{}", written.1);
     assert!(events(&dir.0.join("s-repaired.mlvr")) > held);
-    assert!(
-        !in_place.0 && in_place.1.contains("is still being written: end the memlive that records it"),
-        "{in_place:?}"
-    );
+    assert!(!in_place.0 && in_place.1.contains("Stop that recording first"), "{in_place:?}");
 
     let exported = String::from_utf8_lossy(&exported.stderr);
-    assert!(exported.ends_with("the recording is still being written: this is what it holds so far\n"), "{exported}");
+    assert!(
+        exported.ends_with("memlive is still recording to this file, so you only see the part so far\n"),
+        "{exported}"
+    );
 
     let left = events(&file);
     assert!(Reader::open(&file).unwrap().was_recovered(), "it has no index");
@@ -149,5 +152,5 @@ fn a_recording_is_made_whole_once_its_memlive_was_killed() {
     assert_eq!(player.total_events(), left + 1, "and a word of the recorder's");
     player.seek_index(left + 1).unwrap();
     let last = player.model().ledger().notes().last().unwrap().text.to_string();
-    assert_eq!(last, "the recording was cut short here: what came after is lost");
+    assert_eq!(last, "the recording was cut short here, so everything after this is lost");
 }

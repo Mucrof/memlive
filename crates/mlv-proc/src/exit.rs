@@ -61,13 +61,13 @@ const REAP_WAIT: Duration = Duration::from_secs(1);
 const MARK_WAIT: Duration = Duration::from_millis(50);
 
 /// Why `wait` gave memlive no status for a program it launched.
-const REAPED: &str = "another reaped it, not memlive (the kernel reaps the children of a process that ignores \
-                      SIGCHLD), before memlive could read its status";
+const REAPED: &str = "something else took its exit status before memlive could read it (the kernel does this if the \
+                      parent ignores SIGCHLD)";
 
 /// Why a zombie's status was not read when the kernel hid it.
-const HIDDEN: &str = "the kernel hid its status from memlive while it was a zombie, as it does from a reader that \
-                      may not trace the process (another user's, or one that ran a set-user-ID or set-group-ID \
-                      program, changed its ids or made itself undumpable; root may trace it)";
+const HIDDEN: &str = "the kernel did not show its exit status to memlive, because memlive may not trace this process \
+                      (it belongs to another user, or it ran a set-user-ID or set-group-ID program, changed its IDs \
+                      or made itself undumpable). Root can see it";
 
 /// What eBPF told of the target's end.
 #[derive(Clone, Copy, Debug, Default)]
@@ -127,7 +127,7 @@ impl ExitWatch {
     /// made while it ran, then has the kernel keep it for memlive (Linux
     /// 6.15 on), as for a process memlive attached to.
     pub fn launched(pid: u32, pin: Option<Arc<Pin>>) -> ExitWatch {
-        let pin = pin.ok_or_else(|| "memlive could not pin it".to_string());
+        let pin = pin.ok_or_else(|| "memlive could not keep track of it".to_string());
         ExitWatch { pid, start: None, pin, launched: true, notes: Mutex::default() }
     }
 
@@ -260,20 +260,20 @@ impl ExitWatch {
                 (false, true) => format!("{REAPED}, and {rest}"),
                 (false, false) => rest,
             };
-            let pin = self.pin.as_ref().map_err(|e| why(format!("no pidfd could name it ({e})")))?;
+            let pin = self.pin.as_ref().map_err(|e| why(format!("memlive could not open a pidfd for it ({e})")))?;
             let fd = pin.fd().ok_or_else(|| {
-                why(format!("no pidfd could name it ({})", explain(&io::Error::from_raw_os_error(libc::ENOSYS))))
+                why(format!(
+                    "memlive could not open a pidfd for it ({})",
+                    explain(&io::Error::from_raw_os_error(libc::ENOSYS))
+                ))
             })?;
             match pidfd_exit_status(fd) {
                 Ok(Some(status)) => return Ok(status),
                 // Not reaped yet.
                 Ok(None) => {}
                 Err(e) => {
-                    let keeps = format!(
-                        "this kernel keeps it for no one else ({}; Linux 6.15 keeps it for whoever holds a \
-                         pidfd of it)",
-                        explain(&e)
-                    );
+                    let keeps =
+                        format!("this kernel does not keep it for others ({}; Linux 6.15 and later do)", explain(&e));
                     // The kernel hid it: the parent need not have reaped the
                     // process yet.
                     return Err(if hidden {
@@ -281,17 +281,17 @@ impl ExitWatch {
                     } else if self.launched {
                         why(keeps)
                     } else {
-                        format!("its parent reaped it before memlive could read its status, and {keeps}")
+                        format!("its parent took the exit status before memlive could read it, and {keeps}")
                     });
                 }
             }
             if Instant::now() >= deadline {
                 return Err(why(if self.launched {
                     // Reaped, and still no status.
-                    "this kernel kept it for no one else (Linux 6.15 keeps it for whoever holds a pidfd of it)".into()
+                    "this kernel did not keep it for others (Linux 6.15 and later do)".into()
                 } else {
                     format!(
-                        "its parent had not reaped it after {} s, and its status could not be read meanwhile",
+                        "its parent had not taken the exit status after {} s, and memlive could not read it either",
                         REAP_WAIT.as_secs()
                     )
                 }));
@@ -303,9 +303,9 @@ impl ExitWatch {
 
 fn explain(e: &io::Error) -> String {
     match e.raw_os_error() {
-        Some(libc::ENOSYS) => "the kernel has no pidfd (Linux 5.3 brought them)".into(),
+        Some(libc::ENOSYS) => "this kernel has no pidfds (they need Linux 5.3 or later)".into(),
         Some(libc::ENOTTY) => "the kernel has no PIDFD_GET_INFO".into(),
-        Some(libc::ESRCH) => "no process has that pid any more".into(),
+        Some(libc::ESRCH) => "there is no process with this ID any more".into(),
         _ => e.to_string(),
     }
 }

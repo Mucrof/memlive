@@ -26,8 +26,8 @@ fn main() {
         fs::write(&program, b"").expect("writing an empty program");
         let required = env::var_os("MEMLIVE_REQUIRE_EBPF").is_some_and(|v| v != "0");
         match required {
-            true => println!("cargo::error=the program of `memlive demo` cannot be built: {why}"),
-            false => println!("cargo::warning=building without the program of `memlive demo`: {why}"),
+            true => println!("cargo::error=cannot build the example program of `memlive demo`: {why}"),
+            false => println!("cargo::warning=memlive is built without the example program of `memlive demo`: {why}"),
         }
     }
 }
@@ -36,7 +36,7 @@ fn build(program: &Path) -> Result<(), String> {
     // Cargo starts build scripts in their package's directory.
     let here = env::current_dir().map_err(|e| e.to_string())?;
     let mut sources: Vec<PathBuf> = fs::read_dir("program")
-        .map_err(|e| format!("reading program/: {e}"))?
+        .map_err(|e| format!("cannot read program/: {e}"))?
         .filter_map(|entry| Some(entry.ok()?.path()))
         .filter(|path| path.extension().is_some_and(|e| e == "c"))
         .collect();
@@ -55,7 +55,7 @@ fn build(program: &Path) -> Result<(), String> {
         .arg("-o")
         .arg(program)
         .output()
-        .map_err(|e| format!("running {}: {e}", compiler.path().display()))?;
+        .map_err(|e| format!("cannot run {}: {e}", compiler.path().display()))?;
     if output.status.success() {
         return Ok(());
     }

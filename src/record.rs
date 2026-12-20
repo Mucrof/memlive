@@ -112,8 +112,8 @@ pub(super) fn record(
         remove_stale_rolling_files(path);
         let dir = rolling.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
         mlv_format::file::can_punch_holes(dir).context(
-            "--keep-last rolls in a file whose oldest part is given back to the file system, which this one cannot \
-             do (ext4, XFS, Btrfs and tmpfs can)",
+            "--keep-last does not work on this file system, because it cannot free the oldest part of a file (ext4, \
+             XFS, Btrfs and tmpfs can)",
         )?;
     }
     // SAFETY: the handlers only store into atomics, which is
@@ -182,7 +182,7 @@ pub(super) fn record(
         }
         _ => Recorder::spawn(path, &header, cfg, collected, forward, None, None),
     }
-    .with_context(|| format!("starting the recording at {}", path.display()))?;
+    .with_context(|| format!("cannot start the recording at {}", path.display()))?;
     let stats = recorder.stats();
     // The program's own text, which may hold escape sequences.
     let what = mlv_core::text::printable(if target.cmdline.is_empty() { &target.name } else { &target.cmdline });
@@ -190,25 +190,28 @@ pub(super) fn record(
         Some(f) => {
             let triggers: Vec<String> = f.triggers.iter().map(|t| t.describe()).collect();
             say!(
-                "flight recorder: pid {pid} ({what}), keeping the last {:.0?}; saving it to {} (then -2, -3...) on: {}; \
-                 events: {}",
+                "flight recorder for pid {pid} ({what}): memlive keeps the last {:.0?} and saves them to {} (the next \
+                 time to a file with -2 in its name, and so on) when one of these happens: {}",
                 f.keep,
                 path.display(),
-                triggers.join(", "),
-                target.events
+                triggers.join(", ")
             );
             if f.triggers.contains(&mlv_format::flight::Trigger::Signal) {
-                say!("  save now with: kill -USR1 {}", std::process::id());
+                say!("to save now: kill -USR1 {}", std::process::id());
             }
         }
-        None => say!("recording pid {pid} ({what}) to {}; events: {}", path.display(), target.events),
+        None => say!("recording pid {pid} ({what}) to {}", path.display()),
     }
-    let level = match (snapshots, &header.filter) {
-        (Some(every), _) => format!(", a snapshot every {every:.0?}"),
-        (None, Some(kept)) => format!(", keeping heap {kept}"),
-        (None, None) => String::new(),
+    say!("data from: {}", target.events);
+    if let Some(kept) = &header.filter {
+        say!("heap blocks: memlive only records {kept}");
+    }
+    let records = match snapshots {
+        Some(every) => format!("takes a snapshot every {every:.0?}"),
+        None => "records".to_string(),
     };
-    say!("{}{level}; Ctrl-C stops", duration.map_or("until it exits".to_string(), |d| format!("for {d:.0?}")));
+    let until = duration.map_or("until the program exits".to_string(), |d| format!("for {d:.0?}"));
+    say!("memlive {records} {until}. Press Ctrl-C to stop");
     let started = std::time::Instant::now();
     let mut last_report = started;
     let mut exit = None;
@@ -313,7 +316,7 @@ pub(super) fn record(
     let complete = kept.as_ref().is_none_or(|k| k.complete);
     match (kept, snapshots) {
         (Some(k), Some(every)) if k.complete => say!(
-            "kept a snapshot every {every:.0?} of the {} events seen ({}) in {}; replay with: memlive replay {}",
+            "saved a snapshot every {every:.0?} of the {} events seen ({}) to {}. To replay them: memlive replay {}",
             load(&stats.events),
             mlv_core::units::format_size(load(&stats.bytes)),
             k.path.display(),
@@ -325,7 +328,7 @@ pub(super) fn record(
     if let Some(f) = filtering.and_then(|t| t.join().ok()) {
         let d = f.dropped;
         say!(
-            "filtered: kept {} allocations; left out {} allocations, {} frees of blocks not kept or allocated before \
+            "filtered: recorded {} allocations; left out {} allocations, {} frees of blocks that are not in the \
              recording, and {} heap walks",
             f.kept_allocs,
             d.allocs,
@@ -334,21 +337,22 @@ pub(super) fn record(
         );
         if f.unannounced > 0 {
             say!(
-                "warning: {} allocations were left out because their call stack was not announced within a second",
+                "warning: {} allocations were left out, because memlive did not get their call stack within a second",
                 f.unannounced
             );
         }
         if f.unmapped > 0 {
             say!(
-                "warning: {} allocations were judged before /proc showed the program's mappings, which took more \
-                 than a second: those through functions not known by then were left out",
+                "warning: {} allocations came before memlive had read the program's mappings from /proc, which took \
+                 more than a second. memlive left out those whose functions it did not know yet",
                 f.unmapped
             );
         }
         let missing = f.sites_not_found();
         if !missing.is_empty() {
             say!(
-                "warning: no function named {} was found in the files the program mapped: nothing was kept through it",
+                "warning: memlive did not find a function named {} in the program's files, so it recorded no blocks \
+                 for it",
                 missing.join(" or ")
             );
         }
@@ -360,7 +364,7 @@ pub(super) fn record(
         bail!("the recording is incomplete");
     }
     if mlv_core::Layer::ALL.into_iter().all(|l| said.layer(l).is_some_and(|st| st.stopped.is_some())) {
-        bail!("collection failed: a fault stopped every layer");
+        bail!("every collector failed, so memlive could not collect any data");
     }
     Ok(())
 }
@@ -569,7 +573,7 @@ pub(super) fn start_recording(
     } else {
         Recorder::spawn(path, &header, cfg, collected, to_ui, bytes, initial)
     }
-    .with_context(|| format!("starting the recording at {}", path.display()))?;
+    .with_context(|| format!("cannot start the recording at {}", path.display()))?;
     let player = Player::new(Reader::open_live(path, recorder.index())?);
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let info = RecordingInfo { path: path.clone(), stats: recorder.stats(), kept: *kept, limit, in_ram: in_ram(dir) };
@@ -620,14 +624,14 @@ fn finish_recording_and_model(
     let contents = match captures {
         0 => String::new(),
         n => format!(
-            ", with the memory contents kept at {n} mark{} ({}): it holds whatever that memory held",
+            ", with the memory contents saved at {n} mark{} ({}), which can include passwords and other secrets",
             if n == 1 { "" } else { "s" },
             mlv_core::units::format_size(stats.captured_bytes.load(std::sync::atomic::Ordering::Relaxed))
         ),
     };
     let mut report = match &finished {
         Ok(()) => format!(
-            "recorded {events} events ({}) to {}{contents}; replay with: memlive replay {}",
+            "recorded {events} events ({}) to {}{contents}. To replay them: memlive replay {}",
             mlv_core::units::format_size(bytes),
             path.display(),
             path.display()
@@ -637,19 +641,19 @@ fn finish_recording_and_model(
             let holds = match e.chain().find_map(|c| c.downcast_ref::<mlv_format::Stopped>()) {
                 Some(s) if s.ended => match s.after {
                     0 => format!(
-                        "; it holds every event recorded and ends properly; replay with: memlive replay {}",
+                        ". The file has all events and is closed properly. To replay it: memlive replay {}",
                         path.display()
                     ),
                     n => format!(
-                        "; it ends properly after its first {} events, without the {n} recorded after them; replay \
-                         with: memlive replay {}",
+                        ". The file is closed properly, but it only has the first {} events, not the last {n}. To \
+                         replay it: memlive replay {}",
                         s.events,
                         path.display()
                     ),
                 },
                 Some(s) => format!(
-                    "; it holds its first {} events, without the {} recorded after them, and has no index: `memlive \
-                     repair {}` makes a whole one of it",
+                    ". The file only has the first {} events, not the last {}, and its index is missing. To repair \
+                     it: memlive repair {}",
                     s.events,
                     s.after,
                     path.display()

@@ -24,7 +24,7 @@ use anyhow::Result;
 use mlv_core::Model;
 use mlv_core::heap::{Heap, HeapError, HeapErrorKind, StackId};
 use mlv_core::leaks::{Held, Outcome};
-use mlv_core::units::format_size;
+use mlv_core::units::{counted, format_size};
 use mlv_format::{ChunkKind, Header};
 
 use crate::app::App;
@@ -57,9 +57,8 @@ const MOST_MOMENTS: usize = 40;
 const FIGURES: usize = 24;
 
 /// What stands for the heap's sections in a recording without allocations.
-const UNTRACED: &str = "<section><h2>The heap</h2><p>Allocations were not traced in this recording. They are \
-                        when memlive starts the program (<code>memlive run</code>) or attaches as \
-                        root.</p></section>\n";
+const UNTRACED: &str = "<section><h2>The heap</h2><p>memlive did not trace allocations in this recording. To trace \
+                        them, start the program with <code>memlive run</code>, or attach as root.</p></section>\n";
 
 /// What the report says of the recording itself.
 pub struct About<'a> {
@@ -98,8 +97,8 @@ pub fn html(app: &mut App, about: &About, at: Option<u64>) -> Result<String> {
     }
     said(&mut page, app);
     how(&mut page, app, about, traced_from);
-    page.around("<footer>Made from a recording by memlive ", env!("CARGO_PKG_VERSION"), ". ");
-    page.raw("Sizes are in units of 1024 bytes; times count from the start of the recording.</footer>\n</main>\n");
+    page.around("<footer>Created from a recording by memlive ", env!("CARGO_PKG_VERSION"), ". ");
+    page.raw("1 KiB is 1024 bytes. Times count from the start of the recording.</footer>\n</main>\n");
     let title = format!("{} (pid {}): memlive report", app.target.name, app.target.pid);
     let mut out = page_head(&title, include_str!("report.css"));
     out.push_str(&page.into_string());
@@ -111,11 +110,6 @@ pub fn html(app: &mut App, about: &About, at: Option<u64>) -> Result<String> {
 /// `ts` as a replay tells it, from the start of the recording.
 fn at(app: &App, ts: u64) -> String {
     from_start(ts, app.timeline.start.unwrap_or(ts))
-}
-
-/// "1 block", "12 blocks".
-fn counted(n: u64, what: &str) -> String {
-    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
 /// What program it was, how it ended, and its main figures.
@@ -132,11 +126,11 @@ fn heading(page: &mut Page, app: &App, about: &About, end: Option<&HeapEnd>) {
     let made = utc(h.created_unix_ms + start.saturating_sub(h.monotonic_at_creation_ns) / 1_000_000);
     let made = made.get(..19).unwrap_or(&made).replace('T', " ");
     let other = model.execs().last().filter(|(_, name)| **name != *h.target_name);
-    let ran = other.map(|(_, name)| format!(", which executed {name} last")).unwrap_or_default();
+    let ran = other.map(|(_, name)| format!(", which later executed {name}")).unwrap_or_default();
     let how = match (h.launched, h.parent_pid) {
         (_, Some(parent)) => format!("a child of process {parent}"),
         (true, None) => "started by memlive".into(),
-        (false, None) => "watched while it ran".into(),
+        (false, None) => "which was already running".into(),
     };
     page.around(
         "<p class=\"soft\">",
@@ -146,7 +140,7 @@ fn heading(page: &mut Page, app: &App, about: &About, end: Option<&HeapEnd>) {
     let ended = match (end, model.exited()) {
         (Some(end), _) => end.ended.clone(),
         (None, Some(exit)) => exit.sentence(),
-        (None, None) => "still ran as recording stopped".into(),
+        (None, None) => "was still running when the recording stopped".into(),
     };
     page.around("<p>The program <strong>", ended, "</strong>.</p>\n<div class=\"tiles\">\n");
     if let Some(end) = end {
@@ -158,8 +152,8 @@ fn heading(page: &mut Page, app: &App, about: &About, end: Option<&HeapEnd>) {
                 format_size(leaked.bytes),
                 format!("in {}", counted(leaked.blocks, "block")),
             ),
-            Some(_) => tile(page, "Leaked", Mark::Good, "Nothing".into(), "by the scan at its exit".into()),
-            None => tile(page, "Leaked", Mark::None, "Not known".into(), "no leak scan was made".into()),
+            Some(_) => tile(page, "Leaked", Mark::Good, "Nothing".into(), "in the scan at its exit".into()),
+            None => tile(page, "Leaked", Mark::None, "Not known".into(), "there was no leak scan".into()),
         }
         let heap = model.heap();
         let (own, peak) = (heap.own_total(), heap.peak());
@@ -174,12 +168,14 @@ fn heading(page: &mut Page, app: &App, about: &About, end: Option<&HeapEnd>) {
             true => "before the recording starts".into(),
             false => format!("at {}", at(app, peak.ts_ns)),
         };
-        tile(page, "Most live at once", Mark::None, format_size(peak.bytes), when);
+        tile(page, "Largest live heap", Mark::None, format_size(peak.bytes), when);
         tile(page, "Allocations", Mark::None, own.allocs.to_string(), counted(own.frees, "free"));
         match (heap.own_errors(), heap.checks_frees()) {
-            (0, true) => tile(page, "Wrong frees", Mark::Good, "None".into(), "every free was checked".into()),
-            (0, false) => tile(page, "Wrong frees", Mark::None, "Not known".into(), "not every block was seen".into()),
-            (n, _) => tile(page, "Wrong frees", Mark::Bad, n.to_string(), "double or invalid".into()),
+            (0, true) => tile(page, "Bad frees", Mark::Good, "None".into(), "memlive checked every free".into()),
+            (0, false) => {
+                tile(page, "Bad frees", Mark::None, "Not known".into(), "memlive did not see every block".into())
+            }
+            (n, _) => tile(page, "Bad frees", Mark::Bad, n.to_string(), "double or invalid".into()),
         }
     }
     // The peak, or the highest that was read: an exec starts the peak anew.
@@ -188,7 +184,7 @@ fn heading(page: &mut Page, app: &App, about: &About, end: Option<&HeapEnd>) {
     // Of the process's whole life, which the recording may hold a part of. The
     // line may break, but not within the size.
     let end = format!("since it started; {} at the end", format_size(c.rss).replace(' ', "\u{a0}"));
-    tile(page, "Most in RAM (RSS)", Mark::None, format_size(highest), end);
+    tile(page, "Most memory in RAM (RSS)", Mark::None, format_size(highest), end);
     page.raw("</div>\n");
 }
 
@@ -217,26 +213,30 @@ fn missing(page: &mut Page, app: &App, about: &About) {
         lines.insert(
             0,
             match bytes {
-                0 => "the recording was not closed properly: it ends where it was cut short".into(),
-                n => format!("the recording was not closed properly: {} of it could not be read", format_size(n)),
+                0 => "the recording was not closed properly, so its end is missing".into(),
+                n => format!(
+                    "the recording was not closed properly, and memlive could not read {} of it",
+                    format_size(n)
+                ),
             },
         );
     }
     if let Some(kept) = &about.header.filter {
-        lines.push(format!("the recording kept only part of the heap's blocks: {kept}"));
+        lines.push(format!("the recording only has some of the heap's blocks: {kept}"));
     }
     if let Some(p) = app.player.as_ref().filter(|p| p.snapshots_only()) {
         let n = p.reader().chunks().iter().filter(|c| c.kind == ChunkKind::Keyframe).count() as u64;
-        lines.push(format!(
-            "the recording holds {} and no events: what came between snapshots may be missing",
-            counted(n, "snapshot")
-        ));
+        lines
+            .push(format!("the recording only has {}, so changes between them may be missing", counted(n, "snapshot")));
     }
     if lines.is_empty() {
-        page.raw("<p class=\"good\">No loss was recorded.</p>\n");
+        page.raw("<p class=\"good\">memlive did not lose any data.</p>\n");
         return;
     }
-    page.raw("<section class=\"notice\"><h2>Not everything was seen</h2><p>Figures below may be wrong where this touches them.</p><ul>\n");
+    page.raw(
+        "<section class=\"notice\"><h2>Some data is missing</h2><p>Some of the numbers below may be wrong \
+              because of this.</p><ul>\n",
+    );
     lines.iter().for_each(|l| {
         page.around("<li>", l, "</li>\n");
     });
@@ -314,7 +314,10 @@ fn over_the_recording(page: &mut Page, app: &App) {
         seconds: (end - start) as f64 / 1e9,
         marked: moments.iter().map(|(_, t, _)| t.saturating_sub(start) as f64 / 1e9).collect(),
     };
-    page.raw("<section><h2>Memory over time</h2><p class=\"soft\">Each line is the highest value of its moment, the shade below it how low it went. Point at the chart for its figures.</p>\n");
+    page.raw(
+        "<section><h2>Memory over time</h2><p class=\"soft\">Each line shows the highest value at that time, \
+              and the shade below it shows the lowest. Move the mouse over the chart to see the numbers.</p>\n",
+    );
     over_time(page, &time, &curves);
     if !moments.is_empty() {
         page.raw("<ol class=\"moments\">\n");
@@ -326,7 +329,10 @@ fn over_the_recording(page: &mut Page, app: &App) {
             page.around("<p class=\"soft\">", format!("{left_out} more marks are not shown."), "</p>\n");
         }
     }
-    page.raw("<details><summary>The figures as a table</summary><div class=\"wide\"><table><tr><th class=\"name\">Up to</th>");
+    page.raw(
+        "<details><summary>Show the numbers as a table</summary><div class=\"wide\"><table><tr><th \
+              class=\"name\">Up to</th>",
+    );
     for c in &curves {
         page.around("<th>", c.name, ", lowest</th>").around("<th>", c.name, ", highest</th>");
     }
@@ -353,30 +359,37 @@ fn sites(page: &mut Page, app: &mut App, moment: Option<u64>) {
     // A recording of snapshots alone knows no other state.
     let snapshots = app.player.as_ref().is_some_and(|p| p.snapshots_only());
     let when = match moment {
-        Some(_) if snapshots => format!("live at the snapshot of {}", at(app, app.view().last_ts_ns())),
-        Some(t) => format!("live at {}", at(app, t)),
-        None => "live at the end".into(),
+        Some(_) if snapshots => format!("at the snapshot of {}", at(app, app.view().last_ts_ns())),
+        Some(t) => format!("at {}", at(app, t)),
+        None => "at the end".into(),
     };
     let heap = app.view().heap();
     let trends = app.timeline.site_trends(app.playhead());
     let rows = site_rows_with(heap, None, SiteSort::Live, Some(&trends));
     let total = *heap.total();
-    page.raw("<section><h2>Allocation sites</h2><p class=\"soft\">A site is the first function of a call stack that is not part of allocating. Click one for the call paths to it.</p>\n");
-    page.around("<h3>By what was ", &when, "</h3>\n");
+    page.raw(
+        "<section><h2>Allocation sites</h2><p class=\"soft\">A site is the function that asked for the memory. \
+              Click a site to see which functions called it.</p>\n",
+    );
+    page.around("<h3>Sites with the most memory ", &when, "</h3>\n");
     if rows.iter().all(|r| r.live_count == 0) {
-        page.raw("<p>Nothing was: every block had been freed.</p>\n");
+        page.raw("<p>None: every block had been freed.</p>\n");
     } else {
         site_table(page, app, rows.iter().filter(|r| r.live_count > 0), total.live_bytes);
     }
     let growing = site_rows_with(heap, None, SiteSort::GrowthRate, Some(&trends));
     let growing: Vec<&SiteRow> =
         growing.iter().filter(|r| r.trend.is_some_and(|t| t.only_grows)).take(MOST_GROWING).collect();
-    page.raw("<h3>Only growing</h3>\n");
+    page.raw("<h3>Sites that keep growing</h3>\n");
     if growing.is_empty() {
         let seconds = TREND_MIN_NS / 1_000_000_000;
-        page.around("<p>No site's live bytes only went up over ", seconds, " seconds or more.</p>\n");
+        page.around("<p>None. memlive needs ", seconds, " seconds of data to tell whether a site keeps growing.</p>\n");
     } else {
-        page.raw("<p class=\"soft\">What they hold never went down by more than a 64th: the sign of a leak.</p>\n<div class=\"wide\"><table><tr><th class=\"name\">Site and its call paths</th><th>Grows by</th><th>Live</th><th>Over time</th></tr>\n");
+        page.raw(
+            "<p class=\"soft\">The memory of these sites never really went down, and it was still growing at \
+                  the end. This can be a leak.</p>\n<div class=\"wide\"><table><tr><th class=\"name\">Site and its \
+                  call paths</th><th>Grows by</th><th>Live</th><th>Over time</th></tr>\n",
+        );
         for r in growing {
             page.raw("<tr>");
             site_cell(page, app.view(), &r.name, &paths(heap, r));
@@ -397,7 +410,7 @@ fn sites(page: &mut Page, app: &mut App, moment: Option<u64>) {
         let heap = app.view().heap();
         let total = heap.total().live_bytes;
         let rows = site_rows_with(heap, None, SiteSort::Live, None);
-        page.around("<h3>Live at the peak, ", at(app, peak.ts_ns), "</h3>\n");
+        page.around("<h3>Sites with the most memory at the peak, ", at(app, peak.ts_ns), "</h3>\n");
         page.raw("<div class=\"wide\"><table><tr><th class=\"name\">Site and its call paths</th><th>Live</th><th>Share</th><th>Blocks</th></tr>\n");
         let live: Vec<&SiteRow> = rows.iter().filter(|r| r.live_count > 0).collect();
         for r in live.iter().take(MOST_SITES) {
@@ -431,7 +444,10 @@ fn site_table<'a>(page: &mut Page, app: &App, rows: impl Iterator<Item = &'a Sit
     }
     page.raw("</table></div>\n");
     more(page, rows.get(MOST_SITES..).unwrap_or_default().iter().map(|r| held(r)));
-    page.raw("<p class=\"soft\">Temporary: blocks freed by their own thread before it allocated another. Median life: of the blocks freed.</p>\n");
+    page.raw(
+        "<p class=\"soft\">Temporary: blocks that a thread freed before it allocated anything else. Median \
+              life: how long a typical block lived before it was freed.</p>\n",
+    );
 }
 
 fn held(r: &SiteRow) -> Held {
@@ -546,7 +562,7 @@ fn site_cell(page: &mut Page, model: &Model, name: &str, paths: &[Path]) {
 /// `skipped`.
 fn call_stack(page: &mut Page, model: &Model, id: StackId, skipped: usize) {
     let Some(st) = model.heap().stack(id) else {
-        page.raw("<p class=\"soft\">No call stack was captured.</p>");
+        page.raw("<p class=\"soft\">There is no call stack.</p>");
         return;
     };
     let place = |pc: u64| place_in_file(model, pc).unwrap_or_else(|| format!("{pc:#x}"));
@@ -569,7 +585,7 @@ fn call_stack(page: &mut Page, model: &Model, id: StackId, skipped: usize) {
         });
     }
     if st.cut {
-        page.raw("<li class=\"soft\">… its callers were not kept</li>");
+        page.raw("<li class=\"soft\">… more callers, which memlive did not keep</li>");
     }
     page.raw("</ol>");
 }
@@ -595,9 +611,9 @@ fn wrong_frees(page: &mut Page, app: &App) {
             None => groups.push((e, 1, e.ts_ns)),
         }
     }
-    page.around("<section><h2>Wrong frees</h2><p>", wrong, " in all");
+    page.around("<section><h2>Bad frees</h2><p>", wrong, " in total");
     if wrong > kept as u64 {
-        page.around(", of which the latest ", kept, " were kept");
+        page.around(". The report shows the latest ", kept, "");
     }
     page.raw(".</p>\n");
     let thread = |tid: u32| match model.threads().get(&tid) {
@@ -608,12 +624,12 @@ fn wrong_frees(page: &mut Page, app: &App) {
         page.around("<div class=\"error\"><p class=\"bad\">", capital(&error_summary(e)), "</p><p>");
         page.text(format!("By {} at {}", thread(e.tid), at(app, e.ts_ns)));
         if *n > 1 {
-            page.text(format!(", and {} more like it up to {}", n - 1, at(app, *last)));
+            page.text(format!(", and {} more like it until {}", n - 1, at(app, *last)));
         }
         page.raw(":</p>\n");
         call_stack(page, model, e.stack, 0);
         if let Some((stack, tid, ts)) = before(e) {
-            let what = if matches!(e.kind, HeapErrorKind::DoubleFree { .. }) { "freed before" } else { "allocated" };
+            let what = if matches!(e.kind, HeapErrorKind::DoubleFree { .. }) { "already freed" } else { "allocated" };
             page.around("<p>The block was ", format!("{what} by {} at {}", thread(tid), at(app, ts)), ":</p>\n");
             call_stack(page, model, stack, 0);
         }
@@ -642,7 +658,10 @@ fn said(page: &mut Page, app: &App) {
     if ledger.notes().is_empty() {
         return;
     }
-    page.raw("<section><h2>What collection said</h2><div class=\"wide\"><table><tr><th class=\"name\">Message</th><th>From</th><th>At</th><th>Times</th></tr>\n");
+    page.raw(
+        "<section><h2>Messages</h2><div class=\"wide\"><table><tr><th \
+              class=\"name\">Message</th><th>From</th><th>At</th><th>Times</th></tr>\n",
+    );
     for n in ledger.notes() {
         page.around("<tr><td class=\"name\">", &n.text, "</td>").around("<td>", n.kind.source(), "</td>");
         page.around("<td>", at(app, n.first_ns), "</td>").around("<td>", n.count, "</td></tr>\n");
@@ -650,7 +669,7 @@ fn said(page: &mut Page, app: &App) {
     page.raw("</table></div>\n");
     let (more, _) = ledger.more();
     if more > 0 {
-        page.around("<p class=\"soft\">", more, " more messages were not kept.</p>\n");
+        page.around("<p class=\"soft\">", more, " more messages are not shown.</p>\n");
     }
     page.raw("</section>\n");
 }

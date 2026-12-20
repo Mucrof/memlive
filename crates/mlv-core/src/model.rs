@@ -1624,7 +1624,7 @@ mod tests {
     fn a_forked_child_keeps_what_its_copy_lost_but_not_its_parents_collectors() {
         use crate::ledger::{Layers, Loss, NoteKind};
         let mut parent = Model::default();
-        let method = "agent (malloc, mmap) + polling /proc 10 Hz";
+        let method = "agent (malloc, mmap) + /proc, read 10 times per second";
         parent.apply(Event::new(10, Source::Launcher, Body::Collection { method: method.into() }));
         let pages = Body::Fault { from: Collector::Pages, stops: Layers::of(&[Layer::Pages]), text: "panicked".into() };
         parent.apply(Event::new(20, Source::PageScan, pages));
@@ -1634,7 +1634,7 @@ mod tests {
         parent.apply(Event::new(30, Source::Agent, agent));
         let mut child = parent.inherit(77, 0, 100);
         // What the collectors send first for a child fed from the fork.
-        let fed = "agent from the fork + polling /proc 10 Hz";
+        let fed = "agent from the fork + /proc, read 10 times per second";
         child.apply(Event::new(110, Source::Launcher, Body::Collection { method: fed.into() }));
         let l = child.ledger();
         let kinds: Vec<NoteKind> = l.notes().iter().map(|n| n.kind).collect();

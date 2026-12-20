@@ -58,7 +58,7 @@ pub fn capture(pid: u32, pin: Option<&Pin>, req: &CaptureRequest, clock: fn() ->
     let ts = clock();
     let MapsRead::Live(maps) = read_maps(pid)? else { bail!("the process has exited") };
     if ended() {
-        bail!("the program ended as its threads were stopped");
+        bail!("the program ended while memlive was stopping it");
     }
     // First what each page is, then the copy, once it is known to fit.
     let mut parts: Vec<(u64, u64, Option<PageCopy>)> = Vec::new();
@@ -95,7 +95,7 @@ pub fn capture(pid: u32, pin: Option<&Pin>, req: &CaptureRequest, clock: fn() ->
     let in_ram: u64 = parts.iter().filter(|p| p.2.is_none()).map(|p| p.1 - p.0).sum();
     if in_ram > MAX_CAPTURE_BYTES {
         bail!(
-            "{} of the range is in RAM, more than the {} one capture keeps: select a smaller range (v)",
+            "{} of the range is in RAM, but memlive can only save {} at once. Select a smaller range (v)",
             format_size(in_ram),
             format_size(MAX_CAPTURE_BYTES)
         );
@@ -172,7 +172,7 @@ impl Capturer {
                                 let ending = || pin.as_deref().is_some_and(Pin::ended) || crate::target::is_ending(pid);
                                 let cut = (unreadable > 0 && ending()).then(|| {
                                     let text = format!(
-                                        "{}: the program ended during the copy of its contents: {} were not read",
+                                        "{}: the program ended while memlive copied its contents, so {} are missing",
                                         req.label,
                                         format_size(unreadable)
                                     );

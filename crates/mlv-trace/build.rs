@@ -73,8 +73,8 @@ fn required() -> bool {
 /// required.
 fn left_out(part: &str, why: &str) {
     match required() {
-        true => println!("cargo::error={part} cannot be built, and MEMLIVE_REQUIRE_EBPF is set: {why}"),
-        false => println!("cargo::warning=building without {part}: {why}"),
+        true => println!("cargo::error=cannot build {part}, but MEMLIVE_REQUIRE_EBPF is set: {why}"),
+        false => println!("cargo::warning=memlive is built without {part}: {why}"),
     }
 }
 
@@ -196,7 +196,7 @@ fn build_agent(out_dir: &Path, nested: &Path) {
 /// `channel`).
 fn pinned_nightly(ebpf: &Path) -> Result<String, String> {
     let path = ebpf.join("rust-toolchain.toml");
-    let text = fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    let text = fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     text.lines()
         .filter_map(|l| l.trim().strip_prefix("channel")?.trim().strip_prefix('='))
         .map(|v| v.trim().trim_matches('"').to_string())

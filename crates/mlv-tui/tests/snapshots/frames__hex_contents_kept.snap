@@ -18,7 +18,7 @@ styles, 256 colors:
   91e7 fg=i77 bg=- underlined
   d245 fg=- bg=-
   e9f3 fg=yellow bg=-
-03|┌ memory kept at mark 1 (+30.000s, 2.000s before this moment) · hjkl move · f f┐┌ inspect ─────────────────────────────┐
+03|┌ memory saved at mark 1 (+30.000s, 2.000s earlier) · hjkl move · f follow poin┐┌ inspect ─────────────────────────────┐
   24  50a4×1 e9f3×78 50a4×41
   256 50a4×1 e9f3×78 50a4×41
 04|│7f0000000f60 75 73 65 72 3d 64 65 6d  6f 3b 20 74 6f 6b 65 6e user=demo; token││cursor  0x7f0000000f60                │

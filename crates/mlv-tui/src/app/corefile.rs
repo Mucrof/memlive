@@ -9,7 +9,7 @@ use crate::app::keys::{is_scroll_key, list_nav};
 use crate::app::{App, Tab};
 
 /// Why nothing moves in time.
-const ONE_MOMENT: &str = "a core file holds one moment: there is no time to move in";
+const ONE_MOMENT: &str = "a core file shows a single moment, so you cannot move in time";
 
 impl App {
     /// The keys that mean something else in a core file's session, or nothing.
@@ -27,26 +27,25 @@ impl App {
                         self.jump_to(addr);
                         self.set_status(format!("{addr:#x}: {what}"));
                     }
-                    None => self.set_status("the core file names no place where the program ended"),
+                    None => self.set_status("the core file does not say where the program ended"),
                 }
                 return true;
             }
             KeyCode::Char(' ' | ',' | '.' | '<' | '>' | '(' | ')' | '^' | '$' | 'm' | '\'' | 'T' | 't') => ONE_MOMENT,
-            KeyCode::Char('w') => "nothing changes in a core file: there is nothing to watch for",
-            KeyCode::Char('F') if on_map => "nothing changes in a core file: there is nothing to flash",
+            KeyCode::Char('w') => "nothing changes in a core file, so there is nothing to watch",
+            KeyCode::Char('F') if on_map => "nothing changes in a core file, so nothing flashes",
             KeyCode::Char('W' | 'A') if self.live.heap().last_walk.is_none() => {
-                "the heap in the core file is being walked, or could not be: Help says why"
+                "memlive is still reading the heap in this core file, or could not read it (see Help)"
             }
-            KeyCode::Char('W' | 'A') => {
-                "the heap was walked whole when the core file was opened, and is the same still"
+            KeyCode::Char('W' | 'A') => "memlive already read the whole heap when it opened the core file",
+            KeyCode::Char('X') => "these contents are already in the core file",
+            KeyCode::Char('B') => "a core file shows a single moment, so there is no history",
+            KeyCode::Char('d') => "a core file shows a single moment, so there is nothing to compare the heap with",
+            KeyCode::Char('o') if on_map => "a core file does not say which pages were in RAM, so there are no shades",
+            KeyCode::Char('s') if on_map => {
+                "a core file does not say who allocated a block, so there is no site to \
+                                             solo"
             }
-            KeyCode::Char('X') => "the core file keeps these contents already",
-            KeyCode::Char('B') => "a core file holds one moment, not the history of an address",
-            KeyCode::Char('d') => "a core file holds one moment: there is no other to compare the heap with",
-            KeyCode::Char('o') if on_map => {
-                "which pages were in RAM is not in a core file: there are no shades to show"
-            }
-            KeyCode::Char('s') if on_map => "who allocated a block is not in a core file: there is no site to solo",
             _ => return false,
         };
         self.set_status(why);
@@ -68,7 +67,7 @@ impl App {
                 (self.threads.in_stack, self.threads.registers) = (Some(0), false);
             }
             (KeyCode::Right | KeyCode::Char('l'), None) => {
-                self.set_status("this thread's stack is being followed still")
+                self.set_status("memlive is still reading the stack of this thread")
             }
             (KeyCode::Right | KeyCode::Char('l'), Some(_)) => {}
             (KeyCode::Left | KeyCode::Char('h') | KeyCode::Esc, Some(_)) => self.threads.in_stack = None,

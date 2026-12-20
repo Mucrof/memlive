@@ -9,7 +9,7 @@ use std::sync::mpsc::Receiver;
 use mlv_core::contents::{Capture, CaptureRequest, MAX_CAPTURE_BYTES};
 use mlv_core::pages::PAGE_SIZE;
 use mlv_core::pointers::{PointerHit, Reachability};
-use mlv_core::units::format_size;
+use mlv_core::units::{counted, format_size};
 use mlv_core::walk::{DOES_NOT_FIT, WalkBound};
 use mlv_format::biography::{self, Biography};
 
@@ -96,18 +96,21 @@ impl App {
     pub(super) fn announce_capture(&mut self, c: &Capture) {
         let ([copied, not_in_ram, swapped, unreadable], unmapped) = c.bytes_by_state();
         let mut text = format!(
-            "{}: kept {} of the contents of {:#x}-{:#x}; threads stopped {:.1} ms",
+            "{}: saved {} from {:#x}-{:#x}; the program was stopped for {:.1} ms",
             c.label,
             format_size(copied),
             c.start,
             c.end,
             c.stopped_ns as f64 / 1e6
         );
-        for (bytes, what) in
-            [(not_in_ram, "not in RAM"), (swapped, "swapped out"), (unreadable, "unreadable"), (unmapped, "not mapped")]
-        {
+        for (bytes, what) in [
+            (not_in_ram, "that is not in RAM"),
+            (swapped, "that is swapped out"),
+            (unreadable, "that is not readable"),
+            (unmapped, "that is not mapped"),
+        ] {
             if bytes > 0 {
-                text.push_str(&format!("; {} {what}, not read", format_size(bytes)));
+                text.push_str(&format!("; memlive left out {} {what}", format_size(bytes)));
             }
         }
         self.set_status(text);
@@ -119,24 +122,25 @@ impl App {
     /// back with the mark.
     pub(super) fn capture_contents(&mut self) {
         if self.replay {
-            self.set_status("contents are kept from a running program: not in a replay");
+            self.set_status("you can only save the contents of a running program, not of a replay");
             return;
         }
         if !self.following() {
-            self.set_status("contents are kept from the present only: $ returns to live");
+            self.set_status("you can only save contents while live. Press $ to go back to live");
             return;
         }
-        if self.refused_at_end("there are no contents to keep any more") {
+        if self.refused_at_end("memlive can no longer save its memory") {
             return;
         }
         if self.capturer.is_none() {
             self.set_status(
-                "this session cannot keep memory contents: it needs root, or a program started with `memlive run`",
+                "memlive cannot save memory contents in this session. This needs root, or a program that you started \
+                 with `memlive run`",
             );
             return;
         }
         if self.recording.is_none() {
-            self.set_status("nothing records this session (--no-dvr): contents are kept only in a recording");
+            self.set_status("memlive saves contents to the recording, but this session has none (--no-dvr)");
             return;
         }
         let (start, end) = match (self.selected_range().filter(|_| self.hex.is_none()), &self.hex, self.grid.cursor) {
@@ -147,7 +151,7 @@ impl App {
         };
         let (start, end) = (start - start % PAGE_SIZE, end.next_multiple_of(PAGE_SIZE));
         if self.live.overlapping(start, end).next().is_none() {
-            self.set_status(format!("nothing is mapped in {start:#x}-{end:#x}: no contents to keep"));
+            self.set_status(format!("nothing is mapped in {start:#x}-{end:#x}, so there is nothing to save"));
             return;
         }
         // Refused before the program is stopped for it, as far as the scans
@@ -155,7 +159,7 @@ impl App {
         let in_ram = self.live.residency().counts(start, end).present * PAGE_SIZE;
         if in_ram > MAX_CAPTURE_BYTES {
             self.set_status(format!(
-                "{} of {start:#x}-{end:#x} is in RAM, more than the {} one capture keeps: select less (v)",
+                "{} of {start:#x}-{end:#x} is in RAM, but memlive can only save {} at once. Select less memory (v)",
                 format_size(in_ram),
                 format_size(MAX_CAPTURE_BYTES)
             ));
@@ -168,10 +172,10 @@ impl App {
             Some(Ok(())) => {
                 self.marks_pending += 1;
                 self.set_status(format!(
-                    "{label}: keeping the contents of {start:#x}-{end:#x} (the program's threads stop for a moment)…"
+                    "{label}: saving the contents of {start:#x}-{end:#x} (the program is stopped for a moment)…"
                 ));
             }
-            _ => self.set_status("still keeping the contents asked for before: X again in a moment"),
+            _ => self.set_status("memlive is still saving the last contents. Try again in a moment"),
         }
     }
 
@@ -184,27 +188,31 @@ impl App {
         self.walk_announced = Some(w.ts_ns);
         if self.core.is_some() {
             let of = self.live.heap().total();
-            let mut text = format!("the heap is walked: {} in {} blocks", format_size(of.live_bytes), of.live_count);
+            let mut text =
+                format!("the heap has {} in {}", format_size(of.live_bytes), counted(of.live_count, "block"));
             if w.skipped > 0 {
-                text.push_str(&format!("; {} could not be: Help says which", crate::ui::corefile::parts(w.skipped)));
+                text.push_str(&format!(
+                    "; memlive could not read {} (see Help)",
+                    crate::ui::corefile::parts(w.skipped)
+                ));
             }
             return self.set_status(text);
         }
-        let blocks = |n: u64| if n == 1 { "1 block".to_string() } else { format!("{n} blocks") };
+        let blocks = |n: u64| counted(n, "block");
         let mut text = format!(
-            "heap walk: {} chunks, {} from before tracing found, {} chunks free in threads' caches; \
-             threads stopped {:.1} ms",
+            "heap walk: {} chunks, {} from before tracing, {} free in thread caches; the program was stopped for \
+             {:.1} ms",
             w.chunks,
             blocks(w.found),
             w.tcache_chunks,
             w.stopped_ns as f64 / 1e6
         );
         if w.stale > 0 {
-            text.push_str(&format!("; {} that tracing thought live were free", blocks(w.stale)));
+            text.push_str(&format!("; {} already free", blocks(w.stale)));
         }
         if w.unguarded > 0 {
             text.push_str(&format!(
-                "; {} it found left unknown: it came after more frees than are remembered",
+                "; {} still unknown because the program freed too many blocks during the walk",
                 blocks(w.unguarded)
             ));
         }
@@ -217,7 +225,7 @@ impl App {
                 text.push_str(&format!(" (and {} more parts: see Help)", skipped.len() - 1));
             }
             if self.walk_whole && skipped.iter().any(|s| s.contains(DOES_NOT_FIT)) {
-                text.push_str(" · A walks the whole heap, the program stopped for as long as that takes");
+                text.push_str(" · A: walk the whole heap, no matter how long the program is stopped");
             }
         }
         self.set_status(text);
@@ -230,7 +238,7 @@ impl App {
         if self.live.exited().is_none() {
             return false;
         }
-        self.set_status(format!("the program has ended: {why}"));
+        self.set_status(format!("the program has ended, so {why}"));
         true
     }
 
@@ -238,29 +246,27 @@ impl App {
     /// the program then stands still.
     pub(super) fn request_walk(&mut self, bound: WalkBound) {
         if self.replay {
-            self.set_status("a heap walk reads the running program: not possible in a replay");
+            self.set_status("memlive can only walk the heap of a running program, not of a replay");
             return;
         }
-        if self.refused_at_end("there is no heap to walk any more") {
+        if self.refused_at_end("memlive can no longer walk its heap") {
             return;
         }
         if bound == WalkBound::Whole && self.walker.is_some() && !self.walk_whole {
-            self.set_status(
-                "a walk of the whole heap is not possible through serve, which walks within 1 s for its viewers (W)",
-            );
+            self.set_status("memlive serve cannot do this: it only walks the heap for 1 second at most (W)");
             return;
         }
         match &self.walker {
             None => self.set_status(
-                "no heap walker in this session: it needs root, or a program started with `memlive run`, and glibc",
+                "memlive cannot walk the heap in this session. This needs a program that uses glibc, and root or \
+                 `memlive run`",
             ),
             Some(tx) => match tx.try_send(bound) {
-                Ok(()) if bound == WalkBound::Whole => self.set_status(
-                    "walking the whole heap: the program's threads stand still until it is done, however long that \
-                     takes…",
-                ),
-                Ok(()) => self.set_status("walking the heap (the program's threads stop for 1 s at most)…"),
-                Err(_) => self.set_status("a heap walk is already under way"),
+                Ok(()) if bound == WalkBound::Whole => {
+                    self.set_status("walking the whole heap. The program is stopped until this is done…")
+                }
+                Ok(()) => self.set_status("walking the heap (the program is stopped for 1 second at most)…"),
+                Err(_) => self.set_status("memlive is already walking the heap"),
             },
         }
     }
@@ -316,30 +322,40 @@ impl App {
     /// the Events tab.
     pub(super) fn scan_pointers(&mut self, what: FindingsKind) {
         if self.replay || !self.following() {
-            self.set_status("pointer scans read the running program: go back to live ($) first");
+            self.set_status("memlive can only search for pointers while live. Press $ to go back to live");
             return;
         }
-        if self.refused_at_end("its memory can no longer be scanned for pointers") {
+        if self.refused_at_end("memlive can no longer search its memory for pointers") {
             return;
         }
         let Some(scanner) = self.pointers.clone() else {
             self.set_status(
-                "no pointer scans in this session: they need root, or a program started with `memlive run`",
+                "memlive cannot search for pointers in this session. This needs root, or a program that you started \
+                 with `memlive run`",
             );
             return;
         };
         let blocks: Vec<(u64, u64)> = self.live.heap().allocations().map(|(a, al)| (a, a + al.size.max(1))).collect();
         if what == FindingsKind::Leaks {
             if blocks.is_empty() && self.core.is_some() {
-                self.set_status("no blocks known: the heap is being walked, or could not be (see Help)");
+                self.set_status(
+                    "memlive does not know any blocks: it is still reading the heap, or could not read \
+                                 it (see Help)",
+                );
                 return;
             }
             if blocks.is_empty() {
-                self.set_status("no live blocks known: a leak scan needs traced allocations or a heap walk (W)");
+                self.set_status(
+                    "memlive does not know any live blocks. A leak scan needs traced allocations or a \
+                                 heap walk (W)",
+                );
                 return;
             }
             if !self.live.heap().all_known() && self.live.heap().last_walk.is_none() {
-                self.set_status("blocks from before tracing are unknown: walk the heap (W) first for a complete scan");
+                self.set_status(
+                    "memlive does not know the blocks from before tracing started. For a complete scan, \
+                                 walk the heap first (W)",
+                );
             }
         }
         let (tx, rx) = std::sync::mpsc::channel();
@@ -351,7 +367,7 @@ impl App {
             let _ = tx.send(result);
         });
         if let Err(e) = spawned {
-            self.set_status(format!("cannot scan: {e}"));
+            self.set_status(format!("cannot search for pointers: {e}"));
             return;
         }
         self.biography = None;
@@ -386,7 +402,7 @@ impl App {
             self.open_hex();
             self.hex_jump(addr, false);
         }
-        self.set_status(format!("{addr:#x} (5 returns to the findings)"));
+        self.set_status(format!("{addr:#x} (5: back to the results)"));
     }
 
     /// Takes what the thread reading a biography has sent; true if anything.
@@ -443,13 +459,13 @@ impl App {
     /// thread of its own, into the Events tab.
     pub(super) fn open_biography_of(&mut self, start: u64, end: u64) {
         let Some(player) = &self.player else {
-            self.set_status("no recording in this session (--no-dvr): an address's biography is read from it");
+            self.set_status("the history comes from the recording, but this session has none (--no-dvr)");
             return;
         };
         let mut reader = match player.reader().reopen() {
             Ok(r) => r,
             Err(e) => {
-                self.set_status(format!("reading the recording: {e:#}"));
+                self.set_status(format!("could not read the recording: {e:#}"));
                 return;
             }
         };
@@ -459,7 +475,7 @@ impl App {
             let _ = tx.send(BiographyNews::Done(result.map_err(|e| format!("{e:#}"))));
         });
         if let Err(e) = spawned {
-            self.set_status(format!("cannot read the biography: {e}"));
+            self.set_status(format!("cannot read the history: {e}"));
             return;
         }
         self.findings = None;
@@ -482,9 +498,9 @@ impl App {
                 self.mode = Mode::History { playing: false, speed: 1.0 };
                 self.show_map();
                 let t = self.timeline.rel(e.ts_ns);
-                self.set_status(format!("at +{t:.3}s, just after: {} (5 returns to the biography)", describe(&e)));
+                self.set_status(format!("at +{t:.3}s, just after: {} (5: back to the history)", describe(&e)));
             }
-            Err(err) => self.set_status(format!("reading the recording: {err:#}")),
+            Err(err) => self.set_status(format!("could not read the recording: {err:#}")),
         }
     }
 }

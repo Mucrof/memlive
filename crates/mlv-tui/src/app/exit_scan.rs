@@ -40,7 +40,7 @@ impl App {
         });
         match spawned {
             Ok(_) => self.judging = Some(rx),
-            Err(e) => self.set_status(format!("cannot look for leaks at the program's exit: {e}")),
+            Err(e) => self.set_status(format!("memlive cannot look for leaks when the program exits: {e}")),
         }
     }
 

@@ -166,14 +166,14 @@ pub(super) fn read_cache(
     let in_walk = walked(block);
     match chunks.get(block.wrapping_sub(CHUNK_HDR)) {
         Some(c) if c.in_use() && struct_sized(c.size(), l) => {}
-        _ if in_walk => return Err(format!("no cache structure is at {block:#x}")),
+        _ if in_walk => return Err(format!("there is no cache structure at {block:#x}")),
         _ => {}
     }
     if !block.is_multiple_of(16) {
-        return Err(format!("{block:#x} is no block's address"));
+        return Err(format!("{block:#x} is not the address of a block"));
     }
     let b = read_bytes(w.mem, block - 8, 8 + l.tcache_struct_bytes)
-        .ok_or_else(|| format!("its cache structure at {block:#x} could not be read"))?;
+        .ok_or_else(|| format!("memlive could not read the cache structure at {block:#x}"))?;
     if !in_walk && !struct_sized(word(&b, 0) & !SIZE_BITS, l) {
         return Ok(None);
     }
@@ -185,13 +185,13 @@ pub(super) fn read_cache(
             continue;
         }
         if w.budget.late() {
-            return Err("the time ran out while its cache structure was read".into());
+            return Err("the time ran out while memlive read the cache structure".into());
         }
         match chunks.get(e.wrapping_sub(CHUNK_HDR)) {
             Some(c) if c.in_use() && tcache_bin(c.size(), l.tcache_bins) == Some(i) => {}
             _ if walked(e) => {
                 return Err(format!(
-                    "its cache structure at {block:#x} lists {e:#x}, which is no block of its list's size in use"
+                    "the cache structure at {block:#x} lists {e:#x}, which is not a block of that size"
                 ));
             }
             _ => {}
@@ -493,11 +493,10 @@ pub(super) fn find_arenas(
         Some(a) => a,
         None => match find_main_arena(mem, data, &heap_ranges, &anon, l, w.budget.steps_until) {
             Scan::Found(a) => a,
-            Scan::Whole => bail!("no glibc arena found in the program's memory"),
-            Scan::Late => bail!(
-                "no glibc arena found in the program's memory: {} ran out while glibc's data was searched for it",
-                w.budget.time()
-            ),
+            Scan::Whole => bail!("memlive found no arena of glibc's malloc in the program's memory"),
+            Scan::Late => {
+                bail!("memlive found no arena of glibc's malloc in the program's memory within {}", w.budget.time())
+            }
         },
     };
     let mut states: Vec<State> = Vec::new();
@@ -526,8 +525,8 @@ pub(super) fn find_arenas(
     let main = states.iter().find(|s| is_main(s.addr, &heaps, data));
     let par = main.and_then(|m| find_par(w, data, l, m));
     let left_out = match locked {
-        Locked::Wait(_) => "a thread held its lock at every try the walk had time for",
-        Locked::Walk => "a thread held its lock and had half changed its records",
+        Locked::Wait(_) => "a thread was using it at every try",
+        Locked::Walk => "a thread was in the middle of changing it",
     };
     Ok(Ok(Arenas { heaps, states, par, left_out }))
 }

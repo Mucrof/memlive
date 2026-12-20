@@ -172,7 +172,7 @@ fn doctor_says_what_names_the_functions_of_a_program() {
     let after = said();
     running.kill().unwrap();
     running.wait().unwrap();
-    let missing = format!("only the functions it exports; its debug file is not here (build ID {id})");
+    let missing = format!("only exported functions; its debug file is not on this machine (build ID {id})");
     assert!(before.contains("✗") && before.ends_with(&missing), "{before}");
     assert!(after.contains("✓"), "{after}");
     assert!(after.ends_with(&format!("functions, files and lines, from {}", place.display())), "{after}");

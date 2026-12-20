@@ -62,9 +62,10 @@ const ENDED_GRACE: Duration = Duration::from_millis(250);
 /// then the end, how it ended unknown (see [`Collectors::traced_only`]).
 fn traced_only_end(pid: u32, gone: u64) -> Message {
     let why = format!(
-        "process {pid} had ended when memlive came to follow it: its session holds what was traced from its fork, \
-         and what only /proc tells is unknown (mappings the kernel made itself, as at an exec, page residency, how \
-         it ended); its end is marked where memlive found it gone"
+        "process {pid} ended before memlive could follow it. This session only shows what memlive traced since the \
+         fork. It does not show what only /proc tells: mappings that the kernel made itself (for example in an \
+         exec), which pages were in RAM, and how the process ended. Its end is shown at the time when memlive \
+         noticed it"
     );
     Message::Events(vec![
         mlv_core::Event::warning(gone, mlv_core::Collector::Setup, why),
@@ -73,13 +74,13 @@ fn traced_only_end(pid: u32, gone: u64) -> Message {
 }
 
 /// Why there is no leak scan at the exit of a program the agent is not in.
-const UPROBES_HOLD_NOTHING: &str = "its allocations were traced with uprobes, and only the agent holds a program at \
-                                    its exit";
+const UPROBES_HOLD_NOTHING: &str = "memlive traced the allocations with uprobes, and only the agent can stop a \
+                                    program at its exit";
 
 /// Said when the agent traces the allocations and `--min-alloc` was given:
 /// only uprobes leave the small ones out.
-const MIN_ALLOC_WITH_THE_AGENT: &str =
-    "the agent reports every call: --min-alloc applies to uprobes, and to what `memlive record --level filtered` keeps";
+const MIN_ALLOC_WITH_THE_AGENT: &str = "--min-alloc does not work with the agent, which reports every call. It only works with uprobes, and with \
+     `memlive record --level filtered`";
 
 /// Sends `msg`, what the collectors say as they start, without waiting for
 /// room in the pipeline. Nothing reads the pipeline until they have started,
@@ -134,8 +135,7 @@ fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> (O
         // Nor can eBPF trace them without root, which the header says.
         if asked {
             warn(
-                "the agent is loaded into a running program only as root (run memlive with sudo): allocations are \
-                 not traced"
+                "allocations are not traced: memlive can only load the agent into a running program as root (use sudo)"
                     .into(),
             );
         }
@@ -143,9 +143,7 @@ fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> (O
     }
     if poll.alloc == Alloc::State {
         if asked {
-            warn(
-                "the agent is not loaded: --alloc state reads the live blocks with eBPF, which the agent cannot".into(),
-            );
+            warn("memlive does not use the agent, because --alloc state only works with eBPF".into());
         }
         return (None, false);
     }
@@ -153,9 +151,10 @@ fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> (O
     let instead = if poll.via == Via::Poll || !mlv_trace::built_in() {
         "allocations are not traced"
     } else {
-        "its allocations are traced with uprobes"
+        "it traces the allocations with uprobes"
     };
-    let not_loaded = |why: &str| warn(format!("the agent could not be loaded into the program ({why}): {instead}"));
+    let not_loaded =
+        |why: &str| warn(format!("memlive could not load the agent into the program ({why}), so {instead}"));
     if let Some(why) = injection_blocker(pid) {
         if asked {
             not_loaded(why);
@@ -190,7 +189,7 @@ fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> (O
         // Killed meanwhile, as its threads stood stopped: why the loading
         // failed then says nothing of the program.
         Err(_) if mlv_proc::target::is_ending(pid) => {
-            warn("the program ended while the agent was being loaded into it".into())
+            warn("the program ended while memlive was loading the agent into it".into())
         }
         Err(e) => not_loaded(&format!("{e:#}")),
     }
@@ -202,7 +201,7 @@ fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> (O
 /// it cannot.
 fn injection_blocker(pid: u32) -> Option<&'static str> {
     if !mlv_trace::agent::built_in() {
-        return Some("this memlive was built without the preload agent");
+        return Some("this memlive was built without the agent");
     }
     // Read as bytes: a path that is not UTF-8 is no reason to call the
     // program static.
@@ -213,7 +212,7 @@ fn injection_blocker(pid: u32) -> Option<&'static str> {
     if libc.is_none() {
         Some("it is statically linked")
     } else if libc.is_some_and(|m| mlv_proc::mapped::is_musl(m.file_name())) {
-        Some("its C library is musl, and the agent is built for glibc's")
+        Some("it uses the C library musl, but the agent only works with glibc")
     } else if mlv_trace::agent::defines_malloc(pid) {
         Some(mlv_trace::agent::OWN_MALLOC)
     } else {
@@ -243,18 +242,18 @@ pub(super) fn attach_path(pid: u32) -> AttachPath {
         }
     };
     if let Some(why) = injection_blocker(pid) {
-        return instead(format!("the agent cannot be loaded, as {why}"));
+        return instead(format!("memlive cannot load the agent, because {why}"));
     }
     let linked = mlv_trace::linked_allocators(&mlv_proc::target::memory_file(pid, "exe").to_string_lossy());
     if !linked.probed.is_empty() {
         let (names, it) = (linked.probed.join(" and "), if linked.probed.len() == 1 { "it" } else { "them" });
         return instead(format!(
-            "{names} is linked into the program (by a Rust allocator crate, most likely), which calls {it} directly, \
-             never through malloc, which is all the agent sees"
+            "the program has {names} linked into it (probably by a Rust crate) and calls {it} directly, but the \
+             agent only sees calls to malloc"
         ));
     }
     if let Some(why) = mlv_trace::agent::load_blocker(pid) {
-        return instead(format!("the agent cannot be loaded, as {why}"));
+        return instead(format!("memlive cannot load the agent, because {why}"));
     }
     AttachPath::Agent
 }
@@ -265,18 +264,18 @@ pub(super) fn attach_path(pid: u32) -> AttachPath {
 fn linked_unseen(linked: &mlv_trace::Linked) -> Vec<String> {
     let mut texts = Vec::new();
     if !linked.unnamed.is_empty() {
-        let (it, its) = if linked.unnamed.len() == 1 { ("it", "its") } else { ("them", "their") };
+        let it = if linked.unnamed.len() == 1 { "it" } else { "them" };
         texts.push(format!(
-            "the allocations of {}, linked into the program (by a Rust allocator crate, most likely), are not \
-             traced: the program calls {it} directly, never through malloc, which is all the agent sees, and its \
-             file has no symbol table (it was stripped), so uprobes cannot find {its} functions either",
+            "the allocations of {} are not traced. The program has {it} linked in (probably by a Rust crate) and \
+             calls {it} directly, but the agent only sees calls to malloc. Uprobes don't work either, because the \
+             program's file has no symbol table (it was stripped)",
             linked.unnamed.join(" and ")
         ));
     }
     if let Some(why) = &linked.unread {
         texts.push(format!(
-            "memlive could not look for an allocator linked into the program ({why}): one that the program calls \
-             directly, never through malloc (a Rust allocator crate's), would not be traced"
+            "memlive could not check whether the program has its own allocator linked in ({why}). If it has one, for \
+             example from a Rust crate, its allocations are not traced"
         ));
     }
     texts
@@ -285,11 +284,11 @@ fn linked_unseen(linked: &mlv_trace::Linked) -> Vec<String> {
 /// What the agent does not trace of a program that has allocators linked
 /// into it.
 fn linked_untraced(linked: &[&str]) -> String {
-    let (it, its) = if linked.len() == 1 { ("it", "its") } else { ("them", "their") };
+    let it = if linked.len() == 1 { "it" } else { "them" };
     format!(
-        "the allocations of {}, linked into the program (by a Rust allocator crate, most likely), are not traced: \
-         the program calls {it} directly, never through malloc, which is all the agent sees; as root, uprobes on \
-         {its} functions trace them",
+        "the allocations of {} are not traced. The program has {it} linked in (probably by a Rust crate) and calls \
+         {it} directly, but the agent only sees calls to malloc. To trace these allocations too, run memlive as \
+         root: it then uses uprobes",
         linked.join(" and ")
     )
 }
@@ -325,12 +324,12 @@ fn start_tracer(
     };
     match via {
         Via::Poll => {
-            untraced("--via poll leaves out eBPF, whose uprobes trace them");
+            untraced("--via poll turns off eBPF, which memlive needs for this");
             return Ok((None, String::new()));
         }
         Via::Auto if !root => return Ok((None, "eBPF needs root".into())),
         Via::Auto if !mlv_trace::built_in() => {
-            untraced("this memlive was built without eBPF, whose uprobes trace them");
+            untraced("this memlive was built without eBPF, which it needs for this");
             return Ok((None, "built without eBPF".into()));
         }
         _ => {}
@@ -366,24 +365,24 @@ fn start_tracer(
             if t.allocator.is_ok() && poll.alloc != Alloc::Off && !agent && poll.frames != DEFAULT_FRAMES {
                 let kept = if poll.alloc == Alloc::State { 8 } else { 16 };
                 warn(format!(
-                    "--frames applies to the preload agent: uprobes keep {kept} frames of each call stack, and mark \
-                     a stack cut there"
+                    "--frames only works with the agent. With uprobes, memlive keeps {kept} frames of each call \
+                     stack, and marks the stacks that were cut off"
                 ));
             }
             if !t.missing.is_empty() {
-                warn(format!("eBPF: some detail is unavailable: {}", t.missing.join("; ")));
+                warn(format!("eBPF: some details are not available: {}", t.missing.join("; ")));
             }
             Ok((Some(t), String::new()))
         }
         Err(e) if via == Via::Auto => {
             // The fall back is a warning, not a loss: each poll reads the
             // address space whole.
-            warn(format!("eBPF unavailable, polling /proc instead: {e:#}"));
+            warn(format!("eBPF is not available, so memlive reads /proc instead: {e:#}"));
             // Uprobes included, which an agent not loaded counted on.
             if poll.alloc != Alloc::Off && !agent {
-                warn("allocations are not traced: eBPF is unavailable".into());
+                warn("allocations are not traced: eBPF is not available".into());
             }
-            Ok((None, "eBPF failed, see doctor".into()))
+            Ok((None, "eBPF failed, see `memlive doctor`".into()))
         }
         Err(e) => Err(e),
     }
@@ -463,7 +462,7 @@ pub(super) fn prepare_launch(
     poll: &PollArgs,
     args: &LaunchArgs,
 ) -> Result<Launch> {
-    let (program, rest) = command.split_first().context("no program given")?;
+    let (program, rest) = command.split_first().context("there is no program to start")?;
     let path = launch::resolve(program).with_context(|| format!("{}: command not found", program.to_string_lossy()))?;
     let file = launch::inspect_program(&path).ok();
     // SAFETY: geteuid has no preconditions.
@@ -480,38 +479,39 @@ pub(super) fn prepare_launch(
     let loader_blocker: Option<String> = match &file {
         Some(f) if f.dynamic && !f.privileged && !f.glibc_loader() => Some(match (&f.loader, f.script) {
             (Some(loader), _) => {
-                format!("it is built for glibc, and the program's dynamic loader, {}, is not glibc's", loader.display())
+                format!(
+                    "the agent only works with glibc, but the program uses another dynamic loader, {}",
+                    loader.display()
+                )
             }
             (None, true) => {
-                "the interpreter the script's #! line names is statically linked, or could not be read".into()
+                "the interpreter in the #! line of the script is statically linked, or memlive could not read it".into()
             }
-            (None, false) => "the program's dynamic loader could not be read".into(),
+            (None, false) => "memlive could not read the program's dynamic loader".into(),
         }),
         _ => None,
     };
     let mut notes = Vec::new();
     // Why the agent cannot work for this program, if it cannot.
     let agent_blocker: Option<String> = match &file {
-        _ if !mlv_trace::agent::built_in() => Some("this memlive was built without the preload agent".into()),
+        _ if !mlv_trace::agent::built_in() => Some("this memlive was built without the agent".into()),
         None => None,
         Some(f) if !f.dynamic => Some("the program is statically linked, so LD_PRELOAD does not apply".into()),
         // Measured with glibc 2.43: a user without the program's file
         // capabilities runs it in the loader's secure mode, which ignores
         // LD_PRELOAD without a word.
         Some(f) if f.capabilities => Some(
-            "the program has file capabilities (setcap), so for a user without them the loader runs it in secure \
-             mode, which ignores LD_PRELOAD"
+            "the program has file capabilities (setcap), so the loader ignores LD_PRELOAD for users who don't have \
+             them"
                 .into(),
         ),
         Some(f) if f.privileged => Some("the program is setuid or setgid, so the loader ignores LD_PRELOAD".into()),
         Some(_) if loader_blocker.is_some() => loader_blocker.clone(),
         // A malloc library the agent follows; a malloc the program defines
         // itself is bound before any preloaded library.
-        Some(_) if mlv_trace::defines_malloc(&path.to_string_lossy()) => Some(
-            "the program defines malloc itself (an allocator linked into it), which the loader binds before any \
-             preloaded library"
-                .into(),
-        ),
+        Some(_) if mlv_trace::defines_malloc(&path.to_string_lossy()) => {
+            Some("the program has its own malloc, which the loader uses instead of a preloaded one".into())
+        }
         Some(_) => None,
     };
     // Allocators linked into the program, which its code calls directly
@@ -525,7 +525,7 @@ pub(super) fn prepare_launch(
     let use_agent = poll.alloc != Alloc::Off
         && match poll.alloc_via {
             AllocVia::Agent => match agent_blocker {
-                Some(why) => bail!("cannot use the preload agent: {why}"),
+                Some(why) => bail!("memlive cannot use the agent: {why}"),
                 None => true,
             },
             AllocVia::Uprobes => false,
@@ -540,7 +540,7 @@ pub(super) fn prepare_launch(
         }
         notes.extend(linked_unseen(&linked));
         if poll.alloc == Alloc::State {
-            notes.push("--alloc state needs eBPF (root); the agent reports every call instead".into());
+            notes.push("--alloc state needs eBPF (root), so the agent reports every call instead".into());
         }
         if poll.min_alloc.is_some() {
             notes.push(MIN_ALLOC_WITH_THE_AGENT.into());
@@ -550,15 +550,13 @@ pub(super) fn prepare_launch(
         match (root, poll.alloc) {
             (_, Alloc::Off) => {}
             (true, Alloc::Events) => {
-                notes.push(format!("the preload agent is not used: {why}; its allocations are traced with uprobes"))
+                notes.push(format!("memlive uses uprobes instead of the agent to trace allocations: {why}"))
             }
             (true, _) => {}
-            (false, _) => notes.push(format!(
-                "the preload agent is not used: {why}; allocations are not traced, since uprobes need root"
-            )),
+            (false, _) => notes.push(format!("allocations are not traced: {why}, and uprobes need root")),
         }
     } else if poll.alloc != Alloc::Off && !root {
-        let why = agent_blocker.as_deref().unwrap_or("--alloc-via uprobes was asked for");
+        let why = agent_blocker.as_deref().unwrap_or("you chose --alloc-via uprobes");
         notes.push(format!("allocations are not traced: {why}, and uprobes need root"));
     } else if poll.alloc != Alloc::Off {
         notes.extend(linked_unseen(&linked));
@@ -604,13 +602,13 @@ pub(super) fn prepare_launch(
             let file = output
                 .map(|path| mlv_format::output::open_program_output(path, invoking_user()))
                 .transpose()
-                .context("opening the file for the program's output")?;
+                .context("cannot open the file for the program's output")?;
             launch::command(program, rest, file)?
         }
         ProgramIo::Terminal => launch::command_on_terminal(program, rest),
         ProgramIo::Asked(input) => {
             let mut cmd = launch::command(program, rest, None)?;
-            cmd.stdin(input.try_clone().context("handing the program its input")?);
+            cmd.stdin(input.try_clone().context("cannot give the program its input")?);
             // On 64-bit ARM glibc's malloc asks for pages of 2 MiB for its
             // heap. The tour speaks of the pages of 4 KiB it has elsewhere.
             cmd.env("GLIBC_TUNABLES", "glibc.malloc.hugetlb=0");
@@ -624,7 +622,8 @@ pub(super) fn prepare_launch(
         }
         inherit = a.fds();
     }
-    let held = launch::spawn_held(cmd, inherit).with_context(|| format!("starting {}", program.to_string_lossy()))?;
+    let held =
+        launch::spawn_held(cmd, inherit).with_context(|| format!("cannot start {}", program.to_string_lossy()))?;
     if let Some(a) = &agent {
         a.set_target(held.pid());
     }
@@ -765,8 +764,8 @@ impl Collectors {
         // a process given its pid once it has ended.
         if let Some(e) = unpinned {
             let text = format!(
-                "pidfd_open failed ({e}): should the program end, a process given its pid may be taken for it \
-                 until collection stops"
+                "pidfd_open failed ({e}). If the program ends and another process gets the same process ID, memlive \
+                 can confuse the two"
             );
             send_unblocked(&tx, Message::warning(monotonic_ns(), mlv_core::Collector::Setup, text));
         }
@@ -879,10 +878,11 @@ impl Collectors {
             let event = mlv_core::Event::new(monotonic_ns(), mlv_core::Source::Launcher, body);
             send_unblocked(&tx, Message::Events(vec![event]));
         }
-        let hz = 1000 / cfg.interval.as_millis().max(1);
         // When the eBPF reader fails, polling takes over what it traced,
         // and the agent goes on: in the target, and in each child it fed from
         // the fork.
+        let hz = 1000 / polling.as_millis().max(1);
+        let often = if hz == 1 { "once per second".to_string() } else { format!("{hz} times per second") };
         let ebpf_failed = match fed {
             Some((ebpf, _)) => family.filter(|_| ebpf).and_then(|f| f.ebpf_failed()),
             None => tracer.as_ref().map(|t| t.failed()),
@@ -893,21 +893,20 @@ impl Collectors {
                 Some(_) => String::new(),
                 None => sources.iter().filter(|s| s.starts_with("agent")).map(|s| format!("{s} + ")).collect(),
             };
-            let hz = 1000 / polling.as_millis().max(1);
             mlv_proc::poller::Fallback {
                 failed,
                 interval: polling,
-                method: format!("{agent}polling /proc {hz} Hz (the eBPF reader failed)"),
+                method: format!("{agent}/proc, read {often} (the eBPF reader failed)"),
             }
         });
         target.events = match (&tracer, why_not.is_empty()) {
-            _ if fed.is_some_and(|(ebpf, _)| ebpf) => format!("{} + /proc each 2s", sources.join(" + ")),
-            (Some(_), _) => format!("{} + /proc each 2s", sources.join(" + ")),
+            _ if fed.is_some_and(|(ebpf, _)| ebpf) => format!("{} + /proc, read every 2 seconds", sources.join(" + ")),
+            (Some(_), _) => format!("{} + /proc, read every 2 seconds", sources.join(" + ")),
             (None, true) => {
-                format!("{}polling /proc {hz} Hz", sources.iter().map(|s| format!("{s} + ")).collect::<String>())
+                format!("{}/proc, read {often}", sources.iter().map(|s| format!("{s} + ")).collect::<String>())
             }
             (None, false) => format!(
-                "{}polling /proc {hz} Hz ({why_not})",
+                "{}/proc, read {often} ({why_not})",
                 sources.iter().map(|s| format!("{s} + ")).collect::<String>()
             ),
         };
@@ -1011,8 +1010,8 @@ impl Collectors {
             (true, false) => "eBPF",
             _ => "agent",
         };
-        target.events = format!("{by} from the fork (it had ended when memlive came to follow it)");
-        target.residency = "unknown: the process had ended when memlive came to follow it".into();
+        target.events = format!("{by} from the fork (the process ended before memlive could follow it)");
+        target.residency = "unknown: the process ended before memlive could follow it".into();
         let tx = feed.tx;
         let method = mlv_core::Body::Collection { method: target.events.as_str().into() };
         send_unblocked(&tx, Message::Events(vec![mlv_core::Event::new(gone, mlv_core::Source::Launcher, method)]));
@@ -1224,7 +1223,7 @@ pub(super) fn watch_with(
     }
     if kept.len() > 1 {
         let files: Vec<String> = kept.iter().map(|k| k.path.display().to_string()).collect();
-        report.push_str(&format!("replay them together with: memlive replay {}\n", files.join(" ")));
+        report.push_str(&format!("To replay them together: memlive replay {}\n", files.join(" ")));
     }
     Ok((result, report))
 }

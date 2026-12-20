@@ -148,7 +148,7 @@ impl Process {
             Ok(forwarder) => forwarder,
             Err(e) => {
                 lock(&server.processes).retain(|q| !Arc::ptr_eq(q, &p));
-                return Err(e).context("starting the thread that serves a stream");
+                return Err(e).context("cannot start the thread that serves a stream");
             }
         };
         *lock(&p.forwarder) = Some(forwarder);
@@ -229,7 +229,7 @@ impl Process {
             let why = match unserved {
                 Some(why) => why,
                 None if self.exited.load(Ordering::Relaxed) => ENDED,
-                None => "serve no longer collects from this process",
+                None => "memlive serve no longer collects from this process",
             };
             refuse(viewer, self.pid, request, why);
             return;
@@ -249,7 +249,7 @@ impl Process {
                 let why = match h.walker.as_ref().map(|w| w.try_send(mlv_core::walk::WalkBound::Budget)) {
                     Some(Ok(()) | Err(mpsc::TrySendError::Full(_))) => None,
                     Some(Err(mpsc::TrySendError::Disconnected(_))) => Some("the heap walker has stopped"),
-                    None => Some("this collector cannot stop the program"),
+                    None => Some("memlive serve cannot stop this program"),
                 };
                 if let Some(why) = why {
                     refuse(viewer, self.pid, Request::Walk, why);
@@ -268,10 +268,15 @@ impl Process {
                             }
                             None
                         }
-                        Err(mpsc::TrySendError::Full(_)) => {
-                            Some("serve is busy catching up with the program: set it again in a moment".to_string())
-                        }
-                        Err(mpsc::TrySendError::Disconnected(_)) => Some("the process's stream has ended".into()),
+                        Err(mpsc::TrySendError::Full(_)) => Some(
+                            "memlive serve is still catching up with the program. Set the mark again in a moment"
+                                .to_string(),
+                        ),
+                        Err(mpsc::TrySendError::Disconnected(_)) => Some(
+                            "memlive serve gets no more data from this \
+                                                                          process"
+                                .into(),
+                        ),
                     },
                     Err(why) => Some(why),
                 };
@@ -296,7 +301,9 @@ impl Process {
                             self.ask(Asking::Copy(req.clone()), viewer);
                             None
                         }
-                        Err(_) => Some(format!("{kept} at {}: still copying the one asked for before", req.label)),
+                        Err(_) => {
+                            Some(format!("{kept} at {}: memlive serve is still copying the last contents", req.label))
+                        }
                     },
                     (Ok(()), None) => Some(format!("{kept} at {}: this collector cannot stop the program", req.label)),
                 };
@@ -327,7 +334,7 @@ impl Process {
                     make: Box::new(move || {
                         let hits = scanned(&pin, || match &pointers {
                             Some(p) => p.who_points(start, end, limit as usize),
-                            None => Err("this collector cannot stop the program".into()),
+                            None => Err("memlive serve cannot stop this program".into()),
                         });
                         ToViewer::Reply { id, reply: Reply::Pointers(hits) }
                     }),
@@ -340,7 +347,7 @@ impl Process {
                     make: Box::new(move || {
                         let reach = scanned(&pin, || match &pointers {
                             Some(p) => p.reachability(&blocks),
-                            None => Err("this collector cannot stop the program".into()),
+                            None => Err("memlive serve cannot stop this program".into()),
                         });
                         ToViewer::Reply { id, reply: Reply::Reach(reach) }
                     }),
@@ -423,7 +430,7 @@ impl Process {
             (0, ANOTHER_USER)
         } else if lost == Some(ANOTHER_USER) {
             self.foreign.store(true, Ordering::Relaxed);
-            notes.push(format!("nothing more of this process is served: {ANOTHER_USER}"));
+            notes.push(format!("memlive serve sends nothing more about this process: {ANOTHER_USER}"));
             (events.iter().position(|e| matches!(e.body, Body::Exec { .. })).unwrap_or(0), ANOTHER_USER)
         } else {
             (events.iter().position(|e| matches!(e.body, Body::Exit(_))).map_or(events.len(), |at| at + 1), ENDED)
@@ -471,7 +478,7 @@ impl Process {
                     false
                 }
                 Body::HeapWalk(_) if after || by_pid => {
-                    tell(None, format!("the heap could not be walked: {why}"));
+                    tell(None, format!("memlive could not walk the heap: {why}"));
                     false
                 }
                 Body::Mark { label } if copies.iter().any(|(ts, l)| *ts == e.ts_ns && l == label) => false,
@@ -565,11 +572,14 @@ impl Unsent {
         (self.said, self.at) = (self.count, Some(std::time::Instant::now()));
         let (n, s) = (self.count, if self.count == 1 { "" } else { "s" });
         Some(if self.why == ANOTHER_USER {
-            format!("serve sent no viewer {n} event{s} of this process collected after it came to run as another user")
+            format!(
+                "memlive serve left out {n} event{s} of this process, because they came after it changed to \
+                     another user"
+            )
         } else {
             format!(
-                "serve sent no viewer {n} event{s} of this process collected after its end: the program's last, or \
-                 a process's given its pid since, which serve cannot tell apart"
+                "memlive serve left out {n} event{s} that came after the end of this process. They can be from the \
+                 program, or from another process that got the same process ID"
             )
         })
     }
@@ -579,7 +589,8 @@ impl Unsent {
 pub(super) const ENDED: &str = "the program has ended";
 
 /// Why nothing of a process that ran as another user is sent any more.
-pub(super) const ANOTHER_USER: &str = "the program now runs as another user (it executed a set-user-ID program, say)";
+pub(super) const ANOTHER_USER: &str = "the program now runs as another user (for example, because it executed a \
+                                       set-user-ID program)";
 
 /// Why nothing more is read of the process `pin` holds, if nothing is: it
 /// has ended (gone, or a zombie not reaped yet), and its pid may name
@@ -626,7 +637,7 @@ pub(super) fn refuse(viewer: &Viewer, pid: u32, request: Request, why: &str) {
         Request::Search { id, .. } => ToViewer::Reply { id, reply: Reply::Found(Err(why.into())) },
         Request::Mark(_) => ToViewer::Warning { pid, text: format!("{}: {why}", mlv_core::MARK_NOT_SET) },
         // As the walker says when a walk fails.
-        Request::Walk => ToViewer::Warning { pid, text: format!("the heap could not be walked: {why}") },
+        Request::Walk => ToViewer::Warning { pid, text: format!("memlive could not walk the heap: {why}") },
         Request::Capture(req) => ToViewer::Warning {
             pid,
             text: format!("{} at {}: {why}", mlv_core::contents::NOT_KEPT, said_back(&req.label)),
@@ -663,10 +674,13 @@ const ADDRESSES_END: u64 = 1 << 57;
 /// something.
 fn capture_from_viewer(req: &CaptureRequest) -> Result<(), String> {
     if req.label.len() > MARK_LABEL_MAX {
-        return Err(format!("serve refused a label of {} bytes: at most {MARK_LABEL_MAX}", req.label.len()));
+        return Err(format!(
+            "memlive serve refused a label of {} bytes (the maximum is {MARK_LABEL_MAX})",
+            req.label.len()
+        ));
     }
     if req.start >= req.end || req.end > ADDRESSES_END {
-        return Err(format!("serve refused the range {:#x}-{:#x} at {}", req.start, req.end, req.label));
+        return Err(format!("memlive serve refused the range {:#x}-{:#x} at {}", req.start, req.end, req.label));
     }
     Ok(())
 }
@@ -681,8 +695,12 @@ fn mark_from_viewer(e: mlv_core::Event) -> Result<mlv_core::Event, String> {
         Body::Mark { label } if label.len() <= MARK_LABEL_MAX => {
             Ok(mlv_core::Event::new(monotonic_ns(), mlv_core::Source::Launcher, Body::Mark { label }))
         }
-        Body::Mark { label } => Err(format!("serve refused a mark of {} bytes: at most {MARK_LABEL_MAX}", label.len())),
-        _ => Err("serve refused an event sent as a mark that was not one".into()),
+        Body::Mark { label } => Err(format!(
+            "memlive serve refused a mark of {} bytes (the maximum is \
+                                             {MARK_LABEL_MAX})",
+            label.len()
+        )),
+        _ => Err("memlive serve refused an event that was sent as a mark but is not one".into()),
     }
 }
 
@@ -787,8 +805,13 @@ fn forward(server: &Arc<Server>, p: &Arc<Process>, collected: mpsc::Receiver<Mes
                 std::thread::spawn(move || p.release());
             } else if PROGRAM_RUNS.swap(false, Ordering::Relaxed) {
                 let how = info.sentence();
-                let until = if server.stay { "Ctrl-C here" } else { "the last viewer quits (or Ctrl-C here)" };
-                say!("{} {how}; memlive serve goes on until {until}", mlv_core::text::printable(&p.target.name));
+                let until = if server.stay {
+                    "you press Ctrl-C here"
+                } else {
+                    "the last viewer quits, or you press \
+                                                                               Ctrl-C here"
+                };
+                say!("{} {how}. memlive serve keeps running until {until}", mlv_core::text::printable(&p.target.name));
             }
         }
     }

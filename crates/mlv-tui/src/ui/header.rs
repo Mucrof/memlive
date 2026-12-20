@@ -3,7 +3,7 @@
 //! the messages not read yet.
 
 use mlv_core::Gap;
-use mlv_core::units::{format_size, format_size_short};
+use mlv_core::units::{counted, format_size, format_size_short};
 use ratatui::Frame;
 use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
@@ -51,7 +51,7 @@ pub(super) fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         _ if ended.is_some() => ended.unwrap_or_default(),
         (Mode::Live, Some(text)) => Span::styled(format!("■ {text} "), Style::new().fg(Color::Red).bold()),
         (Mode::Live, None) if app.stream_ended => {
-            Span::styled("■ COLLECTION ENDED ", Style::new().fg(Color::DarkGray).bold())
+            Span::styled("■ NO MORE DATA ", Style::new().fg(Color::DarkGray).bold())
         }
         (Mode::Live, None) => match app.late() {
             Some(seconds) => Span::styled(format!("● LIVE, {seconds}s late "), Style::new().fg(Color::Yellow).bold()),
@@ -142,11 +142,11 @@ fn second_line(app: &App, width: u16) -> (Line<'static>, Line<'static>) {
             vec![
                 Span::styled("  heap ", dim()),
                 Span::raw(sz(t.live_bytes)),
-                Span::styled(format!(" in {} blocks", t.live_count), dim()),
+                Span::styled(format!(" in {}", counted(t.live_count, "block")), dim()),
             ],
         );
         if app.following() && app.heap_rate > 0.0 {
-            part(6, vec![Span::styled(format!(" · {}/s calls", format_count(app.heap_rate)), dim())]);
+            part(6, vec![Span::styled(format!(" · {} calls/s", format_count(app.heap_rate)), dim())]);
         }
         part(2, vec![Span::styled(cost_text(app), dim())]);
     }
@@ -180,7 +180,7 @@ fn second_line(app: &App, width: u16) -> (Line<'static>, Line<'static>) {
     // Child processes, once there are any: all those started so far, since
     // an exit is seen only by a child's own session.
     if !app.view().children().is_empty() {
-        part(13, vec![Span::styled(format!("  children started {}", app.view().children().len()), dim())]);
+        part(13, vec![Span::styled(format!("  child processes {}", app.view().children().len()), dim())]);
     }
     part(14, vec![Span::styled(format!("  color: {}", app.color_mode.label()), dim())]);
     // memlive's own footprint goes on the right, after the process's RSS in
@@ -249,7 +249,7 @@ fn marked_layers(app: &App) -> Vec<Span<'static>> {
             failed.push(format!("{} ({})", layer.name(), by.describe()));
         } else if st.degraded_since.is_some() {
             let heals = match layer {
-                mlv_core::Layer::Heap if app.walker.is_some() && app.following() => " · W heals",
+                mlv_core::Layer::Heap if app.walker.is_some() && app.following() => " · W: repair",
                 _ => "",
             };
             degraded.push(format!("{}: {} lost{heals}", layer.name(), ledger.lost_since(layer)));

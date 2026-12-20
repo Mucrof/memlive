@@ -21,7 +21,7 @@ fn session_lines(app: &App) -> Vec<Line<'static>> {
     let field = |name: &str, value: String| {
         Line::from(vec![Span::styled(format!("  {name:<15}"), Style::new().fg(Color::Cyan)), Span::raw(value)])
     };
-    let title = if app.replay { "This session (the recording, as of its end)" } else { "This session" };
+    let title = if app.replay { "This session (at the end of the recording)" } else { "This session" };
     let mut lines = vec![Line::styled(title.to_string(), Style::new().fg(Color::White).bold())];
     let method = match ledger.method() {
         Some((since, m)) if m != app.target.events && !app.target.events.is_empty() => {
@@ -31,16 +31,16 @@ fn session_lines(app: &App) -> Vec<Line<'static>> {
         None if app.target.events.is_empty() => "unknown".to_string(),
         None => app.target.events.clone(),
     };
-    lines.push(field("collection", method));
+    lines.push(field("data from", method));
     if !app.target.residency.is_empty() {
-        lines.push(field("page residency", app.target.residency.clone()));
+        lines.push(field("pages in RAM", app.target.residency.clone()));
     }
     let heap = app.view().heap();
     lines.push(field(
         "allocations",
         match heap.since_ns {
             Some(since) => format!("traced since {}", rel(since)),
-            None => "not traced (see the messages)".to_string(),
+            None => "not traced (see the messages below)".to_string(),
         },
     ));
     let skip = app.view().site_rule().added();
@@ -48,13 +48,13 @@ fn session_lines(app: &App) -> Vec<Line<'static>> {
         let names: Vec<String> = skip.iter().map(|p| format!("{p}…")).collect();
         lines.push(field(
             "sites",
-            format!("the first caller outside the allocator and outside {} (--site-skip)", names.join(", ")),
+            format!("the first caller that is not part of malloc or of {} (--site-skip)", names.join(", ")),
         ));
     }
     let mut states: Vec<String> = Vec::new();
     if let Some(gap) = ledger.in_gap() {
         let from = rel(gap.from_ns);
-        states.push(format!("INCOMPLETE since {from}: events are missing there"));
+        states.push(format!("INCOMPLETE since {from}: events are missing"));
     }
     for (layer, st) in ledger.layers() {
         states.push(match (st.stopped, st.degraded_since, st.healed) {
@@ -62,14 +62,13 @@ fn session_lines(app: &App) -> Vec<Line<'static>> {
             (None, Some(since), _) => {
                 format!("{}: DEGRADED since {}, {} lost", layer.name(), rel(since), ledger.lost_since(layer))
             }
-            (None, None, Some((at, _))) => format!("{}: healed at {}", layer.name(), rel(at)),
-            (None, None, None) => format!("{}: whole", layer.name()),
+            (None, None, Some((at, _))) => format!("{}: recovered at {}", layer.name(), rel(at)),
+            (None, None, None) => format!("{}: complete", layer.name()),
         });
     }
-    lines.push(field("layers", if states.is_empty() { "all whole".to_string() } else { states.join(" · ") }));
-    let lost = ledger.losses().iter().map(|(loss, t)| format!("{}: {}", loss.count_of(t.count), loss.describe()));
-    let missing =
-        missing_events(ledger).map(|events| format!("{events}: missing from the recording, which is damaged"));
+    lines.push(field("layers", if states.is_empty() { "all complete".to_string() } else { states.join(" · ") }));
+    let lost = ledger.losses().iter().map(|(loss, t)| loss.told(t.count));
+    let missing = missing_events(ledger).map(|events| format!("{events} missing, because the recording is damaged"));
     let mut lost: Vec<String> = lost.chain(missing).collect();
     if lost.is_empty() {
         lost.push("none".to_string());
@@ -87,44 +86,14 @@ fn session_lines(app: &App) -> Vec<Line<'static>> {
     }
     let (more, last) = ledger.more();
     if more > 0 {
-        lines.push(field("", format!("and {more} more, not kept (the last at {})", rel(last))));
+        lines.push(field("", format!("and {more} more (the last one at {})", rel(last))));
     }
     lines.push(Line::raw(""));
     lines
 }
 
-/// The lines of Help with those that go on with the one before joined to it,
-/// for a screen too narrow for some of them. Such a line has nothing where a
-/// key stands, and the one before it was full. A line that starts something
-/// new there is marked by an alignment, which leaves its look as it is.
-fn joined_lines(lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
-    /// A line this long was broken where its words did not fit.
-    const FULL: usize = 75;
-    // The blank columns before a line's text, and the text.
-    let parts = |line: &Line<'static>| -> Option<(usize, String)> {
-        let text = line.spans.last()?.content.trim_start().to_string();
-        Some((line.width() - Span::raw(&text).width(), text))
-    };
-    let blank =
-        |line: &Line| line.spans.split_last().is_some_and(|(_, lead)| lead.iter().all(|s| s.content.trim().is_empty()));
-    let mut out: Vec<Line<'static>> = Vec::new();
-    // How long the line last joined was.
-    let mut before = 0;
-    for line in lines {
-        let here = parts(&line).filter(|(lead, _)| *lead > 0 && blank(&line));
-        let length = parts(&line).map_or(0, |(_, text)| text.chars().count());
-        let goes_on = here.as_ref().is_some_and(|(lead, _)| {
-            let new = line.alignment.is_some();
-            before >= FULL && !new && out.last().and_then(parts).is_some_and(|(above, _)| above == *lead)
-        });
-        match (goes_on, here, out.last_mut().and_then(|line| line.spans.last_mut())) {
-            (true, Some((_, text)), Some(above)) => above.content = format!("{} {text}", above.content).into(),
-            _ => out.push(line),
-        }
-        before = length;
-    }
-    out
-}
+/// The widest that help is written: a longer line is hard to read.
+const WIDEST: usize = 118;
 
 /// The help tab: how to read the map first, then the keys. It scrolls, since
 /// it is taller than most terminals.
@@ -140,9 +109,9 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
     let key = |k: &str, what: &str| {
         Line::from(vec![Span::styled(format!("  {k:<21} "), Style::new().fg(Color::Cyan)), Span::raw(what.to_string())])
     };
-    // Under a key, but something new: a narrow screen does not join it to
-    // the line above.
-    let also = |what: &str| key("", what).left_aligned();
+    // More about the key above.
+    let also = |what: &str| key("", what);
+    let text = |what: &str| Line::from(vec![Span::raw("  "), Span::raw(what.to_string())]);
     let channel = |name: &str, what: &str| {
         Line::from(vec![
             Span::styled(format!("    {name:<7}"), Style::new().fg(Color::Cyan)),
@@ -151,254 +120,391 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
     };
     // Every tab with its number, as the tab line shows them.
     let tabs: Vec<String> = Tab::ALL.iter().enumerate().map(|(i, t)| format!("{} {}", i + 1, t.title())).collect();
-    let tabs = format!("switch tabs: {}", tabs.join(", "));
+    let tabs = format!("Switch tabs: {}.", tabs.join(", "));
     let mut lines = vec![
-        section("Reading the map (the legend explains every color on screen)"),
-        Line::raw("  Each row starts at the address in the gutter; a cell's address is that base plus"),
-        Line::raw("  column × cell size. Long stretches that hold nothing of the program's fold into one ┄ line"),
-        Line::raw("  each: unmapped ones, those reserved without access, and memlive's own. A cell says three things:"),
-        channel("color", "what the memory is, by the mode c selects (kind, permissions, file, site, ...)"),
-        channel("shade", "how much of it is in RAM: the color itself = all of it, darker = some, darkest = none."),
-        channel("", "Swapped-out pages and the zero page are not in RAM; the page-state mode tells them apart."),
-        channel("bar", "how much of it is mapped: █ all ▆ ¾ ▄ ½ ▂ less. In the allocator's memory, while"),
-        channel("", "allocations are traced: how much of it is in live blocks."),
-        Line::raw("  o turns shades off and on, f bars. Each legend entry shows its color in its three shades;"),
-        Line::raw("  the entry of the cursor's cell is highlighted, and the inspector's 'looks' line spells out"),
-        Line::raw("  what that cell shows (the cursor hides it). ?? marks pages not scanned yet, ╱╱ allocator"),
-        Line::raw("  memory from before tracing started, whose contents are unknown."),
-        Line::raw("  In the heap modes only live blocks and bloat (free but in RAM, magenta) are colored;"),
-        Line::raw("  gray is memory without a live block. Red is always the cursor."),
-        Line::raw("  The hex view reads only resident pages: reading any other page would fault it in. Memory"),
-        Line::raw("  contents are never recorded unless X asks for a range's at a mark."),
+        section("Reading the map"),
+        text(
+            "Each row of the map starts at the address on the left. Each cell stands for a small piece of memory; the \
+             map's title says how big. Long stretches with nothing to show are folded into one ┄ line: unmapped \
+             memory, reserved memory, and memory that belongs to memlive. A cell tells you three things:",
+        ),
+        channel(
+            "color",
+            "What kind of memory it is. Press c to color the map by something else, such as permissions, file or \
+             allocation site.",
+        ),
+        channel(
+            "shade",
+            "How much of it is in RAM. Full color: all of it. Darker: a part of it. Darkest: nothing. Pages that were \
+             swapped out, and the zero page, don't count as in RAM. Color the map by page state to tell them apart.",
+        ),
+        channel(
+            "bar",
+            "How much of it is mapped: █ all ▆ ¾ ▄ ½ ▂ less. In the heap, the bar shows how much of it is in live \
+             blocks, if memlive traces allocations.",
+        ),
+        text(
+            "The legend explains every color on the screen and highlights the one under the cursor. The line 'looks' \
+             in the inspector describes the cell under the cursor in words.",
+        ),
+        text(
+            "?? means that memlive has not scanned these pages yet. ╱╱ is heap memory from before tracing started: \
+             memlive does not know what is in it.",
+        ),
+        text(
+            "When you color by site, thread, arena, age or size, only live blocks have a color. Gray memory has no \
+             live blocks. Magenta is bloat: memory that was freed but is still in RAM. Red is always the cursor.",
+        ),
+        text(
+            "The hex view only reads pages that are in RAM, because reading any other page would load it into RAM. \
+             memlive never records the contents of memory, unless you press X.",
+        ),
         Line::raw(""),
         section("Map"),
-        key("h j k l / arrows", "move the cursor one cell / row"),
-        key("Shift+arrows, H J K L", "move 8 cells / rows"),
-        key("PgUp PgDn Home End", "page, first row, last row"),
-        key("+  Enter", "zoom in ×4 around the cursor, stopping at 2 MiB (a huge page), 4 KiB (a page) and 16 B"),
-        key("", "(malloc's granule: glibc aligns blocks to 16 bytes, so there a cell holds at most one block)"),
-        key("-", "zoom out ×4, stopping at the same sizes"),
-        key("Backspace", "back to the previous zoom level"),
-        key("z", "where zooming in puts the cursor in its cell, one after the other: on the first data (a live"),
-        key("", "block in the allocator's memory, a soloed one in solo mode, mapped memory elsewhere), on the"),
-        key("", "first mapped byte, or on the cell's start; the header names the last two. An address g went"),
-        key("", "to comes first in each"),
-        key("0", "fit the whole address space on screen (at 4 KiB a cell or more)"),
-        key("Z", "fit the mapping under the cursor, or the selection (v), at whatever size of cell it takes"),
-        key("= <size>", "set the size of a cell: a power of two from 1 (a byte a cell) to 64G, e.g. 16, 4K, 2M"),
-        key("[  ]", "previous / next mapping"),
-        key("g <addr|name>", "go to a hex address, or the next mapping whose name contains the text, or else a"),
-        key("", "function or variable of that name in the program's files (main, malloc, Cache::grow, environ);"),
-        key("", "several: n N go through them. Names are read from the files on disk (symbol tables)"),
-        key("c  C", "color by kind / permissions / object / page state / recent writes / recent accesses /"),
-        key("", "sharing / site / thread / arena / block age / block size: c the next, C the previous"),
-        also("site: each heap block by the code that allocated it, and memory outside the allocator by the"),
+        key("h j k l / arrows", "Move the cursor by one cell or row."),
+        key("Shift+arrows, H J K L", "Move by 8 cells or rows."),
+        key("PgUp PgDn Home End", "Move by a page, or to the first or last row."),
         key(
-            "",
-            "code that mapped it (mmap, mremap, brk, shmat), when that call was traced; the inspector's \"made by\"",
+            "+  Enter",
+            "Zoom in ×4 at the cursor. On the way, zooming stops at 2 MiB per cell (a huge page), at 4 KiB (a page) \
+             and at 16 B. malloc places blocks at multiples of 16 bytes, so a cell of 16 B holds one block at most.",
         ),
-        key("", "and the Mappings tab name it, the Events tab follows each change with it (←)"),
-        also("block age and size: each cell takes its largest block's, from orange to blue: allocated in the"),
-        key("", "last second, 10 s, minute, or longer ago; up to 64 B, 1 KiB, 128 KiB, or larger"),
-        also("recent writes: while shown live, the program's soft-dirty bits are cleared each second (it then"),
-        key("", "takes a page fault per page it writes per second, about 1% of a core for the C++ testbed)"),
-        also("recent accesses (root): each second the pages in view are marked idle, and those read or"),
-        key("", "written since are found (idle page tracking); pages shared with other processes, or not in"),
-        key("", "RAM, are not tracked. It costs memlive about 1 µs of kernel time per page in RAM in view"),
-        also("sharing (copy-on-write view): pages in RAM that share their frame with other mappings; after"),
-        key("", "a fork, the parent's pages are shared with the child until one of them writes and copies"),
-        key("", "them. As root, how many mappings share each frame (one other: the forked child)"),
-        key("o", "shades on/off: a cell's color is darker the less of it is in RAM"),
-        key("f", "bars on/off: a cell's bar is as high as its mapped share (in heaps: live blocks)"),
-        key("b", "contours between mappings on/off; at 16 B a cell or less, between blocks too"),
-        key("F", "flashes on/off: cells changed in the last second, ghosts ▏▕ of freed memory"),
-        key("D", "dense mode: half blocks, four times as many cells, color only"),
-        key("u", "true scale: unmapped and reserved memory drawn at its size instead of folded into ┄ lines"),
-        key("#", "Hilbert layout: 8×8 tiles keep nearby addresses together"),
-        key("e", "the whole inspector, over the map and the timeline: whole call stacks, and more of a cell's"),
-        key("", "blocks and mappings. j k scroll it, h l go to the previous and next cell, i to the cell's next"),
-        key("", "block; e or Esc closes it. Below 90 columns, two lines under the map stand in for the inspector"),
-        key("", "beside it, and a short legend on the map's bottom border for the whole one"),
-        key("x", "hex view of the memory at the cursor (needs `memlive run` or root)"),
-        key("X", "keep the memory contents of the selection (v), else of the lines of the hex view, else of the"),
-        key("", "cursor's cell, in the recording, at a new mark: the program's threads stop for the copy, so it is"),
-        key("", "one moment; pages not in RAM are not read. Up to 64 MiB in RAM. In a replay, or while paused, x"),
-        key("", "then shows them. The recording then holds that memory as it was: passwords and keys too"),
+        key("-", "Zoom out ×4, with the same stops."),
+        key("Backspace", "Go back to the previous zoom level."),
+        key(
+            "z",
+            "Choose where the cursor goes when you zoom in: to the first data in the cell (a live block in the heap, \
+             mapped memory elsewhere), to the first mapped byte, or nowhere. The header shows the last two. After \
+             you go to an address with g, zooming in always goes to that address.",
+        ),
+        key("0", "Fit the whole address space on the screen, with cells of at least 4 KiB."),
+        key("Z", "Fit the mapping under the cursor to the screen, or the selection (v)."),
+        key("= <size>", "Set the size of a cell: a power of two from 1 byte to 64G, for example 16, 4K or 2M."),
+        key("[  ]", "Go to the previous or next mapping."),
+        key(
+            "g <addr|name>",
+            "Go to a hex address, to a mapping, or to a function or variable of the program, for example main, malloc \
+             or Cache::grow. If several match, n and N go through them. memlive reads the names from the program's \
+             files on disk.",
+        ),
+        key(
+            "c  C",
+            "Color the map by something else; C goes the other way. You can choose between kind, permissions, \
+             mapped file, page state, recent writes, recent accesses, sharing, site, thread, arena, block age and block size.",
+        ),
+        also(
+            "Site: the code that allocated each heap block. Memory outside the heap is colored by the code that \
+             mapped it (with mmap, mremap, brk or shmat), if memlive saw that call. The inspector and the Mappings \
+             tab show this code as \"made by\", and the Events tab shows it behind ←.",
+        ),
+        also(
+            "Block age and block size: a cell has the color of its largest block, from orange (new, or small) to blue \
+             (old, or large). The steps are 1 second, 10 seconds and 1 minute, and 64 B, 1 KiB and 128 KiB.",
+        ),
+        also(
+            "Recent writes: memlive resets the program's soft-dirty bits every second to see which pages are written \
+             to. This costs the program one page fault for each page that it writes to in that second, about 1% of a \
+             core for a busy C++ program.",
+        ),
+        also(
+            "Recent accesses (needs root): every second, memlive marks the pages in view as idle and then checks \
+             which of them were used. It cannot track pages that are shared with other processes or not in RAM. This \
+             costs memlive about 1 µs for each page.",
+        ),
+        also(
+            "Sharing: shows which pages are shared with other mappings. After a fork, a process shares its pages \
+             with its child until one of them writes to a page and gets a copy. As root, memlive also knows how many \
+             mappings share a page.",
+        ),
+        key("o", "Turn shades on or off. The darker a cell, the less of it is in RAM."),
+        key(
+            "f",
+            "Turn bars on or off. The height of a bar shows how much of the cell is mapped (in the heap: how much of \
+             it is in live blocks).",
+        ),
+        key("b", "Turn the outlines of mappings on or off. At 16 B per cell or less, blocks are outlined too."),
+        key(
+            "F",
+            "Turn flashes on or off. Cells that changed in the last second are brighter, and ▏▕ marks memory that was \
+             just freed.",
+        ),
+        key("D", "Dense mode: four times as many cells, but with colors only."),
+        key("u", "True scale: draw unmapped and reserved memory at its real size, instead of folding it into ┄ lines."),
+        key("#", "Hilbert layout: arrange the cells in tiles of 8×8, so that nearby addresses stay close together."),
+        key(
+            "e",
+            "Open the full inspector. It shows whole call stacks, and more of the blocks and mappings in the cell. \
+             j k scroll it, h l go to the previous and next cell, and i goes to the next block. e or Esc closes it. On \
+             a screen with fewer than 90 columns, two lines under the map replace the inspector beside it.",
+        ),
+        key(
+            "x",
+            "Open the hex view, which shows the contents of memory at the cursor. This needs root, or a program that \
+             you started with `memlive run`.",
+        ),
+        key(
+            "X",
+            "Save the contents of memory to the recording, at a new mark. memlive saves the selection (v), or the \
+             lines in the hex view, or the cell under the cursor. It stops the program for a moment while it makes \
+             the copy, and leaves out pages that are not in RAM. The limit is 64 MiB. To see the contents later, \
+             press x in a replay or while paused. Be careful: they can include passwords and keys.",
+        ),
         Line::raw(""),
-        section("Heap (allocations are traced in a program memlive starts, or as root)"),
-        key("{  }", "previous / next traced block, each block of the cursor's cell in turn (cells of 64 KiB or less)"),
-        key("i  I", "next / previous block of the cursor's cell: the inspector shows its call stack, innermost"),
-        key("", "frame first; \"cut at N\": it went deeper than the N frames kept, its outer callers missing"),
-        key("", "(16 by default; --frames up to 64 keeps more through the preload agent)"),
-        key("v", "select a range, to ask about several cells at once (an array, a run of blocks, part of a mapping):"),
-        key("", "from the cell where v was pressed to the cursor's. The inspector totals what it holds (mapped, in"),
-        key("", "RAM, heap blocks); Z fits it on screen, B lists what changed it over time (its biography), p finds"),
-        key("", "pointers into it. v or Esc ends it"),
-        key("s", "solo: only the blocks of the site holding most of the cursor's cell (coloring by thread, its"),
-        key("", "thread): every cell holding any of them keeps its color, and its bar shows their share (f)"),
+        section("Heap (memlive traces allocations if it started the program, or as root)"),
+        key(
+            "{  }",
+            "Go to the previous or next traced block. If a cell holds several blocks, this goes through each of them \
+             (in cells of 64 KiB or less).",
+        ),
+        key(
+            "i  I",
+            "Go to the next or previous block in the cell under the cursor. The inspector shows the call stack that \
+             allocated it, with the innermost function first. \"cut at N\" means that the stack is deeper than the N \
+             frames that memlive keeps: 16 by default, up to 64 with --frames.",
+        ),
+        key(
+            "v",
+            "Select a range of memory: press v, then move the cursor to the other end. The inspector adds up what is \
+             in the range. Z fits it to the screen, B shows its history and p finds pointers into it. v or Esc ends \
+             the selection.",
+        ),
+        key(
+            "s",
+            "Solo: show only the blocks of one site, the one with the most memory in the cell under the cursor. If you \
+             color the map by thread, show only the blocks of that thread. Bars then show how much of a cell these \
+             blocks take. Press s again to end it.",
+        ),
         key(
             "W",
-            "walk the heap: glibc's records show every block, also from before tracing, and where free memory is kept.",
+            "Walk the heap: read malloc's own records to find every block, also those from before tracing started, \
+             and to see where free memory is kept. The program is stopped for 1 second at most, or 100 ms when \
+             memlive attaches. If the heap is too large for that, memlive leaves a part of it out and tells you which.",
         ),
-        key("", "The program's threads stand still while it walks: 1 s at most (100 ms for the walk when attaching);"),
-        key("", "a heap too large to walk in that time is left out, named, its blocks from before tracing unknown"),
-        key("A", "walk the whole heap, however long the program then stands still: the status says how long"),
+        key(
+            "A",
+            "Walk the whole heap, no matter how long the program is stopped. The status line shows how long it took.",
+        ),
         key(
             "B",
-            "biography of the cursor's cell: every recorded event that changed it (Events tab, Enter: that moment)",
+            "Show the history of the memory under the cursor: every recorded event that changed it. The list opens in \
+             the Events tab. Press Enter there to go to the moment of an event.",
         ),
         key(
             "p",
-            "who points here: pointers into the block under the hex cursor (or the cell), in memory and registers",
+            "Find out what points here: search the program's memory and registers for pointers to the block under the \
+             cursor.",
         ),
-        key("R", "leak scan: live blocks no pointer reaches from data, stacks and registers (conservative)"),
+        key(
+            "R",
+            "Look for leaks: list the live blocks that nothing points to any more. memlive looks for pointers in the \
+             program's data, stacks and registers. A number that looks like an address counts as a pointer, so a few \
+             leaks can stay hidden.",
+        ),
     ];
     // The program of a core file has ended already.
     if app.core.is_none() {
-        lines.extend([
-            also("One is made by itself as the program exits, unless --no-leak-scan: the Sites tab then"),
-            key("", "shows what each site leaked, and memlive prints a report after you quit"),
-        ]);
+        lines.push(also(
+            "memlive also does this when the program exits, unless you use --no-leak-scan. The Sites tab then shows \
+             how much each site leaked, and memlive prints a report after you quit.",
+        ));
     }
     lines.extend([
-        key("E", "the latest wrong free (double or invalid), with the stacks of the frees: launch mode, nothing lost"),
+        key(
+            "E",
+            "Go to the latest bad free (a double free, or a free of an address that is not a block), with the call \
+             stacks of both frees. This works for programs that memlive started, as long as no events were lost.",
+        ),
         key(
             "/  n  N",
-            "find blocks by size (size 1K-4K, >1M), thread (tid N) or site, pool or mapping name; next, previous",
+            "Search for blocks by size (size 1K-4K, >1M), by thread (tid N), or by the name of a site, pool or \
+             mapping. n and N go to the next and previous match.",
         ),
         key(
             "/ for contents",
-            "find what memory holds: \"text\" (the closing quote may be left out), x:de ad be ef bytes,",
+            "Search the contents of memory for a text (\"text\"), for bytes (x:de ad be ef) or for a number (=42 =-1 \
+             =0x7f00 =2.5). A whole number matches aligned words of 4 and 8 bytes, a number with a point matches a \
+             float or a double. The status line says which block or mapping holds the match. A • marks its cell on \
+             the map, and the hex view shows it in black on gray. Esc stops the search; press it again to remove the \
+             marks.",
         ),
-        key("", "=42 =-1 =0x7f00 a number, as an aligned word of 4 or 8 bytes, =2.5 (with a point) a double or a"),
-        key("", "float. The status names each match by the block or mapping that holds it; a • marks its cell on"),
-        key("", "the map, and the hex view shows its bytes black on gray. Esc stops a search, then ends the marks."),
-        key("", "Only what is in RAM is read. The program runs on meanwhile: what it moves can be missed. In the"),
-        key("", "past, the contents kept with X up to the moment shown are searched"),
+        also(
+            "memlive only searches memory that is in RAM. The program keeps running, so memlive can miss data that it \
+             moves in the meantime. In the past, memlive searches the contents that were saved with X.",
+        ),
         key(
             "M",
-            "minimap of the whole address space under the inspector: an image where the terminal shows them (kitty, sixel), braille dots elsewhere; bright where pages are in RAM",
+            "Show the minimap, a small map of the whole address space, under the inspector. Bright parts are in RAM. \
+             Terminals that can show images (kitty, sixel) get a picture, all others get dots.",
         ),
-        key("d", "take a baseline and color what grew (green) or shrank (orange) since; d again ends it"),
+        key(
+            "d",
+            "Set a baseline. Memory that has grown since then turns green, memory that has shrunk turns orange. Press \
+             d again to end it.",
+        ),
         key(
             "Sites tab: s, Enter",
-            "sort by live bytes, blocks, allocations, temporary ones, growth, growth rate; show",
+            "s sorts by live bytes, blocks, allocations, temporary allocations, growth or growth rate. Enter shows \
+             the site on the map. ↗ marks a site whose memory keeps growing, which can be a leak.",
         ),
-        key("", "a site on the map"),
-        key("Sites tab: l  h", "open a site into its call paths (callers innermost first) / close it; a path"),
-        key("", "marked (cut) went deeper than the frames kept, its outer callers missing"),
-        key("Sites tab: L", "split sites by line: each line of a function that allocates is a site of its own, its"),
-        key("", "callers at their lines too, where the program has debug information (-g); L again joins"),
-        key("", "them. The map's colors and solo follow; the growth curves stay by function"),
-        key("names", "a function shown as an address is in a file that was stripped of its names. They are in a"),
-        key("", "debug file: `memlive doctor PID` says which files lack theirs, and --debuginfod fetches them"),
-        key("Stats tab", "per arena: live, free, in RAM, bloat (free but in RAM), fragmentation, and trim:"),
-        key("", "what malloc_trim(0) would give back of it at the latest heap walk (W); above the table,"),
-        key("", "what watching costs: memlive's own CPU and memory (also at the header's right end, when"),
-        key("", "there is room), its rewind buffer, its limit and where it is (in RAM, memory too)"),
-        key("Malloc tab: ↑ ↓", "what glibc's own records said at the latest heap walk (W), to learn how malloc"),
-        key("", "works and to debug it: its thresholds, each arena's memory and free lists (bins), each"),
-        key("", "thread's cache, and what malloc_trim(0) would give back; ↑ ↓ choose the arena shown"),
+        key(
+            "Sites tab: l  h",
+            "Open a site to see its call paths (who called it, starting with the innermost function), or close it. \
+             \"cut\" means that memlive did not keep the callers further up.",
+        ),
+        key(
+            "Sites tab: L",
+            "Split the sites by line, so that every line that allocates is a site of its own. This needs a program \
+             with debug information (-g). Press L again to join them. Growth is always shown per function.",
+        ),
+        key(
+            "names",
+            "If you see an address instead of a function's name, the names were stripped from that file. \
+             `memlive doctor PID` lists such files, and --debuginfod downloads the names.",
+        ),
+        key(
+            "Stats tab",
+            "Shows the memory of each arena: live, free, in RAM, bloat (freed but still in RAM), fragmentation, and \
+             trim, which is how much malloc_trim(0) would have given back at the latest heap walk (W). The lines \
+             above the table show what memlive itself costs: its CPU time, its memory and its rewind buffer.",
+        ),
+        key(
+            "Malloc tab: ↑ ↓",
+            "Shows how malloc works inside, from the latest heap walk (W): its thresholds, the memory and the free \
+             lists (bins) of each arena, the cache of each thread, and what malloc_trim(0) would give back. ↑ ↓ choose \
+             an arena.",
+        ),
         Line::raw(""),
-        section("Time (live sessions record a rewind buffer; `memlive replay FILE` plays recordings)"),
-        key("space", "pause (look at the past) / play / pause"),
-        key(",  .", "step one event back / forward"),
-        key("<  >", "one second back / forward"),
-        key("(  )", "playback speed ÷2 / ×2"),
-        key("^  $", "start of the recording / end (back to live)"),
-        key("m  '", "set a mark / jump to the next mark (yours, the program's, or an exec)"),
-        key("T", "while paused, hold the timeline still too: it stops growing to the present and stops counting"),
-        key("", "the seconds behind live (collection and recording go on); T again lets it grow"),
-        key("t", "the timeline full screen: a band per curve with its scale, the marks named as far as they fit"),
-        key("  h l  H L  Home End", "move its cursor (it starts at the moment shown) by a column, eight, to an end"),
-        key("  + -  0", "zoom in and out around the cursor, down to 100 ms; the whole session"),
-        key("  '  \"", "the cursor to the next / previous mark"),
-        key("  Enter", "show the cursor's moment (pauses a live session; needs a recording)"),
-        key("  a", "scale each curve from zero, or from its lowest value in view; t or Esc closes"),
-        key("w", "watch the cell under the cursor: playback stops when it changes"),
-        key("", "the rewind buffer takes at most half the free space where it is kept, and where that is RAM,"),
-        key("", "an eighth of the memory available, 1 GiB at most; the processes of -f share those bounds;"),
-        key("", "once full, it keeps the latest part (the timeline title says from when; Stats, what bounds it)"),
-        key("Ctrl+S", "save the rewind buffer as a recording of its own, to replay later: it asks for a new file's"),
-        key("", "name (the program's name and pid are offered) and copies the buffer while the session goes on;"),
-        key("", "with --record, a copy of what the recording holds so far; memlive lists the copies as it exits"),
+        section("Time (memlive records a rewind buffer as it runs; `memlive replay FILE` opens a recording)"),
+        key("space", "Pause, to look at the past. Press it again to play from there."),
+        key(",  .", "Step back or forward by one event."),
+        key("<  >", "Step back or forward by one second."),
+        key("(  )", "Play at half or double the speed."),
+        key("^  $", "Go to the start of the recording, or to its end. In a live session, $ returns to live."),
+        key("m  '", "Set a mark, or jump to the next one. The program can set marks too, and every exec gets one."),
+        key(
+            "T",
+            "While paused, stop the timeline from growing, and stop counting how far you are behind live. memlive \
+             keeps recording. Press T again to let it grow.",
+        ),
+        key("t", "Open the timeline in full screen, with a larger graph for each curve and the names of the marks:"),
+        key("  h l  H L  Home End", "Move the cursor by one column, by eight columns, or to an end."),
+        key("  + -  0", "Zoom in or out at the cursor, down to 100 ms, or show the whole session."),
+        key("  '  \"", "Go to the next or previous mark."),
+        key("  Enter", "Go to the moment under the cursor. This pauses a live session."),
+        key("  a", "Scale each curve from zero, or from its lowest value in view. t or Esc closes the timeline."),
+        key("w", "Watch the cell under the cursor: playback stops when it changes."),
+        also(
+            "The rewind buffer takes 1 GiB at most. It also takes no more than half of the free disk space or, if it \
+             is kept in RAM, an eighth of the available memory. With -f, all processes share this limit. When the \
+             buffer is full, its oldest part is dropped. The title of the timeline says where it starts.",
+        ),
+        key(
+            "Ctrl+S",
+            "Save the rewind buffer as a recording, to replay it later. memlive asks for a file name, and the session \
+             goes on while it saves. With --record, this saves a copy of the recording so far.",
+        ),
         Line::raw(""),
         section("Hex view"),
-        key("h j k l / arrows", "move by a byte / a line"),
-        key("Shift+arrows, H J K L", "move by a word of 8 bytes / 8 lines"),
-        key("f  Enter", "follow the pointer the cursor is on, to the byte it names: an underlined word, which"),
-        key("", "points into a mapping, drawn in the color of what it points to"),
-        key("Backspace", "return from a followed pointer"),
-        key("g <addr|name>", "go to an address, a function or a variable"),
+        key("h j k l / arrows", "Move by one byte or line."),
+        key("Shift+arrows, H J K L", "Move by 8 bytes or 8 lines."),
         key(
-            "/  n  N",
-            "find contents (\"text\", x:de ad, =42), whose bytes are then black on gray, or a block; next, previous",
+            "f  Enter",
+            "Follow the pointer under the cursor. Pointers are underlined, in the color of what they point to.",
         ),
-        key("X", "keep the lines on screen in the recording, at a new mark (see X above)"),
-        key("x  Esc", "close the hex view"),
-        key("", "each byte of a live block has the block's color behind it, darker, as the map colors it (c);"),
-        key("", "glibc's chunk headers, the size words between blocks, are dimmed"),
-        key("", "the inspector reads the bytes from the cursor on as integers of 1 to 8 bytes, a double and a"),
-        key("", "C string; for a pointer, it and the line under the view name the block it points into"),
-        also("in the past (a replay, or paused) it shows the latest contents kept with X, at or before the"),
-        key("", "moment shown, that cover the cursor; the title names their mark and how long before that"),
-        key("", "moment they were kept"),
+        key("Backspace", "Go back to the pointer that you followed."),
+        key("g <addr|name>", "Go to an address, a function or a variable."),
+        key("/  n  N", "Search for contents (\"text\", x:de ad, =42) or for a block. Matches are black on gray."),
+        key("X", "Save the contents on the screen to the recording, at a new mark (see X above)."),
+        key("x  Esc", "Close the hex view."),
+        also(
+            "Behind each byte is the color of its block, as on the map (c). The headers that glibc writes between the \
+             blocks are dimmed.",
+        ),
+        also(
+            "The inspector shows the bytes at the cursor as whole numbers of 1 to 8 bytes, as a double and as text. If \
+             they are a pointer, it names the block that the pointer points to.",
+        ),
+        also(
+            "In the past, the hex view shows the latest contents that were saved with X. Its title says when they \
+             were saved.",
+        ),
         Line::raw(""),
-        section("Mappings / Threads / Events / Help"),
-        key("j k PgUp PgDn Home End", "move / scroll"),
-        key("", "where the screen has no room for every column of a table, the border under it gives what the"),
-        key("", "columns left out say of the selected row"),
-        key("f (Events)", "filter the log or the biography shown: kinds (map unmap prot remap discard thread stack"),
-        key("", "process mark lost alloc free realloc pool walk contents; vm, heap), t TID, a range (0xA-0xB,"),
-        key("", "0xA+16K), cell (the cursor's, wherever it moves); Esc clears it. The log keeps changes to"),
-        key("", "mappings and threads; B then reads the range's whole history, allocations included, from the"),
-        key("", "recording"),
-        key("s (Mappings)", "cycle the sort order: address, size, RSS, swap"),
-        key("Enter (Mappings)", "show the selected mapping on the map"),
+        section("Mappings, Threads, Events and Help"),
+        key("j k PgUp PgDn Home End", "Move or scroll."),
+        also("If some columns don't fit on the screen, the border below the table shows them for the selected row."),
+        key(
+            "f (Events)",
+            "Show only some events. Type one or more kinds (map unmap prot remap discard thread stack process mark \
+             lost alloc free realloc pool walk contents; vm, heap), a thread (t TID), a range (0xA-0xB, 0xA+16K), or \
+             cell for the memory under the cursor. Esc removes the filter. The list only holds changes to mappings \
+             and threads. To see the allocations in a range as well, press B.",
+        ),
+        key("s (Mappings)", "Sort by address, size, RSS or swap."),
+        key("Enter (Mappings)", "Show the selected mapping on the map."),
         Line::raw(""),
-        section("Processes (start memlive with -f to follow the child processes the program starts)"),
-        key("P", "show the next process at the same moment; the bar above the header lists them (● live,"),
-        key("", "❚❚ at a moment of the past, ■ exited by then, ○ not started yet then)"),
-        key("", "one clock for all: times count from the first process's start, every timeline spans them all,"),
-        key("", "and pausing, moving in time or playing moves every process with the one shown"),
-        also("each child has its own rewind buffer; a forked child opens on its parent's view (the"),
-        key("", "copy-on-write view compares them); `memlive replay A.mlvr B.mlvr` shows recordings the same way"),
+        section("Processes (start memlive with -f to follow child processes)"),
+        key(
+            "P",
+            "Switch to the next process, at the same moment. The top line lists all processes: ● live, ❚❚ in the past, \
+             ■ already exited, ○ not started yet.",
+        ),
+        also(
+            "All processes share one clock, which starts with the first process. When you pause, play or move in \
+             time, you do it for all of them.",
+        ),
+        also(
+            "Each child has its own rewind buffer. A forked child opens with the same view as its parent, so that you \
+             can compare the two. `memlive replay A.mlvr B.mlvr` shows several recordings in the same way.",
+        ),
         Line::raw(""),
         section("Mouse"),
-        key("click", "a tab's title or a process in the bar: show it"),
-        also("the map, the minimap, a byte of the hex view: move the cursor there"),
-        also("a row of a list: select it; a column's title: sort by it, if s can"),
-        also("a site or a thread in the legend: solo it; the ▸ by a site: its call paths"),
-        also("a key named on the last line, on the timeline's border or in a tour's hint: press it"),
-        key("", "(but not the last line's q)"),
-        also("the timeline: show that moment or that mark, paused; its right end is the present"),
-        key("double click", "a row, the map, a byte, the full-screen timeline: what Enter does there"),
-        key("drag", "the map: select from where it began (as v); a timeline: go through time"),
-        key("wheel", "the map: zoom in or out at the cell under the pointer, and at that cell again while the"),
-        key("", "pointer stays still, as Enter and - do at the cursor"),
-        also("lists: scroll; the full-screen timeline: zoom at the moment under the pointer"),
-        key("Shift+wheel", "scroll by a page, the map too; the full-screen timeline: go through time. Alt does the"),
-        key("", "same, where the terminal keeps Shift for itself"),
-        also("Shift selects text in most terminals; with MEMLIVE_NO_MOUSE=1 the mouse stays the"),
-        key("", "terminal's (in tmux, mouse events need `mouse on`)"),
+        key("click", "A tab, or a process in the top line: show it."),
+        also("The map, the minimap, or a byte in the hex view: move the cursor there."),
+        also("A row in a list: select it. The title of a column: sort by it."),
+        also("A site or thread in the legend: solo it. The ▸ next to a site: show its call paths."),
+        also(
+            "A key on the last line, on the border of the timeline or in a hint of the demo: press it. Only q on the \
+             last line does nothing.",
+        ),
+        also("The timeline: go to that moment or mark. The right end is the present."),
+        key("double click", "The same as Enter at that place."),
+        key("drag", "On the map: select a range, as with v. On a timeline: move through time."),
+        key("wheel", "On the map: zoom in or out under the pointer. In a list: scroll."),
+        also("In the full-screen timeline: zoom in or out under the pointer."),
+        key(
+            "Shift+wheel",
+            "Scroll by a page, on the map too. In the full-screen timeline: move through time. If your terminal uses \
+             Shift for itself, use Alt.",
+        ),
+        also(
+            "In most terminals, hold Shift to select text. MEMLIVE_NO_MOUSE=1 turns the mouse off in memlive. In \
+             tmux, the mouse only works with `mouse on`.",
+        ),
         Line::raw(""),
         section("Everywhere"),
         key("1-8, Tab, Shift+Tab", &tabs),
-        key("?", "this help; on it, ? or Esc goes back to the tab it was opened from"),
-        key("space", "pause the display (data keeps being collected)"),
-        key("S", "save the screen as it is as a picture, .svg or .html, which any browser shows; memory"),
-        key("", "contents kept with X are left out of it"),
-        key("y", "copy what the cursor is on, or the selected row: an address, a block, a call stack, or the"),
-        key("", "command that has gdb stop when the block changes; the last line asks which"),
-        also("it goes to the terminal's clipboard (OSC 52), as one line. No terminal says whether it took it:"),
-        key("", "if a paste brings nothing, it may need a setting to; a tmux before 3.2, or one that memlive"),
-        key("", "writes to over ssh, needs `set -s set-clipboard on`"),
-        key("Esc", "cancel a prompt, stop a search, clear the message"),
-        key("q, Ctrl+C", "quit (a launched program is terminated)"),
-        key("; :", "in `memlive demo`, a guided tour with programs of its own: go on, and the hint before"),
+        key("?", "Show this help. Press ? or Esc to go back."),
+        key("space", "Pause the display. memlive keeps collecting data."),
+        key(
+            "S",
+            "Save the screen as a picture (.svg or .html), which any browser can open. Contents that were saved with X \
+             are left out.",
+        ),
+        key(
+            "y",
+            "Copy something: an address, a block, a call stack, or a gdb command that stops when the block changes. \
+             memlive asks which one you want.",
+        ),
+        also(
+            "The text goes to the clipboard of your terminal (OSC 52). If you can't paste it, the terminal may need a \
+             setting that allows this. tmux needs `set -s set-clipboard on` if it is older than 3.2 or if memlive runs \
+             over ssh.",
+        ),
+        key("Esc", "Cancel a prompt, stop a search, or clear the message."),
+        key("q, Ctrl+C", "Quit. If memlive started the program, the program ends too."),
+        key("; :", "In the demo: go to the next step, or back to the previous one."),
     ]);
-    let width = area.width.saturating_sub(2) as usize;
-    let lines = if lines.iter().all(|line| line.width() <= width) { lines } else { joined_lines(lines) };
+    let width = usize::from(area.width.saturating_sub(2)).min(WIDEST);
     let lines = session.into_iter().chain(lines);
     let text = Text::from(match area.width {
         // Narrower than the column of keys, it shows nothing to read, and
@@ -419,36 +525,4 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         " help · ? Esc back ".to_string()
     };
     f.render_widget(Paragraph::new(text).block(table_block(title, area.width)).scroll((app.help.scroll, 0)), area);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_sentence_over_several_lines_becomes_one() {
-        let under =
-            |key: &str, text: &str| Line::from(vec![Span::raw(format!("  {key:<3} ")), Span::raw(text.to_string())]);
-        let full = "a line as long as the columns it was broken for let it become, which goes on in the";
-        let lines = vec![
-            under("k", full),
-            under("", full),
-            under("", "next. A short line ends it."),
-            under("", "what follows a short line: not joined"),
-            under("l", full),
-            under("m", "another key"),
-            under("n", full),
-            under("", "something new under the same key").left_aligned(),
-        ];
-        let text: Vec<String> = joined_lines(lines).iter().map(|l| l.to_string()).collect();
-        let wanted = [
-            format!("  k   {full} {full} next. A short line ends it."),
-            "      what follows a short line: not joined".to_string(),
-            format!("  l   {full}"),
-            "  m   another key".to_string(),
-            format!("  n   {full}"),
-            "      something new under the same key".to_string(),
-        ];
-        assert_eq!(text, wanted);
-    }
 }

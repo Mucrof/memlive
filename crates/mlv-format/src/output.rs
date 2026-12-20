@@ -81,8 +81,8 @@ fn open_as(path: &Path, existing: Existing, owner: Option<(u32, u32)>, program_o
         Ok(opened) => opened,
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => bail!("{} exists already", path.display()),
         Err(e) if is_a_link(&e) => bail!(
-            "{} is a symbolic link, which memlive does not write through: name the file it points to, or remove the \
-             link",
+            "{} is a symbolic link, and memlive does not write through links. Give the file that it points to, or \
+             remove the link",
             path.display()
         ),
         // Opened without waiting, a named pipe that nothing reads fails, as
@@ -91,7 +91,10 @@ fn open_as(path: &Path, existing: Existing, owner: Option<(u32, u32)>, program_o
             let fifo = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_fifo());
             match (program_output, fifo) {
                 (true, true) => {
-                    bail!("{} is a named pipe that nothing reads yet: start its reader first", path.display())
+                    bail!(
+                        "{} is a named pipe, but no program is reading from it yet. Start that program first",
+                        path.display()
+                    )
                 }
                 (true, false) => bail!("{} is a socket or a device that is not there", path.display()),
                 (false, _) => bail!("{} is a named pipe, a socket or a device, not a regular file", path.display()),
@@ -102,7 +105,7 @@ fn open_as(path: &Path, existing: Existing, owner: Option<(u32, u32)>, program_o
                 Some((uid, _)) if is_root() && uid != 0 => format!(" as user {uid}, for whom memlive writes it"),
                 _ => String::new(),
             };
-            return Err(e).with_context(|| format!("opening {}{who}", path.display()));
+            return Err(e).with_context(|| format!("cannot open {}{who}", path.display()));
         }
     };
     check(&file, path, created, existing, owner, program_output)?;
@@ -121,7 +124,7 @@ fn check(
     owner: Option<(u32, u32)>,
     program_output: bool,
 ) -> Result<()> {
-    let m = file.metadata().with_context(|| format!("checking {}", path.display()))?;
+    let m = file.metadata().with_context(|| format!("cannot check {}", path.display()))?;
     let kind = m.file_type();
     if program_output && (kind.is_char_device() || kind.is_fifo()) {
         // Opened with the user's identity: one they may write themselves,
@@ -131,8 +134,8 @@ fn check(
     }
     if program_output && kind.is_block_device() {
         bail!(
-            "{} is a block device, whose bytes are a disk's: a program's output goes to a regular file, a character \
-             device such as a terminal, or a named pipe",
+            "{} is a block device (a disk). Give a regular file, a terminal or another character device, or a named \
+             pipe",
             path.display()
         );
     }
@@ -142,27 +145,27 @@ fn check(
     // Another name would be another place the bytes show up: a hard link
     // to a file of the system, made where the user can write.
     if m.nlink() != 1 {
-        bail!("{} has {} names (hard links): memlive writes only to a file with one", path.display(), m.nlink());
+        bail!("{} has {} names (hard links), and memlive only writes to files with one", path.display(), m.nlink());
     }
     // A file that was there already must be the user's: root works for
     // itself when no one else asked.
     let uid = owner.map_or(0, |(uid, _)| uid);
     if !created && is_root() && m.uid() != uid {
         bail!(
-            "{} belongs to user {}, not to user {uid}, for whom memlive writes it: remove it, or name another file",
+            "{} belongs to user {}, but memlive writes it for user {uid}. Remove it, or give another file",
             path.display(),
             m.uid()
         );
     }
     blocking(file);
     if existing == Existing::Replace && !created {
-        file.set_len(0).with_context(|| format!("emptying {}", path.display()))?;
+        file.set_len(0).with_context(|| format!("cannot empty {}", path.display()))?;
     }
     if let Some((uid, gid)) = owner
         && m.uid() != uid
     {
         std::os::unix::fs::fchown(file, Some(uid), Some(gid))
-            .with_context(|| format!("handing {} to user {uid}", path.display()))?;
+            .with_context(|| format!("cannot give {} to user {uid}", path.display()))?;
     }
     Ok(())
 }
@@ -519,7 +522,7 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
         let started = std::time::Instant::now();
         let e = open_program_output(&fifo, None).expect_err("a pipe nothing reads");
-        assert!(format!("{e:#}").contains("nothing reads"), "{e:#}");
+        assert!(format!("{e:#}").contains("no program is reading"), "{e:#}");
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
         let mut reader = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&fifo).unwrap();
         open_program_output(&fifo, None).unwrap().write_all(b"printed").unwrap();

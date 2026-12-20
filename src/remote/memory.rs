@@ -96,7 +96,7 @@ impl RemoteMemory {
             }
             let asked = page.asked.as_ref().map_or(Duration::ZERO, |(at, _)| at.elapsed());
             // What a line of the hex view has room for.
-            return Err(format!("not here yet ({:.1} s)", asked.as_secs_f64()));
+            return Err(format!("still loading ({:.1} s)", asked.as_secs_f64()));
         }
         page.known.as_ref().map_or(Err(GONE.into()), |(_, known)| known.clone())
     }
@@ -108,7 +108,7 @@ impl Page {
         let Some((_, answer)) = &self.asked else { return false };
         let known = match answer.recv_timeout(time) {
             Ok(Reply::Memory(bytes)) => bytes,
-            Ok(_) => Err("an unexpected answer from the collector".into()),
+            Ok(_) => Err("memlive serve sent an unexpected answer".into()),
             Err(mpsc::RecvTimeoutError::Timeout) => return false,
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(GONE.into()),
         };
@@ -189,7 +189,7 @@ mod tests {
             let frame = Instant::now();
             match word(&memory, 0x1000) {
                 Ok(n) => shown.push(n),
-                Err(e) => assert!(shown.is_empty() && e.starts_with("not here yet"), "{shown:?}: {e}"),
+                Err(e) => assert!(shown.is_empty() && e.starts_with("still loading"), "{shown:?}: {e}"),
             }
             longest = longest.max(frame.elapsed());
             std::thread::sleep(Duration::from_millis(20));

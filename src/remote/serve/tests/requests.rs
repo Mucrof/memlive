@@ -187,7 +187,8 @@ fn a_viewers_copy_is_bounded_as_its_mark_and_refused_to_it_alone() {
     };
     let refused = refusals(&mut first_reader);
     assert_eq!(refused.len(), 2, "{refused:?}");
-    let label = format!("serve refused a label of {} bytes: at most {MARK_LABEL_MAX}", MARK_LABEL_MAX + 1);
+    let label =
+        format!("memlive serve refused a label of {} bytes (the maximum is {MARK_LABEL_MAX})", MARK_LABEL_MAX + 1);
     assert_eq!(refused[0], format!("{}: {label}", mlv_core::contents::NOT_KEPT));
     assert!(refused[1].starts_with(mlv_core::contents::NOT_KEPT) && refused[1].contains("serve refused the range"));
     assert_eq!(refusals(&mut second_reader), Vec::<String>::new(), "the other viewer was told of them");
@@ -236,7 +237,7 @@ fn a_copy_refused_is_said_to_its_viewer_alone() {
             assert_eq!(from, pid);
             assert_eq!(
                 text,
-                format!("{} at busy: still copying the one asked for before", mlv_core::contents::NOT_KEPT)
+                format!("{} at busy: memlive serve is still copying the last contents", mlv_core::contents::NOT_KEPT)
             );
         }
         other => panic!("the viewer that asked was not told: {other:?}"),
@@ -374,7 +375,7 @@ fn a_viewer_searches_memory_in_steps() {
             _ => None,
         })
     };
-    for (what, why) in [(vec![], "nothing to look for"), (vec![0; 60 << 10], "61440 bytes are too many")] {
+    for (what, why) in [(vec![], "there is nothing to search for"), (vec![0; 60 << 10], "61440 bytes are too many")] {
         let refused = ask(Request::Search { id: 1, what: Pattern::Bytes(what), from: 0, limit: 10 });
         assert!(matches!(&refused, Reply::Found(Err(e)) if e.starts_with(why)), "{refused:?}");
     }
@@ -493,7 +494,7 @@ fn requests_are_answered_when_the_program_ends() {
         ended,
         [format!("{}: {ENDED}", mlv_core::MARK_NOT_SET), format!("{} at after: {ENDED}", mlv_core::contents::NOT_KEPT)]
     );
-    assert!(matches!(&replies[&102], Reply::Reach(Err(e)) if e.contains("does not serve")), "{:?}", replies[&102]);
+    assert!(matches!(&replies[&102], Reply::Reach(Err(e)) if e.contains("does not collect")), "{:?}", replies[&102]);
     assert!(refused.as_ref().is_some_and(|t| t.starts_with(mlv_core::MARK_NOT_SET)), "{refused:?}");
     drop((stream, reader, writer));
     server.join().unwrap().unwrap();

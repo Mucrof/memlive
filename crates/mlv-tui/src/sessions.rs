@@ -290,7 +290,7 @@ impl Processes {
                             // collectors wait for when they stop.
                             drop(app);
                             f.unfollow(pid);
-                            Err(format!("no thread to pass its stream on: {e}"))
+                            Err(format!("cannot start a thread for its data: {e}"))
                         }
                     },
                     other => other,
@@ -338,7 +338,7 @@ impl Processes {
                 if !self.told_follow {
                     self.told_follow = true;
                     let text = format!(
-                        "process {} started child process {} ({}); start memlive with -f to follow children",
+                        "process {} started child process {} ({}). To watch child processes too, start memlive with -f",
                         p.parent, p.child, p.name
                     );
                     self.list[self.active].app.set_status(text);
@@ -361,8 +361,8 @@ impl Processes {
                 if !self.told_limit {
                     self.told_limit = true;
                     let text = format!(
-                        "not following child process {} ({}), nor later ones while {MAX_PROCESSES} processes are \
-                         shown (one that ended makes room {} s after)",
+                        "not following child process {} ({}): memlive already shows {MAX_PROCESSES} processes. When \
+                         one of them ends, there is room again after {} s",
                         p.child,
                         p.name,
                         KEEP_ENDED.as_secs()
@@ -394,19 +394,19 @@ impl Processes {
                 let from = if app.from_fork {
                     "from its fork".to_string()
                 } else {
-                    format!("from {late:.2} s after it was reported")
+                    format!("from {late:.2} s after its start")
                 };
                 let traced_only = app.traced_only;
                 self.list.push(Process::new(app, rx));
                 self.sync_focus();
                 if traced_only {
                     format!(
-                        "child process {pid} ({}) had ended when memlive came to follow it: its session shows what \
-                         was traced from its fork (P switches between processes)",
+                        "child process {pid} ({}) ended before memlive could follow it. Its session shows what \
+                         memlive traced since the fork (P: switch processes)",
                         p.name
                     )
                 } else {
-                    format!("following child process {pid} ({}) {from}: P switches between processes", p.name)
+                    format!("following child process {pid} ({}) {from} (P: switch processes)", p.name)
                 }
             }
             Err(why) => format!("cannot follow child process {pid} ({}): {why}", p.name),
@@ -450,7 +450,7 @@ impl Processes {
             let shown = self.shown();
             // One left open takes no more keys, and would hide the status.
             shown.prompt = None;
-            shown.set_status(format!("ending {name}: it is killed if it has not exited in a second"));
+            shown.set_status(format!("stopping {name}. If it has not exited after a second, memlive kills it"));
         }
     }
 
@@ -647,7 +647,8 @@ impl Processes {
             && at < start
         {
             text.push_str(&format!(
-                ": it started at +{:.3}s, after the moment shown (+{:.3}s), so every process now shows its start",
+                ". It started at +{:.3}s, after the moment shown (+{:.3}s), so memlive now shows all processes at \
+                 its start",
                 app.timeline.rel(start),
                 app.timeline.rel(at)
             ));
@@ -685,9 +686,9 @@ impl Processes {
                 self.switch(1);
             } else {
                 let text = if app.live().children().is_empty() {
-                    "only one process is shown (with -f, memlive follows the child processes it starts)"
+                    "there is only one process. To follow child processes too, start memlive with -f"
                 } else {
-                    "its child processes are not followed: start memlive with -f to follow them"
+                    "memlive is not following its child processes. To follow them, start memlive with -f"
                 };
                 self.list[self.active].app.set_status(text);
             }

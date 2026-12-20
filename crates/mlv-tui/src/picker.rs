@@ -268,7 +268,8 @@ impl Picker {
             Line::from(vec![Span::styled(" filter: ", bold), Span::raw(self.filter.clone()), Span::raw("▏")])
         } else {
             Line::from(Span::styled(
-                " ↑↓ jk move  Enter watch  s by memory / by growth  / filter  q quit  · growth dim: seen under 10 s",
+                " ↑↓ jk move  Enter watch  s by memory / by growth  / filter  q quit  · dim growth: less than 10 s \
+                 of data",
                 dim,
             ))
         };

@@ -19,19 +19,19 @@ use crate::rewind::invoking_user;
 const EXAMPLES: &str = "\
 Examples:
   memlive demo                            learn memlive step by step, with example programs
-  memlive run -- ./server --port 8080     start a program and watch it, without root
+  memlive run -- ./server --port 8080     start a program and watch it (no root needed)
   memlive top                             pick a running process from a list
-  sudo memlive attach 1234                watch a running process, its allocations too
-  memlive run --record s.mlvr -- ./prog   keep the session in a recording
-  memlive record -o s.mlvr -- ./prog      record without the interface
+  sudo memlive attach 1234                watch a running process and its allocations
+  memlive run --record s.mlvr -- ./prog   watch a program and save the session
+  memlive record -o s.mlvr -- ./prog      record a program without the interface
   memlive view -- ssh HOST memlive serve --stdio 1234
                                           watch a process on another machine
-  memlive replay s.mlvr                   replay a recording
-  memlive repair s.mlvr                   make a damaged or cut recording whole
-  memlive core core.1234                  look at a program's memory as a crash left it
-  memlive export s.mlvr --format html     a report of it that any browser opens
-  memlive export s.mlvr --format pprof    the live heap per call stack, for pprof
-  memlive doctor                          what memlive can see on this machine";
+  memlive replay s.mlvr                   open a recording
+  memlive repair s.mlvr                   repair a damaged recording
+  memlive core core.1234                  look at a core file after a crash
+  memlive export s.mlvr --format html     create a report that opens in any browser
+  memlive export s.mlvr --format pprof    export the live heap for pprof
+  memlive doctor                          check what memlive can do on this machine";
 
 /// The lessons under `memlive demo --help`.
 #[cfg(feature = "collect")]
@@ -45,7 +45,7 @@ fn demo_lessons() -> String {
 #[command(
     name = "memlive",
     version,
-    about = "Live, zoomable memory-layout viewer for Linux processes",
+    about = "See the memory of a Linux process live, as a map that you can zoom into",
     after_help = EXAMPLES
 )]
 pub(super) struct Cli {
@@ -73,19 +73,20 @@ pub(super) enum Command {
     #[cfg(feature = "collect")]
     /// Watch a running process.
     ///
-    /// Works without root for processes of the same user: the address-space
-    /// map comes from `/proc/<pid>/maps`, which needs only read access.
-    /// Allocations are traced only as root: by the preload agent, loaded into
-    /// the program (well under a microsecond per call), or with eBPF uprobes
-    /// (a few microseconds per call) where the agent cannot be loaded, or
-    /// with `--alloc-via uprobes`.
+    /// You don't need root to watch your own processes. memlive then reads /proc
+    /// and shows the mappings, the pages and the threads. To see allocations too,
+    /// run memlive as root. It then loads a small library, the agent, into the
+    /// program, which costs well under a microsecond per call. If that is not
+    /// possible, or with `--alloc-via uprobes`, memlive uses eBPF, which costs a
+    /// few microseconds per call.
     #[command(after_help = "\
 Examples:
-  memlive attach 1234                     the mappings and pages of process 1234
-  sudo memlive attach 1234                its allocations too, through the agent or uprobes
-  memlive attach --record s.mlvr 1234     keep the session in a recording")]
+  memlive attach 1234                     show the mappings and pages of process 1234
+  sudo memlive attach 1234                show its allocations too
+  memlive attach --record s.mlvr 1234     save the session in a recording")]
     Attach {
-        /// Process id to watch; without one, pick it from a list, as `top`.
+        /// The process to watch. Without it, memlive shows a list to pick from,
+        /// like `top`.
         pid: Option<u32>,
         #[command(flatten)]
         poll: PollArgs,
@@ -95,11 +96,11 @@ Examples:
         site_rule: SiteArgs,
     },
     #[cfg(feature = "collect")]
-    /// Pick a process to watch from a list, by memory or by growth.
+    /// Pick a running process from a list.
     ///
-    /// Lists your processes (every process as root) with their resident
-    /// memory and its growth over the last ten seconds; Enter watches the
-    /// one selected, as `attach` would, with the options given here.
+    /// Shows your processes (or all processes, if you are root) with their memory,
+    /// and how much it grew in the last ten seconds. Select one and press Enter to
+    /// watch it. The options are the same as for `attach`.
     Top {
         #[command(flatten)]
         poll: PollArgs,
@@ -109,20 +110,21 @@ Examples:
         site_rule: SiteArgs,
     },
     #[cfg(feature = "collect")]
-    /// Start a program and watch it from its first instruction, like strace.
+    /// Start a program and watch it from the beginning.
     ///
-    /// The program's stdin is /dev/null and its output is discarded unless
-    /// --program-output is given, because the interface owns the terminal.
-    /// Quitting memlive terminates the program.
+    /// memlive needs the terminal for its interface, so the program gets no input
+    /// (/dev/null), and what it prints is thrown away unless you use
+    /// --program-output. When you quit memlive, the program is stopped.
     #[command(after_help = "\
 Examples:
-  memlive run -- python3 script.py                 watch a program from its first instruction
-  memlive run --program-output out.log -- ./prog   keep what the program prints
-  memlive run -f -- make -j4                       follow the children it starts too
-  memlive run --record s.mlvr -- ./prog            keep the session in a recording")]
+  memlive run -- python3 script.py                 watch a program from the beginning
+  memlive run --program-output out.log -- ./prog   save what the program prints
+  memlive run -f -- make -j4                       watch its child processes too
+  memlive run --record s.mlvr -- ./prog            save the session in a recording")]
     Run {
-        /// Append the program's stdout and stderr to this file, or write
-        /// them to this terminal, /dev/null or named pipe.
+        /// Append everything the program prints to this file.
+        ///
+        /// It can also be a terminal, /dev/null or a named pipe.
         #[arg(long, value_name = "FILE")]
         program_output: Option<PathBuf>,
         /// Refused: `-o` names the file a command writes, a recording in
@@ -138,79 +140,85 @@ Examples:
         site_rule: SiteArgs,
         #[command(flatten)]
         launch: LaunchArgs,
-        /// The program and its arguments (put them after `--`).
+        /// The program and its arguments, after `--`.
         #[arg(required = true, trailing_var_arg = true)]
         command: Vec<OsString>,
     },
     #[cfg(feature = "collect")]
-    /// Record a process without the interface.
+    /// Record a process without showing the interface.
     ///
-    /// Records as long as the process runs, for --duration, or until
-    /// Ctrl-C. Give a process with -p, or a program to start after `--`, as
-    /// `run` does (it is terminated when recording stops). Replay the file
-    /// with `memlive replay`.
+    /// Records until the process ends, until --duration is over, or until you press
+    /// Ctrl-C. Use -p to record a running process, or give a program to start after
+    /// `--`. If memlive started the program, it stops it when the recording ends.
+    /// Open the file with `memlive replay`.
     #[command(after_help = "\
 Examples:
   memlive record -o s.mlvr -- ./prog               record a program from its start
   sudo memlive record -p 1234 -o s.mlvr --duration 10m
                                                    record a running process for ten minutes
   memlive record -o s.mlvr --keep-last 5m --save-on rss>2G -- ./prog
-                                                   keep the five minutes before RSS passes 2 GiB")]
+                                                   save the last five minutes once the program
+                                                   uses more than 2 GiB of RAM")]
     Record {
-        /// Process id to record, instead of starting a program.
+        /// Record this running process instead of starting a program.
         #[arg(long, short = 'p', value_name = "PID", required_unless_present = "command")]
         pid: Option<u32>,
-        /// The recording to write.
+        /// The file for the recording.
         #[arg(long, short = 'o', value_name = "FILE")]
         output: PathBuf,
-        /// Stop after this long, e.g. 90s, 10m or 1h.
+        /// Stop after this time, for example 90s, 10m or 1h.
         #[arg(long, value_name = "DURATION", value_parser = parse_duration_arg)]
         duration: Option<Duration>,
-        /// Append a started program's stdout and stderr to this file, or
-        /// write them to this terminal, /dev/null or named pipe.
+        /// Append everything the program prints to this file.
+        ///
+        /// It can also be a terminal, /dev/null or a named pipe.
         #[arg(long, value_name = "FILE")]
         program_output: Option<PathBuf>,
-        /// What to keep: every event; only the heap blocks --thread, --site
-        /// and --min-alloc select, with everything else; or only a snapshot
-        /// of the program's memory every --every, for programs watched for
-        /// hours or days (a replay then steps from one snapshot to the next).
+        /// How much to record.
         #[arg(long, value_enum, default_value_t = Level::Full)]
         level: Level,
-        /// How often the snapshots level takes one.
+        /// How often `--level snapshots` takes a snapshot.
         #[arg(long, value_name = "DURATION", value_parser = parse_duration_arg, default_value = "10s")]
         every: Duration,
-        /// At the filtered level, keep the blocks this thread allocates
-        /// (repeat it for several threads); their frees are kept whoever
-        /// frees them.
+        /// With `--level filtered`, record the blocks that this thread allocates.
+        ///
+        /// memlive also records when they are freed, no matter which thread frees
+        /// them. Repeat the option for more threads.
         #[arg(long = "thread", value_name = "TID")]
         threads: Vec<u32>,
-        /// At the filtered level, keep the blocks allocated through this
-        /// function: its name as `g` takes one (exactly, or the end of a
-        /// qualified name, else part of a name); repeat it for several.
+        /// With `--level filtered`, record the blocks that this function allocates.
+        ///
+        /// Give the exact name of the function, the end of its full name, or any
+        /// part of it. Repeat the option for more functions.
         #[arg(long = "site", value_name = "FUNCTION")]
         sites: Vec<String>,
-        /// The flight recorder: keep only the latest DURATION (e.g. 10m), and
-        /// write a recording only when a trigger given with --save-on fires:
-        /// the DURATION before it and --after after it, to the file given
-        /// with -o (then NAME-2.mlvr and so on, one per trigger).
+        /// Only keep the last part of the session, for example 10m, and save it
+        /// when something happens.
+        ///
+        /// Use --save-on to say what that is. memlive then saves this much time
+        /// before it, and --after after it, to the file given with -o. The next
+        /// times, it saves to NAME-2.mlvr, NAME-3.mlvr and so on.
         #[arg(long, value_name = "DURATION", value_parser = parse_duration_arg)]
         keep_last: Option<Duration>,
-        /// With --keep-last, what saves the recording (repeat for several):
-        /// rss>SIZE (the program's resident memory), heap>SIZE (its live heap),
-        /// site:NAME>SIZE (one site's live bytes, NAME as --site takes it),
-        /// mark or mark:LABEL (a mark the program sets), signal (SIGUSR1 to
-        /// memlive), crash (the program ends by a signal), exit (it ends).
-        /// Without it: crash and signal. A limit fires when crossed upwards.
+        /// With --keep-last, when to save: rss>SIZE, heap>SIZE, site:NAME>SIZE,
+        /// mark, mark:LABEL, signal, crash or exit (default: crash and signal).
+        ///
+        /// rss>SIZE: the program uses more than SIZE of RAM. heap>SIZE: its live
+        /// heap is larger than SIZE. site:NAME>SIZE: one allocation site has more
+        /// than SIZE (NAME works as for --site). mark or mark:LABEL: the program
+        /// sets a mark. signal: memlive receives SIGUSR1. crash: a signal ends the
+        /// program. exit: the program ends. Repeat the option for several of them.
         #[arg(long = "save-on", value_name = "TRIGGER", requires = "keep_last")]
         save_on: Vec<String>,
-        /// With --keep-last, how long to go on recording after a trigger
-        /// before saving (default 5s).
+        /// With --keep-last, how long to go on recording before saving (default:
+        /// 5s).
         #[arg(long, value_name = "DURATION", value_parser = parse_duration_arg, requires = "keep_last")]
         after: Option<Duration>,
-        /// Append each message of the recording to this file as it comes,
-        /// with the time: what collection lost, the collectors' warnings and
-        /// failures, and changes of the collection method. They are printed
-        /// as they come and kept in the recording too.
+        /// Append every message to this file, with the time.
+        ///
+        /// Messages are about lost events, warnings, errors, and changes in how
+        /// memlive collects its data. memlive also prints them, and stores them in
+        /// the recording.
         #[arg(long, value_name = "FILE")]
         log: Option<PathBuf>,
         #[command(flatten)]
@@ -219,37 +227,35 @@ Examples:
         site_rule: SiteArgs,
         #[command(flatten)]
         launch: LaunchArgs,
-        /// The program to start and its arguments (put them after `--`).
+        /// The program to start and its arguments, after `--`.
         #[arg(trailing_var_arg = true, conflicts_with = "pid")]
         command: Vec<OsString>,
     },
     #[cfg(feature = "collect")]
-    /// Collect for a viewer in another terminal (`memlive view`).
+    /// Collect data for a viewer in another terminal.
     ///
-    /// To watch a running process as root, run this with sudo (eBPF and
-    /// stopping threads need root), then `memlive view SOCKET` as yourself:
-    /// the interface then has your terminal and environment, and keeps its
-    /// files as you. Or name a program to start, without root as with
-    /// `run`: it keeps this terminal, which suits interactive programs (a
-    /// shell, Python), and starts once the first viewer connects. Several
-    /// viewers can connect, one after the other or at once: one that
-    /// connects later starts from the state the program is in. Serve ends
-    /// when the last viewer quits, and stops a program it started, as
-    /// quitting `run` does, unless --stay keeps it collecting for a viewer
-    /// to come back. With -f, the viewers follow the program's children
-    /// through serve.
+    /// Use this to watch a process as root without running the interface as root.
+    /// Start `memlive serve` with sudo. It prints a `memlive view` command, which
+    /// you run as yourself in another terminal.
     ///
-    /// With --stdio it serves the one viewer that starts it, on another
-    /// machine through ssh or in a container: see `memlive view --help`.
+    /// You can also give a program to start. The program then uses this terminal,
+    /// which is useful for interactive programs such as a shell or Python. It
+    /// starts when the first viewer connects.
+    ///
+    /// Several viewers can connect. When the last one quits, serve ends too, and
+    /// stops the program if it started it. With --stay, it keeps running.
+    ///
+    /// To watch a process on another machine or in a container, use --stdio: see
+    /// `memlive view --help`.
     #[command(after_help = "\
 Examples:
-  sudo memlive serve 1234     collect from process 1234 as root; it prints the
-                              `memlive view SOCKET` to run as yourself elsewhere
-  memlive serve python3       start an interactive program on this terminal
+  sudo memlive serve 1234     collect from process 1234 as root, and print the
+                              `memlive view` command for the other terminal
+  memlive serve python3       start an interactive program in this terminal
   memlive view -- ssh HOST memlive serve --stdio 1234
-                              watch a process of another machine on this one")]
+                              watch a process on another machine")]
     Serve {
-        /// Process id to watch, instead of starting a program.
+        /// Watch this running process instead of starting a program.
         #[arg(long, short = 'p', value_name = "PID")]
         pid: Option<u32>,
         #[command(flatten)]
@@ -258,8 +264,8 @@ Examples:
         poll: PollArgs,
         #[command(flatten)]
         launch: LaunchArgs,
-        /// A process id to watch (a lone number), or the program to start
-        /// and its arguments.
+        /// The ID of the process to watch, or the program to start and its
+        /// arguments.
         #[arg(
             value_name = "PID | PROGRAM",
             required_unless_present = "pid",
@@ -270,90 +276,90 @@ Examples:
     },
     /// Show what `memlive serve` collects, on this machine or another.
     ///
-    /// Give the socket that `memlive serve` printed. Or give, after `--`, the
-    /// command that starts `memlive serve --stdio` on another machine, in a
-    /// container or as another user: memlive runs it, without a shell, and
-    /// talks to it over its standard input and output. ssh asks for its
-    /// password as always, before the interface takes the screen. memlive has
-    /// to be installed on both sides, in the same version. Quitting ends what
-    /// collects on the other side, with a program it started.
+    /// Give the socket that `memlive serve` printed. To watch a process on another
+    /// machine, in a container or as another user, give a command after `--` that
+    /// starts `memlive serve --stdio` there. memlive runs this command, without a
+    /// shell, and talks to it directly. If ssh needs a password, it asks for it
+    /// first.
+    ///
+    /// memlive must be installed on both sides, in the same version. When you quit,
+    /// the other side stops too, and so does the program if memlive started it.
     #[command(after_help = "\
 Examples:
   memlive view -- ssh HOST memlive serve --stdio 1234
-                              watch a process of yours on another machine
+                              watch one of your processes on another machine
   memlive view -- ssh HOST sudo -n memlive serve --stdio 1234
-                              any process there, with its allocations: sudo has
-                              to allow it without a password, for want of a
-                              terminal to ask on
+                              watch any process there, and its allocations
+                              (only if sudo doesn't ask for a password)
   memlive view -- ssh HOST memlive serve --stdio -- ./server --port 8080
-                              start a program there and watch it from its start
+                              start a program there and watch it
   memlive view -- podman exec -i NAME memlive serve --stdio 1
-                              a process in a container (docker, kubectl alike)")]
+                              watch a process in a container (works with docker
+                              and kubectl too)")]
     View {
-        /// The socket `memlive serve` printed.
+        /// The socket that `memlive serve` printed.
         #[arg(required_unless_present = "command", conflicts_with = "command")]
         socket: Option<PathBuf>,
-        /// Record what is shown to this file (replay it with `memlive
-        /// replay`). With `serve -f`, a child's recording is named after
-        /// it, with the child's pid.
+        /// Save the session to this file. Open it with `memlive replay`.
+        ///
+        /// With `serve -f`, each child process gets its own file, with its process
+        /// ID in the name.
         #[arg(long, value_name = "FILE", conflicts_with = "no_dvr")]
         record: Option<PathBuf>,
-        /// Do not keep the temporary recording that lets you pause and
-        /// rewind.
+        /// Don't keep a rewind buffer. You then can't go back in time.
         #[arg(long)]
         no_dvr: bool,
-        /// How large the rewind buffer may grow (as for `attach`).
+        /// The largest size of the rewind buffer, for example 256M or 4G.
         #[arg(long, value_name = "SIZE", value_parser = parse_size_arg, conflicts_with = "no_dvr")]
         rewind_limit: Option<u64>,
         #[command(flatten)]
         site_rule: SiteArgs,
-        /// The command that starts `memlive serve --stdio`, with its
-        /// arguments, in place of a socket.
+        /// The command that starts `memlive serve --stdio`, with its arguments.
         #[arg(last = true)]
         command: Vec<OsString>,
     },
     #[cfg(feature = "collect")]
-    /// Look at a core file: a program's memory as a crash left it.
+    /// Look at a core file: the memory of a program that crashed.
     ///
-    /// Reads what the kernel wrote when a signal ended a program, or what
-    /// `gcore` wrote of a running one, and needs no root: the mappings, the
-    /// threads with their call stacks and registers, the hex view, a search for
-    /// text, bytes and numbers, the blocks of glibc's heap, what points to an
-    /// address, and the blocks nothing points to. The map starts at the crash,
-    /// and the panel below says which signal it was, at what address, in which
-    /// thread, and what had called the code there. What a core file does not
-    /// hold is said to be unknown. It must be of a 64-bit program of this kind
-    /// of machine.
+    /// memlive shows which signal ended the program, at which address and in which
+    /// thread, and the call stacks and registers of all threads. You can look at
+    /// the mappings and at the contents of memory, search for text, bytes and
+    /// numbers, see the blocks of the heap, and find out what points to an address.
+    /// You don't need root.
+    ///
+    /// memlive opens core files that the kernel or `gcore` wrote, if they are from
+    /// a 64-bit program of the same architecture as this machine. If something is
+    /// not in the core file, memlive says so.
     #[command(after_help = "\
 Examples:
-  memlive core core.1234                  a core file the kernel wrote (ulimit -c unlimited)
+  memlive core core.1234                  open a core file from the kernel (ulimit -c unlimited)
   gcore -o dump 1234; memlive core dump.1234
-                                          a running program, as it is now
+                                          look at a running program as it is now
   coredumpctl dump -o core; memlive core core
-                                          the latest crash systemd kept
-  memlive core core --files ~/build       the program and its libraries are there")]
+                                          open the latest crash that systemd saved
+  memlive core core --files ~/build       also look for the program and its libraries there")]
     Core {
         /// The core file.
         file: PathBuf,
-        /// Look in DIR for the program and its libraries, which hold the code
-        /// and the names that the core file lacks: for a crash on another
-        /// machine, or of a program that was rebuilt, or whose debug
-        /// information is in another copy. They can be right in DIR, or under
-        /// the paths they had, as in a copy of that machine's file system.
-        /// Repeat it for several. The paths they had and the core file's own
-        /// directory are looked through without it. Only the very files are
-        /// taken: their build IDs tell.
+        /// Look for the program and its libraries in DIR.
+        ///
+        /// Use this if the program crashed on another machine, or if it was rebuilt
+        /// since then. The files can be directly in DIR, or under their original
+        /// paths, as in a copy of the other machine's file system. memlive only
+        /// uses files that match exactly: it compares their build IDs. It always
+        /// looks at the original paths and next to the core file too. Repeat the
+        /// option for more directories.
         #[arg(long, value_name = "DIR")]
         files: Vec<PathBuf>,
         #[command(flatten)]
         names: NamesArgs,
     },
-    /// Replay recordings made with --record or `memlive record`.
+    /// Open recordings and play them.
     ///
-    /// A recording cut short by a crash, or damaged, is shown with what is
-    /// left of it (`repair` makes a whole one of that). Several recordings are
-    /// shown as processes side by side (P switches), as when their children
-    /// were followed with -f.
+    /// memlive also opens a recording that is damaged or was cut short, and shows
+    /// what is left of it. `memlive repair` can repair it. If you give several
+    /// recordings, memlive shows them as processes side by side; press P to switch
+    /// between them.
     Replay {
         /// The .mlvr files.
         #[arg(required = true)]
@@ -361,85 +367,86 @@ Examples:
         #[command(flatten)]
         site_rule: SiteArgs,
     },
-    /// Make a whole recording of what a damaged one still holds.
+    /// Repair a damaged recording.
     ///
-    /// For a recording whose memlive was killed, or whose file was cut short
-    /// or damaged. It opens without this, with what is left of it, but slowly:
-    /// every event is read again. The new one opens as any does, in this
-    /// memlive's format. Where events are missing, it says from when to when:
-    /// what they did is unknown until the next snapshot after them (a block
-    /// freed there looks live). A whole recording is left as it is, and nothing
-    /// written.
+    /// Use this if memlive was killed while it was recording, or if the file was
+    /// damaged. You can open such a recording without repairing it, but that is
+    /// slower every time. The repaired recording has everything that memlive can
+    /// still read. Where events are missing, it says from when to when. Until the
+    /// next snapshot after that, freed blocks can still look live. If the recording
+    /// is not damaged, memlive doesn't write anything.
     #[command(after_help = "\
 Examples:
-  memlive repair s.mlvr                   writes s-repaired.mlvr beside it
-  memlive repair s.mlvr -o whole.mlvr     writes it there
-  memlive repair s.mlvr --in-place        in place of s.mlvr, whose damaged chunks are then gone")]
+  memlive repair s.mlvr                   write s-repaired.mlvr next to it
+  memlive repair s.mlvr -o good.mlvr      write it to this file
+  memlive repair s.mlvr --in-place        replace s.mlvr (its damaged parts are then gone)")]
     Repair {
         /// The .mlvr file.
         file: PathBuf,
-        /// Where to write (default: beside the recording, its name followed by
-        /// `-repaired`).
+        /// The file to write (default: next to the recording, with `-repaired`
+        /// added to its name).
         #[arg(long, short, value_name = "FILE")]
         output: Option<PathBuf>,
-        /// Put the repaired recording in place of the damaged one.
+        /// Replace the damaged recording with the repaired one.
         #[arg(long, conflicts_with = "output")]
         in_place: bool,
     },
-    /// Export a recording: a report to share, or data for other tools.
+    /// Turn a recording into a report, or into data for other tools.
     ///
-    /// To show to someone who has no memlive: a report as a page that any
-    /// browser opens, or the replay as an asciinema cast. For other tools:
-    /// the live heap as a pprof profile, or with --range what a window of
-    /// time allocated; the whole session as a Chrome trace (Perfetto); the
-    /// mappings and live blocks as CSV; or the events as JSON lines.
+    /// For people who don't have memlive, create a report that opens in any browser
+    /// (html), or a video of the terminal (cast). For other tools, export the live
+    /// heap for pprof, the session for Perfetto (chrome), the mappings and live
+    /// blocks (csv), or all events (jsonl).
     #[command(after_help = "\
 Examples:
-  memlive export s.mlvr --format html                 a report for any browser, in s.html
-  memlive export s.mlvr --format cast --color site    the replay, for asciinema or agg, in s.cast
-  memlive export s.mlvr --format pprof                the live heap at the end, in s.pb.gz
-  memlive export s.mlvr --format pprof --range 10..20 what seconds 10 to 20 allocated
-  memlive export s.mlvr --format jsonl -o - | less    the events, to another program
-  memlive export s.mlvr --format recording --redact   a recording without arguments and home
-                                                      directories, in s-redacted.mlvr")]
+  memlive export s.mlvr --format html                 create a report in s.html
+  memlive export s.mlvr --format cast --color site    create a video of the terminal in s.cast
+  memlive export s.mlvr --format pprof                export the live heap at the end to s.pb.gz
+  memlive export s.mlvr --format pprof --range 10..20 export what was allocated in seconds 10 to 20
+  memlive export s.mlvr --format jsonl -o - | less    send all events to another program
+  memlive export s.mlvr --format recording --redact   create a recording without arguments and
+                                                      home directories in s-redacted.mlvr")]
     Export {
         /// The .mlvr file.
         file: PathBuf,
         #[arg(long, value_enum)]
         format: ExportFormat,
-        /// The moment to export for pprof and CSV, and the one a report lists
-        /// the allocation sites of, in seconds from the start of the recording
-        /// (default: its end).
+        /// Export the state at this time, in seconds from the start (default: the
+        /// end).
+        ///
+        /// This is for pprof, csv, and the list of allocation sites in a report.
         #[arg(long, conflicts_with = "range")]
         at: Option<f64>,
-        /// A window of time for pprof, JSON lines and a cast, in seconds from
-        /// the start: `T1..T2`, `..T2` or `T1..`. pprof then gives, per call
-        /// stack, the blocks and bytes allocated after T1 up to T2, and those
-        /// of them still live at T2; JSON lines the events of the window; and
-        /// a cast plays it alone.
+        /// Only export this time range, in seconds from the start: `T1..T2`, `..T2`
+        /// or `T1..`.
+        ///
+        /// This is for pprof, jsonl and cast. For pprof, the file then has the
+        /// blocks that were allocated after T1 and up to T2, and which of them were
+        /// still live at T2.
         #[arg(long, value_parser = parse_range)]
         range: Option<(Option<f64>, Option<f64>)>,
-        /// Leave out what tells of the person who recorded: the program's
-        /// arguments, the names of home directories, labels of marks and
-        /// memory contents. Names of programs, threads, functions and files
-        /// stay.
+        /// Leave out information about the person who made the recording.
+        ///
+        /// This removes the program's arguments, the names of home directories, the
+        /// labels of marks, and memory contents. The names of programs, threads,
+        /// functions and files stay.
         #[arg(long)]
         redact: bool,
         #[command(flatten)]
         cast: CastArgs,
-        /// Where to write (default: the recording's name with the format's
-        /// extension), or `-` for standard output.
+        /// The file to write, or `-` for standard output (default: the name of the
+        /// recording with a new extension).
         #[arg(long, short)]
         output: Option<PathBuf>,
         #[command(flatten)]
         site_rule: SiteArgs,
     },
     #[cfg(feature = "collect")]
-    /// Report what memlive can observe on this machine.
+    /// Check what memlive can do on this machine.
     ///
-    /// Which kernel features and privileges are available, what tracing an
-    /// allocation costs (as root), and optionally whether a given process
-    /// can be observed.
+    /// Shows which kernel features and permissions are available and, as root, what
+    /// it costs to trace an allocation. If you give a process, memlive also checks
+    /// whether it can watch that one.
     Doctor {
         /// Also check this process.
         pid: Option<u32>,
@@ -449,43 +456,43 @@ Examples:
 /// How changes to the address space and threads are followed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(super) enum Via {
-    /// eBPF when running as root and the kernel allows it, else polling.
+    /// Use eBPF if memlive runs as root and the kernel allows it, otherwise read
+    /// /proc.
     Auto,
-    /// eBPF tracepoints: every mmap, munmap, mprotect, brk and thread, with
-    /// its thread and exact time. Needs root. /proc is still read every 2
-    /// seconds to name files and to correct anything eBPF could not see.
+    /// Use eBPF: shows every change, with its thread and exact time. Needs root.
+    /// memlive still reads /proc every 2 seconds, to name files and to correct what
+    /// eBPF cannot see.
     Ebpf,
-    /// Polling /proc only (works without root; misses short-lived changes).
+    /// Only read /proc: works without root, but can miss very short changes.
     Poll,
 }
 
 /// Where the program's allocations come from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(super) enum AllocVia {
-    /// The preload agent when the program is dynamically linked, else
-    /// uprobes when running as root. A running program takes the agent only
-    /// as root. As root, uprobes also trace a program with an allocator
-    /// linked into it (a Rust allocator crate), whose calls the agent would
-    /// not see.
+    /// Use the agent if the program is dynamically linked, otherwise uprobes (as
+    /// root). memlive can only load the agent into a running program as root. As
+    /// root, it also uses uprobes if the program has an allocator linked into it,
+    /// as some Rust programs do.
     Auto,
-    /// The preload agent: put into a program memlive starts (LD_PRELOAD,
-    /// no root needed), or loaded into a running program attached as root
-    /// (x86-64 and aarch64): tens to hundreds of nanoseconds per call.
+    /// Use the agent, a small library inside the program. It costs tens to hundreds
+    /// of nanoseconds per call. memlive loads it into a program that it starts (no
+    /// root needed) or, as root, into a running one (x86-64 and aarch64).
     Agent,
-    /// eBPF uprobes: needs root, a few microseconds per call, but works for
-    /// statically linked programs too, and stops none of the program's
-    /// threads, which loading the agent into a running program does briefly.
+    /// Use eBPF uprobes: they need root and cost a few microseconds per call, but
+    /// they also work for statically linked programs. memlive also doesn't have to
+    /// stop the program for a moment, as it does to load the agent.
     Uprobes,
 }
 
 /// What a thread of the program does when its ring to memlive is full.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(super) enum OnFull {
-    /// Wait until memlive has read it: nothing is lost, but a program that
-    /// allocates faster than memlive reads is slowed down to that pace.
+    /// Wait until memlive has read the buffer. Nothing is lost, but a program that
+    /// allocates very fast is slowed down.
     Block,
-    /// Drop the call (counted and shown): the program runs freely, the heap
-    /// view may be wrong.
+    /// Drop the event. The program is not slowed down, but the heap view can be
+    /// wrong. memlive shows how many events were dropped.
     Drop,
 }
 
@@ -500,94 +507,94 @@ const _: () = assert!(MOST_FRAMES as usize == mlv_trace::agent::MOST_FRAMES);
 
 #[derive(Args)]
 pub(super) struct LaunchArgs {
-    /// When the agent's ring of a thread is full: wait or drop.
+    /// What the program does when the agent's buffer is full: wait, or drop the
+    /// event.
     #[arg(long, value_enum, default_value_t = OnFull::Block)]
     pub(super) on_full: OnFull,
-    /// How the agent walks call stacks: with the call frame information
-    /// that compilers emit for every function (`auto`), exact whether or
-    /// not the program keeps frame pointers (plain `gcc -O2` and Rust's
-    /// release builds do not), or by frame pointers alone (`fp`), which
-    /// costs a little less and loses or skips the frames of code without
-    /// them.
+    /// How the agent finds the callers of each allocation.
+    ///
+    /// `auto` uses the information that compilers add for every function. It works
+    /// whether or not the program has frame pointers. `fp` only uses frame
+    /// pointers. It is a little faster, but it misses callers in code without them,
+    /// and `gcc -O2` and Rust's release builds leave them out.
     #[arg(long, value_enum, default_value_t = Unwind::Auto)]
     pub(super) unwind: Unwind,
-    /// Do not record the call stack of each free. They are recorded so that
-    /// a double free shows the stacks of both frees; leaving them out saves
-    /// about a tenth of what the agent costs the program.
+    /// Don't record the call stack of each free.
+    ///
+    /// memlive needs them to show both frees of a double free. Without them, the
+    /// agent costs about a tenth less.
     #[arg(long)]
     pub(super) no_free_stacks: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(super) enum Unwind {
-    /// The call frame information (.eh_frame) of the code on the stack,
-    /// read by the agent inside the program, its rules cached per return
-    /// address: whole stacks whether or not the program keeps frame
-    /// pointers; frame pointers only for code that has none (made at run
-    /// time). `dwarf` is another name for it.
+    /// Use the call frame information (.eh_frame) of the program. Frame pointers
+    /// are only used for code that has none, such as code made at run time. You can
+    /// also write `dwarf`.
     #[value(alias = "dwarf")]
     Auto,
-    /// Frame pointers alone: a little cheaper, exact only where every
-    /// function on the stack keeps one.
+    /// Only use frame pointers: a little faster, but only exact if every function
+    /// has one.
     Fp,
 }
 
 /// What `memlive record` keeps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(super) enum Level {
-    /// Every event.
+    /// Record every event.
     Full,
-    /// Every event but the heap blocks --thread, --site and --min-alloc
-    /// leave out, their frees, and heap walks.
+    /// Record every event, but only the heap blocks chosen with --thread, --site
+    /// and --min-alloc, and no heap walks.
     Filtered,
-    /// A snapshot of the model every --every, and one at the end.
+    /// Only record a snapshot at regular times (--every) and one at the end. This
+    /// is for programs that you watch for hours or days. A replay then goes from
+    /// one snapshot to the next.
     Snapshots,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(super) enum ExportFormat {
-    /// A report in one page: how the program ended, what leaked, memory over
-    /// time, the allocation sites, the wrong frees and the losses (.html).
+    /// A report on one page: how the program ended, what leaked, memory over time,
+    /// allocation sites, bad frees and lost events (.html).
     Html,
-    /// The replay as the interface draws it, in asciinema's format, which agg
-    /// makes a GIF of (.cast).
+    /// A video of the replay for asciinema. agg can turn it into a GIF (.cast).
     Cast,
-    /// The live heap per call stack, gzipped protocol buffers (.pb.gz).
+    /// The live heap per call stack, for pprof (.pb.gz).
     Pprof,
-    /// Counters, threads and marks over time, JSON (.json).
+    /// Memory, threads and marks over time, for Perfetto (.json).
     Chrome,
     /// Mappings and live blocks (.csv).
     Csv,
-    /// The events, one JSON object per line, after the call stacks known at
-    /// the start (.jsonl).
+    /// All events, one JSON object per line, after the call stacks that were known
+    /// at the start (.jsonl).
     Jsonl,
-    /// A recording to send to someone, only with --redact: memlive replays it
-    /// as it does this one (NAME-redacted.mlvr).
+    /// A recording that you can send to someone, only with --redact
+    /// (NAME-redacted.mlvr).
     Recording,
 }
 
 /// What a cast shows of a replay: options of `--format cast` alone.
 #[derive(Args, Default)]
 pub(super) struct CastArgs {
-    /// The terminal a cast is drawn for, in columns and rows (default:
-    /// 120x44).
+    /// The size of the terminal in columns and rows (default: 120x44).
     #[arg(long, value_name = "COLSxROWS", value_parser = parse_terminal_size, help_heading = CAST)]
     pub(super) size: Option<(u16, u16)>,
-    /// How many times faster than it was recorded a cast plays (default: as it
-    /// was recorded, or as fast as it takes to play in a minute).
+    /// How many times faster to play (default: real time, or faster if that takes
+    /// more than a minute).
     #[arg(long, value_name = "N", value_parser = parse_speed, help_heading = CAST)]
     pub(super) speed: Option<f64>,
-    /// The tab a cast shows (default: the map).
+    /// The tab to show (default: the map).
     #[arg(long, value_enum, help_heading = CAST)]
     pub(super) tab: Option<CastTab>,
-    /// What the map's colors mean in a cast, as `c` changes it (default: the
-    /// kind of memory).
+    /// What the colors of the map show, as with the key `c` (default: the kind of
+    /// memory).
     #[arg(long, value_enum, help_heading = CAST)]
     pub(super) color: Option<CastColor>,
 }
 
 /// Above a cast's options in the help.
-const CAST: &str = "Options of --format cast";
+const CAST: &str = "Options for --format cast";
 
 impl CastArgs {
     /// Whether one of them was given.
@@ -627,23 +634,23 @@ impl CastTab {
 pub(super) enum CastColor {
     /// Heap, stack, anonymous memory, files.
     Kind,
-    /// What may be done with the memory.
+    /// Whether memory can be read, written and executed.
     Permissions,
-    /// The file or the area behind it.
+    /// The file that is mapped, or the kind of area.
     Object,
     /// In RAM, swapped out, huge pages.
     Pages,
-    /// Pages written lately, where the recording knows.
+    /// Pages that were written to recently, if the recording has this.
     Writes,
-    /// Pages used lately, where the recording knows.
+    /// Pages that were used recently, if the recording has this.
     Accesses,
-    /// Pages shared by copy on write, where the recording knows.
+    /// Pages that are shared (copy-on-write), if the recording has this.
     Sharing,
-    /// The allocation site of the blocks.
+    /// The code that allocated the blocks.
     Site,
-    /// The thread that allocated them.
+    /// The thread that allocated the blocks.
     Thread,
-    /// glibc's arenas.
+    /// The arenas of glibc's malloc.
     Arena,
     /// The age of the blocks.
     Age,
@@ -672,31 +679,31 @@ impl CastColor {
 
 /// A terminal's size, `120x44`, within what the interface can be drawn in.
 fn parse_terminal_size(s: &str) -> Result<(u16, u16), String> {
-    let (columns, rows) = s.split_once(['x', 'X']).ok_or("a terminal's size is COLSxROWS, such as 120x44")?;
-    let side = |x: &str| x.trim().parse::<u16>().map_err(|_| format!("not a number of columns or rows: {x}"));
+    let (columns, rows) = s.split_once(['x', 'X']).ok_or("write the size as COLUMNSxROWS, for example 120x44")?;
+    let side = |x: &str| x.trim().parse::<u16>().map_err(|_| format!("{x} is not a number"));
     let (columns, rows) = (side(columns)?, side(rows)?);
     let (least, most) = SIZES;
     if !(least.0..=most.0).contains(&columns) || !(least.1..=most.1).contains(&rows) {
-        return Err(format!("a cast takes a terminal from {}x{} to {}x{}", least.0, least.1, most.0, most.1));
+        return Err(format!("the size must be between {}x{} and {}x{}", least.0, least.1, most.0, most.1));
     }
     Ok((columns, rows))
 }
 
 /// How many times faster a cast plays.
 fn parse_speed(s: &str) -> Result<f64, String> {
-    let speed: f64 = s.trim().trim_start_matches(['x', '×']).parse().map_err(|_| format!("not a number: {s}"))?;
+    let speed: f64 = s.trim().trim_start_matches(['x', '×']).parse().map_err(|_| format!("{s} is not a number"))?;
     if !(0.01..=1e6).contains(&speed) {
-        return Err("a cast plays from 0.01 to 1000000 times as fast as it was recorded".into());
+        return Err("the speed must be between 0.01 and 1000000".into());
     }
     Ok(speed)
 }
 
 /// `T1..T2` in seconds, either end left out.
 fn parse_range(s: &str) -> Result<(Option<f64>, Option<f64>), String> {
-    let (a, b) = s.split_once("..").ok_or("a range is T1..T2 (seconds), ..T2 or T1..")?;
+    let (a, b) = s.split_once("..").ok_or("write the range as T1..T2, ..T2 or T1.., in seconds")?;
     let side = |x: &str| -> Result<Option<f64>, String> {
         let x = x.trim().trim_end_matches('s');
-        if x.is_empty() { Ok(None) } else { x.parse().map(Some).map_err(|_| format!("not a number of seconds: {x}")) }
+        if x.is_empty() { Ok(None) } else { x.parse().map(Some).map_err(|_| format!("{x} is not a number of seconds")) }
     };
     let (a, b) = (side(a)?, side(b)?);
     if let (Some(a), Some(b)) = (a, b)
@@ -711,77 +718,72 @@ fn parse_range(s: &str) -> Result<(Option<f64>, Option<f64>), String> {
 /// ([`AllocVia`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(super) enum Alloc {
-    /// Every malloc, free and realloc, with its stack and thread. With eBPF
-    /// this costs the target a few microseconds per call.
+    /// Record every malloc, free and realloc, with its call stack and thread.
     Events,
-    /// Only the set of live blocks, read once per second (eBPF only): for
-    /// programs that allocate millions of times per second. No history
-    /// between reads.
+    /// Only read the list of live blocks once per second (needs eBPF). This is for
+    /// programs that allocate millions of times per second. memlive doesn't see
+    /// what happens between two reads.
     State,
-    /// No allocation tracing.
+    /// Don't trace allocations.
     Off,
 }
 
 #[derive(Args, Clone)]
 pub(super) struct PollArgs {
-    /// How to follow changes to the address space and threads.
+    /// How memlive finds out about new mappings and threads.
     #[arg(long, value_enum, default_value_t = Via::Auto)]
     pub(super) via: Via,
-    /// Which tracer sees the program's allocations: the preload agent, put
-    /// into a program memlive starts or, attaching as root, loaded into the
-    /// running program; or eBPF uprobes on the allocator's functions.
+    /// How memlive traces allocations.
     #[arg(long, value_enum, default_value_t = AllocVia::Auto)]
     pub(super) alloc_via: AllocVia,
-    /// What is kept of the program's allocations (malloc, free, realloc):
-    /// every call, only the set of live blocks, or nothing.
+    /// What memlive records about allocations.
     #[arg(long, value_enum, default_value_t = Alloc::Events)]
     pub(super) alloc: Alloc,
-    /// Do not trace allocations smaller than this (for example 4K), which
-    /// lowers the cost for programs that make many small ones. Only uprobes
-    /// leave them out: the preload agent reports every call, and memlive
-    /// says so when it uses the agent (`memlive record --level filtered`
-    /// then leaves them out of the recording).
+    /// Don't trace allocations smaller than this, for example 4K.
+    ///
+    /// This makes tracing cheaper for programs with many small allocations. It only
+    /// works with uprobes, because the agent reports every call. memlive tells you
+    /// if it uses the agent. `memlive record --level filtered` then leaves the
+    /// small allocations out of the recording.
     #[arg(long, value_name = "SIZE", value_parser = parse_size_arg)]
     pub(super) min_alloc: Option<u64>,
-    /// How many frames of each call stack the preload agent keeps (1-64).
-    /// A stack that goes deeper is cut there, and memlive marks it as cut:
-    /// its outer callers are missing. Programs that recurse, interpreters and
-    /// compilers, often go deeper than 16; each frame costs about 12 ns a
-    /// call, and memlive's memory grows with the frames of each distinct
-    /// stack. Uprobes keep 16 frames whatever this says (8 with --alloc
-    /// state).
+    /// How many callers to record for each allocation (1-64).
+    ///
+    /// Recursive programs, interpreters and compilers often need more than 16.
+    /// memlive marks a call stack that was cut off. Each caller costs about 12 ns
+    /// per call, and some memory. With uprobes, the limit is always 16 (8 with
+    /// --alloc state).
     #[arg(long, value_name = "N", default_value_t = DEFAULT_FRAMES, value_parser = clap::value_parser!(u32).range(1..=MOST_FRAMES))]
     pub(super) frames: u32,
-    /// Snapshots of the mapping list per second (1-100).
+    /// How many times per second to read the list of mappings (1-100).
     #[arg(long, default_value_t = 10)]
     hz: u32,
-    /// Seconds between smaps samples (per-mapping RSS, PSS and swap).
-    /// smaps makes the kernel walk the target's page tables, so it is
-    /// sampled less often than the mapping list.
+    /// How often to read the RSS, PSS and swap of each mapping, in seconds.
+    ///
+    /// This is a lot of work for the kernel, so memlive does it less often than
+    /// reading the list of mappings.
     #[arg(long, default_value_t = 2.0)]
     smaps_every: f64,
-    /// Never read smaps (no per-mapping RSS).
+    /// Don't read the RSS, PSS and swap of each mapping.
     #[arg(long)]
     no_smaps: bool,
-    /// Do not scan page tables (no residency shading or page states).
+    /// Don't check which pages are in RAM. The map then has no shades.
     #[arg(long)]
     pub(super) no_pages: bool,
-    /// Do not walk the heap when attaching. A walk reads glibc's records of
-    /// the heap while the program's threads are stopped, and finds the
-    /// blocks allocated before tracing started, which are unknown otherwise
-    /// until they are freed. The walk when attaching stops the program for
-    /// 100 ms at most, stopping it included: a heap too large to walk in
-    /// that time (half a million chunks, about) is left out, which the
-    /// interface says. W walks the heap on request in any case, within
-    /// 1 s, and A walks it whole, the program stopped as long as that
-    /// takes.
+    /// Don't walk the heap when attaching.
+    ///
+    /// By default, memlive stops the program for 100 ms at most and reads malloc's
+    /// own records, to find the blocks from before tracing started. If the heap is
+    /// too large for that (about half a million blocks), memlive leaves it out and
+    /// tells you. You can walk the heap at any time with W (1 second at most), or
+    /// with A, which takes as long as it needs.
     #[arg(long)]
     pub(super) no_heap_walk: bool,
-    /// Do not look for leaks as the program exits. Otherwise memlive holds
-    /// the program at its exit while it copies the memory the program wrote,
-    /// its threads stopped for 100 ms at most, and tells which blocks nothing
-    /// pointed to any more. It needs the preload agent, and a program that
-    /// calls exit or returns from main.
+    /// Don't look for leaks when the program exits.
+    ///
+    /// By default, memlive stops the program for 100 ms at most when it exits,
+    /// copies its memory, and lists the blocks that nothing points to any more.
+    /// This needs the agent, and a program that calls exit or returns from main.
     #[arg(long)]
     pub(super) no_leak_scan: bool,
     #[command(flatten)]
@@ -792,13 +794,15 @@ pub(super) struct PollArgs {
 /// name them. What they show or record elsewhere is named already.
 #[derive(Args, Clone)]
 pub(super) struct NamesArgs {
-    /// Fetch the debug files that name the functions of stripped programs and
-    /// libraries from debuginfod servers. They learn which programs run here:
-    /// the build ID of each stripped file that a call stack goes through and
-    /// whose debug file is not on this machine. Without this option nobody is
-    /// asked. Give servers as https://HOST, several with commas between them;
-    /// without any, those that the system names in DEBUGINFOD_URLS or
-    /// /etc/debuginfod are asked. It needs curl, which runs as you, not as root.
+    /// Download debug files from debuginfod servers, to get the names of functions
+    /// in stripped programs and libraries.
+    ///
+    /// The servers learn which programs you run: memlive sends them the build ID of
+    /// each stripped file in a call stack, if its debug file is not on this
+    /// machine. Without this option, memlive never asks a server. You can give
+    /// servers as https://HOST, separated by commas. Otherwise memlive asks the
+    /// ones in DEBUGINFOD_URLS or /etc/debuginfod. This needs curl, which runs as
+    /// you, not as root.
     #[arg(long, value_name = "URL", num_args = 0..=1, require_equals = true, default_missing_value = "")]
     pub(super) debuginfod: Option<String>,
 }
@@ -807,33 +811,34 @@ pub(super) struct NamesArgs {
 /// what it keeps, and whether it follows the program's children.
 #[derive(Args, Clone)]
 pub(super) struct SessionArgs {
-    /// Record the session to this file (replay it with `memlive replay`).
+    /// Save the session to this file. Open it with `memlive replay`.
     #[arg(long, value_name = "FILE")]
     pub(super) record: Option<PathBuf>,
-    /// Do not keep the temporary recording that lets you pause and rewind
-    /// a live session.
+    /// Don't keep a rewind buffer. You then can't go back in time.
     #[arg(long, conflicts_with = "record")]
     pub(super) no_dvr: bool,
-    /// How large the rewind buffer may grow, e.g. 256M or 4G: by default at
-    /// most 1 GiB, and never more than half the free space where it is kept
-    /// nor, where that is RAM, an eighth of the memory available, bounds the
-    /// buffers of the processes followed with -f share. Once full, it keeps
-    /// the latest part of the session.
+    /// The largest size of the rewind buffer, for example 256M or 4G.
+    ///
+    /// The default is 1 GiB. The buffer also never takes more than half of the free
+    /// disk space or, if it is kept in RAM, an eighth of the available memory. With
+    /// -f, all processes share this limit. When the buffer is full, its oldest part
+    /// is dropped.
     #[arg(long, value_name = "SIZE", value_parser = parse_size_arg, conflicts_with_all = ["record", "no_dvr"])]
     pub(super) rewind_limit: Option<u64>,
-    /// Follow child processes: each process the program forks or spawns gets a
-    /// session of its own, collected like the program's. A child of a program
-    /// started with `memlive run`, or of one attached as root, is traced from
-    /// its fork, and its session starts with its parent's memory, heap blocks
-    /// included; otherwise it is followed from when it is first seen. P
-    /// switches between them. At most 16 are shown; the oldest that have ended
-    /// make room for new ones. With --record, a child's recording is named
-    /// after the program's, with the child's pid.
+    /// Follow child processes too.
+    ///
+    /// Each child process gets its own session; press P to switch between them. If
+    /// memlive started the program, or runs as root, it traces a child from its
+    /// fork, so you also see the memory and the blocks that it got from its parent.
+    /// Otherwise, memlive follows a child as soon as it sees it. memlive shows 16
+    /// processes at most, and new ones replace the oldest that have ended. With
+    /// --record, each child gets its own file, with its process ID in the name.
     #[arg(long, short = 'f')]
     pub(super) follow_forks: bool,
-    /// Append each message of the session to this file as it comes, with
-    /// the time and the process: what collection lost, the collectors'
-    /// warnings and failures, and changes of the collection method.
+    /// Append every message to this file, with the time and the process.
+    ///
+    /// Messages are about lost events, warnings, errors, and changes in how memlive
+    /// collects its data.
     #[arg(long, value_name = "FILE")]
     pub(super) log: Option<PathBuf>,
 }
@@ -841,26 +846,27 @@ pub(super) struct SessionArgs {
 /// `serve`'s own options.
 #[derive(Args, Clone)]
 pub(super) struct ServeArgs {
-    /// Where to listen (default: your runtime directory, /run/user/UID).
+    /// Where to create the socket (default: in your runtime directory,
+    /// /run/user/UID).
     #[arg(long, value_name = "PATH")]
     pub(super) socket: Option<PathBuf>,
-    /// Serve the viewer that starts this command, over standard input and
-    /// output, instead of listening: `memlive view -- ssh HOST memlive serve
-    /// --stdio PID`. A program to start reads from /dev/null then, as under
-    /// `run`, and messages go to standard error.
+    /// Talk to the viewer over standard input and output instead of a socket.
+    ///
+    /// This is for `memlive view -- ssh HOST memlive serve --stdio PID`. A program
+    /// that memlive starts then gets no input (/dev/null), and messages go to
+    /// standard error.
     #[arg(long, conflicts_with_all = ["socket", "stay"])]
     pub(super) stdio: bool,
-    /// With --stdio, append a started program's stdout and stderr to this
-    /// file, on the machine it runs on (they are discarded otherwise).
+    /// With --stdio, append everything the program prints to this file on its
+    /// machine. Without this, the output is thrown away.
     #[arg(long, value_name = "FILE", requires = "stdio")]
     pub(super) program_output: Option<PathBuf>,
-    /// Keep collecting when the last viewer quits, until Ctrl-C, so that a
-    /// viewer can connect again and go on from the present.
+    /// Keep running after the last viewer quits, until you press Ctrl-C. A viewer
+    /// can then connect again.
     #[arg(long)]
     pub(super) stay: bool,
-    /// Follow child processes: each process the program forks or spawns is
-    /// collected like the program, and a viewer shows each in a session of
-    /// its own (P switches between them).
+    /// Follow child processes too. Each one gets its own session in the viewer;
+    /// press P there to switch between them.
     #[arg(long, short = 'f')]
     pub(super) follow_forks: bool,
 }
@@ -871,12 +877,12 @@ pub(super) struct ServeArgs {
 /// from the call stacks' names, which the recording keeps.
 #[derive(Args, Clone)]
 pub(super) struct SiteArgs {
-    /// Count functions whose names begin with PREFIX as part of allocating,
-    /// as malloc is: a block's site is then the first caller outside them.
-    /// For a program's own wrappers of malloc (xmalloc, g_malloc, PyMem_),
-    /// whose blocks would otherwise all show as the wrapper's. Repeat it
-    /// for several. A recording does not keep it: give it to replay and
-    /// export again.
+    /// Don't count functions whose names start with PREFIX as allocation sites.
+    ///
+    /// Use this if the program has its own wrapper around malloc, such as xmalloc,
+    /// g_malloc or PyMem_. Otherwise all blocks belong to the wrapper, and not to
+    /// the code that called it. Repeat the option for more prefixes. A recording
+    /// doesn't store this, so give it again for replay and export.
     #[arg(long = "site-skip", value_name = "PREFIX", value_parser = parse_site_prefix)]
     pub(super) site_skip: Vec<String>,
 }
@@ -924,7 +930,7 @@ impl Command {
 fn parse_site_prefix(s: &str) -> Result<String, String> {
     let prefix = s.trim();
     if prefix.is_empty() {
-        return Err("give the start of a function's name, such as xmalloc: an empty one would take every frame".into());
+        return Err("give the start of a function's name, for example xmalloc".into());
     }
     Ok(prefix.to_owned())
 }
@@ -937,24 +943,25 @@ fn belongs(command: &str, option: &str) -> Option<&'static str> {
     let option = option.split('=').next().unwrap_or(option);
     Some(match (command, option) {
         ("record", "--record" | "--no-dvr" | "--rewind-limit") => {
-            "`memlive record` writes the file given with -o: --record, --no-dvr and --rewind-limit are for attach, \
-             top and run"
+            "`memlive record` always writes the file given with -o. --record, --no-dvr and --rewind-limit only work \
+             with attach, top and run"
         }
         ("record", "-f" | "--follow-forks") => {
-            "`memlive record` records one process: follow children with `memlive attach -f --record FILE`"
+            "`memlive record` only records one process. To record child processes too, use `memlive attach -f \
+             --record FILE`"
         }
         ("serve", "--record" | "--no-dvr" | "--rewind-limit") => {
-            "`memlive view` records what it shows and keeps its own rewind buffer: give these to it"
+            "use this option with `memlive view`, which has the rewind buffer and makes the recording"
         }
-        ("serve", "--log") => "serve shows nothing, its viewers do: --log is for attach, top, run and record",
-        ("serve", "--site-skip") => "serve's viewers tell the sites: give --site-skip to `memlive view`",
-        ("view", "--debuginfod") => "functions are named where the program runs: give --debuginfod to `memlive serve`",
+        ("serve", "--log") => "--log only works with attach, top, run and record",
+        ("serve", "--site-skip") => "use --site-skip with `memlive view`",
+        ("view", "--debuginfod") => "use --debuginfod with `memlive serve`, on the machine where the program runs",
         ("replay" | "export", "--debuginfod") => {
-            "a recording keeps the names that its functions had: give --debuginfod as you record"
+            "a recording already has the names of its functions. Use --debuginfod when you record"
         }
         ("view", word) if !word.starts_with('-') => {
-            "a command that starts `memlive serve --stdio` goes after `--`: memlive view -- ssh HOST memlive serve \
-             --stdio PID"
+            "to start `memlive serve --stdio` with a command, put it after `--`: memlive view -- ssh HOST memlive \
+             serve --stdio PID"
         }
         _ => return None,
     })
@@ -990,7 +997,7 @@ pub(super) fn with_tip(mut e: clap::Error, args: &[OsString]) -> clap::Error {
 /// recorded nothing and filled out.mlvr with what the program printed.
 fn refuse_output_in_run(path: &str) -> Result<PathBuf, String> {
     Err(format!(
-        "`memlive run` takes no -o: to record the session, give --record {path}; for what the program prints, \
+        "`memlive run` has no -o. To record the session, use --record {path}. To save what the program prints, use \
          --program-output {path}"
     ))
 }
@@ -1000,7 +1007,7 @@ fn refuse_output_in_run(path: &str) -> Result<PathBuf, String> {
 pub(super) fn message_log(path: Option<&std::path::Path>) -> Result<Option<mlv_tui::messages::MessageLog>> {
     let Some(path) = path else { return Ok(None) };
     let file = mlv_format::output::open(path, mlv_format::output::Existing::Append, invoking_user())
-        .with_context(|| format!("opening the log {}", path.display()))?;
+        .with_context(|| format!("cannot open the log {}", path.display()))?;
     Ok(Some(mlv_tui::messages::MessageLog::new(file, monotonic_ns)))
 }
 
@@ -1024,10 +1031,7 @@ pub(super) fn serve_target(pid: Option<u32>, command: Vec<OsString>) -> Result<S
     let number = command.first().and_then(|a| a.to_str()).and_then(|a| a.parse::<u32>().ok());
     match (number, command.len()) {
         (Some(pid), 1) => Ok(ServeTarget::Pid(pid)),
-        (Some(pid), _) => bail!(
-            "a process id comes last, after serve's options (memlive serve --stay {pid}), or with -p anywhere: what \
-             follows a program's name is the program's"
-        ),
+        (Some(pid), _) => bail!("put the process ID at the end (memlive serve --stay {pid}), or use -p {pid}"),
         (None, _) => Ok(ServeTarget::Program(command)),
     }
 }
@@ -1056,12 +1060,12 @@ impl PollArgs {
 }
 
 fn parse_size_arg(s: &str) -> Result<u64, String> {
-    mlv_core::units::parse_size(s).ok_or_else(|| format!("not a size: {s} (examples: 64, 4K, 2M)"))
+    mlv_core::units::parse_size(s).ok_or_else(|| format!("{s} is not a size (examples: 64, 4K, 2M)"))
 }
 
 /// A duration: a number of seconds, or a number with ms, s, m or h.
 fn parse_duration_arg(s: &str) -> Result<Duration, String> {
-    let bad = || format!("not a duration: {s} (examples: 30, 90s, 10m, 1h, 500ms)");
+    let bad = || format!("{s} is not a duration (examples: 30, 90s, 10m, 1h, 500ms)");
     let (number, unit) = match s.find(|c: char| c.is_ascii_alphabetic()) {
         Some(i) => s.split_at(i),
         None => (s, "s"),
@@ -1155,9 +1159,9 @@ mod tests {
         }
         for extra in [&["--record", "y.mlvr"][..], &["--no-dvr"], &["--rewind-limit", "1G"]] {
             let args: Vec<&str> = ["serve"].iter().chain(extra).chain(&["sleep", "1"]).copied().collect();
-            refused(&args, "tip: `memlive view` records what it shows");
+            refused(&args, "tip: use this option with `memlive view`");
         }
-        refused(&["serve", "--log", "l", "sleep", "1"], "tip: serve shows nothing, its viewers do");
+        refused(&["serve", "--log", "l", "sleep", "1"], "tip: --log only works with attach, top, run and record");
         assert_eq!(parsed(&["run", "--bogus", "true"]).err().map(|e| e.0), Some(UnknownArgument));
         // What they do take.
         let args = ["record", "-o", "x.mlvr", "--log", "l", "--", "true"];
@@ -1196,7 +1200,7 @@ mod tests {
         assert!(view(&[]).is_err(), "a socket or a command is needed");
         assert!(view(&["s.sock", "--", "ssh"]).is_err(), "not both");
         let text = view(&["ssh", "box", "memlive", "serve", "--stdio", "1"]).unwrap_err();
-        assert!(text.contains("tip: a command that starts `memlive serve --stdio` goes after `--`"), "{text}");
+        assert!(text.contains("tip: to start `memlive serve --stdio` with a command, put it after `--`"), "{text}");
     }
 
     /// Over standard input and output there is one viewer, which comes once:
@@ -1236,7 +1240,7 @@ mod tests {
         assert_eq!(target(&["serve", "--", "python3", "-i"]).unwrap(), (program(&["python3", "-i"]), false));
         assert_eq!(target(&["serve", "--stay", "python3", "-i"]).unwrap(), (program(&["python3", "-i"]), true));
         let late = target(&["serve", "1234", "--stay"]).unwrap_err().to_string();
-        assert!(late.contains("a process id comes last") && late.contains("-p"), "{late}");
+        assert!(late.contains("put the process ID at the end") && late.contains("-p"), "{late}");
         assert!(target(&["serve"]).is_err(), "a process or a program is needed");
         assert!(target(&["serve", "-p", "1234", "sleep", "1"]).is_err(), "not both");
     }
@@ -1266,7 +1270,8 @@ mod tests {
             assert_eq!(asked(&command), Ok(None), "{command:?}");
             let text = asked(&[&command[..], &["--debuginfod"]].concat()).unwrap_err();
             assert!(text.contains("unexpected argument '--debuginfod'"), "{text}");
-            assert_eq!(text.contains("give --debuginfod"), command[0] != "doctor", "{text}");
+            let told = text.contains("use --debuginfod with") || text.contains("Use --debuginfod when");
+            assert_eq!(told, command[0] != "doctor", "{text}");
         }
     }
 
@@ -1298,11 +1303,11 @@ mod tests {
             let mut blank = command.clone();
             blank.splice(at..at, ["--site-skip", " "]);
             let text = skip(&blank).unwrap_err();
-            assert!(text.contains("an empty one would take every frame"), "{blank:?}: {text}");
+            assert!(text.contains("give the start of a function's name"), "{blank:?}: {text}");
         }
         if cfg!(feature = "collect") {
             let text = skip(&["serve", "--site-skip", "xmalloc", "sleep", "1"]).unwrap_err();
-            assert!(text.contains("tip: serve's viewers tell the sites"), "{text}");
+            assert!(text.contains("tip: use --site-skip with `memlive view`"), "{text}");
         }
     }
 
@@ -1352,8 +1357,8 @@ mod tests {
             arg.get_help().map(|h| h.to_string()).unwrap_or_default()
         };
         let (via, alloc) = (help("alloc_via"), help("alloc"));
-        assert!(via.starts_with("Which tracer"), "{via}");
-        assert!(alloc.starts_with("What is kept"), "{alloc}");
+        assert!(via.starts_with("How memlive traces"), "{via}");
+        assert!(alloc.starts_with("What memlive records"), "{alloc}");
     }
 
     #[test]

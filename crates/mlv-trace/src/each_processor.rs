@@ -38,7 +38,7 @@ pub(crate) fn open(category: &str, name: &str) -> Result<Vec<OwnedFd>> {
             Ok(event) => opened.push(event),
             // It has gone offline since it was listed.
             Err(e) if e.raw_os_error() == Some(libc::ENODEV) => {}
-            Err(e) => return Err(e).with_context(|| format!("opening the event on processor {cpu}")),
+            Err(e) => return Err(e).with_context(|| format!("cannot open the event on processor {cpu}")),
         }
     }
     Ok(opened)

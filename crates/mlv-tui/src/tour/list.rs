@@ -21,6 +21,7 @@ use crate::app::mouse::Presses;
 use crate::input::{Next, TermInput};
 use crate::tour::Scenario;
 use crate::ui::dim;
+use crate::ui::fit::indented;
 use crate::{HUNG_UP, LEAVE};
 
 /// How often the list looks whether a signal asked memlive to leave.
@@ -207,9 +208,11 @@ impl List {
 /// the line shown first, which leaves no room empty while there is more.
 fn draw_report(f: &mut Frame, area: Rect, name: &str, report: &str, scroll: u16) -> u16 {
     let block = Block::bordered().title(format!(" {name} · the report memlive prints when you quit "));
-    let text = Paragraph::new(report.trim_end().to_string()).wrap(Wrap { trim: false });
-    let lines = text.line_count(area.width.saturating_sub(2)) as u16;
-    let hidden = lines.saturating_sub(area.height.saturating_sub(2));
+    // Lines that wrap go on under their text, as far in as the line is.
+    let lines = report.trim_end().lines().map(|line| Line::raw(line.to_string())).collect();
+    let lines = indented(lines, area.width.saturating_sub(2));
+    let hidden = (lines.len() as u16).saturating_sub(area.height.saturating_sub(2));
+    let text = Paragraph::new(lines);
     let scroll = scroll.min(hidden);
     let block = match hidden {
         0 => block,

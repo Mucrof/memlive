@@ -7,7 +7,7 @@
 
 use mlv_core::heap::WALKED;
 use mlv_core::pages::PAGE_SIZE;
-use mlv_core::units::{format_size, format_size_short};
+use mlv_core::units::{counted, format_size, format_size_short};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Style, Stylize};
@@ -86,10 +86,10 @@ fn cell_place(app: &App, cursor: u64) -> Vec<Part> {
             }
             parts.push(part(4, "", v.kind.label()));
         }
-        None => parts.push(part(1, "", format!("nothing {} in this cell", app.mapped()))),
+        None => parts.push(part(1, "", format!("nothing is {} in this cell", app.mapped()))),
     }
     if app.cursor_fold().is_some() {
-        parts.push(part(2, "", "folded (u unfolds)"));
+        parts.push(part(2, "", "folded (u: unfold)"));
     }
     parts
 }
@@ -112,7 +112,7 @@ fn cell_contents(app: &App, cursor: u64, seen: &Seen, width: usize) -> Vec<Part>
         for (rank, total) in [(1, mapped), (3, in_ram), (2, blocks)] {
             parts.extend(total.map(|total| part(rank, "", total)));
         }
-        parts.push(part(4, "", "Z fit, B its history, p who points in"));
+        parts.push(part(4, "", "Z: fit, B: history, p: pointers into it"));
         return parts;
     }
     let Some(look) = &seen.cursor else {
@@ -155,7 +155,7 @@ fn cell_contents(app: &App, cursor: u64, seen: &Seen, width: usize) -> Vec<Part>
     } else {
         let s = heap.summary(cursor, end);
         if s.allocated > 0 {
-            parts.push(part(2, "heap", format!("{} in {} blocks", format_size_short(s.allocated), s.count)));
+            parts.push(part(2, "heap", format!("{} in {}", format_size_short(s.allocated), counted(s.count, "block"))));
             parts.extend(mostly(app, cursor, end).map(|who| part(4, "mostly", clip(&who, NAME + 6))));
         }
     }
@@ -178,7 +178,7 @@ fn byte_place(app: &App, cursor: u64) -> Vec<Part> {
             parts.push(part(2, "", name_of(v)));
             parts.push(part(3, "", format!("{} {}", format_size(v.len()), app.access_text(v))));
         }
-        None => parts.push(part(1, "", format!("nothing {} here", app.mapped()))),
+        None => parts.push(part(1, "", format!("nothing is {} here", app.mapped()))),
     }
     parts
 }

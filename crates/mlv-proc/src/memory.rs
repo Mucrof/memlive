@@ -125,7 +125,8 @@ fn read_by(id: u32, addr: u64, buf: &mut [u8]) -> io::Result<usize> {
 pub(crate) fn explain(err: &io::Error) -> String {
     match err.raw_os_error() {
         Some(libc::EPERM) => {
-            "memory contents are not readable: this needs root, or starting the program with `memlive run`".to_string()
+            "memlive cannot read memory contents. This needs root, or a program that you started with `memlive run`"
+                .to_string()
         }
         Some(libc::EFAULT) => "address not readable".to_string(),
         Some(libc::ESRCH) => "the process has exited".to_string(),

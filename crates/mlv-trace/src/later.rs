@@ -171,7 +171,7 @@ impl Later {
     /// Waits no longer: what has not come is lacking.
     pub(crate) fn give_up(&mut self) {
         let names = self.waiting.drain().map(|(_, (_, name))| name);
-        self.lacking.entry("still on the way at the end".into()).or_default().extend(names);
+        self.lacking.entry("not downloaded in time".into()).or_default().extend(names);
     }
 
     /// The stacks held that go through one of `files`. Those that wait for
@@ -327,6 +327,6 @@ mod tests {
         later.ask(FILE, &code);
         assert!(later.arrived().is_empty() && later.report().is_empty());
         later.give_up();
-        assert_eq!(later.report(), ["no debug file of prog: still on the way at the end"]);
+        assert_eq!(later.report(), ["no debug file of prog: not downloaded in time"]);
     }
 }

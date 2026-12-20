@@ -30,7 +30,7 @@ fn columns() -> Vec<Column> {
         Column::new(2, "alloc/s", 8, 7),
         Column::new(5, "free/s", 8, 7),
         Column::new(3, "allocations, 32s", SPARK_COLUMNS as u16, SPARK_COLUMNS as u16),
-        Column::new(7, "arena of its bytes", 18, 17),
+        Column::new(7, "arenas it uses", 18, 17),
         Column::new(9, "x-free", 6, 4),
         Column::new(10, "allocs", COUNT_COLUMNS, COUNT_COLUMNS),
         Column::new(12, "frees", COUNT_COLUMNS, COUNT_COLUMNS),
@@ -165,10 +165,11 @@ pub(super) fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
     };
     let title = if view.is_traced() {
         format!(
-            " threads · {n}{baseline} · traced: stacks from clone3, depth from the stack pointer when switched out · Enter shows the stack "
+            " threads · {n}{baseline} · Enter: show the stack on the map · stack depth is measured whenever a thread \
+             is switched out "
         )
     } else {
-        format!(" threads · {n}{baseline} · polled from /proc; stacks and depths need eBPF (run with sudo) ")
+        format!(" threads · {n}{baseline} · read from /proc (run memlive with sudo to see the stacks and their depth) ")
     };
     let (list, selected) = (Some(List::Threads), Some(app.threads.selected));
     draw_listing(f, area, app, Listing { title, list, columns: columns(), rows, selected });

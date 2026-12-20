@@ -247,7 +247,7 @@ fn curves(tl: &Timeline, cols: Columns, until: u64) -> Vec<Curve> {
     let rates = tl.event_rates(cols.from, cols.to(), cols.n as usize);
     curves.push(Curve {
         name: "ev/s",
-        about: "events a second, of every kind",
+        about: "all events per second",
         color: Color::Magenta,
         unit: Unit::PerSecond,
         cols: rates.into_iter().enumerate().map(|(c, r)| (c < after).then_some((r, r))).collect(),
@@ -265,8 +265,8 @@ fn contents_note(app: &App) -> String {
     };
     match held {
         0 => String::new(),
-        1 => " · holds memory contents (1 mark)".to_string(),
-        n => format!(" · holds memory contents ({n} marks)"),
+        1 => " · has saved memory contents (1 mark)".to_string(),
+        n => format!(" · has saved memory contents ({n} marks)"),
     }
 }
 
@@ -422,7 +422,7 @@ fn panel_legend(curves: &[Curve], tl: &Timeline, cols: Columns, width: usize) ->
     ] {
         if n > 0 {
             let (glyph, style) = kind.glyph();
-            let hidden = if kind == Moment::Program && crowded(tl, cols) { ", too close to draw (t)" } else { "" };
+            let hidden = if kind == Moment::Program && crowded(tl, cols) { ", too close to show here (t)" } else { "" };
             let count = Span::styled(format!(" {}{hidden}", kind.count(n)), dim());
             parts.push((rank, vec![Span::styled(" · ", faint()), Span::styled(glyph, style), count]));
         }
@@ -590,9 +590,9 @@ pub fn draw_full(f: &mut Frame, area: Rect, app: &App) {
     let cols = Columns::new(from, to, width);
     let (step, ticks) = ticks(cols, start, 12);
     let detail = if tl.bucket_ns > cols.span / cols.n as u64 {
-        format!(" · {} a column, data in steps of {}", length(cols.span / cols.n as u64), length(tl.bucket_ns))
+        format!(" · 1 column = {}, data every {}", length(cols.span / cols.n as u64), length(tl.bucket_ns))
     } else {
-        format!(" · {} a column", length(cols.span / cols.n as u64))
+        format!(" · 1 column = {}", length(cols.span / cols.n as u64))
     };
     // Following the present, the window moves with it: drawn again once it
     // has moved by a column, at most a frame's time apart and at least a
@@ -609,7 +609,7 @@ pub fn draw_full(f: &mut Frame, area: Rect, app: &App) {
         time_state(app),
         at(from.saturating_sub(start), step / 10),
         at(to.saturating_sub(start), step / 10),
-        if view.fitted { " · scale fitted to the view (a)" } else { "" },
+        if view.fitted { " · scaled to fit the view (a)" } else { "" },
     );
     let title = first_parts(&title, area.width.saturating_sub(2) as usize).to_string();
     let block = Block::bordered().title(title).border_style(faint());
@@ -621,7 +621,7 @@ pub fn draw_full(f: &mut Frame, area: Rect, app: &App) {
     let bands = inner.height.saturating_sub(4);
     let per = bands / curves.len() as u16;
     if width < 20 || per < 3 {
-        let text = Line::styled(" too small for the full-screen timeline: t closes it", dim());
+        let text = Line::styled(" The screen is too small for this timeline. Press t to close it.", dim());
         f.render_widget(text, inner);
         return;
     }
@@ -634,10 +634,10 @@ pub fn draw_full(f: &mut Frame, area: Rect, app: &App) {
     let bold = Style::new().fg(Color::White).bold();
     let moment = Span::styled(at(cursor_t.saturating_sub(start), step / 100), bold);
     let what = if view.cursor.is_none() {
-        " (at the playhead: h l move it)".to_string()
+        " (at the moment shown; h l: move)".to_string()
     } else {
         let shown = at(playhead_t.saturating_sub(start), step / 100);
-        format!(" · the view shows {shown}: Enter shows the cursor's moment")
+        format!(" · the other tabs show {shown} · Enter: go to the cursor")
     };
     let mut line: Vec<Part> =
         vec![(0, vec![Span::styled(" cursor ", dim()), moment]), (2, vec![Span::styled(what, dim())])];
@@ -716,7 +716,7 @@ pub fn draw_full(f: &mut Frame, area: Rect, app: &App) {
     buf.set_string(inner.x, marks_y, format!("{:>w$}  ", "marks", w = GUTTER as usize - 2), dim());
     if crowded(tl, cols) {
         let n = tl.marks.iter().filter(|m| !m.own && cols.shows(m.t)).count();
-        let text = format!("{n} marks by the program in view, too close to draw: + zooms in");
+        let text = format!("{n} marks by the program, too close to show (+: zoom in)");
         buf.set_string(x0, marks_y, clip(&text, cols.n as usize), dim());
     }
     // The axis: a tick and a label at each round moment.

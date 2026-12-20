@@ -197,8 +197,8 @@ pub fn walk_process_within(
                 Ok(too_long) if budget.is_some() => {
                     let walk = HeapWalk {
                         skipped: vec![format!(
-                            "the heap: {DOES_NOT_FIT} {}: stopping the program's {} threads and letting them go \
-                             would take longer",
+                            "the heap: {DOES_NOT_FIT} {} (just stopping and continuing its {} threads would take \
+                             longer)",
                             stop_limit(budget),
                             too_long.threads
                         )],
@@ -225,8 +225,8 @@ pub fn walk_process_within(
             let (threads, took, let_go) = (stopped.threads().len(), stopped.elapsed(), stopped.let_go_time());
             let walk = HeapWalk {
                 skipped: vec![format!(
-                    "the heap: {DOES_NOT_FIT} {}: stopping the program's {threads} threads took {} ms, and letting \
-                     them go is counted to take {} ms",
+                    "the heap: {DOES_NOT_FIT} {} (stopping its {threads} threads took {} ms, and continuing them \
+                     takes about {} ms)",
                     stop_limit(budget),
                     took.as_millis(),
                     let_go.as_millis()
@@ -342,7 +342,7 @@ impl HeapWalker {
                                 Err(e) => Message::warning(
                                     clock(),
                                     mlv_core::Collector::Walker,
-                                    format!("the heap could not be walked: {e:#}"),
+                                    format!("memlive could not walk the heap: {e:#}"),
                                 ),
                             };
                             if out.send(message).is_err() {
@@ -442,8 +442,8 @@ impl Budget {
     /// steps had run out.
     fn left_out(&self) -> String {
         match self.spent_at {
-            Some((_, Spent::Steps)) => "not walked: the walk's steps had run out".into(),
-            _ => format!("{DOES_NOT_FIT} {}: the time had run out", self.time()),
+            Some((_, Spent::Steps)) => "the walk took too many steps".into(),
+            _ => format!("{DOES_NOT_FIT} {}", self.time()),
         }
     }
 
@@ -478,9 +478,11 @@ impl Budget {
 /// "the 100 ms the walk may stop the program for".
 fn stop_limit(limit: Option<Duration>) -> String {
     match limit {
-        Some(d) if d < Duration::from_secs(1) => format!("the {} ms the walk may stop the program for", d.as_millis()),
-        Some(d) => format!("the {} s the walk may stop the program for", d.as_secs_f64()),
-        None => "the time the walk may stop the program for".into(),
+        Some(d) if d < Duration::from_secs(1) => {
+            format!("the {} ms that memlive may stop the program for", d.as_millis())
+        }
+        Some(d) => format!("the {} s that memlive may stop the program for", d.as_secs_f64()),
+        None => "the time that memlive may stop the program for".into(),
     }
 }
 
@@ -600,8 +602,7 @@ fn walk_within(
         // missing: nothing is walked, which the walk says.
         let mut walk = HeapWalk::default();
         walk.skipped.push(format!(
-            "the heap: {DOES_NOT_FIT} {}: the time ran out while the heaps of thread arenas were looked for, at \
-             {cut:#x}",
+            "the heap: {DOES_NOT_FIT} {} (memlive got to {cut:#x} in its search for the heaps of thread arenas)",
             w.budget.time()
         ));
         if let Some(&l) = glibc.layouts.first() {
@@ -626,7 +627,12 @@ fn walk_within(
         }
     }
     let Some((_, l, arenas)) = chosen else {
-        return Err(first_error.unwrap_or_else(|| anyhow!("no glibc arena found in the program's memory")));
+        return Err(first_error.unwrap_or_else(|| {
+            anyhow!(
+                "memlive found no arena of glibc's malloc in the program's \
+                                                          memory"
+            )
+        }));
     };
     let mut unfinished = walk_arenas(&mut w, maps, &data, threads, l, arenas, glibc);
     unfinished.walk.glibc = match &glibc.version {

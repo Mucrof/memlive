@@ -27,7 +27,7 @@ use crate::remote::{Reached, lock};
 use crate::rewind::RewindSize;
 
 /// Why no answer comes once the connection closed.
-pub(super) const GONE: &str = "the collector is gone";
+pub(super) const GONE: &str = "memlive serve has ended";
 
 /// The viewer's end of the connection: sends requests and hands each
 /// reply to the caller waiting for it.
@@ -82,7 +82,7 @@ impl Client {
         rx.recv_timeout(timeout).map_err(|e| {
             self.forget(id);
             match e {
-                mpsc::RecvTimeoutError::Timeout => "the collector did not answer in time".to_string(),
+                mpsc::RecvTimeoutError::Timeout => "memlive serve did not answer in time".to_string(),
                 mpsc::RecvTimeoutError::Disconnected => GONE.to_string(),
             }
         })
@@ -118,7 +118,7 @@ impl PointerScanner for RemotePointers {
         let limit = limit as u32;
         match self.0.call(self.1, |id| Request::WhoPoints { id, start, end, limit }, SCAN_TIMEOUT)? {
             Reply::Pointers(r) => r,
-            _ => Err("an unexpected answer from the collector".into()),
+            _ => Err("memlive serve sent an unexpected answer".into()),
         }
     }
 
@@ -126,7 +126,7 @@ impl PointerScanner for RemotePointers {
         // Serve takes no more (see `wire::read_request`).
         if blocks.len() > wire::MAX_REACH_BLOCKS {
             return Err(format!(
-                "a leak scan through serve takes at most {} blocks: the program has {} known",
+                "memlive serve can only check {} blocks for leaks, but the program has {}",
                 wire::MAX_REACH_BLOCKS,
                 blocks.len()
             ));
@@ -134,7 +134,7 @@ impl PointerScanner for RemotePointers {
         let blocks = blocks.to_vec();
         match self.0.call(self.1, |id| Request::Reach { id, blocks }, SCAN_TIMEOUT)? {
             Reply::Reach(r) => r,
-            _ => Err("an unexpected answer from the collector".into()),
+            _ => Err("memlive serve sent an unexpected answer".into()),
         }
     }
 }
@@ -147,7 +147,7 @@ impl ContentSearcher for RemoteContents {
         let (what, limit) = (what.clone(), limit as u32);
         match self.0.call(self.1, |id| Request::Search { id, what, from, limit }, SCAN_TIMEOUT)? {
             Reply::Found(r) => r,
-            _ => Err("an unexpected answer from the collector".into()),
+            _ => Err("memlive serve sent an unexpected answer".into()),
         }
     }
 }
@@ -372,19 +372,20 @@ fn greeting(stream: &UnixStream, carrier: Option<&Carrier>) -> Result<Hello> {
         (Ok(ToViewer::Hello(hello)), _) => hello,
         // Refused, with why: serve has as many viewers as it serves.
         (Ok(ToViewer::Warning { text, .. }), _) => bail!("{}", mlv_core::text::printable(&text)),
-        (Ok(_), _) => bail!("the collector did not greet first"),
+        (Ok(_), _) => bail!("memlive serve did not answer as expected"),
         (Err(NoGreeting::Closed(_)), Some(carrier)) => return Err(carrier.ended_early()),
         (Err(NoGreeting::Closed(e)), None) => {
-            let what = "reading the collector's greeting (serve admits only the user who started it, and root)";
+            let what = "cannot read the answer of memlive serve (only the user who started it, and root, can connect)";
             return Err(anyhow::Error::new(e).context(what));
         }
         (Err(NoGreeting::NotServe(start)), _) => bail!("{}", not_serve(stream, start, carrier)),
     };
     if hello.version != wire::VERSION {
-        let older = if hello.version < wire::VERSION { "the one that serves" } else { "this one" };
+        let older = if hello.version < wire::VERSION { "the other side" } else { "this side" };
         bail!(
-            "the memlive that serves speaks version {} of the protocol between them and this one version {}: install \
-             the same memlive on both sides ({older} is the older; this one is memlive {}, built from commit {})",
+            "the two sides have different versions of memlive. The other side uses version {} of the protocol, this \
+             side version {}. Install the same memlive on both sides ({older} is older. This side is memlive {}, \
+             built from commit {})",
             hello.version,
             wire::VERSION,
             env!("CARGO_PKG_VERSION"),
@@ -404,11 +405,11 @@ fn not_serve(stream: &UnixStream, mut start: Vec<u8>, carrier: Option<&Carrier>)
     let wrote = mlv_core::text::printable(&line.chars().take(300).collect::<String>()).into_owned();
     match carrier {
         Some(carrier) => format!(
-            "{} did not bring an answer of `memlive serve --stdio`. What came begins with: {wrote}\nIf a startup file \
-             of the shell there prints this (.bashrc, say), have it print only at a terminal",
+            "{} did not return an answer from `memlive serve --stdio`. The output starts with: {wrote}\nIf a startup \
+             file of the shell there (such as .bashrc) prints this, change it so that it only prints in a terminal",
             carrier.name()
         ),
-        None => format!("what listens there is not `memlive serve`. It answered: {wrote}"),
+        None => format!("the program that listens there is not `memlive serve`. It answered: {wrote}"),
     }
 }
 
@@ -417,7 +418,8 @@ fn not_serve(stream: &UnixStream, mut start: Vec<u8>, carrier: Option<&Carrier>)
 pub fn view(serve: Reached, record: Option<PathBuf>, no_dvr: bool, rewind_limit: Option<u64>) -> Result<()> {
     let (carrier, stream) = match serve {
         Reached::At(socket) => {
-            let stream = UnixStream::connect(socket).with_context(|| format!("connecting to {}", socket.display()))?;
+            let stream =
+                UnixStream::connect(socket).with_context(|| format!("cannot connect to {}", socket.display()))?;
             (None, stream)
         }
         Reached::By(command) => {
@@ -444,7 +446,7 @@ pub fn view(serve: Reached, record: Option<PathBuf>, no_dvr: bool, rewind_limit:
     while initial.len() < hello.processes as usize {
         let frame = match (wire::read_frame::<ToViewer>(&mut reader), &carrier) {
             (Err(e), Some(carrier)) if e.kind() != std::io::ErrorKind::InvalidData => return Err(carrier.ended_early()),
-            (frame, _) => frame.context("reading what the collector serves")?,
+            (frame, _) => frame.context("cannot read which process memlive serve collects from")?,
         };
         match frame {
             ToViewer::Process(p) => {
@@ -453,7 +455,7 @@ pub fn view(serve: Reached, record: Option<PathBuf>, no_dvr: bool, rewind_limit:
                 initial.push((p, rx));
             }
             frame @ (ToViewer::Events { .. } | ToViewer::Warning { .. }) if !initial.is_empty() => early.push(frame),
-            _ => bail!("the collector did not say what it serves"),
+            _ => bail!("memlive serve did not say which process it collects from"),
         }
     }
     let client = Arc::new(Client {
@@ -521,10 +523,10 @@ pub fn view(serve: Reached, record: Option<PathBuf>, no_dvr: bool, rewind_limit:
             // live. Its stream stays open, for the recording to be saved.
             let text = match command {
                 _ if end.kind() == std::io::ErrorKind::InvalidData => {
-                    format!("memlive serve sent what this viewer cannot read ({end})")
+                    format!("memlive serve sent data that this viewer cannot read ({end})")
                 }
-                Some(command) => format!("the connection to memlive serve is gone ({})", command.how_it_ended()),
-                None => "memlive serve went away".into(),
+                Some(command) => format!("the connection to memlive serve was lost ({})", command.how_it_ended()),
+                None => "memlive serve has ended".into(),
             };
             let text = format!("{text}: {}", mlv_core::NOTHING_MORE);
             let streams: Vec<_> = lock(&routes).iter().map(|(&pid, tx)| (pid, tx.clone())).collect();
@@ -630,7 +632,7 @@ pub fn view(serve: Reached, record: Option<PathBuf>, no_dvr: bool, rewind_limit:
     }
     if kept.len() > 1 {
         let files: Vec<String> = kept.iter().map(|k| k.path.display().to_string()).collect();
-        say!("replay them together with: memlive replay {}", files.join(" "));
+        say!("To replay them together: memlive replay {}", files.join(" "));
     }
     if let Some(carrier) = &carrier {
         carrier.finish();
@@ -683,11 +685,11 @@ pub(super) mod tests {
         });
         let read = |id| Request::Read { id, addr: 0x1000, len: 16 };
         let asked = std::time::Instant::now();
-        assert_eq!(client.call(7, read, PATIENCE), Err("the collector is gone".to_string()));
+        assert_eq!(client.call(7, read, PATIENCE), Err("memlive serve has ended".to_string()));
         assert!(asked.elapsed() < PATIENCE / 2, "waited {:?}", asked.elapsed());
         assert!(matches!(collector.join().unwrap(), ToServer::For { pid: 7, request: Request::Read { .. } }));
         reader.join().unwrap();
-        assert_eq!(client.call(7, read, PATIENCE), Err("the collector is gone".to_string()));
+        assert_eq!(client.call(7, read, PATIENCE), Err("memlive serve has ended".to_string()));
     }
 
     /// A search for contents goes to the collector step by step, as it was asked
@@ -718,7 +720,7 @@ pub(super) mod tests {
         assert_eq!(searcher.look(&what, 0x7f00_0010_0000, 99), Err("the program has ended".into()));
         assert_eq!(collector.join().unwrap(), [(7, what.clone(), 0, 100), (7, what.clone(), 0x7f00_0010_0000, 99)]);
         reader.join().unwrap();
-        assert_eq!(searcher.look(&what, 0, 1), Err("the collector is gone".into()));
+        assert_eq!(searcher.look(&what, 0, 1), Err("memlive serve has ended".into()));
     }
 
     /// A mark serve could not set is kept, as a warning of the interface,
@@ -726,7 +728,7 @@ pub(super) mod tests {
     /// and a refused mark before any event, are shown and not kept.
     #[test]
     fn a_mark_serve_could_not_set_is_kept_as_the_interfaces_warning() {
-        let refused = format!("{}: serve is busy catching up with the program", mlv_core::MARK_NOT_SET);
+        let refused = format!("{}: memlive serve is still catching up with the program", mlv_core::MARK_NOT_SET);
         let kept = from_serve(refused.clone(), Some(42));
         assert_eq!(kept, Message::warning(42, mlv_core::Collector::Interface, refused.clone()));
         let Message::Events(events) = kept else { unreachable!() };
@@ -735,7 +737,8 @@ pub(super) mod tests {
         assert_eq!(model.ledger().message_count(), 1);
         assert_eq!(model.ledger().notes()[0].kind, mlv_core::ledger::NoteKind::Warning(mlv_core::Collector::Interface));
         assert_eq!(from_serve(refused.clone(), None), Message::Warning(refused));
-        let not_kept = format!("{} at mark 1: still copying the one asked for before", mlv_core::contents::NOT_KEPT);
+        let not_kept =
+            format!("{} at mark 1: memlive serve is still copying the last contents", mlv_core::contents::NOT_KEPT);
         assert_eq!(from_serve(not_kept.clone(), Some(42)), Message::Warning(not_kept));
     }
 }

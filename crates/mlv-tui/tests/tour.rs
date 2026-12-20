@@ -369,8 +369,7 @@ fn the_tours_keys_are_free() {
         for c in [NEXT, BACK] {
             tour.press(c);
             let said = tour.procs.shown().status().unwrap_or_default().to_string();
-            let free =
-                said == format!("{c} does nothing here (? lists the keys)") || said.starts_with("in the timeline:");
+            let free = said == format!("{c} does nothing here. Press ? for help") || said.starts_with("timeline (");
             assert!(free, "{c} on {what}: {said}");
         }
     };

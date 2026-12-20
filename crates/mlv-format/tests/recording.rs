@@ -99,7 +99,9 @@ fn the_ledger_replays_through_keyframes() {
                 stops: Layers::of(&[Layer::Pages]),
                 text: "the page scanner panicked".into(),
             },
-            600 => Body::Collection { method: if i < 10_000 { "eBPF" } else { "polling /proc 10 Hz" }.into() },
+            600 => {
+                Body::Collection { method: if i < 10_000 { "eBPF" } else { "/proc, read 10 times per second" }.into() }
+            }
             _ => continue,
         };
     }
@@ -118,7 +120,7 @@ fn the_ledger_replays_through_keyframes() {
     player.seek_index(20_000).unwrap();
     let ledger = player.model().ledger();
     assert_eq!(ledger.count(Loss::AgentRing), 60);
-    assert_eq!(ledger.method().map(|(_, m)| m), Some("polling /proc 10 Hz"));
+    assert_eq!(ledger.method().map(|(_, m)| m), Some("/proc, read 10 times per second"));
     // The mappings healed at the comparison after their last loss; the heap
     // waits for a heap walk; the page scanner's failure stops its layer.
     assert!(!ledger.layer(Layer::Mappings).unwrap().is_marked());
@@ -586,7 +588,7 @@ fn a_recording_stopped_by_the_file_size_limit_ends_properly() {
     let events = limited_session();
     let (path, kept, ended, why) = written_under_limit("limit", "events", "start");
     assert!(ended, "{why}");
-    assert!(why.starts_with("the file would pass 256 KiB"), "{why}");
+    assert!(why.starts_with("the file would be larger than 256 KiB"), "{why}");
     let len = std::fs::metadata(&path).unwrap().len();
     assert!(len <= LIMIT && len > LIMIT / 2, "a file of {len} bytes under a limit of {LIMIT}");
     let mut reader = Reader::open(&path).unwrap();
@@ -1289,7 +1291,10 @@ fn the_flight_recorder_saves_the_window_before_a_threshold() {
     recorder.finish().unwrap();
     let notes = stats.take_notes();
     assert_eq!(stats.saves.load(Ordering::Relaxed), 1, "{notes:#?}");
-    assert!(notes.iter().any(|n| n.contains("resident memory at 16.1 MiB, above 16 MiB, at +12.9s")), "{notes:#?}");
+    assert!(
+        notes.iter().any(|n| n.contains("the memory in RAM reached 16.1 MiB (the limit is 16 MiB) at +12.9s")),
+        "{notes:#?}"
+    );
     let reader = Reader::open(&saved).unwrap();
     let chunks = reader.chunks();
     let first = chunks.iter().find(|c| c.kind == ChunkKind::Keyframe).expect("a keyframe");
@@ -1348,7 +1353,7 @@ fn the_flight_recorder_saves_the_window_before_a_threshold() {
     }
     drop(in_tx);
     recorder.finish().unwrap();
-    assert_eq!(stats.take_notes(), vec!["flight recorder: nothing saved, no trigger fired".to_string()]);
+    assert_eq!(stats.take_notes(), vec!["flight recorder: nothing was saved, because no trigger fired".to_string()]);
     assert!(!saved.exists());
     std::fs::remove_file(&rolling).unwrap();
 }

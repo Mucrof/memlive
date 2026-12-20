@@ -204,11 +204,11 @@ fn run_command() -> Result<()> {
             let filter = mlv_core::filter::Filter { threads, sites, min_size: poll.min_alloc.unwrap_or(0) };
             let filter = match level {
                 Level::Filtered if filter.keeps_all() => {
-                    bail!("--level filtered keeps the blocks that --thread, --site or --min-alloc select: give one")
+                    bail!("--level filtered needs --thread, --site or --min-alloc to choose the blocks")
                 }
                 Level::Filtered => Some(filter),
                 _ if !filter.threads.is_empty() || !filter.sites.is_empty() => {
-                    bail!("--thread and --site select what --level filtered keeps: add --level filtered")
+                    bail!("--thread and --site only work with --level filtered")
                 }
                 _ => None,
             };
@@ -236,7 +236,10 @@ fn run_command() -> Result<()> {
             match serve_target(pid, command)? {
                 ServeTarget::Pid(pid) => {
                     if serve.program_output.is_some() {
-                        bail!("--program-output is for a program that serve starts: process {pid} has its output")
+                        bail!(
+                            "--program-output only works if memlive serve starts the program, but process {pid} is \
+                               already running"
+                        )
                     }
                     let info = target::inspect(pid)?;
                     remote::serve(remote::Served::Running(pid, summary(&info, false)), &poll, serve)

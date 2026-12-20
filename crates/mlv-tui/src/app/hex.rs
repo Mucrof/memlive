@@ -20,7 +20,7 @@ pub const HEX_ROW_BYTES: u64 = 16;
 /// What a look at contents says at a moment of the recording before any were
 /// kept.
 pub(super) const NOTHING_KEPT: &str =
-    "no memory contents were kept up to this moment: in the present, X keeps a range's at a mark ($ returns to live)";
+    "no memory contents were saved before this moment. Press $ to go back to live, where you can save them with X";
 
 /// The highest line the hex view's window may start at, for `rows` rows:
 /// it stops a page short of the end of the address space (kernel memory,
@@ -65,10 +65,15 @@ impl App {
             return;
         }
         if !past && self.memory.is_none() {
-            self.set_status("this session has no access to memory contents");
+            self.set_status("memlive has no access to memory contents in this session");
             return;
         }
-        if !past && self.refused_at_end("its memory can no longer be read; contents kept at marks show in the past") {
+        if !past
+            && self.refused_at_end(
+                "memlive can no longer read its memory. Go back in time to see the contents \
+                                         that you saved with X",
+            )
+        {
             return;
         }
         // Where `g` went, in this cell; or the cell's first mapped byte: a
@@ -176,39 +181,39 @@ impl App {
         let (ts, capture) = match self.hex_source() {
             HexSource::Present if self.core.is_some() => return self.read_core(addr, len),
             HexSource::Present if self.live.exited().is_some() => {
-                return Err("the program has ended: its memory is no longer read".into());
+                return Err("the program has ended, so memlive can no longer read its memory".into());
             }
             HexSource::Present => return read_resident(self.view(), self.memory.as_deref(), addr, len),
-            HexSource::NotCaptured => return Err("not kept: no contents were kept here up to this moment".into()),
+            HexSource::NotCaptured => return Err("nothing was saved here before this moment".into()),
             HexSource::Captured { .. } if self.leaving_out_kept => {
-                return Err("kept with X: left out of a saved screen".into());
+                return Err("saved with X, so it is left out of a saved screen".into());
             }
             HexSource::Captured { ts, capture } => (ts, capture),
         };
         let at = &capture.label;
         match capture.read(addr, len as u64) {
-            Err(Missing::Outside) => return Err(format!("outside what {at} kept")),
+            Err(Missing::Outside) => return Err(format!("not part of what was saved at {at}")),
             Err(Missing::Unmapped) => return Err(format!("not mapped at {at}")),
-            Err(Missing::Page(state)) => return Err(format!("{} at {at}: not kept", state.describe())),
+            Err(Missing::Page(state)) => return Err(format!("{} at {at}, so it was not saved", state.describe())),
             Ok(_) | Err(Missing::NotHeld) => {}
         }
         let held = self.player.as_mut().map(|p| p.capture(ts));
         let full = match held {
             Some(Ok(Some(full))) => full,
-            Some(Ok(None)) => return Err(format!("the rewind buffer no longer holds what {at} kept")),
-            Some(Err(e)) => return Err(format!("reading what {at} kept: {e:#}")),
-            None => return Err("no recording to read from".into()),
+            Some(Ok(None)) => return Err(format!("the rewind buffer no longer has the contents saved at {at}")),
+            Some(Err(e)) => return Err(format!("could not read the contents saved at {at}: {e:#}")),
+            None => return Err("there is no recording to read from".into()),
         };
         match full.read(addr, len as u64) {
             Ok(bytes) if bytes.len() == len => Ok(bytes.to_vec()),
-            Ok(_) | Err(_) => Err(format!("{} at {at}: not kept", PageCopy::Unreadable.describe())),
+            Ok(_) | Err(_) => Err(format!("{} at {at}, so it was not saved", PageCopy::Unreadable.describe())),
         }
     }
 
     /// `len` bytes at `addr`, within one page, of a core file: reading it
     /// changes nothing, so what it holds is read whatever its page was.
     fn read_core(&self, addr: u64, len: usize) -> Result<Vec<u8>, String> {
-        let memory = self.memory.as_deref().ok_or("no access to memory contents in this session")?;
+        let memory = self.memory.as_deref().ok_or("memlive has no access to memory contents in this session")?;
         let mut buf = vec![0; len];
         match memory.read(addr, &mut buf) {
             Ok(n) if n == len => Ok(buf),
@@ -251,7 +256,7 @@ impl App {
             Ok(v) => match self.pointer_target(v) {
                 Some((target, what)) => {
                     self.hex_jump(v, true);
-                    self.set_status(format!("followed {target} to {what} (Backspace returns)"));
+                    self.set_status(format!("followed {target} to {what} (Backspace: go back)"));
                 }
                 None => self.set_status(format!("{v:#x} does not point into any mapping")),
             },
@@ -286,7 +291,7 @@ impl App {
                 let back = self.hex.as_mut().and_then(|h| h.back.pop());
                 match back {
                     Some(addr) => self.hex_jump(addr, false),
-                    None => self.set_status("no earlier position"),
+                    None => self.set_status("there is no previous position"),
                 }
             }
             _ => {
@@ -308,14 +313,14 @@ pub fn read_resident(
     addr: u64,
     len: usize,
 ) -> Result<Vec<u8>, String> {
-    let memory = memory.ok_or("no access to memory contents in this session")?;
+    let memory = memory.ok_or("memlive has no access to memory contents in this session")?;
     match model.residency().page(addr) {
         None => return Err("page not scanned yet".into()),
         Some(f) if !f.has(PageFlags::PRESENT) => {
             return Err(if f.has(PageFlags::SWAPPED) {
                 "page is swapped out (not read, to avoid swapping it in)".into()
             } else {
-                "page is not resident (never touched)".into()
+                "page is not in RAM (never used)".into()
             });
         }
         Some(_) => {}

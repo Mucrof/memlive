@@ -152,7 +152,7 @@ impl CoreView {
     /// beginning.
     pub fn start_text(&self) -> Option<String> {
         let (addr, what) = self.start.as_ref()?;
-        Some(format!("the map starts at {addr:#x}, {what} · E goes back"))
+        Some(format!("the map starts at {addr:#x}, {what} (E: come back here)"))
     }
 
     /// The frames that lie in `[start, end)` of a stack, or partly: each thread
@@ -266,7 +266,7 @@ impl App {
             let cut = t.walked.get().and_then(CoreStack::cut);
             out.extend(match (callers, cut) {
                 (Some(callers), _) => Some(format!("{CALLED}{callers}")),
-                (None, Some(why)) => Some(format!("what called it is not known: {why}")),
+                (None, Some(why)) => Some(format!("memlive does not know what called it: {why}")),
                 // The line has its place while the stack is being followed.
                 (None, None) => t.walked.get().is_none().then(|| format!("{CALLED}…")),
             });
@@ -274,7 +274,7 @@ impl App {
         out.extend(core.more.iter().cloned());
         // It ended by another signal, in a handler of SIGABRT perhaps.
         let before = said.filter(|_| core.aborted.is_none());
-        out.extend(before.map(|said| format!("before that, glibc had said \"{said}\"")));
+        out.extend(before.map(|said| format!("before that, glibc printed \"{said}\"")));
         out
     }
 

@@ -134,7 +134,7 @@ pub(super) fn walk_chunks(
             if Some(p) == top {
                 if p.checked_add(size) != Some(end) || size > RAW_SIZE {
                     return Err(format!(
-                        "damaged at {p:#x}: the top chunk's size field {field:#x} does not end at {end:#x}"
+                        "it is damaged at {p:#x} (the top chunk's size field {field:#x} does not end at {end:#x})"
                     ));
                 }
                 out.push(Raw::new(p, size, TOP, 0, 0));
@@ -155,7 +155,7 @@ pub(super) fn walk_chunks(
                 return Ok(());
             }
             let Some(next) = chunk_end(p, field, end).filter(|_| field & IS_MMAPPED == 0) else {
-                return Err(format!("damaged at {p:#x}: the chunk's size field {field:#x} is impossible"));
+                return Err(format!("it is damaged at {p:#x} (the chunk's size field {field:#x} is impossible)"));
             };
             // Read now, while the window holds them: chains of cached chunks
             // jump across the heap, and following them through memory would
@@ -171,7 +171,7 @@ pub(super) fn walk_chunks(
                 };
             }
         }
-        Err(format!("damaged at {p:#x}: more chunks than fit between {start:#x} and {end:#x}"))
+        Err(format!("it is damaged at {p:#x} (there are more chunks than fit between {start:#x} and {end:#x})"))
     };
     let walked = walk();
     if walked.is_err() {
@@ -209,7 +209,7 @@ pub(super) fn walk_segment(w: &mut Window, start: u64, end: u64, top: u64) -> Re
         if p == top {
             let Some(next) = chunk_end(p, field, end) else {
                 return Err(format!(
-                    "damaged at {p:#x}: the top chunk's size field {field:#x} does not fit before {end:#x}"
+                    "it is damaged at {p:#x} (the top chunk's size field {field:#x} does not fit before {end:#x})"
                 ));
             };
             out.push(Raw::new(p, size, TOP, 0, 0));
@@ -222,7 +222,7 @@ pub(super) fn walk_segment(w: &mut Window, start: u64, end: u64, top: u64) -> Re
             };
         }
         let Some(next) = chunk_end(p, field, end) else {
-            return Err(format!("damaged at {p:#x}: the chunk's size field {field:#x} is impossible"));
+            return Err(format!("it is damaged at {p:#x} (the chunk's size field {field:#x} is impossible)"));
         };
         let link = w.u64(p + CHUNK_HDR).unwrap_or(0);
         let second = w.u64(p + CHUNK_HDR + 8).unwrap_or(0);
@@ -232,7 +232,7 @@ pub(super) fn walk_segment(w: &mut Window, start: u64, end: u64, top: u64) -> Re
             return Err(format!("the chunks from {start:#x} run past {end:#x}"));
         }
     }
-    Err(format!("damaged at {p:#x}: more chunks than fit between {start:#x} and {end:#x}"))
+    Err(format!("it is damaged at {p:#x} (there are more chunks than fit between {start:#x} and {end:#x})"))
 }
 
 /// Chunks walked in one go: a heap of a thread arena, the main arena's brk

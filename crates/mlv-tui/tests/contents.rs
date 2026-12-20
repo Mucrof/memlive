@@ -240,7 +240,7 @@ fn a_text_is_found_and_named_by_what_holds_it() {
     app.tab = Tab::Stats;
     assert!(find(&mut app, "\"demo").starts_with("match 2 of 2 for \"demo\": "), "{}", said(&app));
     assert_eq!(app.tab, Tab::Map);
-    assert_eq!(find(&mut app, "\"nobody\""), "nothing holds \"nobody\" in the 24 KiB in RAM");
+    assert_eq!(find(&mut app, "\"nobody\""), "\"nobody\" was not found in the 24 KiB in RAM");
 }
 
 /// Two hits in one cell of the map: `n` goes to each, though the cursor stays.
@@ -270,8 +270,11 @@ fn bytes_and_numbers_are_found() {
     at(&find(&mut app, "x:75 73 65723d"), &format!("1 of 2 for x:75 73 65723d: {:#x} 24 B make_name +0x8", NAME + 8));
     at(&find(&mut app, "=42"), &format!("1 of 1 for =42: {:#x} 32 B make_rec +0x10, 8 bytes", REC + 16));
     at(&find(&mut app, "=2.5"), &format!("1 of 1 for =2.5: {:#x} 32 B make_rec +0x18, a double", REC + 24));
-    assert_eq!(find(&mut app, "x:75 7"), "3 hex digits: each byte takes two, as in x:de ad be ef");
-    assert!(find(&mut app, "=4 2").contains("is no number"), "{}", said(&app));
+    assert_eq!(
+        find(&mut app, "x:75 7"),
+        "3 hex digits do not make whole bytes. Write two digits for each byte, like this: x:de ad be ef"
+    );
+    assert!(find(&mut app, "=4 2").contains("is not a number"), "{}", said(&app));
     // A name is still a name, and ends the search for contents.
     at(&find(&mut app, "make_rec"), "match 1 of 1 for make_rec: ");
     assert!(app.marked_contents().is_none());
@@ -377,7 +380,7 @@ fn a_search_under_way_tells_how_far_it_is_and_esc_ends_it() {
     let (app, _) = live();
     let mut app = app.with_contents(searcher.clone());
     look_for(&mut app, "\"user=");
-    assert_eq!(app.status(), Some("looking for \"user=\"…"));
+    assert_eq!(app.status(), Some("searching for \"user=\"…"));
     let next = |app: &mut App, step: Step| {
         tx.send(Ok(step)).unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -388,9 +391,9 @@ fn a_search_under_way_tells_how_far_it_is_and_esc_ends_it() {
     };
     let hit = |at| Hit { at, len: 5 };
     next(&mut app, Step { next: Some(ARENA), read: 512 << 20, ..Step::default() });
-    assert_eq!(app.status(), Some("looking for \"user=\": 512 MiB searched, nothing found (Esc: stop)"));
+    assert_eq!(app.status(), Some("searching for \"user=\": 512 MiB searched, nothing found (Esc: stop)"));
     next(&mut app, Step { hits: vec![hit(NAME + 8)], next: Some(STACK), read: 512 << 20, ..Step::default() });
-    assert_eq!(app.status(), Some("looking for \"user=\": 1 GiB searched, 1 found (Esc: stop)"));
+    assert_eq!(app.status(), Some("searching for \"user=\": 1 GiB searched, 1 found (Esc: stop)"));
     press(&mut app, KeyCode::Char('n'));
     assert!(said(&app).starts_with("match 1 of 1 so far for \"user=\": "), "{}", said(&app));
     press(&mut app, KeyCode::Esc);
@@ -447,15 +450,18 @@ fn what_a_search_leaves_out_is_said() {
     tx.send(Ok(Step { read: 3 << 30, left_out, ..Step::default() })).unwrap();
     assert_eq!(
         find(&mut app, "\"user="),
-        "nothing holds \"user=\" in the 3 GiB in RAM; 34 MiB swapped out, not searched; 4 KiB not readable, not \
-         searched"
+        "\"user=\" was not found in the 3 GiB in RAM; memlive did not search 34 MiB that is swapped out and 4 KiB that \
+         is not readable"
     );
     let hits: Vec<Hit> = (0..MAX_HITS as u64).map(|i| Hit { at: ARENA + 8 * i, len: 8 }).collect();
     let end = ARENA + 8 * MAX_HITS as u64;
     tx.send(Ok(Step { hits, next: Some(end), read: 1 << 20, ..Step::default() })).unwrap();
     let found = find(&mut app, "=0");
     assert!(found.starts_with("match 1 of the first 100000 for =0: 0x7f0000000000 [anon] +0x0, 8 bytes"), "{found}");
-    assert!(found.contains(&format!("; the search ended with that many, at {end:#x} (n, N")), "{found}");
+    assert!(
+        found.contains(&format!("; memlive stopped searching at {end:#x} because it found so many (n, N")),
+        "{found}"
+    );
     press(&mut app, KeyCode::Char('n'));
     assert!(said(&app).starts_with("match 2 of the first 100000"), "{}", said(&app));
 }
@@ -467,8 +473,8 @@ fn what_cannot_be_searched_says_why() {
     let (tx, searcher) = given();
     let (app, program) = live();
     let mut app = app.with_contents(searcher);
-    tx.send(Err("memory contents are not readable: this needs root".into())).unwrap();
-    let why = "cannot search: memory contents are not readable: this needs root";
+    tx.send(Err("memlive cannot read memory contents: this needs root".into())).unwrap();
+    let why = "cannot search: memlive cannot read memory contents: this needs root";
     assert_eq!(find(&mut app, "\"user="), why);
     // It ended in the middle of the search: what was found stays.
     tx.send(Ok(Step { hits: vec![Hit { at: NAME + 8, len: 5 }], next: Some(STACK), read: 4096, ..Step::default() }))
@@ -476,14 +482,14 @@ fn what_cannot_be_searched_says_why() {
     tx.send(Err("the program has ended".into())).unwrap();
     let found = find(&mut app, "\"user=");
     assert!(found.starts_with("match 1 of 1 for \"user=\": "), "{found}");
-    assert!(found.contains("; cut short after 4 KiB: the program has ended (n, N"), "{found}");
+    assert!(found.contains("; stopped after 4 KiB: the program has ended (n, N"), "{found}");
     app.apply_live(Event::new(2 * S, Source::ProcPoll, Body::Exit(mlv_core::ExitInfo::default())));
-    assert!(find(&mut app, "\"user=").starts_with("the program has ended: "), "{}", said(&app));
+    assert!(find(&mut app, "\"user=").starts_with("the program has ended, so "), "{}", said(&app));
     let mut without = App::new(target());
     without.ingest(Message::Events(events()));
-    assert_eq!(find(&mut without, "\"user="), "this session has no access to memory contents");
+    assert_eq!(find(&mut without, "\"user="), "memlive has no access to memory contents in this session");
     let mut viewer = without.with_memory(Box::new(program));
-    assert_eq!(find(&mut viewer, "\"user="), "memory contents cannot be searched in this session");
+    assert_eq!(find(&mut viewer, "\"user="), "memlive cannot search memory contents in this session");
 }
 
 /// In a core file, what it lacks is said to be not searched, and the mark of a
@@ -501,11 +507,17 @@ fn a_core_file_is_searched() {
     program.put(ARENA + 0x1800, b"user=root");
     let mut app = app.with_contents(Arc::new(Core(program))).with_core(CoreView { file: "core".into(), ..core_view() });
     let found = find(&mut app, "\"user=");
-    assert!(found.ends_with("; 72 MiB not in the core file, not searched (n, N: next, previous)"), "{found}");
+    assert!(
+        found.ends_with("; memlive did not search 72 MiB that the core file does not have (n, N: next, previous)"),
+        "{found}"
+    );
     let mark = cell(&mut app, ARENA + 0x1000).1;
     assert_eq!(mark.as_deref(), Some("• holds \"user=\" (Esc)"));
     let none = find(&mut app, "\"nobody");
-    assert!(none.starts_with("nothing holds \"nobody\" in the 24 KiB of the core file; 72 MiB"), "{none}");
+    assert!(
+        none.starts_with("\"nobody\" was not found in the 24 KiB of the core file; memlive did not search 72 MiB"),
+        "{none}"
+    );
 }
 
 /// From another tab, `n` shows the map, or the hex view if that is open there.
@@ -585,14 +597,14 @@ fn a_replay_searches_what_was_kept() {
     let (mut app, _file) = replay("kept", vec![(3 * S, first), (5 * S, second)]);
     let found = find(&mut app, "\"user=");
     assert!(found.starts_with(&format!("match 1 of 2 for \"user=\": {:#x} 24 B make_name", NAME + 8)), "{found}");
-    assert!(found.contains("; 4 KiB swapped out, not searched (n, N"), "{found}");
+    assert!(found.contains("; memlive did not search 4 KiB that is swapped out (n, N"), "{found}");
     press(&mut app, KeyCode::Char('n'));
     assert!(said(&app).contains(&format!("2 of 2 for \"user=\": {:#x} [anon]", ARENA + 0x1900)), "{}", said(&app));
     assert_eq!(cell(&mut app, ARENA).1.as_deref(), Some("• holds \"user=\" (Esc)"));
     // The hex view there shows the same copy.
     press(&mut app, KeyCode::Char('x'));
     let screen = rows(&draw(&mut app, 160, 44)).join("\n");
-    assert!(screen.contains("memory kept at mark 2") && screen.contains("user=late"), "{screen}");
+    assert!(screen.contains("memory saved at mark 2") && screen.contains("user=late"), "{screen}");
     press(&mut app, KeyCode::Esc);
     // Two seconds before, only the first was kept: `n` searches that.
     press(&mut app, KeyCode::Char('^'));
@@ -609,7 +621,7 @@ fn a_replay_searches_what_was_kept() {
     assert!(said(&app).contains(&format!("2 of 2 for \"user=\": {:#x} [anon]", ARENA + 0x1800)), "{}", said(&app));
     assert_eq!(
         find(&mut app, "\"late"),
-        "nothing holds \"late\" in the 8 KiB kept up to this moment; 4 KiB swapped out, not searched"
+        "\"late\" was not found in the 8 KiB of saved contents; memlive did not search 4 KiB that is swapped out"
     );
 }
 
@@ -618,9 +630,9 @@ fn a_replay_searches_what_was_kept() {
 fn a_replay_without_contents_says_so() {
     let (mut app, _file) = replay("none", Vec::new());
     let found = find(&mut app, "\"user=");
-    assert!(found.starts_with("no memory contents were kept up to this moment"), "{found}");
+    assert!(found.starts_with("no memory contents were saved before this moment"), "{found}");
     press(&mut app, KeyCode::Char('n'));
-    assert!(said(&app).starts_with("no memory contents were kept"), "{}", said(&app));
+    assert!(said(&app).starts_with("no memory contents were saved"), "{}", said(&app));
 }
 
 /// What was typed goes nowhere else: into no recording, into no file of

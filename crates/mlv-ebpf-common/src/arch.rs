@@ -184,9 +184,9 @@ pub use self::aarch64 as native;
 
 #[cfg(all(feature = "native", not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
 compile_error!(
-    "memlive collects on x86-64 and aarch64 only. For another machine, build the binary without its collectors \
-     (`cargo build --release -p memlive --no-default-features`): it replays recordings, views what `serve` sends \
-     and exports."
+    "memlive can only watch programs on x86-64 and aarch64. For other machines, build it without its collectors \
+     (`cargo build --release -p memlive --no-default-features`). It can then replay and export recordings, and show \
+     what `memlive serve` sends."
 );
 
 /// The names of the general registers of the machine named `arch`, as

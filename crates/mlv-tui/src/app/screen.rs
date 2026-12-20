@@ -61,10 +61,10 @@ impl TakenScreen {
             Contents::None => ("this screen", "screen"),
             Contents::Shown => ("this screen and the memory contents on it", "screen with memory contents"),
             Contents::LeftOut => {
-                ("this screen without the memory contents kept with X", "screen without contents kept with X")
+                ("this screen without the memory contents saved with X", "screen without saved contents")
             }
         };
-        let whole = format!("save {what} as (.svg or .html; Esc: not saved): ");
+        let whole = format!("save {what} as (.svg or .html, Esc: cancel): ");
         let plain = format!("save {what} as: ");
         let fits = |said: &String| said.chars().count() + NAME <= width;
         [whole, plain].into_iter().find(fits).unwrap_or_else(|| format!("save {short} as: "))
@@ -100,7 +100,7 @@ impl App {
     pub(super) fn save_screen(&mut self, input: &str, taken: &TakenScreen) {
         let name = input.trim();
         if name.is_empty() {
-            return self.set_status("no file name given: nothing saved");
+            return self.set_status("not saved: you did not enter a file name");
         }
         let mut path = home_expanded(name);
         let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase());
@@ -112,7 +112,10 @@ impl App {
             Some("svg") => taken.screen.svg(),
             Some("html" | "htm") => taken.screen.html(),
             Some(other) => {
-                return self.set_status(format!("a screen is saved as .svg or .html, not as .{other}: nothing saved"));
+                return self.set_status(format!(
+                    "not saved: memlive can save a screen as .svg or .html, but not as \
+                                                .{other}"
+                ));
             }
         };
         if let Err(e) = write_new(&path, &file) {
@@ -125,7 +128,7 @@ impl App {
             printable(&self.target.name),
             taken.at
         ));
-        self.set_status(format!("saved this screen ({size}) to {path}: any browser opens it"));
+        self.set_status(format!("saved this screen ({size}) to {path}. You can open it in any browser"));
     }
 }
 
@@ -137,6 +140,6 @@ fn write_new(path: &Path, text: &str) -> Result<()> {
     let mut file = output::open(path, Existing::Refuse, owner)?;
     file.write_all(text.as_bytes()).or_else(|e| {
         let _ = output::as_owner(owner, || std::fs::remove_file(path));
-        Err(e).with_context(|| format!("writing {}", path.display()))
+        Err(e).with_context(|| format!("cannot write {}", path.display()))
     })
 }

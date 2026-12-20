@@ -20,18 +20,18 @@ const MOST_PLACES: usize = 20;
 /// Writes what is left of the recording `file` to `output`, or beside it, or
 /// `in_place` of it, and says what is missing. A whole one is left as it is.
 pub(super) fn repair(file: &Path, output: Option<PathBuf>, in_place: bool) -> Result<()> {
-    let mut reader = Reader::open_to_repair(file).with_context(|| format!("opening {}", file.display()))?;
+    let mut reader = Reader::open_to_repair(file).with_context(|| format!("cannot open {}", file.display()))?;
     if !reader.was_recovered() && reader.holes().is_empty() {
-        eprintln!("{} is whole: nothing to repair", file.display());
+        eprintln!("{} is not damaged, so there is nothing to repair", file.display());
         return Ok(());
     }
     found(file, &reader).iter().for_each(|line| eprintln!("{line}"));
     let written_still = written_still(file);
     if in_place && written_still {
-        bail!("{} is still being written: end the memlive that records it first", file.display());
+        bail!("memlive is still recording to {}. Stop that recording first", file.display());
     }
     if written_still {
-        eprintln!("it is still being written: this is what it holds so far");
+        eprintln!("memlive is still recording to it, so this is only the part so far");
     }
     // The file behind a link, so that the link goes on leading to it.
     let target = if in_place { std::fs::canonicalize(file)? } else { PathBuf::new() };
@@ -47,7 +47,10 @@ pub(super) fn repair(file: &Path, output: Option<PathBuf>, in_place: bool) -> Re
         }
     };
     if same_file(file, &out) {
-        bail!("{} is the recording to repair: name another file with -o, or use --in-place", out.display());
+        bail!(
+            "{} is the recording that you want to repair. Give another file with -o, or use --in-place",
+            out.display()
+        );
     }
     // In place of the file, the new one is its owner's too, and made with
     // their rights, when root does it for itself.
@@ -59,7 +62,7 @@ pub(super) fn repair(file: &Path, output: Option<PathBuf>, in_place: bool) -> Re
     let cfg = WriterConfig { owner, summarizer, exclusive: in_place, ..WriterConfig::default() };
     let header = written_anew(reader.header());
     let kept = mlv_format::repair::repair(&mut reader, &header, &out, cfg)
-        .with_context(|| format!("writing {}", out.display()))?;
+        .with_context(|| format!("cannot write {}", out.display()))?;
     let what = if Player::new(reader).snapshots_only() { "snapshots" } else { "events" };
     let size = format_size(std::fs::metadata(&out)?.len());
     let path = if in_place {
@@ -70,13 +73,13 @@ pub(super) fn repair(file: &Path, output: Option<PathBuf>, in_place: bool) -> Re
         };
         if let Err(e) = output::as_owner(owner, put) {
             let _ = output::as_owner(owner, || std::fs::remove_file(&out));
-            return Err(e).with_context(|| format!("putting the repaired recording in place of {}", file.display()));
+            return Err(e).with_context(|| format!("cannot replace {} with the repaired recording", file.display()));
         }
         file
     } else {
         &out
     };
-    eprintln!("wrote {} ({size}, {kept} {what}); replay with: memlive replay {}", path.display(), path.display());
+    eprintln!("wrote {} ({size}, {kept} {what}). To replay it: memlive replay {}", path.display(), path.display());
     Ok(())
 }
 
@@ -86,11 +89,11 @@ fn found(file: &Path, reader: &Reader) -> Vec<String> {
     let mut lines = Vec::new();
     let (holes, unread) = (reader.holes(), format_size(reader.unread_bytes()));
     lines.push(match (reader.was_recovered(), holes.len()) {
-        (true, 0) => format!("{} was not closed properly; all that was written is whole", file.display()),
+        (true, 0) => format!("{} was not closed properly, but memlive can read everything in it", file.display()),
         (true, n) => {
-            format!("{} was not closed properly, and {unread} in {} cannot be read:", file.display(), places(n))
+            format!("{} was not closed properly, and memlive cannot read {unread} in {}:", file.display(), places(n))
         }
-        (false, n) => format!("{} is damaged: {unread} in {} cannot be read:", file.display(), places(n)),
+        (false, n) => format!("{} is damaged. memlive cannot read {unread} in {}:", file.display(), places(n)),
     });
     let hole = |h: &Hole| {
         let what = h.kind.map_or("", |k| match k {

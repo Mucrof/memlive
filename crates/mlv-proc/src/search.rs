@@ -37,7 +37,7 @@ use crate::pagemap::{Method, PageScanner};
 use crate::target::{self, MapsRead, Pin};
 
 /// Why memlive's own memory is not searched.
-pub const ITSELF: &str = "memlive does not search its own memory, which holds what it looks for";
+pub const ITSELF: &str = "memlive cannot search its own memory, because it would find the search text itself";
 
 /// How long a step takes, about: as long as a user waits without noticing, for
 /// the progress shown or for a search to end that was given up.

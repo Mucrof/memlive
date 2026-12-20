@@ -190,7 +190,7 @@ impl ColorMode {
         match self {
             ColorMode::Kind => "kind",
             ColorMode::Perms => "permissions",
-            ColorMode::Object => "backing object",
+            ColorMode::Object => "mapped file",
             ColorMode::Pages => "page state",
             ColorMode::Writes => "recent writes",
             ColorMode::Accesses => "recent accesses",
@@ -200,7 +200,7 @@ impl ColorMode {
             ColorMode::Arena => "arena",
             ColorMode::Age => "block age",
             ColorMode::Size => "block size",
-            ColorMode::Diff => "diff against baseline",
+            ColorMode::Diff => "change since the baseline",
         }
     }
 
@@ -377,10 +377,10 @@ impl Sharing {
 
     pub fn label(self) -> &'static str {
         match self {
-            Sharing::Private => "private: this process alone",
-            Sharing::WithOne => "shared with one other (fork, copy-on-write)",
-            Sharing::WithMore => "shared with more mappings",
-            Sharing::Shared => "shared, how widely unknown",
+            Sharing::Private => "private: only in this process",
+            Sharing::WithOne => "shared with 1 other (after a fork)",
+            Sharing::WithMore => "shared with several mappings",
+            Sharing::Shared => "shared, unknown with how many",
         }
     }
 }
@@ -790,7 +790,7 @@ pub fn perms_letters(key: u64) -> String {
 /// "r-xp read/exec", for the legend.
 pub fn perms_label(key: u64) -> String {
     if key & PERMS_NOT_TOLD != 0 {
-        return "not told by the core file".into();
+        return "the core file does not say".into();
     }
     let p = perms_of_key(key);
     let what = match (p.read, p.write, p.exec) {

@@ -41,13 +41,13 @@ styles, 256 colors:
 02| 1 Map │ 2 Mappings │ 3 Sites │ 4 Threads │ 5 Events │ 6 Stats │ 7 Malloc │ 8 Help
   24  7a69×65 abf8×8 7a69×47
   256 7a69×65 abf8×8 7a69×47
-03|┌ malloc · glibc 2.43 · walk at +30.0s, threads stopped 1.5 ms · W walks again ────────────────────────────────────────┐
+03|┌ malloc · glibc 2.43 · heap walk at +30.0s, program stopped for 1.5 ms · W: walk again ───────────────────────────────┐
   24  50a4×120
   256 50a4×120
-04|│ mmap threshold 128K: requests from it get a mapping of their own (it moves up to 32M as mapped blocks are freed)     │
-  24  50a4×1 d245×20 7a69×93 d245×5 50a4×1
-  256 50a4×1 d245×20 7a69×93 d245×5 50a4×1
-05|│ trim threshold 128K · top pad 128K · mapped on their own: 2 blocks, 512K (most 3, 1M; limit 65536)                   │
+04|│ mmap threshold 128K: larger blocks get their own mapping (it grows, up to 32M, when mapped blocks are freed)         │
+  24  50a4×1 d245×20 7a69×89 d245×9 50a4×1
+  256 50a4×1 d245×20 7a69×89 d245×9 50a4×1
+05|│ trim threshold 128K · top pad 128K · mapped separately: 2 blocks, 512K (peak 3, 1M; limit 65536)                     │
   24  50a4×1 d245×118 50a4×1
   256 50a4×1 d245×118 50a4×1
 06|│ arenas: 2 of up to 8 per core · thread caches: 64 sizes up to 1.0K, 16 chunks each                                   │
@@ -56,7 +56,7 @@ styles, 256 colors:
 07|└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
   24  50a4×120
   256 50a4×120
-08|┌ arenas · ↑ ↓ choose the one whose bins are shown ────────────────────────────────────────────────────────────────────┐
+08|┌ arenas · ↑ ↓: choose one to see its bins ────────────────────────────────────────────────────────────────────────────┐
   24  50a4×120
   256 50a4×120
 09|│arena                          threads     from system  most      top       in bins  bytes     fast bins     trim     │
@@ -71,7 +71,7 @@ styles, 256 colors:
 12|└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
   24  50a4×120
   256 50a4×120
-13|┌ bins of the main arena: 21.6K free in them ──────────────┐┌ threads' caches (tcache): 1 ─────────────────────────────┐
+13|┌ bins of the main arena: 21.6K free in them ──────────────┐┌ thread caches (tcache): 1 ───────────────────────────────┐
   24  50a4×120
   256 50a4×120
 14|│bin                 chunks  bytes    sizes         share  ││thread   chunks  bytes    chunks per size                 │
@@ -131,18 +131,18 @@ styles, 256 colors:
 32|└──────────────────────────────────────────────────────────┘└──────────────────────────────────────────────────────────┘
   24  50a4×120
   256 50a4×120
-33| bins: free chunks by size, to give out again · unsorted: freed lately · small: one size each · large: a range each
-  24  7a69×115 d245×5
-  256 7a69×115 d245×5
-34| fast bins (before glibc 2.43): small chunks kept unmerged · caches: chunks a thread keeps for itself, without a lock
-  24  7a69×117 d245×3
-  256 7a69×117 d245×3
-35| top: the arena's end, where new chunks are cut · from system: what it took with brk or mmap
-  24  7a69×92 d245×28
-  256 7a69×92 d245×28
-36| trim: what malloc_trim(0) would give back of what is in RAM: whole pages inside free chunks, and the top's end
-  24  7a69×111 d245×9
-  256 7a69×111 d245×9
+33| bins: free chunks, sorted by size · unsorted: freed recently · small: one size each · large: several sizes each
+  24  7a69×112 d245×8
+  256 7a69×112 d245×8
+34| fast bins (before glibc 2.43): small chunks that are not merged · caches: chunks that a thread can reuse without a lock
+  24  7a69×120
+  256 7a69×120
+35| top: the end of the arena, where new chunks are taken from · from system: memory that it got with brk or mmap
+  24  7a69×110 d245×10
+  256 7a69×110 d245×10
+36| trim: how much RAM malloc_trim(0) would give back to the system
+  24  7a69×64 d245×56
+  256 7a69×64 d245×56
 37|┌ timeline · ● LIVE +30.0s · session 30.0s · no recording (rewind off) · t full screen · space pause · , . step ───────┐
   24  50a4×120
   256 50a4×120
@@ -161,6 +161,6 @@ styles, 256 colors:
 42|└ peak RSS 3M · heap 77.3K · ev/s 79 ──────────────────────────────────────────────────────────────────────────────────┘
   24  50a4×1 7a69×6 4149×4 7a69×2 50a4×3 1026×5 7a69×5 50a4×3 fe34×5 7a69×2 50a4×84
   256 50a4×1 7a69×6 4149×4 7a69×2 50a4×3 1026×5 7a69×5 50a4×3 fe34×5 7a69×2 50a4×84
-43| heap walk: 0 chunks, 0 blocks from before tracing found, 0 chunks free in threads' caches; threads stopped 1.5 ms
-  24  e9f3×114 d245×6
-  256 e9f3×114 d245×6
+43| heap walk: 0 chunks, 0 blocks from before tracing, 0 free in thread caches; the program was stopped for 1.5 ms
+  24  e9f3×111 d245×9
+  256 e9f3×111 d245×9

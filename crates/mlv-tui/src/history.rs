@@ -87,11 +87,11 @@ impl LimitBy {
     pub fn describe(self) -> &'static str {
         match self {
             LimitBy::Asked => "set by --rewind-limit",
-            LimitBy::Default => "the most by default",
-            LimitBy::Room { shared: false } => "half the free space there",
-            LimitBy::Room { shared: true } => "its share of half the free space there",
-            LimitBy::Memory { shared: false } => "an eighth of the memory available",
-            LimitBy::Memory { shared: true } => "its share of an eighth of the memory available",
+            LimitBy::Default => "the default limit",
+            LimitBy::Room { shared: false } => "half of the free space there",
+            LimitBy::Room { shared: true } => "its share of half of the free space there",
+            LimitBy::Memory { shared: false } => "an eighth of the available memory",
+            LimitBy::Memory { shared: true } => "its share of an eighth of the available memory",
         }
     }
 }
@@ -837,7 +837,7 @@ pub fn describe(e: &Event) -> String {
     match &e.body {
         Body::Map { vma: v, .. } => format!("mapped {:#x}-{:#x} {} {}", v.start, v.end, v.perms, v.display_name()),
         Body::Unmap { start, len, .. } => format!("unmapped {:#x}-{:#x}", start, start + len),
-        Body::PageRuns { .. } => "page residency changed".to_string(),
+        Body::PageRuns { .. } => "pages were moved into or out of RAM".to_string(),
         Body::Mark { label } => format!("mark {label}"),
         Body::Fork { child, name } => format!("started child process {child} ({name})"),
         Body::Exec { name } => format!("executed {name}"),

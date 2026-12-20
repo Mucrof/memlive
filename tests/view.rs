@@ -274,7 +274,7 @@ fn exported(recording: &str) -> String {
         .output()
         .expect("starting memlive export");
     let said = String::from_utf8_lossy(&export.stderr);
-    assert!(export.status.success() && !said.contains("recovered"), "{said}");
+    assert!(export.status.success() && !said.contains("was not closed properly"), "{said}");
     String::from_utf8_lossy(&export.stdout).into_owned()
 }
 
@@ -290,7 +290,7 @@ fn loses_its_connection(sleeper: &Sleeper, serve: u32, mut view: Terminal, recor
     // SAFETY: plain signal delivery to a process the test started.
     assert_eq!(unsafe { libc::kill(serve as libc::pid_t, libc::SIGTERM) }, 0);
     view.until_text(&format!("{why}: nothing more will come"));
-    view.until_text("COLLECTION ENDED");
+    view.until_text("NO MORE DATA");
     sleeper.until(false);
     assert!(view.screen.text().contains("r-xp"), "{}", view.screen.text());
     view.write(b"q");
@@ -307,7 +307,7 @@ fn a_command_that_ends_is_said_and_what_was_seen_is_kept() {
     let pid = view.program.id();
     let serve = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).expect("view's children");
     let serve = serve.trim().parse().expect("one command");
-    let why = "the connection to memlive serve is gone (memlive ended: interrupted; collection stopped)";
+    let why = "the connection to memlive serve was lost (memlive ended: interrupted, so memlive serve stopped)";
     loses_its_connection(&sleeper, serve, view, &recording, why);
 }
 
@@ -317,7 +317,7 @@ fn a_serve_that_goes_away_is_said_and_what_was_seen_is_kept() {
     let (recording, socket) = (dir.file("seen.mlvr"), dir.file("sock"));
     let mut serve = serve_at(&socket, &sleeper);
     let view = view(&dir, &["--record", &recording, &socket]);
-    loses_its_connection(&sleeper, serve.0.id(), view, &recording, "memlive serve went away");
+    loses_its_connection(&sleeper, serve.0.id(), view, &recording, "memlive serve has ended");
     assert!(serve.0.wait().expect("serve's end").success());
 }
 
@@ -381,22 +381,25 @@ fn a_command_that_serves_nothing_is_explained() {
         file
     };
     let (older, newer) = (greeting(wire::VERSION - 1), greeting(wire::VERSION + 1));
-    let versions =
-        |theirs: u32| format!("version {theirs} of the protocol between them and this one version {}", wire::VERSION);
+    let versions = |theirs: u32| format!("uses version {theirs} of the protocol, this side version {}", wire::VERSION);
     let sudo = "echo 'sudo: a password is required' >&2; exit 1";
     let blank = format!("echo; exec {MEMLIVE} serve --stdio -- true");
     let cases: &[(&[&str], &[&str])] = &[
         (
             &["sh", "-c", sudo],
-            &["sudo: a password is required\n", "sh ended with exit status 1 before memlive served", "cannot ask"],
+            &[
+                "sudo: a password is required\n",
+                "sh ended with exit status 1 before memlive could collect",
+                "can't ask",
+            ],
         ),
-        (&["sh", "-c", "kill -9 $$"], &["sh was ended by signal 9 before memlive served"]),
-        (&["sh", "-c", "echo Welcome to the machine; cat"], &["begins with: Welcome to the machine\n", ".bashrc"]),
-        (&["sh", "-c", &blank], &["did not bring an answer", "true was never started"]),
-        (&["cat", &older], &[&versions(wire::VERSION - 1), "the one that serves is the older"]),
-        (&["cat", &newer], &[&versions(wire::VERSION + 1), "this one is the older"]),
+        (&["sh", "-c", "kill -9 $$"], &["sh was ended by signal 9 before memlive could collect"]),
+        (&["sh", "-c", "echo Welcome to the machine; cat"], &["starts with: Welcome to the machine\n", ".bashrc"]),
+        (&["sh", "-c", &blank], &["did not return an answer", "true was never started"]),
+        (&["cat", &older], &[&versions(wire::VERSION - 1), "the other side is older"]),
+        (&["cat", &newer], &[&versions(wire::VERSION + 1), "this side is older"]),
         (&["/nowhere/such-a-program"], &["such-a-program: command not found"]),
-        (&["ssh", "box", MEMLIVE, "serve", "1234"], &["put --stdio after serve"]),
+        (&["ssh", "box", MEMLIVE, "serve", "1234"], &["Add --stdio after serve"]),
         (&[MEMLIVE, "serve", "--stdio", "such-a-program"], &["such-a-program: command not found\n"]),
     ];
     for (command, says) in cases {

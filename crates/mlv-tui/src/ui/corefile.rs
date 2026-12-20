@@ -9,7 +9,7 @@ use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::widgets::Paragraph;
 
 use crate::app::{App, Order, SortKey};
 use crate::corestack::{CoreFrame, StackRow, rounds_text};
@@ -17,7 +17,7 @@ use crate::coreview::{CoreThread, CoreView};
 use crate::lists::List;
 use crate::palette::{kind_rgb, to_color};
 use crate::spots::Spot;
-use crate::ui::fit::wrapped;
+use crate::ui::fit::{indented, wrapped};
 use crate::ui::table::{Column, ListRow, Listing, Rest, draw_listing_with, rows_shown, shows_all};
 use crate::ui::{
     MIN_WIDTH_FOR_INSPECTOR, addr_text, address_digits, clip, dim, mapping_name, table_block, thread_label,
@@ -25,11 +25,11 @@ use crate::ui::{
 
 /// What no core file holds, whoever wrote it.
 pub(super) const NEVER_HELD: &str =
-    "in no core file: which pages were in RAM, the threads' names, who allocated a block and when";
+    "A core file never says which pages were in RAM, what the threads were called, or who allocated a block and when.";
 
 /// In place of what only a walk of the heap tells.
 pub(super) const NOT_WALKED: &str =
-    "The heap in the core file is being walked, or could not be: the Help tab says why.";
+    "memlive is still reading the heap in this core file, or could not read it. The Help tab says why.";
 
 /// Columns that the hint takes that there is more to say.
 const MORE: usize = " (and 9 more: ?)".len();
@@ -71,8 +71,7 @@ fn panel_lines(app: &App, core: &CoreView, width: usize, rows: usize) -> (Vec<(S
 /// What ended the program, then what the file lacks, as many lines as fit; Help
 /// has them all.
 pub(super) fn draw_panel(f: &mut Frame, area: Rect, app: &App, core: &CoreView) {
-    let title =
-        format!(" {} · a core file, written by {} · one moment, which does not change ", core.file, core.writer);
+    let title = format!(" {} · core file, written by {} · a single moment in time ", core.file, core.writer);
     let block = table_block(title, area.width);
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -148,7 +147,7 @@ pub(super) fn draw_mappings(f: &mut Frame, area: Rect, app: &mut App) {
     };
     let rows = app.sorted_mappings().into_iter().skip(first).take(rows_visible).map(row).collect();
     let title = format!(
-        " mappings · {total} · by {} (s) · Enter shows it on the map · contents: in the core file, from the file mapped, \
+        " mappings · {total} · by {} (s) · Enter: show on map · contents: in the core file, from the mapped file, or \
          not known ",
         app.mappings.sort.label()
     );
@@ -266,7 +265,7 @@ pub(super) fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
         Column::names("in", function, function).marked(),
         Column::rest(1, "called from", function).marked(),
     ];
-    let title = format!(" threads · {total} · Enter shows the stack on the map ");
+    let title = format!(" threads · {total} · Enter: show the stack on the map ");
     let (list, row) = (Some(List::Threads), (!in_stack).then_some(selected - first));
     let rest = Rest { from: Some(first), ..Rest::default() };
     draw_listing_with(f, panels.threads, app, Listing { title, list, columns, rows, selected: row }, rest);
@@ -280,9 +279,9 @@ pub(super) fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
         if let Some((area, columns)) = panels.registers {
             let of = thread_label(app, t.tid);
             let title = match panels.stack {
-                None => format!(" registers of thread {of} · r: its call stack "),
+                None => format!(" registers of thread {of} · r: call stack "),
                 Some(_) if columns == 1 && area.width == REGISTERS_BESIDE_WIDTH => {
-                    " its registers, and what they point to ".into()
+                    " registers, and what they point to ".into()
                 }
                 Some(_) => format!(" registers of thread {of}, and what they point to "),
             };
@@ -291,7 +290,7 @@ pub(super) fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
             let has_no_row = |i: &usize| i % core.registers.len().div_ceil(columns) >= inner.height as usize;
             let hidden = (0..core.registers.len()).filter(has_no_row).count();
             if hidden > 0 {
-                block = block.title_bottom(Line::styled(format!(" not shown: {hidden} of them "), dim()));
+                block = block.title_bottom(Line::styled(format!(" {hidden} not shown "), dim()));
             }
             f.render_widget(block, area);
             f.render_widget(Paragraph::new(register_lines(app, core, t, columns, inner.width as usize)), inner);
@@ -306,21 +305,21 @@ pub(super) fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
 fn draw_stack(f: &mut Frame, area: Rect, app: &App, t: &CoreThread, alone: bool) -> usize {
     let (rows, total) = app.stack_rows(t).fold((0usize, 0), |(rows, _), row| (rows + 1, row.number + row.times));
     let keys = match (app.threads.in_stack, alone) {
-        (Some(_), _) => " · Enter shows a frame on the map · h leaves",
-        (None, true) => " · r: registers · l moves in it",
-        (None, false) => " · l moves in it",
+        (Some(_), _) => " · Enter: show the frame on the map · h: back",
+        (None, true) => " · r: registers · l: go into the stack",
+        (None, false) => " · l: go into the stack",
     };
     let functions = if total == 1 { "1 function".into() } else { format!("{total} functions") };
     let title = format!(" call stack of thread {} · {functions}{keys} ", thread_label(app, t.tid));
     let width = area.width.saturating_sub(2);
     let Some(stack) = t.walked.get() else {
         let block = table_block(title, area.width);
-        f.render_widget(Paragraph::new(Line::styled(" being followed…", dim())).block(block), area);
+        f.render_widget(Paragraph::new(Line::styled(" reading the stack…", dim())).block(block), area);
         return 1;
     };
     let notes = match stack.cut() {
         Some(why) => {
-            let line = Line::styled(format!(" no further: {why}"), Style::new().fg(Color::Yellow));
+            let line = Line::styled(format!(" The stack ends here: {why}"), Style::new().fg(Color::Yellow));
             wrapped(line, width as usize)
         }
         None => Vec::new(),
@@ -362,7 +361,7 @@ fn draw_stack(f: &mut Frame, area: Rect, app: &App, t: &CoreThread, alone: bool)
             _ => Style::new(),
         };
         let function = match is_signal {
-            true => "a signal: the kernel called the function above".into(),
+            true => "signal: the kernel called the function above".into(),
             false => app.row_text(t, row),
         };
         let size = of_frame(row, &|frame| frame.size().map_or("?".into(), format_size_short));
@@ -424,8 +423,8 @@ pub(super) fn frame_lines(
         let stack = t.walked.get()?;
         let last = stack.frames().iter().rev().find(|f| f.end != 0)?;
         let of = last.end.checked_sub(t.sp).filter(|_| v.start <= t.sp && last.end <= v.end)?;
-        let known = if stack.cut().is_some() { "followed" } else { "in use" };
-        Some(kv("stack", format!("{} {known}", format_size_short(of))))
+        let at_least = if stack.cut().is_some() { "at least " } else { "" };
+        Some(kv("stack", format!("{at_least}{} in use", format_size_short(of))))
     };
     let runs = core.frames_in(start, end);
     let Some((t, frames)) = runs.first() else {
@@ -438,9 +437,9 @@ pub(super) fn frame_lines(
         // A stack that ends early can have gone on up to here.
         let short = |t: &&CoreThread| t.sp <= start && t.walked.get().is_some_and(|s| s.cut().is_some());
         if here.iter().any(short) {
-            lines.push(kv("frame", "not known: the stack ends early".into()));
+            lines.push(kv("frame", "not known: the stack is cut off".into()));
         } else if !here.is_empty() && here.iter().all(|t| t.walked.get().is_some()) {
-            lines.push(kv("frame", "none: outside the stack in use".into()));
+            lines.push(kv("frame", "none: this part is not in use".into()));
         }
         return lines;
     };
@@ -518,29 +517,29 @@ pub(super) fn help_lines(app: &App, core: &CoreView, width: u16) -> Vec<Line<'st
     if core.omits {
         field(
             "unlisted",
-            texts(&[
-                "where the file lists no mapping: gdb leaves out the kernel's own ([vvar]) and memory the program \
-                     marked not to be dumped, without a word",
-            ]),
+            texts(&["Memory that the core file does not list. gdb leaves out the kernel's own mappings ([vvar]) and \
+                 memory that the program excluded from core files, and it does not say so."]),
         );
     }
     field(
         "perm",
         texts(&[
-            "three letters, as no core file tells shared from private, and ? for one it does not tell; \"from its \
-             file's headers\" where the program's or library's own file says how it is loaded",
+            "The permissions have only three letters, because a core file does not say whether a mapping is shared \
+             or private. A ? stands for a permission that it does not mention. \"from the file's headers\" means \
+             that memlive read the permissions from the program or library itself.",
         ]),
     );
     field(
         "?? on the map",
-        texts(&["contents neither in the core file nor in a file here that is provably the one the program had"]),
+        texts(&["The contents are not in the core file, and memlive found no file on this machine that is certainly \
+                 the one the program used."]),
     );
     field(
         "keys",
         texts(&[
-            "E goes back to the crash; in the Threads tab l goes into the call stack of the thread selected, where Enter \
-             shows a function's frame on the map and h leaves, and r shows the registers where there is no room for both; \
-             those of time, recordings and heap walks have nothing to do here, and say so",
+            "E goes back to the crash. In the Threads tab, l goes into the call stack of the selected thread, Enter \
+             shows the frame of a function on the map, and h goes back. If there is no room for both, r switches \
+             between the stack and the registers. Keys for time, recordings and heap walks do nothing here.",
         ]),
     );
     lines.push(Line::raw(""));
@@ -551,11 +550,11 @@ pub(super) fn help_lines(app: &App, core: &CoreView, width: u16) -> Vec<Line<'st
 /// unknown.
 pub(super) fn arena_notes() -> Vec<Line<'static>> {
     [
-        " usable: mapped with access · live: bytes in blocks in use · free: usable minus live",
-        " largest free: the longest stretch without a live block · frag: share of free memory",
-        "   outside it (0% = all free memory in one piece)",
-        " in RAM, bloat (in RAM minus live) and trim (what malloc_trim would give back) are not in a core file",
-        " * not all of the arena could be walked: live is too low and free too high there",
+        " usable: memory that the program can use · live: blocks in use · free: usable minus live",
+        " largest free: the longest stretch without a live block · frag: how much of the free memory is outside that \
+         stretch (0% = all free memory is in one piece)",
+        " A core file does not say how much is in RAM, so bloat and trim are not known either",
+        " * memlive could not read all of this arena, so live is too low and free is too high",
     ]
     .map(|note| Line::styled(note, dim()))
     .to_vec()
@@ -568,7 +567,7 @@ pub(crate) fn parts(n: u32) -> String {
 
 /// A tab with nothing to list from a core file, and why.
 pub(super) fn draw_nothing(f: &mut Frame, area: Rect, title: &str, why: &[&str]) {
-    let lines: Vec<Line> = why.iter().map(|l| Line::styled(format!(" {l}"), dim())).collect();
+    let lines = why.iter().map(|l| Line::styled(format!(" {l}"), dim())).collect();
     let block = table_block(format!(" {title} "), area.width);
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block), area);
+    f.render_widget(Paragraph::new(indented(lines, area.width.saturating_sub(2))).block(block), area);
 }

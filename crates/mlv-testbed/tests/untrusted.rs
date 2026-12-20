@@ -523,7 +523,7 @@ fn forged_children(load: Load) {
             format!(" {sibling_pid} (its parent is process {test}, not {pid})"),
             format!(" {test} (its parent is process "),
             " 4194311 (there is no such process)".to_string(),
-            format!(" {second} (the record that names it is process {pid}'s)"),
+            format!(" {second} (the record about it comes from process {pid})"),
         ];
         if load == Load::Attach {
             r.push(format!(" {first} (it started before the program's agent)"));
@@ -711,7 +711,7 @@ fn a_child_of_a_later_process_with_the_programs_pid_is_refused() {
     let line = lines_of(&mut later.0).recv_timeout(Duration::from_secs(30)).expect("the pid of sleep");
     let grandchild: u32 = line.parse().expect("a pid");
     writeln!(stdin, "forge {grandchild} {pid}").expect("writing to the program's child");
-    let why = format!("{grandchild} (its parent, process {pid}, is not the process followed)");
+    let why = format!("{grandchild} (memlive does not follow its parent, process {pid})");
     let (followed, seen) = refused_or_followed(&why, grandchild, &children, &lines, &rx);
     // SAFETY: a plain system call.
     unsafe { libc::kill(grandchild as i32, libc::SIGKILL) };
@@ -776,7 +776,7 @@ fn a_setuid_child_of_the_program_is_refused() {
     let stdin = child.0.stdin.take().expect("piped");
     let line = lines.recv_timeout(Duration::from_secs(30)).expect("the program's child");
     let setuid: u32 = line.strip_prefix("child ").and_then(|p| p.parse().ok()).unwrap_or_else(|| panic!("{line}"));
-    let why = format!("{setuid} (it is user 0's, the program user 65534's)");
+    let why = format!("{setuid} (it belongs to user 0, but the program belongs to user 65534)");
     let (followed, seen) = refused_or_followed(&why, setuid, &children, &lines, &rx);
     eprintln!("{seen:?}");
     assert!(!followed, "the setuid child {setuid} was followed");
@@ -1008,7 +1008,7 @@ fn attaching_to_a_program_whose_c_library_was_replaced_loads_the_agent_or_says_w
             let why = format!("{e:#}");
             eprintln!("the agent was not loaded: {why}");
             assert!(!map_files, "root reads the C library mapped through map_files, yet: {why}");
-            assert!(why.contains("cannot be confirmed"), "{why}");
+            assert!(why.contains("cannot confirm that"), "{why}");
             markers_seen(&mut stdin, &lines, None);
         }
     }

@@ -50,16 +50,16 @@ impl Trigger {
             _ if s.starts_with("heap>") => Trigger::Heap(size(&s["heap>".len()..])?),
             _ if s.starts_with("site:") => {
                 let Some((name, limit)) = s["site:".len()..].rsplit_once('>') else {
-                    bail!("--save-on {s}: a site's limit is given as site:NAME>SIZE");
+                    bail!("--save-on {s}: write the limit of a site as site:NAME>SIZE");
                 };
                 if name.is_empty() {
-                    bail!("--save-on {s}: the site's name is missing");
+                    bail!("--save-on {s}: the name of the site is missing");
                 }
                 Trigger::Site(name.to_string(), size(limit)?)
             }
             _ => bail!(
-                "--save-on {s}: not a trigger (rss>SIZE, heap>SIZE, site:NAME>SIZE, mark, mark:LABEL, signal, crash, \
-                 exit)"
+                "--save-on {s}: this is not a trigger (use rss>SIZE, heap>SIZE, site:NAME>SIZE, mark, mark:LABEL, \
+                 signal, crash or exit)"
             ),
         })
     }
@@ -67,14 +67,14 @@ impl Trigger {
     /// The trigger in words.
     pub fn describe(&self) -> String {
         match self {
-            Trigger::Rss(n) => format!("resident memory above {}", format_size(*n)),
-            Trigger::Heap(n) => format!("heap above {}", format_size(*n)),
-            Trigger::Site(name, n) => format!("site {name} above {}", format_size(*n)),
-            Trigger::Mark(None) => "a mark the program sets".into(),
-            Trigger::Mark(Some(label)) => format!("the program's mark \"{label}\""),
+            Trigger::Rss(n) => format!("more than {} in RAM", format_size(*n)),
+            Trigger::Heap(n) => format!("more than {} in the live heap", format_size(*n)),
+            Trigger::Site(name, n) => format!("more than {} from site {name}", format_size(*n)),
+            Trigger::Mark(None) => "a mark from the program".into(),
+            Trigger::Mark(Some(label)) => format!("the mark \"{label}\" from the program"),
             Trigger::Signal => "SIGUSR1 to memlive".into(),
-            Trigger::Crash => "the program's crash".into(),
-            Trigger::Exit => "the program's end".into(),
+            Trigger::Crash => "a crash".into(),
+            Trigger::Exit => "the end of the program".into(),
         }
     }
 }
@@ -90,9 +90,9 @@ pub fn parse_size(s: &str) -> Result<u64> {
         Some('T' | 't') => (&t[..t.len() - 1], 40),
         _ => (t, 0),
     };
-    let value: f64 = digits.trim().parse().with_context(|| format!("not a size: {s}"))?;
+    let value: f64 = digits.trim().parse().with_context(|| format!("{s} is not a size"))?;
     if !value.is_finite() || value < 0.0 {
-        bail!("not a size: {s}");
+        bail!("{s} is not a size");
     }
     Ok((value * (1u64 << shift) as f64) as u64)
 }
@@ -217,7 +217,7 @@ impl Flight {
         }
         for (i, t) in self.cfg.triggers.iter().enumerate() {
             let (value, limit, what) = match t {
-                Trigger::Rss(limit) => (model.counters().rss, *limit, "resident memory".to_string()),
+                Trigger::Rss(limit) => (model.counters().rss, *limit, "the memory in RAM".to_string()),
                 Trigger::Heap(limit) => (model.heap().total().live_bytes, *limit, "the heap".to_string()),
                 Trigger::Site(name, limit) if sites_due => (site_bytes(model, name), *limit, format!("site {name}")),
                 _ => continue,
@@ -225,7 +225,7 @@ impl Flight {
             if value > limit && self.armed[i] {
                 self.armed[i] = false;
                 fired.push(format!(
-                    "{what} at {}, above {}, at +{:.1}s",
+                    "{what} reached {} (the limit is {}) at +{:.1}s",
                     format_size(value),
                     format_size(limit),
                     self.rel(self.newest_ns)
@@ -374,7 +374,7 @@ mod tests {
         let fired = Flight::new(cfg.clone()).scan(&[exit(oom)]);
         assert_eq!(fired, vec!["the program was killed by the out-of-memory killer (SIGKILL) at +0.0s".to_string()]);
         let fired = Flight::new(cfg.clone()).scan(&[exit(mlv_core::ExitInfo::default())]);
-        assert_eq!(fired, vec!["the program ended (how is unknown) at +0.0s".to_string()]);
+        assert_eq!(fired, vec!["the program ended (memlive does not know how) at +0.0s".to_string()]);
         assert!(Flight::new(cfg).scan(&[exit(mlv_core::ExitInfo::from_wait_status(0))]).is_empty());
     }
 

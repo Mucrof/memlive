@@ -30,7 +30,7 @@ pub(crate) fn attach(ebpf: &mut Ebpf, watch: &ExitWatch, missing: &mut Vec<Strin
     let kprobe = (|| -> Result<()> {
         let p: &mut KProbe = ebpf.program_mut("exit_code").context("missing from the object")?.try_into()?;
         p.load().context("the kernel rejected it")?;
-        p.attach("do_exit", 0).context("attaching to do_exit")?;
+        p.attach("do_exit", 0).context("cannot attach to do_exit")?;
         Ok(())
     })();
     match kprobe {
@@ -41,7 +41,7 @@ pub(crate) fn attach(ebpf: &mut Ebpf, watch: &ExitWatch, missing: &mut Vec<Strin
     let oom = (|| -> Result<()> {
         let p: &mut TracePoint = ebpf.program_mut("oom_victim").context("missing from the object")?.try_into()?;
         p.load().context("the kernel rejected it")?;
-        p.attach("oom", "mark_victim").context("attaching to oom:mark_victim")?;
+        p.attach("oom", "mark_victim").context("cannot attach to oom:mark_victim")?;
         Ok(())
     })();
     match oom {

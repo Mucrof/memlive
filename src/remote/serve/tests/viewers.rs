@@ -174,7 +174,7 @@ fn serve_serves_at_most_max_viewers() {
         .collect();
     let mut refused = connect(&socket);
     match frame(&mut refused) {
-        ToViewer::Warning { text, .. } => assert!(text.contains("the most it serves"), "{text}"),
+        ToViewer::Warning { text, .. } => assert!(text.contains("cannot take more"), "{text}"),
         other => panic!("one viewer too many was served: {other:?}"),
     }
     assert!(wire::read_frame::<ToViewer>(&mut refused).is_err(), "then its connection closes");

@@ -182,7 +182,7 @@ fn the_interface_names_the_block() {
     let p = Program::start(program, &[]);
     let Some(file) = gcore(p.pid(), &dir) else { return };
     let mut core = Session::start(Command::new(&memlive).arg("core").arg(&file));
-    core.wait_for("the heap walked", |screen| screen.contains("the heap is walked"));
+    core.wait_for("the heap walked", |screen| screen.contains("the heap has "));
     core.look_for("\"user=demo\"");
     let place = format!("match 1 of 1 for \"user=demo\": {:#x} ", p.block + 16);
     let found = core.wait_for("the text", |screen| screen.contains(&place));

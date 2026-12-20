@@ -463,15 +463,15 @@ fn a_root_attach_without_ebpf_traces_allocations_through_the_agent() {
     assert!(ok, "{printed}");
     assert!(!agent_mapped(pid), "the agent was loaded into the program:\n{printed}");
     assert!(
-        printed.contains("warning: setting up: allocations are not traced: --via poll leaves out eBPF"),
+        printed.contains("warning: setting up: allocations are not traced: --via poll turns off eBPF"),
         "{printed}"
     );
     assert!(replayed(&out).heap().since_ns.is_none(), "allocations were traced:\n{printed}");
 }
 
 /// Why the agent is not loaded into a program stopped by job control.
-const STOPPED: &str = "warning: setting up: the agent could not be loaded into the program (the program is stopped, \
-                       by SIGSTOP or Ctrl-Z in its terminal, and calls into it would set one of its threads running)";
+const STOPPED: &str = "warning: setting up: memlive could not load the agent into the program (the program is stopped \
+                       (by SIGSTOP, or by Ctrl-Z in its terminal), and memlive would have to run one of its threads)";
 
 /// A program stopped by job control (SIGSTOP, or Ctrl-Z in its terminal) is
 /// left stopped when memlive attaches to it as root: the agent is not loaded
@@ -496,7 +496,7 @@ fn a_stopped_program_is_left_stopped_and_traced_with_uprobes() {
     let out = dir.0.join("r.mlvr");
     let (ok, printed) = record(pid, &out, 2, &[]);
     assert!(ok, "{printed}");
-    assert!(printed.contains(&format!("{STOPPED}: its allocations are traced with uprobes")), "{printed}");
+    assert!(printed.contains(&format!("{STOPPED}, so it traces the allocations with uprobes")), "{printed}");
     assert_eq!(state(pid), Some('T'), "the program was set running:\n{printed}");
     assert!(!agent_mapped(pid), "the agent was loaded into the program:\n{printed}");
     let model = replayed(&out);
@@ -506,7 +506,7 @@ fn a_stopped_program_is_left_stopped_and_traced_with_uprobes() {
     let out = dir.0.join("poll.mlvr");
     let (ok, printed) = record(pid, &out, 1, &["--via", "poll"]);
     assert!(ok, "{printed}");
-    assert!(printed.contains(&format!("{STOPPED}: allocations are not traced")), "{printed}");
+    assert!(printed.contains(&format!("{STOPPED}, so allocations are not traced")), "{printed}");
     assert_eq!(printed.matches("allocations are not traced").count(), 1, "said again:\n{printed}");
     assert_eq!(state(pid), Some('T'), "the program was set running:\n{printed}");
     assert!(!agent_mapped(pid), "the agent was loaded into the program:\n{printed}");
@@ -527,8 +527,8 @@ fn an_attach_without_root_says_the_agent_needs_root() {
     assert!(ok, "{printed}");
     assert!(
         printed.contains(
-            "warning: setting up: the agent is loaded into a running program only as root (run memlive with sudo): \
-             allocations are not traced"
+            "warning: setting up: allocations are not traced: memlive can only load the agent into a running program as \
+             root (use sudo)"
         ),
         "{printed}"
     );

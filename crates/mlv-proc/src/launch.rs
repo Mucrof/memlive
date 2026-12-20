@@ -85,7 +85,7 @@ pub fn command_on_terminal(program: &OsString, args: &[OsString]) -> Command {
 /// snapshot already shows the new program rather than a copy of memlive.
 pub fn launch(program: &OsString, args: &[OsString], output: Option<File>) -> Result<Child> {
     let mut cmd = command(program, args, output)?;
-    cmd.spawn().with_context(|| format!("starting {}", program.to_string_lossy()))
+    cmd.spawn().with_context(|| format!("cannot start {}", program.to_string_lossy()))
 }
 
 /// A child that has been forked but not yet executed its program: its pid is
@@ -114,8 +114,8 @@ fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
 /// Forks `cmd` and holds the child before `execve`. `inherit` are
 /// close-on-exec descriptors the program must nevertheless inherit.
 pub fn spawn_held(mut cmd: Command, inherit: Vec<RawFd>) -> Result<Held> {
-    let (pid_r, pid_w) = pipe().context("creating a pipe")?;
-    let (hold_r, hold_w) = pipe().context("creating a pipe")?;
+    let (pid_r, pid_w) = pipe().context("cannot create a pipe")?;
+    let (hold_r, hold_w) = pipe().context("cannot create a pipe")?;
     let (pid_w_raw, hold_r_raw) = (pid_w.as_raw_fd(), hold_r.as_raw_fd());
     let (pid_r_raw, hold_w_raw) = (pid_r.as_raw_fd(), hold_w.as_raw_fd());
     // SAFETY: the closure runs in the forked child before exec and only
@@ -154,7 +154,7 @@ pub fn spawn_held(mut cmd: Command, inherit: Vec<RawFd>) -> Result<Held> {
             Ok(Err(e)) => anyhow::Error::from(e),
             _ => anyhow::anyhow!("the child did not report its pid"),
         };
-        return Err(err.context("starting the program"));
+        return Err(err.context("cannot start the program"));
     }
     Ok(Held { pid: u32::from_ne_bytes(buf), release: hold_w, spawner })
 }
@@ -167,10 +167,10 @@ impl Held {
     /// Lets the child execute its program, and returns it once it has.
     pub fn release(self) -> Result<Child> {
         let mut file = std::fs::File::from(self.release);
-        file.write_all(&[1]).context("releasing the program")?;
+        file.write_all(&[1]).context("cannot release the program")?;
         drop(file);
         match self.spawner.join() {
-            Ok(result) => result.context("starting the program"),
+            Ok(result) => result.context("cannot start the program"),
             Err(_) => bail!("the launcher thread panicked"),
         }
     }

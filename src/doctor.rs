@@ -19,28 +19,28 @@ pub(super) fn target_checks(pid: u32) -> Vec<doctor::Check> {
     // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } != 0 {
         checks.push(check(
-            "allocations, attached as you",
+            "allocations, if you attach as yourself",
             Status::No,
-            "not traced: the agent is loaded into a running program only as root, and uprobes need root; \
-             `memlive run` starts a program with the agent, without root"
-                .into(),
+            "not traced, because this needs root. Without root, start the program with `memlive run`".into(),
         ));
     }
     let path = attach_path(pid);
     checks.push(match &path {
         AttachPath::Agent => check(
-            "allocations, attached as root",
+            "allocations, if you attach as root",
             Status::Yes,
-            "the preload agent, loaded into it while its threads stand still for a moment: tens to hundreds of \
-             nanoseconds a call, call stacks walked by the call frame information"
+            "traced with the agent, which memlive loads into the program. This costs tens to hundreds of nanoseconds \
+             per call, and the program is stopped for a moment at the start"
                 .into(),
         ),
         AttachPath::Uprobes(why) => check(
-            "allocations, attached as root",
+            "allocations, if you attach as root",
             Status::Yes,
-            format!("eBPF uprobes on its allocator, a few microseconds a call (measured above, as root): {why}"),
+            format!("traced with eBPF uprobes, at a few microseconds per call (measured above, as root): {why}"),
         ),
-        AttachPath::Untraced(why) => check("allocations, attached as root", Status::No, format!("not traced: {why}")),
+        AttachPath::Untraced(why) => {
+            check("allocations, if you attach as root", Status::No, format!("not traced: {why}"))
+        }
     });
     // Uprobes walk the stack by frame pointers; where the program's code
     // keeps none, they unwind only the window of the stack sent with each
@@ -49,16 +49,16 @@ pub(super) fn target_checks(pid: u32) -> Vec<doctor::Check> {
         let data = mlv_proc::mapped::open_exe(pid, mlv_proc::mapped::MAX_FILE_BYTES).and_then(|f| f.read());
         checks.push(match data.map(|d| mlv_trace::frameless::keeps_no_frame_pointers(&d)) {
             Ok(false) => {
-                check("frame pointers", Status::Yes, "its code keeps them: uprobes' call stacks are whole".into())
+                check("frame pointers", Status::Yes, "the program has them, so call stacks are complete".into())
             }
             Ok(true) => check(
                 "frame pointers",
                 Status::No,
-                "its code keeps none: under uprobes a call stack holds only the callers found within 256 bytes \
-                 of stack above each allocation; `memlive run` walks them all by the call frame information"
+                "the program has none, so call stacks can be cut off: uprobes only find callers within 256 bytes of \
+                 stack above each allocation. `memlive run` finds all of them"
                     .into(),
             ),
-            Err(e) => check("frame pointers", Status::Unknown, format!("its file could not be read ({e:#})")),
+            Err(e) => check("frame pointers", Status::Unknown, format!("memlive could not read its file ({e:#})")),
         });
     }
     checks
@@ -67,9 +67,9 @@ pub(super) fn target_checks(pid: u32) -> Vec<doctor::Check> {
 /// The preload agent's part of `memlive doctor`: whether it is built in, and
 /// whether it starts inside a program.
 pub(super) fn agent_checks() -> (String, Vec<doctor::Check>) {
-    let title = "Preload agent for `memlive run`".to_string();
+    let title = "Agent for `memlive run`".to_string();
     if !mlv_trace::agent::built_in() {
-        let detail = "built without it (its build failed; see the build warnings)".into();
+        let detail = "no, because it could not be built (see the warnings of the build)".into();
         return (title, vec![Check { label: "agent built in".into(), status: Status::No, detail }]);
     }
     let check = match mlv_trace::agent::self_test() {
@@ -89,9 +89,9 @@ pub(super) fn ebpf_checks() -> (String, Vec<doctor::Check>) {
         "programs built in",
         if built { Status::Yes } else { Status::No },
         if built {
-            "this memlive contains its eBPF programs".into()
+            "this memlive has its eBPF programs".into()
         } else {
-            "built without nightly Rust or bpf-linker (see crates/mlv-ebpf/README.md)".into()
+            "no, because nightly Rust or bpf-linker was missing in the build (see crates/mlv-ebpf/README.md)".into()
         },
     ));
     let lockdown = std::fs::read_to_string("/sys/kernel/security/lockdown").unwrap_or_default();
@@ -105,11 +105,7 @@ pub(super) fn ebpf_checks() -> (String, Vec<doctor::Check>) {
     }
     // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } != 0 {
-        checks.push(check(
-            "programs load",
-            Status::Unknown,
-            "run `sudo memlive doctor` to try loading them (tracefs and BPF need root)".into(),
-        ));
+        checks.push(check("programs load", Status::Unknown, "to test this, run `sudo memlive doctor`".into()));
         return ("eBPF tracing".into(), checks);
     }
     if !built {
@@ -121,7 +117,7 @@ pub(super) fn ebpf_checks() -> (String, Vec<doctor::Check>) {
             checks.push(check(
                 "programs load",
                 if ok == results.len() { Status::Yes } else { Status::No },
-                format!("{ok} of {} accepted by the kernel's verifier", results.len()),
+                format!("the kernel accepts {ok} of {}", results.len()),
             ));
             for (name, r) in results {
                 if let Err(e) = r {
@@ -151,8 +147,10 @@ pub(super) fn ebpf_checks() -> (String, Vec<doctor::Check>) {
 pub(super) fn debuginfod_check() -> Check {
     let servers = known_servers();
     let detail = match &servers[..] {
-        [] => "no server is named in DEBUGINFOD_URLS or /etc/debuginfod: --debuginfod=https://HOST names one".into(),
-        _ => format!("{}: asked for debug files with --debuginfod only", servers.join(" ")),
+        [] => "there is no server in DEBUGINFOD_URLS or /etc/debuginfod. You can give one with \
+               --debuginfod=https://HOST"
+            .into(),
+        _ => format!("{} (memlive only asks for debug files if you use --debuginfod)", servers.join(" ")),
     };
     Check { label: "debuginfod".into(), status: Status::Info, detail }
 }
@@ -180,16 +178,16 @@ fn names_of(origin: &Origin) -> (Status, String) {
     let place = origin.debug_file.as_ref().map(|p| format!(", from {}", p.display())).unwrap_or_default();
     let (status, names) = match (origin.lines, origin.functions) {
         (true, _) => (Status::Yes, "functions, files and lines"),
-        (false, true) => (Status::Yes, "functions, without files and lines"),
-        (false, false) => (Status::No, "only the functions it exports"),
+        (false, true) => (Status::Yes, "functions, but no files and lines"),
+        (false, false) => (Status::No, "only exported functions"),
     };
     let more = match (&origin.trouble, &origin.missing) {
         (Some(trouble), _) => format!("; {trouble}"),
         (None, Some(id)) => {
             let id: String = id.iter().map(|b| format!("{b:02x}")).collect();
-            format!("; its debug file is not here (build ID {id})")
+            format!("; its debug file is not on this machine (build ID {id})")
         }
-        (None, None) if !origin.functions => "; it has no build ID to find a debug file by".into(),
+        (None, None) if !origin.functions => "; it has no build ID, so memlive cannot look for its debug file".into(),
         (None, None) => String::new(),
     };
     (status, format!("{names}{place}{more}"))

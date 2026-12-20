@@ -662,14 +662,14 @@ fn the_hex_view_of_a_replay_shows_the_contents_kept_at_a_mark() {
     let mut app = App::new(target()).replaying(Player::new(Reader::open(&path).unwrap()));
     std::fs::remove_file(&path).unwrap();
     let said = draw(&mut app, true).rows.last().cloned().unwrap_or_default();
-    assert!(said.contains("this recording holds memory contents, kept at 1 mark"), "{said}");
+    assert!(said.contains("this recording has saved memory contents, at 1 mark"), "{said}");
     app.grid.fit = false;
     app.grid.bytes_per_cell = 16;
     app.jump_to(ARENA + 0xf60);
     app.handle_key(KeyEvent::from(KeyCode::Char('x')));
     // The legend says that blocks are colored as at the moment shown.
     let screen = draw(&mut app, true).rows.join("\n");
-    assert!(screen.contains("bytes: kept at mark 1, 2.0s before;"), "{screen}");
+    assert!(screen.contains("bytes: saved at mark 1, 2.0s earlier"), "{screen}");
     // The hex view: its title, the end of the page copied, and the page
     // that was not.
     insta::assert_snapshot!("hex_contents_kept", snapshot_rows(&mut app, 3..19));
@@ -765,7 +765,7 @@ fn the_hex_view_paints_blocks_behind_their_bytes_and_dims_chunk_headers() {
         "make_rec",
         "make_name",
         "dim: glibc's chunk headers",
-        "0x7f0040000068 → 0x7f0040000090 24 B make_name +0x0  (f follows it)",
+        "0x7f0040000068 → 0x7f0040000090 24 B make_name +0x0  (f: follow)",
     ] {
         assert!(screen.contains(said), "the screen says {said:?}:\n{screen}");
     }
@@ -934,7 +934,7 @@ fn no_number_around_the_tables_is_cut_short() {
     };
     // Each has a number at the edge of a terminal of 90 columns, or beyond:
     // the bins have half of one.
-    for (keys, after, edge) in [("3", "% temporary", 90), ("6", " inferred frees", 90), ("7j", "K free in them", 44)] {
+    for (keys, after, edge) in [("3", "% temporary", 90), ("6", " missed frees", 90), ("7j", "K free in them", 44)] {
         keys.chars().for_each(|key| app.handle_key(KeyEvent::from(KeyCode::Char(key))));
         let rows = draw_on(&mut app, true, (300, 60)).rows;
         let at = rows.iter().find_map(|r| Some(r[..r.find(after)?].chars().count()));

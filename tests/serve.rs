@@ -113,7 +113,7 @@ fn serve_ends_on_sigterm_while_a_viewer_reads_nothing() {
     let mut said = String::new();
     s.serve.stderr.take().unwrap().read_to_string(&mut said).unwrap();
     assert!(status.success(), "{status}: {said}");
-    assert!(said.contains("interrupted; collection stopped"), "{said}");
+    assert!(said.contains("interrupted, so memlive serve stopped"), "{said}");
     let program = s.program[0];
     let stopped = Instant::now() + Duration::from_secs(10);
     while std::path::Path::new(&format!("/proc/{program}")).exists() {
@@ -305,7 +305,10 @@ fn serve_collects_nothing_of_a_process_given_the_pid_before_the_first_viewer() {
         };
         let mut said = String::new();
         s.serve.stderr.take().unwrap().read_to_string(&mut said).unwrap();
-        assert!(!status.success() && said.contains("ended before collection started"), "{args:?} {status}: {said}");
+        assert!(
+            !status.success() && said.contains("ended before memlive could collect anything"),
+            "{args:?} {status}: {said}"
+        );
         drop((viewer, successor));
     }
     let _ = std::fs::remove_dir_all(&dir);

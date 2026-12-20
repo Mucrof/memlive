@@ -115,7 +115,7 @@ fn a_chunk_that_claims_a_gigabyte_is_refused_before_it_is_read() {
     assert!(reader.chunks().is_empty());
     assert_eq!(reader.unread_bytes(), len - metas[0].offset);
     let refused = format!("{:#}", reader.read_events(&metas[0]).unwrap_err());
-    let why = format!("chunk at {} is damaged (it claims 1 GiB once decompressed", metas[0].offset);
+    let why = format!("the chunk at {} is damaged (it claims 1 GiB once decompressed", metas[0].offset);
     assert!(refused.starts_with(&why), "{refused}");
     let mut player = Player::new(reader);
     let mut out = Vec::new();
@@ -210,9 +210,9 @@ fn a_payload_decodes_into_what_it_holds_within_the_budget() {
     let metas = write(&path, &chunks);
     let mut reader = Reader::open(&path).unwrap();
     let trailing = format!("{:#}", reader.read_events(&metas[0]).unwrap_err());
-    assert!(trailing.contains("(decoding events: 3 bytes follow what it holds)"), "{trailing}");
+    assert!(trailing.contains("(cannot decode events: 3 bytes follow what it holds)"), "{trailing}");
     let many = format!("{:#}", reader.read_events(&metas[1]).unwrap_err());
-    assert!(many.contains("decoding events: it decodes into more than the"), "{many}");
+    assert!(many.contains("cannot decode events: it decodes into more than the"), "{many}");
     std::fs::remove_file(&path).unwrap();
 }
 

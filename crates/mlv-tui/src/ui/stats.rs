@@ -2,7 +2,7 @@
 //! layers the losses touched.
 
 use mlv_core::Gap;
-use mlv_core::units::format_size_short;
+use mlv_core::units::{counted, format_size_short};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
@@ -12,7 +12,7 @@ use ratatui::widgets::{Paragraph, Wrap};
 use crate::app::App;
 use crate::heapview::{arena_rows, settled_error_count};
 use crate::ui::corefile::{NEVER_HELD, NOT_WALKED, arena_notes, draw_nothing, parts};
-use crate::ui::fit::wrapped;
+use crate::ui::fit::{flowed, indented};
 use crate::ui::table::{Column, ListRow, Listing, draw_listing};
 use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, count_text, dim, table_block};
 
@@ -23,8 +23,10 @@ pub(super) fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
     let heap = app.view().heap();
     // What collection lost, at the moment shown.
     let mut losses = loss_lines(app);
-    let rows =
-        |lines: &[Line]| -> u16 { lines.iter().map(|line| wrapped_rows(line, area.width.saturating_sub(2))).sum() };
+    let flowing = |lines: Vec<Line<'static>>| -> Vec<Line<'static>> {
+        lines.into_iter().flat_map(|line| flowed(line, area.width.saturating_sub(2).into(), 1)).collect()
+    };
+    let rows = |lines: &[Line<'static>]| flowing(lines.to_vec()).len() as u16;
     let most = (area.height / 3).max(3);
     if app.core.is_some() && losses.len() > 1 && rows(&losses) + 2 > most {
         // The last line is true of every core file.
@@ -42,11 +44,9 @@ pub(super) fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
     // the rows that the arenas leave, rather than the other way round.
     let narrow = area.width < MIN_WIDTH_FOR_INSPECTOR;
     // What the walk found is numbers, whole at every width.
-    let mut notes = wrapped(walk_line(app), area.width as usize);
+    let mut notes = vec![walk_line(app)];
     notes.extend(if app.core.is_some() { arena_notes() } else { column_notes() });
-    if narrow {
-        notes = notes.into_iter().flat_map(|line| wrapped(line, area.width as usize)).collect();
-    }
+    let notes = indented(notes, area.width);
     let [table_height, notes_height] = if narrow && !unwalked {
         let room = area.height.saturating_sub(own_height + losses_height + 1);
         [Constraint::Length((arenas.len() as u16 + 3).min(room)), Constraint::Min(0)]
@@ -63,13 +63,10 @@ pub(super) fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
     let own_area = Rect { x: own_area.x + 1, width: own_area.width.saturating_sub(1), ..own_area };
     f.render_widget(Paragraph::new(own).wrap(Wrap { trim: false }), own_area);
     let title = match app.core {
-        Some(_) => " what the core file lacks ",
-        None => " losses, and the layers they touched ",
+        Some(_) => " what is missing from the core file ",
+        None => " lost events, and what they affect ",
     };
-    f.render_widget(
-        Paragraph::new(losses).wrap(Wrap { trim: false }).block(table_block(title.into(), area.width)),
-        losses_area,
-    );
+    f.render_widget(Paragraph::new(flowing(losses)).block(table_block(title.into(), area.width)), losses_area);
     if unwalked {
         return draw_nothing(f, table_area, "stats", &[NOT_WALKED]);
     }
@@ -123,21 +120,24 @@ pub(super) fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
     // which the ledger counts as a loss).
     let unknown = if heap.checks_frees() || heap.error_count() > 0 {
         match settled_error_count(heap, app.errors_now()) {
-            1 => "1 wrong free (E)".to_string(),
-            n => format!("{n} wrong frees (E)"),
+            1 => "1 bad free (E)".to_string(),
+            n => format!("{n} bad frees (E)"),
         }
     } else {
-        format!("{} frees of blocks untraced or lost", heap.frees_of_unknown)
+        match heap.frees_of_unknown {
+            1 => "1 free of an unknown block".to_string(),
+            n => format!("{n} frees of unknown blocks"),
+        }
     };
     let title = match app.core {
-        Some(_) => format!(" stats · {} live in {} blocks ", size(t.live_bytes), t.live_count),
+        Some(_) => format!(" stats · {} live in {} ", size(t.live_bytes), counted(t.live_count, "block")),
         None => format!(
-            " stats · {} live in {} blocks · {} allocations, {} frees · {unknown} · {} inferred frees ",
+            " stats · {} live in {} · {}, {} · {unknown} · {} ",
             size(t.live_bytes),
-            t.live_count,
-            t.allocs,
-            t.frees,
-            heap.inferred_frees
+            counted(t.live_count, "block"),
+            counted(t.allocs, "allocation"),
+            counted(t.frees, "free"),
+            counted(heap.inferred_frees, "missed free")
         ),
     };
     draw_listing(f, table_area, app, Listing { title, list: None, columns, rows, selected: None });
@@ -147,34 +147,43 @@ pub(super) fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
 /// What the latest heap walk found.
 fn walk_line(app: &App) -> Line<'static> {
     let heap = app.view().heap();
-    let blocks = |n: u64| if n == 1 { "1 block".to_string() } else { format!("{n} blocks") };
+    let blocks = |n: u64| counted(n, "block");
     let walk = match heap.last_walk {
         Some(w) if app.core.is_some() => format!(
-            " {} chunks in glibc's records, {} of them in use{}",
+            " malloc's records list {} chunks, {} of them in use{}",
             w.chunks,
             w.in_use,
-            if w.skipped > 0 { format!("; {} not walked (Help says which)", parts(w.skipped)) } else { String::new() },
+            if w.skipped > 0 {
+                format!("; memlive could not read {} (see Help)", parts(w.skipped))
+            } else {
+                String::new()
+            },
         ),
         Some(w) => format!(
-            " heap walk +{:.1}s: {} chunks, {} from before tracing found, {} that tracing thought live were free, \
-             threads stopped {:.1} ms{}{}{} (W walks again; A walks the whole heap)",
+            " heap walk at +{:.1}s: {} chunks, {} from before tracing, {} already free, program stopped for {:.1} \
+             ms{}{}{} (W: walk again, A: walk the whole heap)",
             app.timeline.rel(w.ts_ns),
             w.chunks,
             blocks(w.found),
             blocks(w.stale),
             w.stopped_ns as f64 / 1e6,
             if w.retries > 0 { format!(", {} retries", w.retries) } else { String::new() },
-            if w.skipped > 0 { format!(", {} parts not walked", w.skipped) } else { String::new() },
+            if w.skipped > 0 { format!(", {} parts left out", w.skipped) } else { String::new() },
             if w.unguarded > 0 {
-                format!(", {} left unknown: the walk came after more frees than are remembered", blocks(w.unguarded))
+                format!(
+                    ", {} still unknown because the program freed too many blocks during the walk",
+                    blocks(w.unguarded)
+                )
             } else {
                 String::new()
             },
         ),
         None if heap.all_known() => {
-            " no heap walk: everything was traced from the start (W walks the heap anyway)".into()
+            " No heap walk is needed: memlive traced the program from its start (W: walk the heap anyway)".into()
         }
-        None => " no heap walk yet: blocks from before tracing are unknown until freed (W walks the heap)".into(),
+        None => " No heap walk yet: memlive doesn't know the blocks from before tracing started (W: walk the heap to \
+                 find them)"
+            .into(),
     };
     Line::styled(walk, Style::new().fg(Color::White))
 }
@@ -182,16 +191,28 @@ fn walk_line(app: &App) -> Line<'static> {
 /// What the columns of the table mean.
 fn column_notes() -> Vec<Line<'static>> {
     vec![
-        Line::styled(" usable: mapped with access · in RAM: resident pages · live: bytes in traced blocks", dim()),
-        Line::styled(" free: usable minus live · bloat: in RAM minus live, memory freed but still held", dim()),
         Line::styled(
-            " trim: the part of it malloc_trim(0) would give back, at the latest walk (whole pages in free chunks, the top's end)",
+            " usable: memory that the program can use · in RAM: how much of it is in RAM · live: blocks in use",
             dim(),
         ),
-        Line::styled(" largest free: the longest stretch without a live block · frag: share of free memory", dim()),
-        Line::styled("   outside it (0% = all free memory in one piece)", dim()),
-        Line::styled(" * the arena existed before tracing started: blocks allocated before are not counted", dim()),
-        Line::styled("   until they are freed, so live is too low and free too high there", dim()),
+        Line::styled(
+            " free: usable minus live · bloat: memory that was freed but is still in RAM (in RAM minus live)",
+            dim(),
+        ),
+        Line::styled(
+            " trim: how much of the bloat malloc_trim(0) would have given back at the latest heap walk",
+            dim(),
+        ),
+        Line::styled(
+            " largest free: the longest stretch without a live block · frag: how much of the free memory is outside \
+             that stretch (0% = all free memory is in one piece)",
+            dim(),
+        ),
+        Line::styled(
+            " * This arena existed before tracing started. memlive does not count blocks from before that, so live \
+             is too low and free is too high.",
+            dim(),
+        ),
     ]
 }
 
@@ -208,7 +229,7 @@ fn own_line(app: &App) -> Line<'static> {
         (Some(cpu), Some(rss)) => {
             spans.push(Span::raw(format!(" CPU {cpu} of a core · RSS {rss}")));
         }
-        _ => spans.push(Span::styled(" CPU and memory measured once a second", dim())),
+        _ => spans.push(Span::styled(" CPU and memory are measured once a second", dim())),
     }
     let size = |b: u64| format_size_short(b);
     match &app.recording {
@@ -229,7 +250,7 @@ fn own_line(app: &App) -> Line<'static> {
         None => spans.push(Span::styled(" · no rewind buffer (--no-dvr)", dim())),
     }
     if app.served {
-        spans.push(Span::styled(" · the collectors run in memlive serve, whose cost this does not count", dim()));
+        spans.push(Span::styled(" · without the cost of memlive serve, which collects the data", dim()));
     }
     Line::from(spans)
 }
@@ -272,42 +293,46 @@ fn loss_lines(app: &App) -> Vec<Line<'static>> {
             format!("{} to {}, {} reports", rel(t.first_ns), rel(t.last_ns), t.reports)
         };
         let style = if loss.layer().is_some() { Style::new().fg(Color::Red) } else { Style::new().fg(Color::Yellow) };
+        let told = loss.told(t.count);
+        let (count, what) = told.split_once(' ').unwrap_or((&told, ""));
         lines.push(Line::from(vec![
-            Span::styled(format!(" {} ", loss.count_of(t.count)), style.bold()),
-            Span::raw(loss.describe()),
+            Span::styled(format!(" {count} "), style.bold()),
+            Span::raw(what.to_string()),
             Span::styled(format!("  ({when})"), dim()),
         ]));
     }
     for gap in ledger.gaps() {
         let right = match gap.right_ns {
-            Some(at) => format!("what happened there is known again from {} on", rel(at)),
-            None => "what happened there is unknown until the next snapshot".to_string(),
+            Some(at) => format!("memlive knows the state again from {} on", rel(at)),
+            None => "memlive does not know the state until the next snapshot".to_string(),
         };
         lines.push(Line::from(vec![
             Span::styled(format!(" {} ", Gap::count_of(gap.events)), Style::new().fg(Color::Red).bold()),
-            Span::raw("missing from the recording, which is damaged there"),
+            Span::raw("missing, because the recording is damaged there"),
             Span::styled(format!("  ({} to {}; {right})", rel(gap.from_ns), rel(gap.until_ns)), dim()),
         ]));
     }
     for (layer, st) in ledger.layers() {
         let state = match (st.stopped, st.degraded_since, st.healed) {
             (Some((at, by)), _, _) => format!("stopped at {}: {} failed", rel(at), by.describe()),
-            (None, Some(since), _) => format!("DEGRADED since {}, {} lost since", rel(since), ledger.lost_since(layer)),
+            (None, Some(since), _) => {
+                format!("DEGRADED since {}, {} lost", rel(since), ledger.lost_since(layer))
+            }
             (None, None, Some((at, how))) => format!(
-                "healed at {} by {}",
+                "recovered at {} through {}",
                 rel(at),
                 match how {
                     mlv_core::ledger::Heal::Synced => "a comparison with /proc",
                     mlv_core::ledger::Heal::Walked => "a complete heap walk",
                 }
             ),
-            (None, None, None) => "whole".to_string(),
+            (None, None, None) => "complete".to_string(),
         };
         let style = if st.is_marked() { Style::new().fg(Color::Red) } else { dim() };
         lines.push(Line::styled(format!(" {}: {state}", layer.name()), style));
     }
     if lines.is_empty() {
-        lines.push(Line::styled(" nothing lost so far", dim()));
+        lines.push(Line::styled(" No events were lost so far.", dim()));
     }
     lines
 }

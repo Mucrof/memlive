@@ -164,7 +164,7 @@ fn without_follow_a_child_is_only_announced() {
     procs.follow_children(None);
     assert_eq!(procs.list.len(), 1);
     let s = screen(&mut procs, 140, 30);
-    assert!(s.contains("start memlive with -f to follow children"), "{s}");
+    assert!(s.contains("To watch child processes too, start memlive with -f"), "{s}");
     assert!(!s.lines().next().unwrap().contains("processes"), "no process bar for one process");
 }
 
@@ -180,7 +180,7 @@ fn a_live_view_whose_stream_ended_says_so() {
     drop(tx);
     procs.ingest(Instant::now() + Duration::from_secs(1));
     let header = screen(&mut procs, 140, 30).lines().next().unwrap().to_string();
-    assert!(header.contains("COLLECTION ENDED") && !header.contains("LIVE"), "{header}");
+    assert!(header.contains("NO MORE DATA") && !header.contains("LIVE"), "{header}");
 }
 
 /// So does one that lost its connection to serve, which it says in a warning
@@ -188,7 +188,7 @@ fn a_live_view_whose_stream_ended_says_so() {
 /// process that sent something has a time, and is kept with its messages.
 #[test]
 fn a_view_that_lost_its_connection_is_no_longer_live() {
-    let text = format!("memlive serve went away: {}", mlv_core::NOTHING_MORE);
+    let text = format!("memlive serve has ended: {}", mlv_core::NOTHING_MORE);
     let timed = Message::warning(3, mlv_core::Collector::Interface, text.as_str());
     for (lost, unread) in [(timed, 1), (Message::Warning(text), 0)] {
         let (tx, rx) = mpsc::sync_channel(4);
@@ -198,8 +198,8 @@ fn a_view_that_lost_its_connection_is_no_longer_live() {
         procs.ingest(Instant::now() + Duration::from_secs(1));
         let shown = screen(&mut procs, 140, 30);
         let header = shown.lines().next().unwrap();
-        assert!(header.contains("COLLECTION ENDED") && !header.contains("LIVE"), "{header}");
-        assert!(shown.contains("memlive serve went away: nothing more will come"), "{shown}");
+        assert!(header.contains("NO MORE DATA") && !header.contains("LIVE"), "{header}");
+        assert!(shown.contains(&format!("memlive serve has ended: {}", mlv_core::NOTHING_MORE)), "{shown}");
         assert_eq!(procs.shown().unread(), unread);
     }
 }
@@ -320,7 +320,7 @@ fn quitting_says_that_the_program_is_being_ended() {
         procs.stopping();
         let s = screen(&mut procs, 80, 30);
         assert!(s.contains("stopping…") && s.contains("child of 42"), "{s}");
-        s.contains("ending server: it is killed if it has not exited in a second")
+        s.contains("stopping server. If it has not exited after a second, memlive kills it")
     };
     assert!(said(true, false));
     assert!(!said(true, true) && !said(false, false));

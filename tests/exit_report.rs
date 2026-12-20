@@ -184,7 +184,7 @@ fn report(printed: &str) -> Vec<String> {
         let name = first.split_once('(').map(|(_, rest)| rest.to_string()).expect("the program's name");
         *first = name;
     }
-    let end = lines.iter().position(|l| l.starts_with("  (Leaked")).expect("what leaked means");
+    let end = lines.iter().position(|l| l.starts_with("  (\"Leaked\"")).expect("what leaked means");
     lines.truncate(end);
     lines
 }
@@ -194,7 +194,7 @@ fn expect_leaks(printed: &str) -> Vec<String> {
     assert!(lines[0].ends_with("which exited with code 0:"), "{printed}");
     assert_eq!(
         lines[1],
-        "  leaked: 2.9 KiB in 3 blocks that nothing points to any more, of 3.0 KiB in 4 blocks still live"
+        "  leaked: 2.9 KiB in 3 blocks that nothing points to any more, out of 3.0 KiB in 4 blocks still live"
     );
     let row = |site: &str| lines.iter().find(|l| l.contains(site)).map(|l| l.split_whitespace().collect::<Vec<_>>());
     let forgets = row("forgets loses.c:").expect("the site that leaks");

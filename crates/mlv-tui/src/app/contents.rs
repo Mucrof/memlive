@@ -146,8 +146,10 @@ impl App {
             Searched::Kept(times) if times.is_empty() => return self.set_status(NOTHING_KEPT),
             Searched::Kept(_) => self.search_kept(pattern.clone(), tx),
             Searched::Present => {
-                if self.refused_at_end("its memory can no longer be searched; contents kept at marks are, in the past")
-                {
+                if self.refused_at_end(
+                    "memlive can no longer search its memory. Go back in time to search the \
+                                        contents that you saved with X",
+                ) {
                     return;
                 }
                 self.search_present(pattern.clone(), tx)
@@ -161,7 +163,7 @@ impl App {
         let goes_on = searched == Searched::Present && self.core.is_none();
         self.contents = Some(ContentSearch {
             pattern,
-            progress: format!("looking for {text}…"),
+            progress: format!("searching for {text}…"),
             text,
             searched,
             asked_ns: goes_on.then(|| self.present()),
@@ -177,8 +179,8 @@ impl App {
 
     fn search_present(&self, what: Pattern, to: Sender<Result<Step, String>>) -> Result<(), String> {
         let searcher = self.searcher.clone().ok_or(match self.memory {
-            Some(_) => "memory contents cannot be searched in this session",
-            None => "this session has no access to memory contents",
+            Some(_) => "memlive cannot search memory contents in this session",
+            None => "memlive has no access to memory contents in this session",
         })?;
         in_a_thread(move || {
             let (mut from, mut room) = (0, MAX_HITS);
@@ -199,8 +201,8 @@ impl App {
     }
 
     fn search_kept(&self, what: Pattern, to: Sender<Result<Step, String>>) -> Result<(), String> {
-        let player = self.player.as_ref().ok_or("no recording to read from")?;
-        let reader = player.reader().reopen().map_err(|e| format!("reading the recording: {e:#}"))?;
+        let player = self.player.as_ref().ok_or("there is no recording to read from")?;
+        let reader = player.reader().reopen().map_err(|e| format!("could not read the recording: {e:#}"))?;
         let parts = parts_shown(self.view().captures());
         in_a_thread(move || {
             let mut player = Player::new(reader);
@@ -209,7 +211,7 @@ impl App {
                 let step = match player.capture(ts) {
                     Ok(kept) => look_in_kept(&described, kept.as_deref(), &parts, &what, &mut hits),
                     Err(e) => {
-                        let _ = to.send(Err(format!("reading what was kept: {e:#}")));
+                        let _ = to.send(Err(format!("could not read the saved contents: {e:#}")));
                         return;
                     }
                 };
@@ -270,7 +272,8 @@ impl App {
         }
         if news {
             let found = count(c.hits.len());
-            c.progress = format!("looking for {}: {} searched, {found} found (Esc: stop)", c.text, format_size(c.read));
+            c.progress =
+                format!("searching for {}: {} searched, {found} found (Esc: stop)", c.text, format_size(c.read));
         }
         c.steps = Some(steps);
         news
@@ -303,30 +306,31 @@ impl App {
         let read = format_size(c.read);
         let mut notes = match &cut {
             Some(Cut::Stopped) => format!("; stopped after {read}"),
-            Some(Cut::Failed(why)) => format!("; cut short after {read}: {why}"),
+            Some(Cut::Failed(why)) => format!("; stopped after {read}: {why}"),
             None if c.is_full() => {
                 let at = c.reached.or(c.hits.last().map(Hit::end)).unwrap_or(0);
-                format!("; the search ended with that many, at {at:#x}")
+                format!("; memlive stopped searching at {at:#x} because it found so many")
             }
             None => String::new(),
         };
         let (what, unknown) = match (&c.searched, self.core.is_some()) {
-            (Searched::Kept(_), _) => ("kept up to this moment", "no longer in the rewind buffer"),
-            (_, true) => ("of the core file", "not in the core file"),
-            _ => ("in RAM", "not known"),
+            (Searched::Kept(_), _) => ("of saved contents", "that the rewind buffer no longer has"),
+            (_, true) => ("of the core file", "that the core file does not have"),
+            _ => ("in RAM", "in an unknown state"),
         };
         let left = c.left_out;
-        for (bytes, why) in [(left.swapped, "swapped out"), (left.unreadable, "not readable"), (left.unknown, unknown)]
-        {
-            if bytes > 0 {
-                notes.push_str(&format!("; {} {why}, not searched", format_size(bytes)));
-            }
+        let left =
+            [(left.swapped, "that is swapped out"), (left.unreadable, "that is not readable"), (left.unknown, unknown)];
+        let left = left.iter().filter(|(bytes, _)| *bytes > 0);
+        let left: Vec<String> = left.map(|(bytes, why)| format!("{} {why}", format_size(*bytes))).collect();
+        if !left.is_empty() {
+            notes.push_str(&format!("; memlive did not search {}", left.join(" and ")));
         }
         if c.hits.is_empty() {
             let text = match cut {
                 Some(Cut::Failed(why)) if c.read == 0 => format!("cannot search: {why}"),
                 Some(_) => format!("nothing found for {}{notes}", c.text),
-                None => format!("nothing holds {} in the {read} {what}{notes}", c.text),
+                None => format!("{} was not found in the {read} {what}{notes}", c.text),
             };
             return self.set_status(text);
         }

@@ -141,7 +141,7 @@ impl TermInput {
         };
         match got {
             Ok(Ok(e)) => Ok(Next::Event(e)),
-            Ok(Err(e)) => Err(anyhow::Error::new(e).context("reading the terminal")),
+            Ok(Err(e)) => Err(anyhow::Error::new(e).context("cannot read the terminal")),
             Err(RecvTimeoutError::Timeout) => Ok(Next::Idle),
             // The reader ends only after sending its error, or when this
             // stopped it.

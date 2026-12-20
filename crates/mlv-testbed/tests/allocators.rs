@@ -362,7 +362,7 @@ fn record_rust(program: &str, attach: bool) -> (String, Sites, (Sites, u64)) {
         // Its first line says what it records with, once it does.
         let mut stderr = BufReader::new(recorder.stderr.take().unwrap());
         let mut printed = String::new();
-        while !printed.contains("events:") {
+        while !printed.contains("data from:") {
             assert!(stderr.read_line(&mut printed).unwrap() > 0, "memlive record ended: {printed}");
         }
         writeln!(t.stdin, "go").unwrap();
@@ -393,10 +393,10 @@ fn rust_programs_on_allocator_crates_are_traced_as_memlive_chooses() {
         for attach in [false, true] {
             let how = if attach { "attached" } else { "launched" };
             let (printed, truth, (sites, lost)) = record_rust(program, attach);
-            let recording = printed.lines().find(|l| l.contains("events:")).unwrap_or_default();
+            let recording = printed.lines().find(|l| l.contains("data from:")).unwrap_or_default();
             eprintln!("{name}, {how}: {recording}");
             // eBPF, not the agent, which would see none of the crate's calls.
-            assert!(recording.contains("events: eBPF") && !recording.contains("agent"), "{name}, {how}: {printed}");
+            assert!(recording.contains("data from: eBPF") && !recording.contains("agent"), "{name}, {how}: {printed}");
             assert_eq!(lost, 0, "{name}, {how}: events were lost: {printed}");
             assert_eq!(sites, truth, "{name}, {how}: per-site live heap (bytes, blocks)");
         }
@@ -413,10 +413,7 @@ fn rust_programs_on_allocator_crates_say_what_is_not_traced_without_root() {
     }
     for (name, program) in rust_programs() {
         let (printed, _, _) = record_rust(program, false);
-        assert!(
-            printed.contains(&format!("the allocations of {name}, linked into the program")),
-            "{name}, launched: {printed}"
-        );
+        assert!(printed.contains(&format!("the allocations of {name} are not traced")), "{name}, launched: {printed}");
         let (printed, _, _) = record_rust(program, true);
         assert!(printed.contains("eBPF needs root"), "{name}, attached: {printed}");
     }
@@ -434,7 +431,7 @@ fn stripped_rust_programs_say_what_is_not_traced() {
         // strip comes with the linker Rust builds with (binutils).
         let out = Command::new("strip").arg("-o").arg(&stripped.0).arg(program).output().expect("running strip");
         assert!(out.status.success(), "strip: {}", String::from_utf8_lossy(&out.stderr));
-        let said = format!("the allocations of {name}, linked into the program");
+        let said = format!("the allocations of {name} are not traced");
         // Attached, only root traces allocations, with the agent here.
         let ways: &[bool] = if common::is_root() { &[false, true] } else { &[false] };
         for &attach in ways {

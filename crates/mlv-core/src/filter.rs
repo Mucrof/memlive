@@ -56,13 +56,14 @@ impl Filter {
         if !self.threads.is_empty() {
             let tids: Vec<String> = self.threads.iter().map(u32::to_string).collect();
             let word = if tids.len() == 1 { "thread" } else { "threads" };
-            parts.push(format!("by {word} {}", tids.join(", ")));
+            parts.push(format!("allocated by {word} {}", tids.join(", ")));
         }
         if !self.sites.is_empty() {
-            parts.push(format!("through {}", self.sites.join(" or ")));
+            let allocated = if parts.is_empty() { "allocated " } else { "" };
+            parts.push(format!("{allocated}through {}", self.sites.join(" or ")));
         }
         if self.min_size > 0 {
-            parts.push(format!("of {} or more", format_size(self.min_size)));
+            parts.push(format!("of at least {}", format_size(self.min_size)));
         }
         if parts.is_empty() { "every block".to_string() } else { format!("blocks {}", parts.join(", ")) }
     }
@@ -301,8 +302,10 @@ impl Filtering {
             }
             // What points at a block kept may be one that is not.
             Body::ExitScan(scan) if scan.image().is_some() => {
-                let why =
-                    format!("only {} are kept, and what the others point to is not known", self.filter.describe());
+                let why = format!(
+                    "only {} were recorded, and memlive does not know what the others point to",
+                    self.filter.describe()
+                );
                 e.body = Body::ExitScan(Arc::new(ExitScan::nothing(why)));
             }
             _ => {}
@@ -612,7 +615,7 @@ mod tests {
     #[test]
     fn describes_what_it_keeps() {
         let filter = Filter { threads: vec![12, 13], sites: vec!["grow".into()], min_size: 4096 };
-        assert_eq!(filter.describe(), "blocks by threads 12, 13, through grow, of 4 KiB or more");
+        assert_eq!(filter.describe(), "blocks allocated by threads 12, 13, through grow, of at least 4 KiB");
         assert!(Filter::default().keeps_all());
     }
 }

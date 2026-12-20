@@ -93,29 +93,29 @@ pub fn copy(
     clock: fn() -> u64,
     waits: impl FnOnce() -> bool,
 ) -> Result<Copied, String> {
-    let ended = || pin.is_some_and(Pin::ended).then(|| "the program was killed as it exited".to_string());
+    let ended = || pin.is_some_and(Pin::ended).then(|| "the program was killed while it exited".to_string());
     if let Some(why) = ended() {
         return Err(why);
     }
     let stopped = Stopped::all(pid, budget).map_err(|e| match e.downcast_ref::<TooLong>() {
-        Some(t) => format!("{}, the longest an exit is held for it", t),
-        None => format!("its threads could not be stopped: {e:#}"),
+        Some(t) => format!("{}, the longest that memlive may stop it for at its exit", t),
+        None => format!("memlive could not stop its threads: {e:#}"),
     })?;
     let ts_ns = clock();
     if !waits() {
-        return Err("the program had waited long enough when memlive came to it, and went on".into());
+        return Err("memlive was too late: the program had already waited as long as it should, and went on".into());
     }
     let deadline = stopped.since() + budget.saturating_sub(stopped.let_go_time());
     let maps = match read_maps(pid) {
         Ok(MapsRead::Live(maps)) => maps,
-        Ok(MapsRead::Gone) => return Err("the program was killed as it exited".into()),
+        Ok(MapsRead::Gone) => return Err("the program was killed while it exited".into()),
         Err(e) => return Err(format!("{e:#}")),
     };
     let Written { areas, guards, ranges, swapped } = what_it_wrote(pid, &maps, deadline)?;
     let total: u64 = ranges.iter().map(|r| r.1 - r.0).sum();
     let too_large = || {
         format!(
-            "the {} it wrote take longer to copy than the {} ms an exit is held for it",
+            "copying its {} of memory takes longer than the {} ms that memlive may stop it for at its exit",
             format_size(total),
             budget.as_millis()
         )
@@ -127,7 +127,7 @@ pub fn copy(
         && let Some(room) = memory_available().filter(|&room| total > room / 2)
     {
         return Err(format!(
-            "copying the {} it wrote would take more than half of the {} of memory available",
+            "a copy of its {} of memory would take more than half of the available memory ({})",
             format_size(total),
             format_size(room)
         ));
@@ -291,13 +291,14 @@ fn what_it_wrote(pid: u32, maps: &[Vma], deadline: Instant) -> Result<Written, S
         }
         if slow || Instant::now() > deadline {
             return Err(format!(
-                "finding which pages of the {} it maps it wrote takes longer than the time an exit is held for it",
+                "searching its {} of mappings for pages with data takes longer than memlive may stop it for at its \
+                 exit",
                 format_size(size)
             ));
         }
         out.areas.push(Area { start: v.start, end: v.end, kind: kind_of(v, follows) });
         runs.clear();
-        scanner.scan(v.start, v.end, 0, &mut runs).map_err(|e| format!("its page map could not be read: {e}"))?;
+        scanner.scan(v.start, v.end, 0, &mut runs).map_err(|e| format!("memlive could not read its page map: {e}"))?;
         for r in &runs {
             let file = r.flags.has(PageFlags::FILE) && !v.perms.shared;
             let swapped = r.flags.has(PageFlags::SWAPPED);

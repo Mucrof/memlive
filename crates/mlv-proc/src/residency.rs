@@ -500,7 +500,7 @@ impl Heat {
 
     fn fail(&mut self, e: &io::Error, tx: &SyncSender<Message>) {
         self.failed = true;
-        let text = format!("write heat is not available: /proc/{}/clear_refs: {e}", self.pid);
+        let text = format!("memlive cannot show recent writes: /proc/{}/clear_refs: {e}", self.pid);
         let _ = tx.send(Message::warning(monotonic_ns(), mlv_core::Collector::Pages, text));
     }
 }
@@ -554,7 +554,10 @@ fn run(
                 Outcome::Released => match open_again(pid) {
                     Some(Ok(new)) => (scanner, st) = (new, State::default()),
                     Some(Err(e)) => {
-                        let text = format!("which pages of the program it executed are in RAM is not known: {e:#}");
+                        let text = format!(
+                            "the program executed another one, and memlive cannot see which of its \
+                                            pages are in RAM: {e:#}"
+                        );
                         let _ = tx.send(Message::warning(monotonic_ns(), mlv_core::Collector::Pages, text));
                         return;
                     }

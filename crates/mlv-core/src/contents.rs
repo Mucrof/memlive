@@ -26,7 +26,7 @@ pub const MAX_CAPTURE_BYTES: u64 = 64 << 20;
 
 /// How a warning that a capture failed starts, so that the interface
 /// knows the mark it asked for will not come.
-pub const NOT_KEPT: &str = "contents not kept";
+pub const NOT_KEPT: &str = "contents not saved";
 
 /// What to copy, as the interface asks the collectors for it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

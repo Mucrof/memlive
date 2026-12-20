@@ -170,7 +170,7 @@ impl Viewer {
         let bytes = match wire::encode_frame(frame) {
             Ok(bytes) => bytes,
             Err(e) => {
-                self.leave(Some(&format!("a frame could not be sent to it ({e})")));
+                self.leave(Some(&format!("memlive serve could not send data to it ({e})")));
                 return false;
             }
         };
@@ -239,7 +239,7 @@ impl Viewer {
         drop(out);
         if let Some(why) = why {
             let of = self.peer.map(|pid| format!(" of pid {pid}")).unwrap_or_default();
-            say!("serve let the viewer{of} go: {why}");
+            say!("memlive serve disconnected the viewer{of}: {why}");
         }
     }
 
@@ -269,7 +269,7 @@ impl Viewer {
                             .map(|s| s.to_string())
                             .or_else(|| panic.downcast_ref::<String>().cloned())
                             .unwrap_or_default();
-                        not_made(&format!("the scan failed: {what}"))
+                        not_made(&format!("the search failed: {what}"))
                     });
                     viewer.answer(&reply);
                 }
@@ -278,7 +278,7 @@ impl Viewer {
                 Ok(_) => *scans = Some(tx),
                 Err(e) => {
                     drop(scans);
-                    self.answer(&(scan.not_made)(&format!("serve could not start a thread for scans: {e}")));
+                    self.answer(&(scan.not_made)(&format!("memlive serve could not start a thread for searches: {e}")));
                     return;
                 }
             }
@@ -288,7 +288,7 @@ impl Viewer {
             // Its thread ended: the next scan starts another.
             Some(Err(mpsc::TrySendError::Disconnected(scan))) => {
                 *scans = None;
-                Some((scan, "serve's thread for scans had ended: ask again"))
+                Some((scan, "memlive serve lost its thread for searches. Try again"))
             }
             _ => None,
         };
@@ -300,4 +300,4 @@ impl Viewer {
 }
 
 /// Why a scan was refused (see [`Viewer::scan`]).
-const SCANS_BUSY: &str = "still making the scans asked for before: ask again once they are done";
+const SCANS_BUSY: &str = "memlive serve is still busy with earlier searches. Try again when they are done";

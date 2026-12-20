@@ -514,7 +514,7 @@ fn a_programs_output_may_be_a_terminal_null_or_a_pipe() {
     let before = kept(&fifo);
     let started = Instant::now();
     let refused = write(&fifo).expect_err("a named pipe that nothing reads");
-    assert!(refused.contains("nothing reads") && started.elapsed() < Duration::from_secs(1), "{refused}");
+    assert!(refused.contains("no program is reading") && started.elapsed() < Duration::from_secs(1), "{refused}");
     let mut reader = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&fifo).unwrap();
     drop(write(&fifo).unwrap_or_else(|e| panic!("a named pipe of the user's, read: {e}")));
     let mut got = Vec::new();

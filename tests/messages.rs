@@ -15,9 +15,9 @@ use mlv_testkit::{Need, skip};
 
 const MEMLIVE: &str = env!("CARGO_BIN_EXE_memlive");
 
-const STATE: &str = "--alloc state needs eBPF (root); the agent reports every call instead";
-const MIN_ALLOC: &str =
-    "the agent reports every call: --min-alloc applies to uprobes, and to what `memlive record --level filtered` keeps";
+const STATE: &str = "--alloc state needs eBPF (root), so the agent reports every call instead";
+const MIN_ALLOC: &str = "--min-alloc does not work with the agent, which reports every call. It only works with \
+                         uprobes, and with `memlive record --level filtered`";
 
 /// A directory of the test's own, removed when dropped.
 struct Dir(PathBuf);
@@ -187,5 +187,5 @@ fn serve_refuses_a_log() {
     let printed = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "{printed}");
     assert!(printed.contains("unexpected argument '--log'"), "{printed}");
-    assert!(printed.contains("--log is for attach, top, run and record"), "{printed}");
+    assert!(printed.contains("--log only works with attach, top, run and record"), "{printed}");
 }

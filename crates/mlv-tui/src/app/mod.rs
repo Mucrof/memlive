@@ -213,7 +213,7 @@ impl Query {
     /// `size 1K-4K`, `>1M`, `<64`, `tid 1234`, or text.
     pub fn parse(input: &str) -> Result<Query, String> {
         let input = input.trim();
-        let size = |s: &str| parse_size(s.trim()).ok_or_else(|| format!("not a size: {s}"));
+        let size = |s: &str| parse_size(s.trim()).ok_or_else(|| format!("{s} is not a size"));
         let rest = input.strip_prefix("size").map(str::trim).unwrap_or(input);
         if let Some(n) = rest.strip_prefix('>') {
             return Ok(Query::Size { lo: size(n)?.saturating_add(1), hi: u64::MAX });
@@ -231,11 +231,11 @@ impl Query {
         }
         for p in ["tid ", "thread ", "t "] {
             if let Some(n) = input.strip_prefix(p) {
-                return n.trim().parse().map(Query::Thread).map_err(|_| format!("not a thread id: {n}"));
+                return n.trim().parse().map(Query::Thread).map_err(|_| format!("{n} is not a thread id"));
             }
         }
         if input.is_empty() {
-            return Err("nothing to look for".into());
+            return Err("there is nothing to search for".into());
         }
         Ok(Query::Text(input.to_lowercase()))
     }
@@ -873,7 +873,7 @@ impl App {
                         && let Some(w) = self.watch.as_mut()
                         && w.check(&self.live, &e)
                     {
-                        let msg = format!("watched cell changed: {}", describe(&e));
+                        let msg = format!("the watched cell changed: {}", describe(&e));
                         self.set_status(msg);
                     }
                 }
@@ -979,10 +979,10 @@ impl App {
             Body::Warning { from, text } => Some(format!("warning: {}: {text}", from.describe())),
             Body::Fault { from, text, .. } => Some(format!("{} failed: {text}", from.describe())),
             Body::Collection { method } if ledger.method().is_some_and(|(_, m)| m != &**method) => {
-                Some(format!("collection now: {method}"))
+                Some(format!("data now comes from: {method}"))
             }
             Body::Lost { loss, count } if loss.noted() && ledger.count(*loss) == 0 => {
-                Some(format!("lost: {count} {}", loss.describe()))
+                Some(format!("lost: {}", loss.told(*count)))
             }
             _ => None,
         }

@@ -119,7 +119,7 @@ impl Keeper {
                     run(&on, &of, clock, wake, ready)
                 });
             })
-            .context("spawning the thread that copies programs at their exit")?;
+            .context("cannot start the thread that copies programs at their exit")?;
         let keeper = Keeper { places: Places { shared, state }, thread: Some(thread) };
         match is_ready.recv() {
             Ok(Ok(())) => Ok(keeper),
@@ -254,7 +254,7 @@ fn serve(
 ) -> (u64, ExitScan) {
     let late = || {
         ExitScan::nothing(format!(
-            "memlive did not come to it within the {} ms an exit waits",
+            "memlive did not get to it within the {} ms that a program waits at its exit",
             EXIT_WAIT_NS / 1_000_000
         ))
     };
@@ -262,7 +262,7 @@ fn serve(
     if !target && !share.allows(started) {
         return (
             clock(),
-            ExitScan::nothing("other children ended just before it, and copying them had taken its share of the time"),
+            ExitScan::nothing("other child processes ended just before it, and copying them took all the time"),
         );
     }
     if place.state.compare_exchange(EXIT_ASKED, EXIT_TAKEN, Ordering::SeqCst, Ordering::SeqCst).is_err() {
@@ -325,7 +325,7 @@ impl<'a> Held<'a> {
         // SAFETY: asks the kernel for this thread's list, into `before`.
         let got = unsafe { libc::syscall(libc::SYS_get_robust_list, 0, &mut before.0, &mut before.1) };
         if got != 0 {
-            return Err(std::io::Error::last_os_error()).context("asking for the thread's list of robust futexes");
+            return Err(std::io::Error::last_os_error()).context("cannot get the thread's list of robust futexes");
         }
         let null = std::ptr::null_mut();
         let mut list =
@@ -338,7 +338,7 @@ impl<'a> Held<'a> {
         // ended or the drop below has put the C library's back.
         let set = unsafe { libc::syscall(libc::SYS_set_robust_list, head, size_of::<ListHead>()) };
         if set != 0 {
-            return Err(std::io::Error::last_os_error()).context("registering a robust futex");
+            return Err(std::io::Error::last_os_error()).context("cannot register a robust futex");
         }
         // SAFETY: gettid has no preconditions.
         word.store(unsafe { libc::gettid() } as u32, Ordering::SeqCst);

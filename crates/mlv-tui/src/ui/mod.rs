@@ -419,12 +419,7 @@ pub(crate) fn addr_text(addr: u64, digits: usize) -> String {
 /// narrow terminal, its title loses the parts that do not fit, and on any
 /// where the border would cut a number short.
 fn table_block(title: String, width: u16) -> Block<'static> {
-    let room = width.saturating_sub(2) as usize;
-    let title = if width < MIN_WIDTH_FOR_INSPECTOR || fit::cuts_a_number(&title, room) {
-        fit::first_parts(&title, room).to_string()
-    } else {
-        title
-    };
+    let title = fit::first_parts(&title, width.saturating_sub(2) as usize).to_string();
     Block::bordered().title(title).border_style(faint())
 }
 
@@ -444,6 +439,12 @@ fn draw_lines(f: &mut Frame, area: Rect, title: String, lines: Vec<Line<'static>
     let room = area.width.saturating_sub(2) as usize;
     let lines: Vec<Line> = lines.into_iter().map(|line| fit::numbers_whole(line, room)).collect();
     f.render_widget(Paragraph::new(lines).block(table_block(title, area.width)), area);
+}
+
+/// `text` in place of the rows of a list in `area`, inside its border, on as
+/// many rows as it takes.
+fn message(area: Rect, text: &str) -> Vec<Line<'static>> {
+    fit::indented(vec![Line::styled(format!(" {text}"), dim())], area.width.saturating_sub(2))
 }
 
 /// Notes the `rows` of `list` drawn in `area`, as many as it has room for.
@@ -530,11 +531,11 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
             PromptKind::Goto => "go to (hex address, mapping, function or variable): ".into(),
             PromptKind::Granularity if narrow => "bytes per cell: ".into(),
             PromptKind::Granularity => "bytes per cell (4K … 64G, power of two): ".into(),
-            PromptKind::Search if narrow => "look for (name, size, tid N, \"text\", x:ff, =42): ".into(),
-            PromptKind::Search => "look for (name; size 1K-4K, >1M; tid N; contents \"text\", x:de ad, =42): ".into(),
-            PromptKind::EventFilter => "show events: ".into(),
+            PromptKind::Search if narrow => "search (name, size, tid N, \"text\", x:ff, =42): ".into(),
+            PromptKind::Search => "search (name; size 1K-4K, >1M; tid N; contents \"text\", x:de ad, =42): ".into(),
+            PromptKind::EventFilter => "show only events: ".into(),
             PromptKind::Save if narrow => "save as: ".into(),
-            PromptKind::Save => format!("save {} as (a new file; Esc: not saved): ", app.what_is_saved()),
+            PromptKind::Save => format!("save {} as (Esc: cancel): ", app.what_is_saved()),
             PromptKind::Screen(taken) => taken.question(width),
             PromptKind::Copy(_) => String::new(),
         };
@@ -592,7 +593,7 @@ fn draw_offers(f: &mut Frame, area: Rect, app: &App, offers: &[Offer]) {
     };
     let (mut line, places) =
         Some(line(true)).filter(|(line, _)| line.width() <= area.width.into()).unwrap_or_else(|| line(false));
-    let esc = "  Esc nothing";
+    let esc = "  Esc cancel";
     if line.width() + esc.len() <= area.width.into() {
         line.push_span(Span::styled(esc, dim()));
     }

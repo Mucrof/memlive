@@ -1,7 +1,7 @@
 //! What the Events tab shows in place of the log: the findings of a
 //! pointer scan, and the biography of an address range.
 
-use mlv_core::units::{addr_width, format_size_short};
+use mlv_core::units::{addr_width, counted, format_size_short};
 use mlv_core::walk::ChunkState;
 use mlv_core::{Body, Event};
 use ratatui::Frame;
@@ -14,7 +14,9 @@ use crate::heapview::{short_name, site_name};
 use crate::lists::List;
 use crate::ui::events::{Places, event_line, filter_label, rel_secs};
 use crate::ui::inspector::free_chunk_place;
-use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, addr_text, address_digits, dim, draw_lines, note_rows, thread_label};
+use crate::ui::{
+    MIN_WIDTH_FOR_INSPECTOR, addr_text, address_digits, dim, draw_lines, message, note_rows, thread_label,
+};
 
 /// The result of a pointer scan: who points into a range, or the blocks a leak
 /// scan found unreachable.
@@ -24,22 +26,25 @@ pub(super) fn draw_findings(f: &mut Frame, area: Rect, app: &App) {
     let heap = app.live().heap();
     let (own, all) = address_digits(app.live());
     let aw = if area.width < MIN_WIDTH_FOR_INSPECTOR { own } else { all };
-    let keys = "j k select, Enter: go there, Esc: the log";
+    let keys = "j k: select · Enter: go there · Esc: back";
     let not_known = app.core.as_ref().map_or(0, |core| core.pointers_not_known());
     let what = match view.what {
-        FindingsKind::WhoPoints { start, end } => format!("who points into [{start:#x}, {end:#x})"),
+        FindingsKind::WhoPoints { start, end } => format!("pointers into {start:#x}-{end:#x}"),
         FindingsKind::Leaks => "leak scan".to_string(),
     };
     let (title, lines): (String, Vec<Line>) = match &view.state {
         FindingsState::Working(_) if app.core.is_some() => (
             format!(" {what} · reading the core file "),
-            vec![Line::styled(" the memory the core file holds is read; the interface stays usable meanwhile", dim())],
+            message(area, "memlive is searching the memory in the core file. You can keep working in the meantime."),
         ),
         FindingsState::Working(_) => (
-            format!(" {what} · the program is stopped and read "),
-            vec![Line::styled(" its threads are stopped while its memory is read, usually for milliseconds", dim())],
+            format!(" {what} · searching the program's memory "),
+            message(
+                area,
+                "The program is stopped while memlive searches its memory. This usually takes a few milliseconds.",
+            ),
         ),
-        FindingsState::Failed(why) => (format!(" {what} "), vec![Line::styled(format!(" failed: {why}"), dim())]),
+        FindingsState::Failed(why) => (format!(" {what} "), message(area, &format!("failed: {why}"))),
         FindingsState::Done(Found::Pointers(hits)) => {
             let lines = hits
                 .iter()
@@ -75,9 +80,9 @@ pub(super) fn draw_findings(f: &mut Frame, area: Rect, app: &App) {
                 .collect();
             let unread = match not_known {
                 0 => String::new(),
-                n => format!(", {} that may hold more are not known", format_size_short(n)),
+                n => format!(", but {} of memory is not known", format_size_short(n)),
             };
-            (format!(" {what} · {} pointers{unread} · {keys} ", hits.len()), lines)
+            (format!(" {what} · {} found{unread} · {keys} ", hits.len()), lines)
         }
         FindingsState::Done(Found::Leaks(r)) => {
             let bytes: u64 = r.unreachable.iter().map(|(s, e)| e - s).sum();
@@ -102,19 +107,20 @@ pub(super) fn draw_findings(f: &mut Frame, area: Rect, app: &App) {
                 .collect();
             (
                 format!(
-                    " {what} · {} of {} blocks unreachable, {}{} · roots {} and blocks {} read{} · {keys} ",
+                    " {what} · nothing points to {} of {} ({}){} · searched {} of data and {} of blocks{} · \
+                     {keys} ",
                     r.unreachable.len(),
-                    r.blocks,
+                    counted(r.blocks as u64, "block"),
                     format_size_short(bytes),
                     match not_known {
                         0 => String::new(),
-                        n => format!(", unless from the {} not known", format_size_short(n)),
+                        n => format!(", but {} of memory is not known", format_size_short(n)),
                     },
                     format_size_short(r.root_bytes),
                     format_size_short(r.block_bytes),
                     match app.core {
                         Some(_) => String::new(),
-                        None => format!(", stopped {:.1} ms", r.stopped_ns as f64 / 1e6),
+                        None => format!(", program stopped for {:.1} ms", r.stopped_ns as f64 / 1e6),
                     }
                 ),
                 lines,
@@ -140,22 +146,22 @@ pub(super) fn draw_biography(f: &mut Frame, area: Rect, app: &App) {
     let height = area.height.saturating_sub(2) as usize;
     let places =
         Places { digits: addr_width(view.end.saturating_sub(1)), narrow: area.width < MIN_WIDTH_FOR_INSPECTOR };
-    let range = format!("[{:#x}, {:#x})", view.start, view.end);
+    let range = format!("{:#x}-{:#x}", view.start, view.end);
     let (title, lines): (String, Vec<Line>) = match &view.state {
         BiographyState::Reading { progress, .. } => (
-            format!(" biography of {range} · reading the recording {:.0}% ", progress * 100.0),
-            vec![Line::styled(" every recorded event is read once; the interface stays usable meanwhile", dim())],
+            format!(" history of {range} · reading the recording, {:.0}% ", progress * 100.0),
+            message(area, "memlive is reading the whole recording. You can keep working in the meantime."),
         ),
         BiographyState::Failed(why) => {
-            (format!(" biography of {range} "), vec![Line::styled(format!(" could not be read: {why}"), dim())])
+            (format!(" history of {range} "), message(area, &format!("memlive could not read it: {why}")))
         }
         BiographyState::Done(b) if b.events.is_empty() => (
-            format!(" biography of {range} · nothing recorded "),
-            vec![Line::styled(" no recorded event changed these addresses (Esc or B: back to the log)", dim())],
+            format!(" history of {range} · empty "),
+            message(area, "No recorded event changed this memory. Press Esc or B to go back."),
         ),
         BiographyState::Done(b) => {
             let kept = if b.total > b.events.len() as u64 {
-                format!(", the last {} kept", b.events.len())
+                format!(", only the last {} shown", b.events.len())
             } else {
                 String::new()
             };
@@ -163,10 +169,11 @@ pub(super) fn draw_biography(f: &mut Frame, area: Rect, app: &App) {
             let filtered = if app.events.filter.is_empty() {
                 String::new()
             } else {
-                format!(" · {} shown, filter: {} (f)", shown.len(), filter_label(app))
+                format!(" · {} match the filter {} (f)", shown.len(), filter_label(app))
             };
             let title = format!(
-                " biography of {range} · {} events{kept}{filtered} · up to +{:.1}s · j k select, Enter: that moment, Esc: the log ",
+                " history of {range} · {} events{kept}{filtered} · until +{:.1}s · j k: select · Enter: go to that \
+                 moment · Esc: back ",
                 b.total,
                 app.timeline.rel(b.scanned_to_ns)
             );
@@ -182,7 +189,7 @@ pub(super) fn draw_biography(f: &mut Frame, area: Rect, app: &App) {
                 })
                 .collect();
             if shown.is_empty() {
-                lines.push(Line::styled(" no event of the biography passes the filter (f changes it)", dim()));
+                lines = message(area, "No event matches the filter. Press f to change it.");
             }
             (title, lines)
         }

@@ -23,7 +23,7 @@ use crate::file::{ChunkKind, Header, Reader, WriterConfig};
 /// writes it.
 pub fn repair(reader: &mut Reader, header: &Header, path: &Path, cfg: WriterConfig) -> Result<u64> {
     if !reader.chunks().iter().any(|c| matches!(c.kind, ChunkKind::Events | ChunkKind::Keyframe)) {
-        bail!("no part of it that tells anything of the program is whole");
+        bail!("memlive can read nothing in it that says anything about the program");
     }
     let last = last_words(reader);
     crate::export::recording_with(reader, header, path, cfg, last)
@@ -35,12 +35,12 @@ pub fn repair(reader: &mut Reader, header: &Header, path: &Path, cfg: WriterConf
 fn last_words(reader: &Reader) -> Option<String> {
     let mut words = Vec::new();
     if !reader.was_closed() {
-        words.push("the recording was cut short here: what came after is lost".to_string());
+        words.push("the recording was cut short here, so everything after this is lost".to_string());
     }
     match reader.holes().iter().filter(|h| h.kind == Some(ChunkKind::Contents)).count() {
         0 => {}
-        1 => words.push("the memory contents kept at a mark were damaged, and are lost".to_string()),
-        n => words.push(format!("the memory contents kept at {n} marks were damaged, and are lost")),
+        1 => words.push("the memory contents saved at a mark were damaged and are lost".to_string()),
+        n => words.push(format!("the memory contents saved at {n} marks were damaged and are lost")),
     }
     (!words.is_empty()).then(|| words.join("; "))
 }

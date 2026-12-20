@@ -111,23 +111,21 @@ pub(super) fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
     };
     let title = match source {
         HexSource::Present if app.core.is_some() => {
-            " memory in the core file · hjkl move · f follow pointer · Backspace back · g address · x close "
-                .to_string()
+            " memory in the core file · hjkl move · f follow pointer · Backspace back · g go to · x close ".to_string()
         }
         HexSource::Present => {
-            " memory · hjkl move · f follow pointer · Backspace back · g address · x close ".to_string()
+            " memory · hjkl move · f follow pointer · Backspace back · g go to · x close ".to_string()
         }
         HexSource::Captured { ts, capture } => {
             let before = app.playhead().saturating_sub(ts) as f64 / 1e9;
-            let when =
-                if before < 0.001 { "this moment".to_string() } else { format!("{before:.3}s before this moment") };
+            let when = if before < 0.001 { "now".to_string() } else { format!("{before:.3}s earlier") };
             format!(
-                " memory kept at {} (+{:.3}s, {when}) · hjkl move · f follow pointer · x close ",
+                " memory saved at {} (+{:.3}s, {when}) · hjkl move · f follow pointer · x close ",
                 capture.label,
                 app.timeline.rel(ts)
             )
         }
-        HexSource::NotCaptured => " memory · nothing kept here up to this moment · x close ".to_string(),
+        HexSource::NotCaptured => " memory · nothing was saved here before this moment · x close ".to_string(),
     };
     // A core file's title is longer than the bytes are wide at 120 columns.
     let title = match f.area().width < MIN_WIDTH_FOR_INSPECTOR || app.core.is_some() {
@@ -174,7 +172,7 @@ pub(super) fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
     let at = hex.cursor & !7;
     let mut footer = match under {
         Ok(v) => match app.pointer_target(v) {
-            Some((target, what)) => vec![(0, format!("{at:#x} → {target} {what}")), (1, "  (f follows it)".into())],
+            Some((target, what)) => vec![(0, format!("{at:#x} → {target} {what}")), (1, "  (f: follow)".into())],
             None => vec![
                 (0, format!("{at:#x}: u64 {v}")),
                 (3, format!("  i64 {}", v as i64)),

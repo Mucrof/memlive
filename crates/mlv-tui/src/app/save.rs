@@ -27,16 +27,17 @@ impl App {
     /// Ctrl+S: asks for the file's name, offering one that is free.
     pub(super) fn ask_where_to_save(&mut self) {
         if let Some(s) = &self.saving {
-            return self.set_status(format!("still saving to {}: one copy at a time", s.path.display()));
+            return self
+                .set_status(format!("memlive is still saving to {}. Wait until this is done", s.path.display()));
         }
         if self.core.is_some() {
-            return self.set_status("there is nothing to save: the core file holds all that is shown");
+            return self.set_status("there is nothing to save: everything you see is in the core file");
         }
         if self.saver.is_none() {
             return self.set_status(match (self.replay, &self.recording) {
-                (true, _) => "a replay shows a recording that is saved already",
-                (false, None) => "nothing records this session (--no-dvr): there is no rewind buffer to save",
-                (false, Some(_)) => "this session's recording cannot be copied",
+                (true, _) => "there is nothing to save: this recording is already a file",
+                (false, None) => "there is nothing to save: this session has no rewind buffer (--no-dvr)",
+                (false, Some(_)) => "memlive cannot copy the recording of this session",
             });
         }
         let input = free_name(Path::new(""), &self.target.name, self.target.pid, "mlvr").display().to_string();
@@ -45,24 +46,20 @@ impl App {
 
     /// What Ctrl+S saves, for the prompt and the status line.
     pub fn what_is_saved(&self) -> &'static str {
-        if self.recording.as_ref().is_some_and(|r| r.kept) {
-            "what the recording holds so far"
-        } else {
-            "the rewind buffer"
-        }
+        if self.recording.as_ref().is_some_and(|r| r.kept) { "the recording so far" } else { "the rewind buffer" }
     }
 
     /// The name given at the prompt: asks the recorder for the copy.
     pub(super) fn save_to(&mut self, input: &str) {
         let name = input.trim();
         if name.is_empty() {
-            return self.set_status("no file name given: nothing saved");
+            return self.set_status("not saved: you did not enter a file name");
         }
         let path = home_expanded(name);
         let Some(saver) = &self.saver else { return };
         let (reply, outcome) = channel();
         if saver.send(SaveRequest { path: path.clone(), reply }).is_err() {
-            return self.set_status("the recording has stopped: nothing saved");
+            return self.set_status("not saved: the recording has stopped");
         }
         self.set_status(format!("saving {} to {}…", self.what_is_saved(), path.display()));
         self.saving = Some(Saving { path, outcome });
@@ -116,7 +113,7 @@ impl App {
     pub(super) fn saves_at_end(&self) -> Vec<String> {
         let mut saved = self.saved.clone();
         if let Some(s) = &self.saving {
-            saved.push(format!("saving to {}: not finished when the session ended", s.path.display()));
+            saved.push(format!("the copy to {} was not finished when the session ended", s.path.display()));
         }
         saved
     }
@@ -133,7 +130,7 @@ impl App {
             String::new()
         };
         format!(
-            "saved {} events ({}){of}, +{:.1}s to +{:.1}s, to {}; replay with: memlive replay {}",
+            "saved {} events ({}){of}, +{:.1}s to +{:.1}s, to {}. To replay them: memlive replay {}",
             copy.events,
             format_size(copy.bytes),
             at(copy.from_ns),

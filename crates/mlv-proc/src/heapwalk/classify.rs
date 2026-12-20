@@ -94,7 +94,7 @@ pub(super) fn walk_arenas(
             arena.top_size = s.top.checked_add(8).and_then(|h| w.u64(h)).map_or(0, |f| f & !SIZE_BITS);
         }
         if s.mutex != 0 {
-            out.skipped.push(format!("arena at {:#x}: {left_out}; not walked", s.addr));
+            out.skipped.push(format!("the arena at {:#x}: {left_out}", s.addr));
             out.arenas.push(arena);
             continue;
         }
@@ -157,7 +157,7 @@ pub(super) fn walk_arenas(
                         heap: v.end,
                     });
                 }
-                None => out.skipped.push(format!("main arena: its top chunk {:#x} is outside [heap]", s.top)),
+                None => out.skipped.push(format!("the main arena: its top chunk {:#x} is outside [heap]", s.top)),
             }
         } else {
             // From the heap holding the top chunk back to the arena's first,
@@ -169,7 +169,7 @@ pub(super) fn walk_arenas(
             while let Some(&(ar_ptr, prev, size)) = heaps.get(&h).filter(|&&(a, _, _)| a == s.addr) {
                 if !seen.insert(h) {
                     out.skipped.push(format!(
-                        "arena at {:#x}: damaged at {h:#x}: its heaps link back to one walked already",
+                        "the arena at {:#x}: it is damaged at {h:#x}, where its heaps link back to one walked already",
                         s.addr
                     ));
                     break;
@@ -198,7 +198,8 @@ pub(super) fn walk_arenas(
                 (h, top) = (prev, None);
             }
             if plan.len() == planned {
-                out.skipped.push(format!("arena at {:#x}: the heap holding its top chunk was not found", s.addr));
+                out.skipped
+                    .push(format!("the arena at {:#x}: memlive did not find the heap with its top chunk", s.addr));
             }
         }
         out.arenas.push(arena);
@@ -231,20 +232,20 @@ pub(super) fn walk_arenas(
                     }
                 }
                 found.ok_or_else(|| match w.spent() {
-                    true => format!("{} while its first chunk was looked for", w.budget.left_out()),
-                    false => "its first chunk was not found".into(),
+                    true => format!("{}, and memlive had not found its first chunk yet", w.budget.left_out()),
+                    false => "memlive did not find its first chunk".into(),
                 })
             }
         };
         let (name, region, heap) = match walked {
-            Ok(start) if p.main => ("main arena".to_string(), (start, p.heap), (start, p.heap)),
-            Ok(_) => (format!("heap at {:#x}", p.heap), (p.heap, p.heap + HEAP_MAX), (p.heap, p.end)),
+            Ok(start) if p.main => ("the main arena".to_string(), (start, p.heap), (start, p.heap)),
+            Ok(_) => (format!("the heap at {:#x}", p.heap), (p.heap, p.heap + HEAP_MAX), (p.heap, p.end)),
             Err(why) if p.main => {
-                out.skipped.push(format!("main arena: {why}"));
+                out.skipped.push(format!("the main arena: {why}"));
                 continue;
             }
             Err(why) => {
-                out.skipped.push(format!("heap at {:#x}: {why}", p.heap));
+                out.skipped.push(format!("the heap at {:#x}: {why}", p.heap));
                 continue;
             }
         };
@@ -348,7 +349,7 @@ pub(super) fn walk_arenas(
                 chunks: raws.len()..raws.len() + chunks.len(),
                 region: (start, end),
                 heap: (start, end),
-                name: format!("main arena, its part at {start:#x}"),
+                name: format!("the main arena's part at {start:#x}"),
             });
             raws.extend(chunks);
             out.regions.push((start, end));
@@ -356,24 +357,25 @@ pub(super) fn walk_arenas(
         }
         if !arena.heaps.iter().any(|&(s, e)| (s..e).contains(&sc.top)) {
             out.skipped.push(format!(
-                "main arena: its memory is not contiguous (brk could not grow), and the part holding its top chunk \
-                 {:#x} was not found",
+                "the main arena: its memory is in several parts (brk could not grow), and memlive did not find the one \
+                 with its top chunk {:#x}",
                 sc.top
             ));
         }
         let lost = sc.binned.iter().filter(|&&c| !arena.heaps.iter().any(|&(s, e)| (s..e).contains(&c))).count();
         if lost > 0 {
             out.skipped.push(format!(
-                "main arena: its memory is not contiguous, and {lost} free chunks its bins link to lie in parts not found"
+                "the main arena: its memory is in several parts, and {lost} of its free chunks are in parts that memlive \
+                 did not find"
             ));
         }
     }
     if let Some((at, _)) = w.budget.spent_at {
         let parts = match scattered {
-            Some(_) => "blocks mapped on their own and parts of the main arena",
-            None => "blocks mapped on their own",
+            Some(_) => "separately mapped blocks and parts of the main arena",
+            None => "separately mapped blocks",
         };
-        out.skipped.push(format!("{parts} that it had not reached: {}, at {at:#x}", w.budget.left_out()));
+        out.skipped.push(format!("the remaining {parts}, from {at:#x} on: {}", w.budget.left_out()));
     }
     // The chunks read are classified next, within the same budget. None can be
     // told from a cached one before the caches and the fast bins are known,
@@ -443,7 +445,7 @@ pub(super) fn walk_arenas(
         // each.
         if struct_at.is_some() && w.budget.late_now() {
             unread += words.len() - n;
-            why.get_or_insert("the time ran out before it was read".into());
+            why.get_or_insert("there was no time left for this".into());
             break;
         }
         if let Some(&i) = state.and_then(|s| arena_of.get(&s)) {
@@ -453,7 +455,7 @@ pub(super) fn walk_arenas(
             continue;
         }
         let failed = match block {
-            None => "its storage could not be read".to_string(),
+            None => "memlive could not read the thread's storage".to_string(),
             // No cache yet, or the C library's own, outside the heap.
             Some(b) if b == 0 || !in_anon(b) => continue,
             Some(b) => match read_cache(w, b, &by_addr, &walked, &l, &mut key_reads) {
@@ -477,20 +479,20 @@ pub(super) fn walk_arenas(
             },
         };
         unread += 1;
-        why.get_or_insert(format!("thread {tid}: {failed}"));
+        why.get_or_insert(format!("{failed} (thread {tid})"));
     }
     if struct_at.is_some() && words.len() < threads.len() {
         // The threads the deadline left out (then no heap is classified).
         unread += threads.len() - words.len();
-        why.get_or_insert("the time ran out before it was read".into());
+        why.get_or_insert("there was no time left for this".into());
     } else if struct_at.is_none() && looked - unreadable < threads.len() {
         // No thread looked at has a cache; those not looked at, or whose
         // storage could not be read, may.
         unread += threads.len() - (looked - unreadable);
         why.get_or_insert(match unreadable == looked {
-            true => "the threads' storage could not be read".into(),
+            true => "memlive could not read the storage of the threads".into(),
             false => {
-                format!("no cache was found in the storage of the first {looked} threads, which the others may have")
+                format!("memlive found no cache for the first {looked} threads, but the others may have one")
             }
         });
     }
@@ -623,31 +625,22 @@ pub(super) fn walk_arenas(
             n => (format!("the caches of {n} threads"), "them"),
         };
         out.skipped.push(match (unsure, unknown_kept) {
-            (true, 1) => format!("{whose}: not read ({why}): a chunk that could be in {them} is left unknown"),
-            (true, n) => format!("{whose}: not read ({why}): {n} chunks that could be in {them} are left unknown"),
-            (false, _) => format!(
-                "{whose}: not read ({why}): the chunks in {them} are told by the key that marks cached chunks, \
-                 but not whose they are"
-            ),
+            (true, 1) => format!("{whose}: {why}. One chunk could be in {them}, so memlive left it out too"),
+            (true, n) => format!("{whose}: {why}. {n} chunks could be in {them}, so memlive left them out too"),
+            (false, _) => {
+                format!("{whose}: {why}. memlive knows which chunks are in {them}, but not which thread they belong to")
+            }
         });
     }
     match unread_kept {
         0 => {}
-        1 => out
-            .skipped
-            .push("a chunk: not classified: the word that says whether it is cached could not be read again".into()),
-        n => out.skipped.push(format!(
-            "{n} chunks: not classified: the word that says whether each is cached could not be read again"
-        )),
+        1 => out.skipped.push("a chunk: memlive could not read whether it is in a thread's cache".into()),
+        n => out.skipped.push(format!("{n} chunks: memlive could not read whether they are in a thread's cache")),
     }
     for s in &segs[classified..] {
         out.regions.retain(|&r| r != s.region);
         out.arenas[s.arena].heaps.retain(|&h| h != s.heap);
-        out.skipped.push(format!(
-            "{}: {DOES_NOT_FIT} {}: the time ran out before its chunks were classified",
-            s.name,
-            w.budget.time()
-        ));
+        out.skipped.push(format!("{}: {DOES_NOT_FIT} {}", s.name, w.budget.time()));
     }
     // What glibc's records hold: each arena's bins along their lists, its fast
     // bins, each thread's cache. A chunk is in one list at most: one met a
@@ -722,12 +715,12 @@ pub(super) fn walk_arenas(
     }
     if let Some(at) = joined {
         out.skipped.push(format!(
-            "the rest of a list of free or cached chunks: damaged at {at:#x}: the list reaches this chunk a second \
-             time, and the counts of glibc's bins and caches stop there"
+            "the rest of a list of free chunks: it is damaged at {at:#x}, where the list comes back to the same chunk. The \
+             numbers for bins and caches stop there"
         ));
     }
     if w.budget.late {
-        out.skipped.push(format!("some of glibc's bins and caches: not counted: {} ran out first", w.budget.time()));
+        out.skipped.push(format!("some of the bins and caches: {DOES_NOT_FIT} {}", w.budget.time()));
     }
     out.caches.sort_unstable_by_key(|c| (c.tid, c.addr));
     // What malloc_trim(0) would give back.
@@ -755,10 +748,7 @@ pub(super) fn walk_arenas(
         match trim.ranges(arena.main, parts, &free, &mut || w.budget.late()) {
             Some(ranges) => arena.trim = ranges,
             None => {
-                out.skipped.push(format!(
-                    "what malloc_trim would give back: not worked out: {} ran out first",
-                    w.budget.time()
-                ));
+                out.skipped.push(format!("what malloc_trim would give back: {DOES_NOT_FIT} {}", w.budget.time()));
                 break;
             }
         }

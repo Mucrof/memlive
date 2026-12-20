@@ -97,7 +97,7 @@ fn nothing_is_read_once_the_pid_names_another_process() {
         texts,
         [
             format!("{} at mark 2: {ENDED}", mlv_core::contents::NOT_KEPT),
-            format!("the heap could not be walked: {ENDED}")
+            format!("memlive could not walk the heap: {ENDED}")
         ]
     );
 }
@@ -187,7 +187,7 @@ fn nothing_after_the_end_reaches_a_viewer() {
         [
             format!("{}: {ENDED}", mlv_core::MARK_NOT_SET),
             format!("{} at copy: {ENDED}", mlv_core::contents::NOT_KEPT),
-            format!("the heap could not be walked: {ENDED}")
+            format!("memlive could not walk the heap: {ENDED}")
         ]
     );
     // Once forward has sent the end, nothing of later batches either.
@@ -211,7 +211,7 @@ fn events_not_sent_after_the_end_are_counted_and_said() {
     let mut unsent = Unsent::default();
     assert_eq!(unsent.add(0, ENDED), None);
     let said = unsent.add(2, ENDED).expect("said at once");
-    assert!(said.contains(" 2 events ") && said.contains("after its end"), "{said}");
+    assert!(said.contains(" 2 events ") && said.contains("after the end of this process"), "{said}");
     assert_eq!(unsent.add(3, ENDED), None, "said again within the second");
     let rest = unsent.rest().expect("the rest, as the stream ends");
     assert!(rest.contains(" 5 events "), "{rest}");
@@ -310,7 +310,7 @@ fn a_process_that_comes_to_run_as_another_user_is_served_no_more() {
         })
         .collect();
     assert_eq!(events.iter().map(|e| e.ts_ns).collect::<Vec<_>>(), [5], "{events:?}");
-    assert_eq!(notes, [format!("nothing more of this process is served: {ANOTHER_USER}")]);
+    assert_eq!(notes, [format!("memlive serve sends nothing more about this process: {ANOTHER_USER}")]);
     let mut later = vec![at(8, alloc(0x3000)), at(9, Body::Exec { name: "sleep".into() }), at(10, alloc(0x4000))];
     let out = p.unless_ended(&mut later, &Model::default());
     assert_eq!((out.notes.len(), out.unsent), (0, 3));

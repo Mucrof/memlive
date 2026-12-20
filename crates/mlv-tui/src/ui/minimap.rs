@@ -70,7 +70,7 @@ pub(super) fn draw_minimap_braille(f: &mut Frame, area: Rect, app: &App) {
     }
     const BITS: [[u32; 2]; 4] = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
     let mut lines = vec![Line::styled(
-        format!("minimap · a dot is {} · lit: {} (M)", format_size_short(per_dot), lit_by(app)),
+        format!("minimap · 1 dot = {} · lit: {} (M)", format_size_short(per_dot), lit_by(app)),
         Style::new().fg(Color::White),
     )];
     for cy in 0..rows {
@@ -145,7 +145,7 @@ pub(super) fn draw_minimap_image(f: &mut Frame, area: Rect, app: &App, g: crate:
     let scanned = !view.residency().is_empty();
     f.render_widget(
         Line::styled(
-            format!("minimap · a pixel is {} · bright: {} (M)", format_size_short(per_pixel), lit_by(app)),
+            format!("minimap · 1 pixel = {} · bright: {} (M)", format_size_short(per_pixel), lit_by(app)),
             Style::new().fg(Color::White),
         ),
         Rect { height: 1, ..area },

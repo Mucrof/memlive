@@ -36,16 +36,16 @@ styles, 256 colors:
   d245 fg=- bg=-
   e9f3 fg=yellow bg=-
   eb55 fg=i196 bg=- bold
-00| memlive · pid 4242 · attach · demo --level   ● LIVE cell 16 B (malloc granule)
-  24  31a5×8 7a69×23 d245×15 b6eb×7 7a69×27
-  256 31a5×8 7a69×23 d245×15 b6eb×7 7a69×27
+00| memlive · pid 4242 · attach · demo --leve  ● LIVE cell 16 B (malloc alignment)
+  24  31a5×8 7a69×23 d245×13 b6eb×7 7a69×29
+  256 31a5×8 7a69×23 d245×13 b6eb×7 7a69×29
 01| heap 224B in 8 blocks  RSS 0B  peak 0B  VSZ 132K  mappings 1  threads 0
   24  7a69×6 d245×4 7a69×18 d245×2 7a69×7 d245×2 7a69×6 d245×4 7a69×11 d245×1 7a69×10 d245×9
   256 7a69×6 d245×4 7a69×18 d245×2 7a69×7 d245×2 7a69×6 d245×4 7a69×11 d245×1 7a69×10 d245×9
 02| 1 Map  2 Mappings  3 Sites  4 Threads  5 Events  6 Stats  7 Malloc  8 Help
   24  7a69×1 abf8×5 7a69×74
   256 7a69×1 abf8×5 7a69×74
-03|┌ memory · hjkl move · f follow pointer · Backspace back · g address · x close ┐
+03|┌ memory · hjkl move · f follow pointer · Backspace back · g go to · x close ──┐
   24  50a4×80
   256 50a4×80
 04|│7f0040000070 00 00 00 00 00 00 f8 3f  01 00 00 00 00 00 00 00 .......?........│

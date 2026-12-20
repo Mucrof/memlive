@@ -91,7 +91,7 @@ impl std::fmt::Display for TooLong {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "stopping the program's {} threads and letting them go would take longer than {} ms",
+            "stopping and continuing the program's {} threads would take longer than {} ms",
             self.threads,
             self.limit.as_millis()
         )
@@ -168,7 +168,7 @@ impl Stopped {
         let thread = std::thread::Builder::new()
             .name("mlv-stop".into())
             .spawn(move || trace(pid, since, limit, sent, until_go))
-            .context("starting a thread to stop the program's threads")?;
+            .context("cannot start a thread to stop the program's threads")?;
         let mut tracer = Tracer { go: Some(go), thread: Some(thread) };
         match stopped.recv() {
             Ok(Ok(threads)) => Ok(Stopped { pid, threads, since, stopping: since.elapsed(), tracer, _guard: guard }),
@@ -470,15 +470,13 @@ impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Refusal::Exited => write!(f, "the process has exited"),
-            Refusal::Traced { tid, tracer, name, own: true } => write!(
-                f,
-                "thread {tid} of the program is still traced by thread {tracer} ({name}) of memlive itself, which \
-                 never let it go"
-            ),
+            Refusal::Traced { tid, tracer, name, own: true } => {
+                write!(f, "thread {tid} of the program is still traced by thread {tracer} ({name}) of memlive itself")
+            }
             Refusal::Traced { tid, tracer, name, own: false } => write!(
                 f,
-                "thread {tid} of the program is traced already, by {name} (thread {tracer}): a debugger or strace, \
-                 say, and a thread can have only one tracer"
+                "thread {tid} of the program is already traced by {name} (thread {tracer}), for example a debugger \
+                 or strace, and Linux allows only one at a time"
             ),
             // SAFETY: geteuid has no preconditions.
             Refusal::Denied if unsafe { libc::geteuid() } == 0 => {
@@ -486,21 +484,20 @@ impl std::fmt::Display for Refusal {
                 if scope.trim() == "3" {
                     write!(
                         f,
-                        "not allowed to stop the program's threads: kernel.yama.ptrace_scope is 3, which lets no \
-                         process trace another, root included"
+                        "memlive may not stop the program: kernel.yama.ptrace_scope is 3, so no process may trace \
+                         another one, not even as root"
                     )
                 } else {
                     write!(
                         f,
-                        "not allowed to stop the program's threads, even as root: memlive lacks CAP_SYS_PTRACE (in a \
-                         container, say), or a security module such as AppArmor or SELinux forbids it"
+                        "memlive may not stop the program, even as root: it does not have CAP_SYS_PTRACE (for \
+                         example in a container), or a security module such as AppArmor or SELinux forbids it"
                     )
                 }
             }
-            Refusal::Denied => write!(
-                f,
-                "not allowed to stop the program's threads (this needs root, or a program started by memlive)"
-            ),
+            Refusal::Denied => {
+                write!(f, "memlive may not stop the program (this needs root, or a program that memlive started)")
+            }
         }
     }
 }

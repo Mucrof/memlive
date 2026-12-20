@@ -46,9 +46,9 @@ const NEAR_THE_STACK: u64 = 1 << 20;
 /// program and its libraries are looked for in the directories `named` too.
 pub(super) fn open(path: &Path, named: &[PathBuf]) -> Result<()> {
     if let Some(other) = named.iter().find(|dir| !dir.is_dir()) {
-        bail!("--files takes directories, and {} is none", other.display());
+        bail!("--files needs a directory, but {} is not one", other.display());
     }
-    let core = CoreFile::open_with(path, named).with_context(|| format!("opening {}", path.display()))?;
+    let core = CoreFile::open_with(path, named).with_context(|| format!("cannot open {}", path.display()))?;
     let mut stopping = mlv_tui::run_holding(Processes::new(vec![session(Arc::new(core), path)]), None)?;
     let (result, ends) = (stopping.result.take().unwrap_or(Ok(())), std::mem::take(&mut stopping.ends));
     drop(stopping);
@@ -140,7 +140,7 @@ fn walk(core: &CoreFile, out: &SyncSender<Message>) {
     };
     let _ = out.send(match walked {
         Ok(walk) => Message::Events(vec![Event::new(MOMENT, Source::Walker, Body::HeapWalk(Arc::new(walk)))]),
-        Err(why) => Message::warning(MOMENT, Collector::Walker, format!("the heap cannot be walked: {why}")),
+        Err(why) => Message::warning(MOMENT, Collector::Walker, format!("memlive cannot read the heap: {why}")),
     });
 }
 
@@ -291,9 +291,9 @@ fn read_from(file: &FileInfo) -> Option<String> {
 fn what_happened(core: &CoreFile) -> String {
     let Some(signal) = &core.signal else {
         return match (core.writer, core.threads.is_empty()) {
-            (_, true) => "which signal ended the program is not in the file".into(),
-            (Writer::Gdb, _) => "no signal: gdb had stopped the program to write this file".into(),
-            _ => "no signal: the program was stopped for this file alone".into(),
+            (_, true) => "the core file does not say which signal ended the program".into(),
+            (Writer::Gdb, _) => "no signal: gdb stopped the program to write this file".into(),
+            _ => "no signal: the program was only stopped to write this file".into(),
         };
     };
     if let Some(ended) = aborted(core) {
@@ -311,12 +311,12 @@ fn what_happened(core: &CoreFile) -> String {
         }
         Cause::At { addr, why, code } => format!("{name} at {addr:#x} {did}: {why} ({code})"),
         Cause::Kernel { why } => format!("{name} {did}: {why}"),
-        Cause::Sent { .. } if signal.from_itself(core.pid) => format!("{name} {did}, which had sent it to itself"),
+        Cause::Sent { .. } if signal.from_itself(core.pid) => format!("{name} {did}. The program sent it to itself"),
         // Its sender is in no process the program could have named.
-        Cause::Sent { pid: 0, .. } => format!("{name} {did}: it came from outside the program's container"),
+        Cause::Sent { pid: 0, .. } => format!("{name} {did}. It came from outside the program's container"),
         Cause::Sent { pid, uid, how } => format!("{name} {did}: process {pid} of user {uid} sent it {how}"),
-        Cause::Seccomp { call } => format!("{name} {did}: a seccomp filter refused its system call {call}"),
-        Cause::NotSaid => format!("{name} {did}; why it came is not in the file"),
+        Cause::Seccomp { call } => format!("{name} {did}, because a seccomp filter blocked its system call {call}"),
+        Cause::NotSaid => format!("{name} {did}. The core file does not say why"),
     }
 }
 
@@ -341,15 +341,16 @@ fn full_stack(core: &CoreFile) -> Option<String> {
     let (signal, thread) = (core.signal.as_ref()?, core.threads.first()?);
     let addr = signal.address().filter(|&a| !signal.at_instruction() && a != thread.ip)?;
     (addr.abs_diff(thread.sp()) < 64 << 10)
-        .then(|| "that address is at the thread's stack pointer: its stack is full, most likely".into())
+        .then(|| "this address is at the stack pointer, so the stack is probably full".into())
 }
 
 /// Says that the thread with the signal had gone where no code is, if it could
 /// not run the very instruction it was at.
 fn bad_jump(core: &CoreFile) -> Option<String> {
     let (signal, thread) = (core.signal.as_ref()?, core.threads.first()?);
-    (signal.address() == Some(thread.ip) && !signal.at_instruction())
-        .then(|| "no code can run there: a bad function pointer or return address led to it, most likely".into())
+    (signal.address() == Some(thread.ip) && !signal.at_instruction()).then(|| {
+        "there is no code at this address, probably because of a bad function pointer or return address".into()
+    })
 }
 
 /// Where the map starts: at the address the signal names, if memory is there.
@@ -361,25 +362,30 @@ fn start(core: &CoreFile) -> Option<(u64, String)> {
     let is_mapped = |addr: u64| core.mapping(addr).is_some();
     let why = match signal.address() {
         Some(addr) if is_mapped(addr) => {
-            let what = if addr == thread.ip { "the instruction that failed" } else { "the address the signal names" };
+            let what = if addr == thread.ip {
+                "the instruction that failed"
+            } else {
+                "the address that the signal is \
+                                                                                      about"
+            };
             return Some((addr, what.into()));
         }
         // Where the file can leave mappings out, the signal's code decides.
         Some(addr) if core.lists_every_mapping() || matches!(signal.cause, Cause::At { code: "SEGV_MAPERR", .. }) => {
             format!(": nothing is mapped at {addr:#x}")
         }
-        Some(addr) => format!(": the file lists no mapping at {addr:#x}"),
+        Some(addr) => format!(": the core file lists no mapping at {addr:#x}"),
         None => String::new(),
     };
     let sp = thread.sp();
     if is_mapped(sp) {
-        return Some((sp, format!("the thread's stack pointer{why}")));
+        return Some((sp, format!("the stack pointer of the thread{why}")));
     }
     let above = core.mappings.iter().find(|m| m.vma.start > sp).map(|m| &m.vma);
     if let Some(v) = above.filter(|v| v.perms.write && v.start - sp <= NEAR_THE_STACK) {
-        return Some((v.start, format!("the last page of the thread's stack{why}")));
+        return Some((v.start, format!("the last page of the stack{why}")));
     }
-    is_mapped(thread.ip).then(|| (thread.ip, format!("the instruction the thread was at{why}")))
+    is_mapped(thread.ip).then(|| (thread.ip, format!("the last instruction of the thread{why}")))
 }
 
 /// Why contents are not known, in words kept once each: a program can have a
@@ -390,8 +396,8 @@ struct Reasons(HashMap<String, Arc<str>>);
 impl Reasons {
     fn why_missing(&mut self, core: &CoreFile, m: &CoreMapping) -> Option<Arc<str>> {
         let why = match m.missing? {
-            Missing::CutOff => "cut off: the file ends before them".to_string(),
-            Missing::Lost => "gdb could not read them and wrote zeros".into(),
+            Missing::CutOff => "missing: the file was cut short".to_string(),
+            Missing::Lost => "gdb could not read this and wrote zeros".into(),
             Missing::LeftOut => {
                 // A program's code can be read from its file, if that is there.
                 let file = core.file_info(m.vma.inode).filter(|_| !m.vma.perms.write);
@@ -440,7 +446,7 @@ mod tests {
             ((11, 1, 0x10), "SIGSEGV (11) at 0x10 ended the program: no memory is mapped there (SEGV_MAPERR)", SP),
             (
                 (11, 2, PROGRAM + 0x20),
-                "SIGSEGV (11) at 0x555500000020 ended the program: the mapping there does not allow it (SEGV_ACCERR)",
+                "SIGSEGV (11) at 0x555500000020 ended the program: the mapping does not allow this access (SEGV_ACCERR)",
                 PROGRAM + 0x20,
             ),
             // The sender's process and user ids lie where an address would.
@@ -449,23 +455,23 @@ mod tests {
                 "SIGSEGV (11) ended the program: process 236 of user 1000 sent it with kill",
                 SP,
             ),
-            ((3, 0, 0), "SIGQUIT (3) ended the program: it came from outside the program's container", SP),
+            ((3, 0, 0), "SIGQUIT (3) ended the program. It came from outside the program's container", SP),
             (
                 (6, -6, 11),
                 "SIGABRT (6) ended the program: it called abort() (a failed assertion, an uncaught exception, or a \
                  damaged heap)",
                 SP,
             ),
-            ((3, -6, 11), "SIGQUIT (3) ended the program, which had sent it to itself", SP),
+            ((3, -6, 11), "SIGQUIT (3) ended the program. The program sent it to itself", SP),
             (
                 (8, 1, CODE),
-                "SIGFPE (8) ended the program, at the instruction 0x555500001008: an integer divided by zero \
+                "SIGFPE (8) ended the program, at the instruction 0x555500001008: an integer was divided by zero \
                  (FPE_INTDIV)",
                 CODE,
             ),
             (
                 (11, 0x80, 0),
-                "SIGSEGV (11) ended the program: the processor named no address: a damaged pointer, most often",
+                "SIGSEGV (11) ended the program: the processor gave no address, which usually means a damaged pointer",
                 SP,
             ),
         ];
@@ -487,7 +493,7 @@ mod tests {
         let below = ended((11, 1, STACK - 0x18), CODE, STACK - 0x10);
         assert!(full_stack(&below).is_some());
         let (at, what) = start(&below).unwrap();
-        assert_eq!((at, what.contains("the last page of the thread's stack")), (STACK, true), "{what}");
+        assert_eq!((at, what.contains("the last page of the stack")), (STACK, true), "{what}");
         let guard = ended((11, 2, THREADS + 0xff8), CODE, THREADS + 0xff8);
         assert!(full_stack(&guard).is_some() && start(&guard).unwrap().0 == THREADS + 0xff8);
         let inside = ended((11, 1, THREADS + PAGE), CODE, THREADS + PAGE);
@@ -520,11 +526,11 @@ mod tests {
         assert!(what_happened(&core).starts_with("SIGSEGV (11) at 0x10 had stopped the program when gdb wrote this"));
         assert!(view(&core, Path::new("/tmp/core.1")).omits);
         image.notes.iter_mut().find(|n| n.1 == 0x5349_4749).unwrap().2 = siginfo(11, 2, 0x7e00_0000_0000);
-        assert!(start(&open(&image)).unwrap().1.contains("the file lists no mapping at 0x7e0000000000"));
+        assert!(start(&open(&image)).unwrap().1.contains("the core file lists no mapping at 0x7e0000000000"));
         image.notes.retain(|n| ![1, 0x401, 0x5349_4749].contains(&n.1));
         thread(&mut image, 11, 0, CODE, SP, HEAP);
         let core = open(&image);
-        assert_eq!(what_happened(&core), "no signal: gdb had stopped the program to write this file");
+        assert_eq!(what_happened(&core), "no signal: gdb stopped the program to write this file");
         assert_eq!((start(&core), full_stack(&core)), (None, None));
     }
 
@@ -582,7 +588,7 @@ mod tests {
         assert_eq!(view.file, "core.1");
         let code = view.mapping(CODE).unwrap();
         assert_eq!((code.bias, code.access()), (PROGRAM, "r-x"));
-        let why = "left out; no file is at its path here";
+        let why = "left out; there is no file at its path";
         assert_eq!(code.missing.as_deref(), Some(why));
         assert_eq!(view.mapping(HEAP + 8).unwrap().bias, HEAP);
     }

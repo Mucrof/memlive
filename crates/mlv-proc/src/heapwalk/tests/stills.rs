@@ -68,10 +68,7 @@ fn a_locked_arena_is_walked_in_memory_that_stays_as_it_is() {
         img.mem.put_u64(main + l.state_bins as u64, 0x123);
         let still = walk_for_good(&img.mem, &img.maps, &img.threads, &glibc, u64::MAX).unwrap();
         assert_eq!(still.chunks.len(), running.chunks.len());
-        assert_eq!(
-            still.skipped,
-            [format!("arena at {main:#x}: a thread held its lock and had half changed its records; not walked")]
-        );
+        assert_eq!(still.skipped, [format!("the arena at {main:#x}: a thread was in the middle of changing it")]);
     }
 }
 

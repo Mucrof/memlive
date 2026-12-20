@@ -319,7 +319,7 @@ fn interface_up(seen: &[u8]) -> bool {
 /// `record` has started its program and its recording: it says so, with
 /// how to stop it.
 fn recording(seen: &[u8]) -> bool {
-    contains(seen, b"Ctrl-C stops")
+    contains(seen, b"Press Ctrl-C to stop")
 }
 
 impl Session {
@@ -447,7 +447,7 @@ fn a_terminal_that_hangs_up_is_said_in_the_recording_and_the_log() {
         let status = session.ended("the terminal hung up");
         assert!(status.success(), "{mode}: memlive ended with {status}");
         session.program_gone("memlive left");
-        const WHY: &str = "memlive stopped: its terminal hung up";
+        const WHY: &str = "memlive stopped, because its terminal was closed";
         let model = replayed(&path);
         let notes = model.ledger().notes();
         assert!(noted(&model, NoteKind::Warning(Collector::Interface), WHY), "{mode}: {notes:?}");
@@ -472,8 +472,8 @@ impl Told {
     fn why(self) -> Option<&'static str> {
         match self {
             Told::CtrlC => None,
-            Told::Sigterm => Some("memlive stopped: told to by SIGTERM"),
-            Told::HangUp => Some("memlive stopped: its terminal hung up"),
+            Told::Sigterm => Some("memlive stopped, because it received SIGTERM"),
+            Told::HangUp => Some("memlive stopped, because its terminal was closed"),
         }
     }
 }
@@ -669,7 +669,7 @@ fn record_goes_on_when_its_terminal_hangs_up_without_a_sighup() {
     let mut shell = cmd.spawn().expect("starting sh");
     let (mut seen, mut buf) = (Vec::new(), [0u8; 4096]);
     let deadline = Instant::now() + Duration::from_secs(30);
-    while !contains(&seen, b"Ctrl-C stops") {
+    while !contains(&seen, b"Press Ctrl-C to stop") {
         assert!(Instant::now() < deadline, "record did not start: {}", String::from_utf8_lossy(&seen));
         match terminal.read(&mut buf) {
             Ok(n) if n > 0 => seen.extend_from_slice(&buf[..n]),
@@ -720,7 +720,7 @@ fn what_a_heap_walk_left_out_is_printed_and_logged() {
     let _ = target.wait();
     let text = printed(&run);
     assert!(run.status.success(), "{text}");
-    const WHY: &str = "the heap walk left out main arena: damaged at";
+    const WHY: &str = "the heap walk left out the main arena: it is damaged at";
     assert!(text.contains(&format!("warning: the heap walker: {WHY}")), "record prints it:\n{text}");
     logged(&log, &format!("warning: the heap walker: {WHY}"));
     let model = replayed(&path);
@@ -776,7 +776,7 @@ fn children_that_end_before_they_are_followed_are_recorded() {
         assert!(recording.exists(), "child {pid} has no recording: {}", session.screen());
         let model = replayed(&recording);
         assert!(model.exited().is_some(), "child {pid} has no end in its recording");
-        if noted(&model, NoteKind::Warning(Collector::Setup), "had ended when memlive came to follow it") {
+        if noted(&model, NoteKind::Warning(Collector::Setup), "ended before memlive could follow it") {
             found_gone += 1;
         }
     }
@@ -800,7 +800,7 @@ fn ctrl_s_saves_the_rewind_buffer_where_memlive_started() {
     assert!(status.success(), "memlive ended with {status}: {}", session.screen());
     session.program_gone("memlive left");
     let listed = format!(" of pid {pid} (sleep), +");
-    let replay = format!(", to {name}; replay with: memlive replay {name}");
+    let replay = format!(", to {name}. To replay them: memlive replay {name}");
     let screen = session.screen();
     assert!(screen.lines().any(|l| l.contains(&listed) && l.contains(&replay)), "listed at the end: {screen}");
     let model = replayed(&dir.join(&name));
@@ -839,7 +839,7 @@ fn a_program_killed_during_a_heap_walk_is_said_so() {
     session.keys("W");
     assert!(killer.join().unwrap(), "the walk never stopped the program's threads");
     session.program_gone("SIGKILL");
-    const WHY: &str = "the heap could not be walked: the program ended during the walk";
+    const WHY: &str = "memlive could not walk the heap: the program ended during the walk";
     logged(&log, &format!("warning: the heap walker: {WHY}"));
     session.keys("q");
     let status = session.ended("q");
@@ -910,7 +910,7 @@ fn killed_during_a_copy(dir: &Dir, program: &Path, n: u32) -> bool {
     let deadline = Instant::now() + Duration::from_secs(20);
     let log_text = loop {
         let text = std::fs::read_to_string(&log).unwrap_or_default();
-        if text.lines().any(|l| l.contains("warning: captures: ")) {
+        if text.lines().any(|l| l.contains("warning: saving contents: ")) {
             break text;
         }
         if copied_whole(&path, "mark 1") {
@@ -922,8 +922,8 @@ fn killed_during_a_copy(dir: &Dir, program: &Path, n: u32) -> bool {
         assert!(Instant::now() < deadline, "no warning of the copy, and no copy whole in the recording:\n{text}");
         std::thread::sleep(Duration::from_millis(200));
     };
-    let cut = "mark 1: the program ended during the copy of its contents";
-    assert!(log_text.contains(cut) || log_text.contains("contents not kept at mark 1"), "{log_text}");
+    let cut = "mark 1: the program ended while memlive copied its contents";
+    assert!(log_text.contains(cut) || log_text.contains("contents not saved at mark 1"), "{log_text}");
     session.keys("q");
     let status = session.ended("q");
     assert!(status.success(), "memlive ended with {status}: {}", session.screen());
@@ -1046,7 +1046,7 @@ fn a_disk_that_fills_up_stops_the_recording_with_a_warning() {
     let text = printed(&out);
     const WHY: &str = "recording stopped: writing the recording failed: No space left on device";
     assert!(text.contains(&format!("warning: the recorder: {WHY}")), "record warns:\n{text}");
-    assert!(text.contains("is incomplete") && text.contains("ends properly after its first"), "{text}");
+    assert!(text.contains("is incomplete") && text.contains("closed properly, but it only has the first"), "{text}");
     assert_eq!(out.status.code(), Some(1), "an incomplete recording is a failure: {text}");
     logged(&log, &format!("warning: the recorder: {WHY}"));
     let len = ended_properly_after_a_failure(&path, WHY);
@@ -1091,9 +1091,9 @@ fn a_recording_that_reaches_the_file_size_limit_ends_properly() {
     }
     let out = child.wait_with_output().unwrap();
     let text = printed(&out);
-    const WHY: &str = "recording stopped: writing the recording failed: the file would pass";
+    const WHY: &str = "recording stopped: writing the recording failed: the file would be larger than";
     assert!(text.contains(&format!("warning: the recorder: {WHY}")), "record warns:\n{text}");
-    assert!(text.contains("is incomplete") && text.contains("ends properly after its first"), "{text}");
+    assert!(text.contains("is incomplete") && text.contains("closed properly, but it only has the first"), "{text}");
     assert_eq!(out.status.code(), Some(1), "an incomplete recording is a failure: {text}");
     logged(&log, &format!("warning: the recorder: {WHY}"));
     let len = ended_properly_after_a_failure(&path, WHY);
@@ -1166,7 +1166,7 @@ fn a_program_killed_during_the_loading_of_the_agent_is_said_so() {
     let text = printed(&run);
     assert!(killer.join().unwrap(), "loading the agent never stopped the program: {text}");
     assert!(run.status.success(), "{text}");
-    const WHY: &str = "the program ended while the agent was being loaded into it";
+    const WHY: &str = "the program ended while memlive was loading the agent into it";
     assert!(text.contains(&format!("warning: setting up: {WHY}")), "record says so:\n{text}");
     logged(&log, &format!("warning: setting up: {WHY}"));
     let model = replayed(&path);
@@ -1210,7 +1210,7 @@ fn ebpf_refused_is_said_and_polling_takes_over() {
         let out = cmd.output().unwrap();
         let text = printed(&out);
         if via == "auto" {
-            const WHY: &str = "eBPF unavailable, polling /proc instead";
+            const WHY: &str = "eBPF is not available, so memlive reads /proc instead";
             assert!(out.status.success(), "{text}");
             assert!(text.contains(&format!("warning: setting up: {WHY}")), "{text}");
             logged(&log, &format!("warning: setting up: {WHY}"));

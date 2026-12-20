@@ -111,7 +111,7 @@ fn serve_follows_only_a_child_the_kernel_confirms() {
     // not collect from.
     ask(child.0, other.pid());
     let why = answer(&mut reader, child.0).expect_err("serve followed a child of a process it does not serve");
-    assert!(why.contains("not one serve collects from"), "{why}");
+    assert!(why.contains("does not collect from its parent"), "{why}");
     // The target's child, as the kernel says.
     ask(child.0, pid);
     let followed = answer(&mut reader, child.0).expect("serve follows the target's child");
@@ -200,7 +200,7 @@ fn serve_follows_no_child_of_another_user() {
     .expect_err("serve followed a child of another user");
     // SAFETY: getuid has no preconditions.
     let user = unsafe { libc::getuid() };
-    assert_eq!(why, format!("it is user 0's, the program user {user}'s"));
+    assert_eq!(why, format!("it belongs to user 0, but the program belongs to user {user}"));
     drop((stream, reader));
     server.join().unwrap().unwrap();
 }

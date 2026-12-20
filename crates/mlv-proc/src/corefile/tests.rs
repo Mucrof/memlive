@@ -41,7 +41,11 @@ impl Drop for Temp {
 /// What the file itself lacks: the program it is of has no file here in most
 /// tests, which it says too.
 fn lacks(core: &CoreFile) -> Vec<&str> {
-    core.missing.iter().map(String::as_str).filter(|text| !text.starts_with("the code of prog is not known")).collect()
+    core.missing
+        .iter()
+        .map(String::as_str)
+        .filter(|text| !text.starts_with("memlive does not have the code of prog"))
+        .collect()
 }
 
 fn line(m: &CoreMapping) -> String {
@@ -57,7 +61,8 @@ fn a_kernels_core_file_is_read_as_it_is() {
     assert_eq!(core.writer, Writer::Kernel);
     assert_eq!((core.pid, &*core.name, core.arguments.as_deref()), (11, "prog", Some("prog --crash")));
     assert_eq!(core.program.as_deref(), Some("/no/such/prog"));
-    let missing = "the code of prog is not known: no file is at its path here; --files DIR looks for it in DIR";
+    let missing =
+        "memlive does not have the code of prog: there is no file at its path. To look for it in DIR, use --files DIR";
     assert_eq!(core.missing, [missing]);
     let lines: Vec<String> = core.mappings.iter().map(line).collect();
     assert_eq!(
@@ -153,9 +158,10 @@ fn a_mapped_file_is_looked_for_in_other_directories() {
     };
     let found = |place: &str| (OnDisk::Same, Some(place.to_string()), Some(0xc3), None);
 
-    assert_eq!(open(&[]), (OnDisk::Gone, None, None, Some("no file is at its path here".into())));
+    assert_eq!(open(&[]), (OnDisk::Gone, None, None, Some("there is no file at its path".into())));
     file("cores/libdemo.so.1.2", &wrong);
-    let why = format!("no file is at its path here, and {} is another", root.join("cores/libdemo.so.1.2").display());
+    let why =
+        format!("there is no file at its path, and {} is a different one", root.join("cores/libdemo.so.1.2").display());
     assert_eq!(open(&["none"]), (OnDisk::Gone, Some("cores/libdemo.so.1.2".into()), None, Some(why)));
     // Beside the core file, under the name programs ask for.
     file("cores/libdemo.so.1", &right);
@@ -212,7 +218,9 @@ fn data_files_are_told_from_programs() {
     assert_eq!(core.file_info(of(PROGRAM)).unwrap().on_disk, OnDisk::Same);
     assert_eq!(core.file_info(of(DATA_FILE)).unwrap().on_disk, OnDisk::Data);
     assert_eq!(core.file(of(PROGRAM)).unwrap().read().unwrap(), program(1, 0xc3));
-    assert!(core.file(of(DATA_FILE)).unwrap_err().to_string().contains("nothing to know it by"));
+    assert!(
+        core.file(of(DATA_FILE)).unwrap_err().to_string().contains("cannot check whether this is the right data file")
+    );
     assert!(core.file(of(HEAP)).is_err() && core.file(99).is_err(), "no file of that number");
     // What is known, in as few stretches as there are.
     let known = [(PROGRAM, PROGRAM + 4 * PAGE), (HEAP, HEAP + 2 * PAGE)];
@@ -291,7 +299,7 @@ fn stacks_gdb_could_not_read_are_missing_not_zeros() {
     assert!(core.memory().read(THREADS + PAGE + GDB_PIECE, &mut b).is_err());
     assert_eq!(
         lacks(&core),
-        ["gdb could not read 2 MiB of the program and wrote zeros instead: the stack of one thread among them"]
+        ["gdb could not read 2 MiB of the program and wrote zeros instead, also for the stack of one thread"]
     );
     assert_eq!(core.signal, None, "a program that gdb only looked at got no signal");
     // With its control block there, the zeros are zeros.
@@ -339,7 +347,7 @@ fn other_files_are_refused_by_name() {
     assert!(with(4, &[1]).contains("32-bit program"));
     assert!(with(5, &[2]).contains("big-endian"));
     assert!(with(16, &3u16.to_le_bytes()).contains("a program or a library, not a core file"));
-    assert!(with(0, b"#!/bin/sh").contains("not an ELF file"));
+    assert!(with(0, b"#!/bin/sh").contains("it is not a core file"));
     assert!(Temp::new(b"").refusal().contains("empty"));
     for (magic, command) in [
         (&b"\x28\xb5\x2f\xfd"[..], "zstd -d"),

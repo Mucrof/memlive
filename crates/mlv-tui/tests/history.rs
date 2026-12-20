@@ -110,16 +110,16 @@ fn a_damaged_recording_says_what_it_lacks() {
     app.tab = Tab::Stats;
     let shown = screen(&mut app);
     let told = format!(
-        " 4 events missing from the recording, which is damaged there  ({from} to {until}; what happened there \
-         is known again from {right} on)"
+        " 4 events missing, because the recording is damaged there  ({from} to {until}; memlive knows the state \
+         again from {right} on)"
     );
     assert!(shown.contains(&told), "{told}: {shown}");
     app.tab = Tab::Help;
     let shown = screen(&mut app);
-    assert!(shown.contains("4 events: missing from the recording, which is damaged"), "{shown}");
-    assert!(shown.contains(&format!("{from} the recording: 4 events missing from the ")), "{shown}");
+    assert!(shown.contains("4 events missing, because the recording is damaged"), "{shown}");
+    assert!(shown.contains(&format!("{from} the recording: 4 events are missing in the next ")), "{shown}");
     app.tab = Tab::Events;
-    assert!(screen(&mut app).contains("LOST   4 events missing up to "), "{}", screen(&mut app));
+    assert!(screen(&mut app).contains("LOST   4 events missing until "), "{}", screen(&mut app));
     for t in (1..=10).rev().map(|s| s * SEC) {
         let shown = screen(&mut app);
         assert_eq!(shown.contains(" INCOMPLETE: 4 events missing "), incomplete.contains(&t), "{t}: {shown}");
@@ -303,7 +303,7 @@ fn the_stats_tab_says_what_bounds_the_rewind_buffer() {
     };
     let rows = drawn(250);
     let said = format!(
-        "of at most {} (its share of an eighth of the memory available), in RAM",
+        "of at most {} (its share of an eighth of the available memory), in RAM",
         mlv_core::units::format_size_short(96 << 20)
     );
     assert!(rows.iter().any(|r| r.contains("rewind buffer") && r.contains(&said)), "{rows:#?}");
@@ -559,7 +559,7 @@ fn a_cells_biography_tells_who_allocated_freed_and_reused_it() {
         std::thread::sleep(Duration::from_millis(5));
     }
     let Some(mlv_tui::app::BiographyState::Done(b)) = app.biography.as_ref().map(|b| &b.state) else {
-        panic!("the biography was not read");
+        panic!("the history was not read");
     };
     let story: Vec<(u64, u32)> = b.events.iter().map(|(_, e)| (e.ts_ns / SEC, e.tid)).collect();
     assert_eq!(
@@ -681,7 +681,7 @@ fn recordings_replayed_together_share_one_clock() {
     procs.tick(Duration::ZERO);
     assert_eq!(procs.shown().playhead(), 4 * SEC);
     assert_eq!(procs.list[0].app.playhead(), 4 * SEC);
-    assert!(procs.shown().status().unwrap_or_default().contains("it started at +3.000s"));
+    assert!(procs.shown().status().unwrap_or_default().contains("It started at +3.000s"));
     std::fs::remove_file(&parent).unwrap();
     std::fs::remove_file(&child).unwrap();
 }
@@ -772,7 +772,7 @@ fn ctrl_s_saves_the_rewind_buffer_as_a_recording_of_its_own() {
         std::thread::sleep(Duration::from_millis(10));
     }
     let said = app.status().unwrap().to_string();
-    let replay = format!(", +0.0s to +5.0s, to {}; replay with: memlive replay {}", copy.display(), copy.display());
+    let replay = format!(", +0.0s to +5.0s, to {}. To replay them: memlive replay {}", copy.display(), copy.display());
     assert!(said.starts_with("saved 12 events (") && said.ends_with(&replay), "{said}");
     let mut player = Player::new(Reader::open(&copy).unwrap());
     assert_eq!(player.total_events(), 12);
@@ -793,10 +793,10 @@ fn ctrl_s_says_why_it_saves_nothing() {
     let mut app = App::new(TargetSummary::default());
     app.handle_key(ctrl('s'));
     assert!(app.prompt.is_none());
-    assert_eq!(app.status(), Some("nothing records this session (--no-dvr): there is no rewind buffer to save"));
+    assert_eq!(app.status(), Some("there is nothing to save: this session has no rewind buffer (--no-dvr)"));
     app.replay = true;
     app.handle_key(ctrl('s'));
-    assert_eq!(app.status(), Some("a replay shows a recording that is saved already"));
+    assert_eq!(app.status(), Some("there is nothing to save: this recording is already a file"));
 
     let (mut app, writer, path, requests) = saving_app("save-nothing");
     app.handle_key(ctrl('s'));
@@ -805,7 +805,7 @@ fn ctrl_s_says_why_it_saves_nothing() {
     app.handle_key(ctrl('s'));
     app.prompt.as_mut().unwrap().input = "  ".into();
     app.handle_key(KeyEvent::from(KeyCode::Enter));
-    assert_eq!(app.status(), Some("no file name given: nothing saved"));
+    assert_eq!(app.status(), Some("not saved: you did not enter a file name"));
     assert!(requests.try_recv().is_err());
     app.handle_key(ctrl('s'));
     app.prompt.as_mut().unwrap().input = "elsewhere.mlvr".into();
@@ -813,7 +813,7 @@ fn ctrl_s_says_why_it_saves_nothing() {
     let _request = requests.try_recv().expect("asked");
     app.handle_key(ctrl('s'));
     assert!(app.prompt.is_none());
-    assert_eq!(app.status(), Some("still saving to elsewhere.mlvr: one copy at a time"));
+    assert_eq!(app.status(), Some("memlive is still saving to elsewhere.mlvr. Wait until this is done"));
     drop(writer);
     std::fs::remove_file(&path).unwrap();
 }
@@ -896,7 +896,7 @@ mod pointed_at {
             let rows = drawn(&mut app, size);
             assert_eq!(playhead(&rows), middle, "at {size:?}");
             assert_eq!(app.view().vma_count(), 5, "half of ten seconds: the mappings of seconds 1 to 5");
-            assert!(app.status().unwrap().contains("paused: space plays"), "{:?}", app.status());
+            assert!(app.status().unwrap().contains("paused (space: play"), "{:?}", app.status());
             // Off the panel, its column still counts.
             for (x, at) in [(middle + 7, middle + 7), (first + 1, first + 1), (0, first), (middle, middle)] {
                 assert!(point(&mut app, MouseEventKind::Drag(LEFT), (x, 1), 1.0), "{x} at {size:?}");
@@ -1064,7 +1064,7 @@ mod pointed_at {
             let (y, first, _) = curve(&drawn(&mut app, SIZES[1]));
             let at = app.playhead();
             point(&mut app, MouseEventKind::Down(LEFT), (first + 9, y), if paused { 9.0 } else { 0.0 });
-            assert!(app.status().unwrap().starts_with("no recording in this session"), "{:?}", app.status());
+            assert!(app.status().unwrap().starts_with("this session has no recording"), "{:?}", app.status());
             assert_eq!((app.following(), app.playhead()), (!paused, at));
         }
     }

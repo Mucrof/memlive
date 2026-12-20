@@ -167,32 +167,36 @@ pub(super) fn cell_style(look: &Look, truecolor: bool) -> (Style, &'static str) 
 /// of it is in RAM stays until last: memory without access may hold pages
 /// from before it lost it.
 fn fold_labels(app: &App, start: u64, end: u64, what: Fold) -> [String; 3] {
-    let (name, [full, short]) = match what {
+    let unmapped = app.unmapped();
+    let [full, short, shortest] = match what {
         // Address 2^63 is non-canonical with both 4- and 5-level paging, so a
         // fold containing it runs from the end of user space through the hole
         // into the kernel's half.
-        Fold::Unmapped if start < KERNEL_HALF && end > KERNEL_HALF => {
-            (app.unmapped(), [" (end of user space; hole and kernel half)", " (end of user space)"])
-        }
-        Fold::Unmapped => (app.unmapped(), ["", ""]),
-        Fold::Reserved => ("reserved", [", no access", ""]),
-        Fold::Agent => ("of memlive's agent", [", not the program's", ""]),
+        Fold::Unmapped if start < KERNEL_HALF && end > KERNEL_HALF => [
+            &format!("{unmapped} (end of user space, then the kernel's half)"),
+            &format!("{unmapped} (end of user space)"),
+            unmapped,
+        ],
+        Fold::Unmapped => [unmapped; 3],
+        Fold::Reserved => ["reserved, no access", "reserved", "reserved"],
+        Fold::Agent => ["used by memlive's agent, not by the program", "used by memlive", "used by memlive"],
     };
-    let name = format!("{} {name}", format_size(end - start));
+    let size = format_size(end - start);
     let in_ram = match app.view().residency().resident_bytes(start, end) {
         0 => String::new(),
         n => format!(" ({} in RAM)", format_size_short(n)),
     };
-    [format!("{name}{full}{in_ram}"), format!("{name}{short}{in_ram}"), name]
+    [format!("{size} {full}{in_ram}"), format!("{size} {short}{in_ram}"), format!("{size} {shortest}")]
 }
 
-/// Draws a fold's line: the fullest of its `labels` that fits, between
-/// dashes, in the cursor's colors when the cursor is on it.
+/// Draws a fold's line: the fullest of its `labels` that fits between
+/// dashes, which tell it from a row of cells, in the cursor's colors when
+/// the cursor is on it.
 fn draw_fold(buf: &mut Buffer, inner: Rect, sy: u16, labels: &[String; 3], cursor: Option<Style>) {
     let width = inner.width.saturating_sub(1) as usize;
     let (before, after) = if cursor.is_some() { ("[ ", " ]") } else { (" ", " ") };
     let len = |label: &str| label.chars().count() + before.len() + after.len();
-    let label = labels.iter().find(|l| len(l) <= width).unwrap_or(&labels[2]);
+    let label = labels.iter().find(|l| len(l) + 2 <= width).unwrap_or(&labels[2]);
     let len = len(label);
     let side = width.saturating_sub(len) / 2;
     let dashes = |n: usize| "┄".repeat(n);
@@ -242,9 +246,9 @@ pub(super) fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
 
     if layout.is_empty() {
         let msg = if app.view().exited().is_some() {
-            "the process exited before any mapping was read"
+            "the process exited before memlive could read its memory"
         } else {
-            "waiting for the first snapshot…"
+            "reading the memory of the process…"
         };
         let y = inner.y + (inner.height > 1) as u16;
         buf.set_stringn(inner.x + 1, y, msg, inner.width.saturating_sub(1) as usize, dim());

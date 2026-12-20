@@ -114,7 +114,7 @@ impl Places {
         let looked = first(self.of_build_id(&build_id).into_iter().chain(by_path), &wanted);
         let why = match looked.refused {
             Some((place, why)) => format!("{}: {why}", place.display()),
-            None => format!("{} is not here", path.display()),
+            None => format!("{} is not on this machine", path.display()),
         };
         looked.found.map(Some).ok_or((build_id, why))
     }
@@ -205,14 +205,14 @@ fn first<'a>(places: impl IntoIterator<Item = Place<'a>>, wanted: &Wanted) -> Lo
 /// one that is of the right build and names nothing, such as another copy of
 /// the stripped file.
 fn check(file: &MappedFile, wanted: &Wanted) -> Result<Option<ElfHeaders>, &'static str> {
-    let headers = ElfHeaders::read(file).ok_or("it is no ELF file")?;
+    let headers = ElfHeaders::read(file).ok_or("it is not an ELF file")?;
     match (wanted.build_id, headers.build_id(), wanted.crc) {
         (Some(id), Some(there), _) if id == there => {}
-        (Some(_), Some(_), _) => return Err("it is of another build: its build ID differs"),
-        (Some(_), None, _) => return Err("it has no build ID to know it by"),
+        (Some(_), Some(_), _) => return Err("it is from another build: its build ID is different"),
+        (Some(_), None, _) => return Err("it has no build ID to check"),
         (None, _, Some(crc)) if crc32(file) == Some(crc) => {}
-        (None, _, Some(_)) => return Err("it is another file than the link is to: its CRC-32 differs"),
-        (None, _, None) => return Err("the file it would be for has no build ID to know it by"),
+        (None, _, Some(_)) => return Err("it is not the file that the link points to: its CRC-32 is different"),
+        (None, _, None) => return Err("the file that it would belong to has no build ID to check"),
     }
     Ok((headers.has_symbols() || headers.has_debug_information()).then_some(headers))
 }
@@ -419,7 +419,7 @@ mod tests {
         let part = fs::read(path.with_file_name("shared-part")).unwrap();
         let (headers, file) = open(&dir.write("shared-names", &fs::read(path).unwrap()));
         let (id, why) = Places::default().shared(&file, &headers).unwrap_err();
-        assert_eq!((&id[..], why.contains("is not here")), (&[0x11; 20][..], true), "{why}");
+        assert_eq!((&id[..], why.contains("is not on this machine")), (&[0x11; 20][..], true), "{why}");
         dir.write("there/shared-part", &part);
         let named = Places { named: vec![dir.0.join("there")], ..Places::default() };
         assert!(named.shared(&file, &headers).unwrap().is_some());

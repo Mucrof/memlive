@@ -169,7 +169,7 @@ impl App {
             Spot::Order(order) => self.sort_by(order),
             // A click that only meant to bring the terminal to the front must
             // not end the session.
-            Spot::Key(KeyCode::Char('q')) => self.set_status("q quits: press it, a click does not"),
+            Spot::Key(KeyCode::Char('q')) => self.set_status("to quit, press q on the keyboard"),
             Spot::Key(key) => self.press_key(key),
             Spot::Time(timeline) => {
                 self.pointer.held = Some(Held::Time);
@@ -238,7 +238,7 @@ impl App {
         let Some(addr) = cell else { return false };
         if addr != from && self.selection.is_none() {
             self.selection = Some(from);
-            self.set_status("selecting: Z fits it, B tells its biography, p who points into it; Esc ends it");
+            self.set_status("selected (Z: fit to screen, B: history, p: pointers into it, Esc: end)");
         }
         self.grid.cursor = Some(addr);
         true

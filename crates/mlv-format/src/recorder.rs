@@ -230,7 +230,7 @@ impl Recorder {
                     for m in input.iter() {
                         pass_on(&output, m);
                     }
-                    let why = "the recorder failed: the recording has neither its last events nor its index";
+                    let why = "the recorder failed, so the recording has no index, and its last events are missing";
                     (Err(anyhow::anyhow!(why)), None)
                 })
             })
@@ -344,8 +344,7 @@ fn run(
                 let recording = failed.is_none() && !full && result.is_ok();
                 match take_over(&mut writer, from, recording) {
                     Ok(Some(why)) => stats.note(format!(
-                        "the recording has no keyframes after the session ended, and no summary (a replay \
-                         reads all of it to draw the timeline): {why}"
+                        "the recording has no summary, so a replay has to read all of it to draw the timeline: {why}"
                     )),
                     Ok(None) => {}
                     Err(e) => result = Err(e),
@@ -438,10 +437,7 @@ fn run(
                         if !said_rolling {
                             said_rolling = true;
                             tell(output, || {
-                                format!(
-                                    "the rewind buffer reached its size limit ({size}): it keeps the latest part \
-                                     from now on"
-                                )
+                                format!("the rewind buffer is full ({size}). From now on, its oldest part is dropped")
                             });
                         }
                     }
@@ -457,8 +453,8 @@ fn run(
                             output,
                             last_ts.get(),
                             format!(
-                                "the recording reached its size limit ({size}): later events are shown but not \
-                                 kept{why}"
+                                "the recording is full ({size}). memlive still shows new events, but does not save \
+                                 them{why}"
                             ),
                         );
                     }
@@ -487,9 +483,7 @@ fn run(
                 match writer.forget_before(f.keep_from()) {
                     Ok(Some(from)) => stats.kept_from_ns.store(from, Ordering::Relaxed),
                     Ok(None) => {}
-                    Err(e) => {
-                        result = Err(e.context("the flight recorder could not give back what it no longer keeps"))
-                    }
+                    Err(e) => result = Err(e.context("the flight recorder could not free its old data")),
                 }
             }
             // One save at a time is written, however often a trigger fires:
@@ -539,7 +533,7 @@ fn run(
             saving.start(&mut writer, s);
         }
         if f.saves() == 0 {
-            stats.note("flight recorder: nothing saved, no trigger fired".into());
+            stats.note("flight recorder: nothing was saved, because no trigger fired".into());
         }
     }
     // After a failure the writer ended the file already, and finishing
@@ -662,8 +656,8 @@ impl Saving {
                 Ok(copy) => {
                     stats.saves.fetch_add(1, Ordering::Relaxed);
                     stats.note(format!(
-                        "flight recorder: saved {:.1} s of recording ({} events, {}) to {path}; replay with: memlive \
-                         replay {path} ({})",
+                        "flight recorder: saved {:.1} s ({} events, {}) to {path}. To replay them: memlive replay \
+                         {path} ({})",
                         copy.to_ns.saturating_sub(copy.from_ns) as f64 / 1e9,
                         copy.events,
                         mlv_core::units::format_size(copy.bytes),

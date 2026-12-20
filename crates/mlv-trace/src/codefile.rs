@@ -124,14 +124,14 @@ impl CodeFile {
             Ok(shared) => shared,
             Err((build_id, why)) => {
                 self.origin.missing = Some(build_id);
-                self.origin.trouble = Some(format!("{} leaves out names: {why}", place.display()));
+                self.origin.trouble = Some(format!("{} does not have all names: {why}", place.display()));
                 None
             }
         };
         let shared = shared.and_then(|s| match Plain::of(&Rc::new(s.file), &s.headers, None) {
             Ok(file) => Some(file),
             Err(e) => {
-                self.origin.trouble = Some(format!("{} is left out: {e}", s.place.display()));
+                self.origin.trouble = Some(format!("memlive does not use {}: {e}", s.place.display()));
                 None
             }
         });
@@ -142,7 +142,8 @@ impl CodeFile {
                 self.sources.push(readable);
             }
             Err(why) => {
-                self.origin.trouble = Some(format!("the debug information in {} is left out: {why}", place.display()));
+                self.origin.trouble =
+                    Some(format!("memlive does not use the debug information in {}: {why}", place.display()));
                 self.tables(file, headers);
             }
         }
@@ -155,7 +156,9 @@ impl CodeFile {
                 self.origin.functions |= headers.has_symbols() || headers.has_small_table();
                 self.sources.push(readable);
             }
-            Err(e) => drop(self.origin.trouble.get_or_insert_with(|| format!("a symbol table is left out: {e}"))),
+            Err(e) => {
+                self.origin.trouble.get_or_insert_with(|| format!("memlive does not use a symbol table: {e}"));
+            }
         }
     }
 

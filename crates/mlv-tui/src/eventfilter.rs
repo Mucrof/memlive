@@ -132,7 +132,7 @@ pub struct EventFilter {
 
 /// What the filter prompt says it takes.
 pub const SYNTAX: &str = "kinds (map unmap prot remap discard thread stack process mark lost alloc free realloc pool \
-                          walk contents; vm, heap), t TID, 0xA-0xB or 0xA+16K, cell; empty: everything";
+                          walk contents; vm, heap), t TID, 0xA-0xB or 0xA+16K, cell; leave it empty to show everything";
 
 impl EventFilter {
     /// Words separated by spaces or commas: kinds, `t 1234` (or `tid`,
@@ -162,7 +162,7 @@ impl EventFilter {
             } else if let Some(r) = parse_range(w) {
                 f.range = r;
             } else {
-                return Err(format!("not a kind, thread, range or `cell`: {w}"));
+                return Err(format!("{w} is not a kind of event, a thread, a range or `cell`"));
             }
             i += 1;
         }

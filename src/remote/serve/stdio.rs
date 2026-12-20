@@ -54,8 +54,8 @@ impl Wire {
         };
         if let Some(which) = terminal {
             bail!(
-                "--stdio is for a viewer that starts serve itself, and standard {which} is a terminal: run `memlive \
-                 view -- COMMAND`, with this command as COMMAND (and without -t, if ssh or podman starts it)"
+                "--stdio only works if a viewer starts this command, but standard {which} is a terminal. Run \
+                 `memlive view -- COMMAND`, with this command as COMMAND (if ssh or podman starts it, leave out -t)"
             );
         }
         let taken = || -> io::Result<Wire> {
@@ -67,7 +67,7 @@ impl Wire {
             replace(output.as_fd(), io::stderr().as_fd())?;
             Ok(wire)
         };
-        taken().context("taking standard input and output")
+        taken().context("cannot use standard input and output")
     }
 
     /// Serve's end of a connection to the viewer, whose other end two threads
@@ -92,7 +92,7 @@ impl Wire {
     /// Greets the viewer and waits for its go-ahead (see [`wire::go_ahead`]).
     /// Nothing has been done to the program until then.
     pub(super) fn greet(self, follows: bool) -> Result<Greeted> {
-        let stream = self.connect().context("making the viewer's connection")?;
+        let stream = self.connect().context("cannot create the viewer's connection")?;
         let viewer = Viewer::start(&stream, None)?;
         viewer.answer(&hello(follows, 1));
         stream.set_read_timeout(Some(Duration::from_millis(100)))?;
@@ -102,7 +102,7 @@ impl Wire {
             Ok(first) => Ok(Greeted::Viewer { viewer, stream, first }),
             Err(_) if INTERRUPTED.load(Ordering::Relaxed) => Ok(Greeted::Interrupted),
             Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                bail!("what came on standard input is not from `memlive view` ({e})")
+                bail!("the data on standard input is not from `memlive view` ({e})")
             }
             Err(_) => Ok(Greeted::Left),
         }

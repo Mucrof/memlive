@@ -110,7 +110,7 @@ fn a_top_chunk_whose_size_runs_past_the_heap_leaves_the_main_arena_out() {
         let free_bytes = heap.last_walk.map_or(0, |s| s.free_bytes);
         assert!(free_bytes < IMAGE_BYTES, "overflow {overflow}: {free_bytes:#x} bytes free");
         if overflow {
-            let damaged = format!("main arena: damaged at {top:#x}");
+            let damaged = format!("the main arena: it is damaged at {top:#x}");
             assert!(walk.skipped.iter().any(|s| s.starts_with(&damaged)), "{:?}", walk.skipped);
             assert!(walk.chunks.iter().all(|c| !main.contains(&c.addr)), "a chunk of the main arena");
             assert!(walk.regions.iter().all(|r| !main.contains(&r.0)));
@@ -150,7 +150,7 @@ fn a_header_of_size_0_inside_an_older_heap_is_damage() {
         mem.put_u64(0x1048, field);
         assert_eq!(
             found(&mem),
-            Err(format!("damaged at 0x1040: the chunk's size field {field:#x} is impossible")),
+            Err(format!("it is damaged at 0x1040 (the chunk's size field {field:#x} is impossible)")),
             "B's header {field:#x}"
         );
     }
@@ -169,8 +169,8 @@ fn a_list_that_loops_is_counted_once() {
     assert_eq!(unsorted as usize, img.free.len());
     let said: Vec<String> = walk.left_out().collect();
     let line = format!(
-        "the heap walk left out the rest of a list of free or cached chunks: damaged at {last:#x}: the list reaches \
-         this chunk a second time, and the counts of glibc's bins and caches stop there"
+        "the heap walk left out the rest of a list of free chunks: it is damaged at {last:#x}, where the list comes back to \
+         the same chunk. The numbers for bins and caches stop there"
     );
     assert_eq!(said, [line]);
 }

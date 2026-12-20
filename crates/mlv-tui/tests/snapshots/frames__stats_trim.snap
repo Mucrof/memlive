@@ -14,10 +14,10 @@ styles, 256 colors:
   7a69 fg=i244 bg=-
   82f8 fg=i244 bg=- bold
   d245 fg=- bg=-
-03| memlive itself: CPU and memory measured once a second · no rewind buffer (--no-dvr)
-  24  d245×1 63dd×15 7a69×68 d245×36
-  256 d245×1 63dd×15 7a69×68 d245×36
-04|┌ stats · 71.1K live in 45 blocks · 49 allocations, 4 frees · 0 frees of blocks untraced or lost · 0 inferred frees ───┐
+03| memlive itself: CPU and memory are measured once a second · no rewind buffer (--no-dvr)
+  24  d245×1 63dd×15 7a69×72 d245×32
+  256 d245×1 63dd×15 7a69×72 d245×32
+04|┌ stats · 71.1K live in 45 blocks · 49 allocations, 4 frees · 0 frees of unknown blocks · 0 missed frees ──────────────┐
   24  50a4×120
   256 50a4×120
 05|│arena                       usable    in RAM    live      blocks   free      bloat     trim      largest free  frag   │

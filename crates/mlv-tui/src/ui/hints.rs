@@ -42,12 +42,12 @@ fn hints(app: &App, width: u16) -> Vec<Hint> {
                 Some(_) => {
                     vec![
                         (1, "j k", "select"),
-                        (2, "Enter", "its frame on the map"),
+                        (2, "Enter", "show its frame on the map"),
                         (3, "h", "leave the stack"),
                         (4, "y", "copy"),
                     ]
                 }
-                None => [&list[..2], &[(2, "l", "into its stack"), (5, "r", "registers")], &list[2..]].concat(),
+                None => [&list[..2], &[(2, "l", "open its stack"), (5, "r", "registers")], &list[2..]].concat(),
             };
         }
     }
@@ -62,11 +62,11 @@ fn hints_of_a_program(app: &App, width: u16) -> Vec<Hint> {
         return vec![
             (1, "h l", "cursor"),
             (6, "H L", "×8"),
-            (8, "Home End", "ends"),
+            (8, "Home End", "start, end"),
             (2, "+ -", "zoom"),
             (5, "0", "whole session"),
             (4, "' \"", "marks"),
-            (3, "Enter", "show that moment"),
+            (3, "Enter", "go to that moment"),
             (7, "a", "scale"),
             (2, "t Esc", "close"),
             (9, "q", "quit"),
@@ -86,11 +86,11 @@ fn hints_of_a_program(app: &App, width: u16) -> Vec<Hint> {
                 (1, "hjkl", "move"),
                 (2, "f", "follow pointer"),
                 (3, "Backspace", "back"),
-                (4, "g", "address"),
+                (4, "g", "go to"),
                 (7, "y", "copy"),
             ];
             if app.following() && app.capturer.is_some() {
-                v.push((5, "X", "keep in the recording"));
+                v.push((5, "X", "save to the recording"));
             }
             v.extend(inspector);
             v.extend([(2, "x Esc", "close"), (6, "q", "quit")]);
@@ -109,7 +109,7 @@ fn hints_of_a_program(app: &App, width: u16) -> Vec<Hint> {
                 (4, "c", "color"),
                 (13, "o", "shade"),
                 (14, "f", "bars"),
-                (15, "b", "contour"),
+                (15, "b", "outlines"),
                 (16, "D", "dense"),
                 (17, "#", "hilbert"),
             ];
@@ -141,7 +141,7 @@ fn hints_of_a_program(app: &App, width: u16) -> Vec<Hint> {
         Tab::Threads => {
             vec![
                 (1, "j k", "select"),
-                (2, "Enter", "its stack on the map"),
+                (2, "Enter", "show its stack on the map"),
                 (5, "y", "copy"),
                 (4, "Tab", "next tab"),
                 (3, "q", "quit"),
@@ -149,23 +149,23 @@ fn hints_of_a_program(app: &App, width: u16) -> Vec<Hint> {
         }
         Tab::Events if app.findings.is_some() => vec![
             (1, "j k", "select"),
-            (2, "Enter", "show it"),
-            (3, "Esc", "back to the log"),
+            (2, "Enter", "go there"),
+            (3, "Esc", "back to the list"),
             (6, "y", "copy"),
             (5, "Tab", "next tab"),
             (4, "q", "quit"),
         ],
         Tab::Events if app.biography.is_some() => vec![
             (1, "j k", "select"),
-            (2, "Enter", "that moment"),
-            (3, "B Esc", "back to the log"),
+            (2, "Enter", "go to that moment"),
+            (3, "B Esc", "back to the list"),
             (4, "f", "filter"),
             (7, "y", "copy"),
             (6, "Tab", "next tab"),
             (5, "q", "quit"),
         ],
         Tab::Events => {
-            let mut v = vec![(1, "j k", "scroll"), (2, "f", "filter"), (3, "B", "biography")];
+            let mut v = vec![(1, "j k", "scroll"), (2, "f", "filter"), (3, "B", "history")];
             if !app.events.filter.is_empty() {
                 v.push((4, "Esc", "clear the filter"));
             }

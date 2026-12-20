@@ -80,7 +80,7 @@ fn the_flight_recorder_saves_an_attached_program_s_crash_and_names_it() {
         assert!(printed.contains("flight recorder: the program was killed by SIGSEGV (11)"), "{printed}");
     } else {
         // The crash trigger fires all the same, and says what is unknown.
-        assert!(printed.contains("flight recorder: the program ended (how is unknown)"), "{printed}");
+        assert!(printed.contains("flight recorder: the program ended (memlive does not know how)"), "{printed}");
     }
 }
 
@@ -137,6 +137,6 @@ fn a_started_program_the_kernel_reaps_is_seen_to_end() {
         assert_eq!(exits[0].code, Some(3), "{printed}");
         assert!(printed.contains("the program exited with code 3"), "{printed}");
     } else {
-        assert!(printed.contains("the program ended (how is unknown)"), "{printed}");
+        assert!(printed.contains("the program ended (memlive does not know how)"), "{printed}");
     }
 }

@@ -102,9 +102,9 @@ pub fn asked_to_leave() -> bool {
 /// recording and its `--log` keep this, as a warning of the interface.
 pub fn stopped_by(hung_up: bool) -> Option<&'static str> {
     match RECEIVED.load(Ordering::Relaxed) {
-        libc::SIGHUP => Some("memlive stopped: its terminal hung up (SIGHUP)"),
-        libc::SIGTERM => Some("memlive stopped: told to by SIGTERM"),
-        _ if hung_up => Some("memlive stopped: its terminal hung up"),
+        libc::SIGHUP => Some("memlive stopped, because its terminal was closed (SIGHUP)"),
+        libc::SIGTERM => Some("memlive stopped, because it received SIGTERM"),
+        _ if hung_up => Some("memlive stopped, because its terminal was closed"),
         _ => None,
     }
 }

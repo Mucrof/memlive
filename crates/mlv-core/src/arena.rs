@@ -35,7 +35,7 @@ impl ArenaId {
         match self {
             ArenaId::Main => "main arena (brk heap)".to_string(),
             ArenaId::At(base) => format!("arena at {base:#x}"),
-            ArenaId::OnTheirOwn => "blocks mapped on their own".to_string(),
+            ArenaId::OnTheirOwn => "blocks mapped separately".to_string(),
         }
     }
 }

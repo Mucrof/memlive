@@ -532,7 +532,7 @@ pub fn pprof_window(model: &Model, w: &Window, start_unix_ns: u64) -> Result<Vec
 fn gzip(bytes: &[u8]) -> Result<Vec<u8>> {
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     gz.write_all(bytes)?;
-    gz.finish().context("compressing the profile")
+    gz.finish().context("cannot compress the profile")
 }
 
 /// The live heap as a gzipped pprof profile, as pprof tools expect it,

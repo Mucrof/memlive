@@ -262,7 +262,7 @@ fn watch_sharing(
                 Ok(s) => scanner = Some(s),
                 Err(e) => {
                     failed = true;
-                    if !warn(format!("the copy-on-write view is not available: /proc/{pid}/pagemap: {e}")) {
+                    if !warn(format!("memlive cannot show shared pages: /proc/{pid}/pagemap: {e}")) {
                         return;
                     }
                     continue;
@@ -290,11 +290,11 @@ fn watch_sharing(
                 if !said {
                     said = true;
                     let text = match (sc.counts(), capped) {
-                        (false, _) => "sharing: how many mappings share a frame needs root; without it, shared pages \
-                                       are only told from private ones"
+                        (false, _) => "sharing: without root, memlive only sees whether a page is shared, not how \
+                                       many mappings share it"
                             .to_string(),
                         (true, true) => format!(
-                            "sharing: the view holds more than {} MiB in RAM; only its first part is scanned",
+                            "sharing: there are more than {} MiB of RAM in view, so memlive only checks the first part",
                             (MAX_PAGES * PAGE_SIZE) >> 20
                         ),
                         (true, false) => String::new(),
@@ -317,7 +317,7 @@ fn watch_sharing(
             Err(e) if e.raw_os_error() == Some(libc::ESRCH) => (scanner, sent) = (None, None),
             Err(e) => {
                 failed = true;
-                if !warn(format!("the copy-on-write view stopped: {e}")) {
+                if !warn(format!("memlive can no longer show shared pages: {e}")) {
                     return;
                 }
             }

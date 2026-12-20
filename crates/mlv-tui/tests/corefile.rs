@@ -52,13 +52,13 @@ const fn map(start: u64, len: u64, access: &'static [u8; 3], name: &'static str,
     Map { start, end: start + len, access, name, held, from_file, missing: None }
 }
 
-const ANOTHER: Option<&str> = Some("left out; another file is at its path now");
+const ANOTHER: Option<&str> = Some("left out; the file at its path is a different one");
 
 const MAPS: [Map; 10] = [
     map(EXE, 0x2000, b"r--", "/usr/bin/demo", 0x1000, 0x1000),
     map(EXE + 0x2000, 0x3000, b"r-x", "/usr/bin/demo", 0, 0x3000),
     map(HEAP, 0x21000, b"rw-", "[heap]", 0x21000, 0),
-    Map { missing: Some("gdb could not read them and wrote zeros"), ..map(LOST, 8 << 20, b"rw-", "", 0, 0) },
+    Map { missing: Some("gdb could not read this and wrote zeros"), ..map(LOST, 8 << 20, b"rw-", "", 0, 0) },
     map(CRASHED, 8 << 20, b"rw-", "", 8 << 20, 0),
     map(CRASHED + (8 << 20), 64 << 20, b"?--", "", 64 << 20, 0),
     Map { missing: ANOTHER, ..map(LIBC, 0x18_0000, b"r-x", "/usr/lib/libc.so.6", 0, 0) },
@@ -164,7 +164,7 @@ fn session() -> App {
         aborted: None,
         said: Arc::default(),
         more: Vec::new(),
-        start: Some((SP, "the thread's stack pointer: nothing is mapped at 0x10".into())),
+        start: Some((SP, "the stack pointer of the thread, because nothing is mapped at 0x10".into())),
         mappings: mappings.collect(),
         omits: false,
         known: known(),
@@ -173,7 +173,7 @@ fn session() -> App {
             "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11", "r12", "r13", "r14",
             "r15",
         ],
-        missing: vec!["cut short: the file ends at 10 MiB of the 72 MiB its headers name".into()],
+        missing: vec!["the file is cut short: it has only 10 MiB of 72 MiB".into()],
         elsewhere: vec!["demo: /home/me/cores/demo".into()],
     })
 }
@@ -385,9 +385,12 @@ fn the_programs_own_code_is_among_the_callers() {
     assert!(panel(&s, "threads · 2")[1].ends_with(" ?"), "the program's own code was not reached:\n{s}");
     // Where not even the first caller is known, the reason is there instead.
     let mut app = session();
-    follow(&mut app, 0, &frames[..1], Some("the stack at 0x7f0000ffee80 is not in the core file"));
+    follow(&mut app, 0, &frames[..1], Some("the core file does not have the stack at 0x7f0000ffee80"));
     let s = render(&mut app, 120, 44);
-    assert!(s.contains("what called it is not known: the stack at 0x7f0000ffee80 is not in the core file"), "{s}");
+    assert!(
+        s.contains("memlive does not know what called it: the core file does not have the stack at 0x7f0000ffee80"),
+        "{s}"
+    );
     // No code of the program's is where a bad pointer led: what called it is.
     let mut app = session();
     app.core.as_mut().unwrap().threads[0].ip = 0x1234;
@@ -423,7 +426,7 @@ fn a_signal_is_among_the_callers() {
     press(&mut app, KeyCode::Char('4'));
     let s = render(&mut app, 120, 44);
     let stack = panel(&s, "call stack of thread 4243");
-    assert!(stack[3].starts_with("2  a signal: the kernel called the function above "), "{s}");
+    assert!(stack[3].starts_with("2  signal: the kernel called the function above "), "{s}");
     assert!(panel(&s, "threads · 2")[2].ends_with(" main demo.c:60"), "{s}");
 }
 
@@ -448,7 +451,7 @@ fn glibcs_own_message_says_why() {
     app.core.as_ref().unwrap().said.set(SAID.into()).unwrap();
     let s = render(&mut app, 120, 44);
     assert!(s.contains("SIGSEGV (11) at 0x10 ended the program: no memory is mapped there"), "{s}");
-    assert!(s.contains(&format!("before that, glibc had said \"{SAID}\"")), "{s}");
+    assert!(s.contains(&format!("before that, glibc printed \"{SAID}\"")), "{s}");
 }
 
 /// What the file lacks is in the panel, before where the map starts, and counted
@@ -459,7 +462,7 @@ fn what_is_missing_is_said() {
     let mut app = session();
     let s = render(&mut app, 120, 44);
     let place = |text: &str| s.find(text).unwrap_or_else(|| panic!("{text:?} in\n{s}"));
-    assert!(place("cut short: the file ends at 10 MiB of the 72 MiB") < place("the map starts at 0x7f0000ffee60"));
+    assert!(place("the file is cut short: it has only 10 MiB of 72 MiB") < place("the map starts at 0x7f0000ffee60"));
     let s = render(&mut app, 80, 24);
     assert!(s.contains("(and 1 more: ?)"), "{s}");
     // The callers are in the thread's line, and no line of their own is missed.
@@ -468,7 +471,7 @@ fn what_is_missing_is_said() {
     assert!(s.contains("│ thread 4243: read_null demo.c:18 (and 1 more: ?)"), "{s}");
     press(&mut app, KeyCode::Char('6'));
     let s = render(&mut app, 120, 44);
-    assert!(s.contains("what the core file lacks"), "{s}");
+    assert!(s.contains("what is missing from the core file"), "{s}");
 }
 
 /// No screen, wide or narrow, says what no core file tells: whether memory was
@@ -485,7 +488,7 @@ fn nothing_claims_what_a_core_file_does_not_say() {
         "not scanned",
         "no page scanned",
         "unscanned",
-        "found by the walk",
+        "from the heap walk",
         "before tracing",
         "traced",
         "+0.0s",
@@ -501,13 +504,12 @@ fn nothing_claims_what_a_core_file_does_not_say() {
     ];
     // Where "in RAM" is said not to be known, or a column without values is
     // explained.
-    const IN_RAM: [&str; 6] = [
-        "in RAM: not in a core file",
+    const IN_RAM: [&str; 5] = [
+        "in RAM: a core file does not say",
         "not shown: in RAM · free · bloat · trim",
         "which pages were in RAM",
-        "in RAM, bloat",
+        "how much is in RAM, so bloat",
         "usable in RAM",
-        "trim: what malloc_trim(0) would give back",
     ];
     let mut app = session();
     let check = |app: &mut App, at: &str| {
@@ -588,12 +590,12 @@ fn the_lines_under_a_narrow_map_say_what_is_known() {
     press(&mut app, KeyCode::Char('x'));
     let [place, contents] = lines(&mut app, LIBC + 0x4_0000);
     assert_eq!(place, "0x7f0010040000 · libc.so.6 · 1.5 MiB r-x");
-    assert_eq!(contents, "page not known: left out; another file is at its path now");
+    assert_eq!(contents, "page not known: left out; the file at its path is a different one");
     assert!(!legend(&mut app).contains("??"), "the hex view draws no cells: {}", legend(&mut app));
     for omits in [false, true] {
         app.core.as_mut().unwrap().omits = omits;
         let what = if omits { "listed" } else { "mapped" };
-        assert_eq!(lines(&mut app, LIBC - 1), [format!("0x7f000fffffff · nothing {what} here"), String::new()]);
+        assert_eq!(lines(&mut app, LIBC - 1), [format!("0x7f000fffffff · nothing is {what} here"), String::new()]);
     }
     // Whose frames lie on a stack: of the byte, of a small cell and of a large
     // one, which names the first and the last where there is room.
@@ -619,7 +621,7 @@ fn contents_not_known_are_shown_as_such() {
     let s = render(&mut app, 120, 44);
     let row = s.lines().find(|l| l.contains("7f0010000000")).unwrap_or_else(|| panic!("{s}"));
     assert!(row.contains("??"), "{row}");
-    for text in ["r-x", "1.5M not known", "left out; another file is at", "?? contents not in the core file"] {
+    for text in ["r-x", "1.5M not known", "left out; the file at its path", "?? contents not in the core file"] {
         assert!(s.contains(text), "{text:?} in\n{s}");
     }
     press(&mut app, KeyCode::Char('x'));
@@ -636,7 +638,7 @@ fn contents_not_known_are_shown_as_such() {
     app.jump_to(HOLE + 0x40);
     press(&mut app, KeyCode::Char('x'));
     let s = render(&mut app, 120, 44);
-    assert!(s.contains("page    zeros: a hole in the core") && s.contains("never touched, or a guard page"), "{s}");
+    assert!(s.contains("page    zeros: not in the core file") && s.contains("(never used, or a guard page)"), "{s}");
 }
 
 /// The hex view is too narrow for all of its title, at 80 columns and beside
@@ -645,7 +647,7 @@ fn contents_not_known_are_shown_as_such() {
 fn the_hex_views_title_loses_whole_parts() {
     let mut app = session();
     press(&mut app, KeyCode::Char('x'));
-    for (w, end) in [(80, "Backspace back ─"), (120, "Backspace back ─"), (150, "· g address ─")] {
+    for (w, end) in [(80, "Backspace back ─"), (120, "Backspace back ─"), (150, "· g go to ─")] {
         let s = render(&mut app, w, 44);
         let title = s.lines().nth(3).unwrap();
         assert!(title.contains("memory in the core file · hjkl move") && title.contains(end), "{title}");
@@ -659,18 +661,22 @@ fn a_narrow_stats_tab_keeps_what_the_file_tells() {
     let mut app = session();
     app.tab = Tab::Stats;
     let s = render(&mut app, 80, 24);
-    assert!(s.contains("the Help tab says│\n│why."), "before the walk:\n{s}");
+    assert!(s.contains("or could not read it.   │\n│ The Help tab says why."), "before the walk:\n{s}");
     app.ingest(walk());
     let s = render(&mut app, 80, 24);
     let header = s.lines().find(|l| l.contains("arena  ")).unwrap_or_else(|| panic!("{s}"));
     let columns: Vec<&str> = header.trim_matches('│').split("  ").map(str::trim).filter(|c| !c.is_empty()).collect();
     assert_eq!(columns, ["arena", "usable", "live", "blocks", "largest free", "frag"], "{s}");
     assert!(s.contains("not shown: in RAM · free · bloat · trim"), "{s}");
-    assert!(s.contains("of the 72 MiB its headers name") && s.contains("allocated a│\n│block and when "), "{s}");
+    assert!(
+        s.contains("it has only 10 MiB of 72 MiB")
+            && s.contains("were called,│\n│ or who allocated a block and when. "),
+        "{s}"
+    );
     // What this file lacks comes before what all of them do.
-    app.core.as_mut().unwrap().missing.push("1.5 MiB of libc.so.6 are not known".into());
+    app.core.as_mut().unwrap().missing.push("memlive does not have 1.5 MiB of libc.so.6".into());
     let s = render(&mut app, 80, 24);
-    assert!(s.contains("1.5 MiB of libc.so.6") && !s.contains("in no core file: which pages"), "{s}");
+    assert!(s.contains("1.5 MiB of libc.so.6") && !s.contains("A core file never says which pages"), "{s}");
 }
 
 /// Where a file that can leave mappings out lists none, the map does not say
@@ -695,11 +701,11 @@ fn addresses_are_unlisted_where_the_file_may_omit_mappings() {
         app.core.as_mut().unwrap().threads[0].ip = 0x1234;
         let s = render(&mut app, 120, 44);
         let told = if omits { "listed" } else { "mapped" };
-        for text in ["0x400000000000 is not", "nothing", "was at 0x1234, where nothing is"] {
+        for text in ["0x400000000000 is not", "nothing is", "was at 0x1234, where nothing is"] {
             assert!(s.contains(&format!("{text} {told}")), "{text:?} in\n{s}");
         }
         press(&mut app, KeyCode::Char('?'));
-        assert_eq!(render(&mut app, 120, 60).contains("marked not to be dumped"), omits);
+        assert_eq!(render(&mut app, 120, 60).contains("that the program excluded from core files"), omits);
     }
 }
 
@@ -820,12 +826,12 @@ fn registers_without_a_row_are_counted() {
     assert!(s.contains("call stack of thread 4243") && s.contains("r: registers") && !s.contains("rax"), "{s}");
     press(&mut app, KeyCode::Char('r'));
     let s = render(&mut app, 80, 24);
-    assert!(s.contains("┌ registers of thread 4243 · r: its call stack ─"), "the key back:\n{s}");
+    assert!(s.contains("┌ registers of thread 4243 · r: call stack ─"), "the key back:\n{s}");
     for (h, threads, hidden) in [(44, 2, 0), (24, 2, 0), (20, 2, 6), (17, 2, 12), (15, 2, 16)] {
         let s = render(&mut app, 80, h);
         let shown = (0..16).filter(|&i| s.contains(&format!("{:#x}", value(i)))).count();
         assert_eq!(shown, 16 - hidden, "at 80×{h}:\n{s}");
-        assert_eq!(s.contains(&format!("not shown: {hidden} of them")), hidden > 0, "at 80×{h}:\n{s}");
+        assert_eq!(s.contains(&format!(" {hidden} not shown ")), hidden > 0, "at 80×{h}:\n{s}");
         assert_eq!(s.lines().filter(|l| l.contains("signal ") || l.contains(" main ")).count(), threads, "{s}");
     }
 }
@@ -850,14 +856,14 @@ fn the_threads_come_with_their_stacks_and_registers() {
     app.ingest(walk());
     app.tab = Tab::Threads;
     let s = render(&mut app, 120, 44);
-    assert!(s.contains("being followed"), "{s}");
+    assert!(s.contains("reading the stack…"), "{s}");
     assert_eq!(words(panel(&s, "threads · 2")[1]), ["4243", "got", "the", "signal", "demo+0x2345", "…"], "{s}");
     follow(&mut app, 0, &FRAMES, None);
     let of_main = [
         (LIBC + 0x1234, 0x80, &[("pthread_join", "pthread_join.c", 24)][..]),
         (EXE + 0x2500, 0x1c0, &[("main", "src/demo.c", 60)]),
     ];
-    follow(&mut app, 1, &of_main, Some("libc.so.6: another file is at its path now"));
+    follow(&mut app, 1, &of_main, Some("libc.so.6: the file at its path is a different one"));
     for (w, h) in [(120, 44), (160, 44)] {
         let s = render(&mut app, w, h);
         let threads = panel(&s, "threads · 2");
@@ -884,7 +890,10 @@ fn the_threads_come_with_their_stacks_and_registers() {
     let s = render(&mut app, 120, 44);
     assert!(s.contains("registers of thread 4242 demo,"), "{s}");
     let stack = panel(&s, "call stack of thread 4242 demo · 2 functions");
-    assert!(stack.iter().any(|row| row.contains("no further: libc.so.6: another file is at its path now")), "{s}");
+    assert!(
+        stack.iter().any(|row| row.contains("The stack ends here: libc.so.6: the file at its path is a different one")),
+        "{s}"
+    );
     press(&mut app, KeyCode::Enter);
     let cell = app.cursor_cell().unwrap();
     assert!(app.tab == Tab::Map && (cell.0..cell.1).contains(&(STACK + 0x20000)), "{cell:x?}");
@@ -899,7 +908,7 @@ fn a_stack_is_gone_through_function_by_function() {
     app.tab = Tab::Threads;
     render(&mut app, 120, 44);
     press(&mut app, KeyCode::Char('l'));
-    assert!(app.status().unwrap().contains("being followed still"), "{:?}", app.status());
+    assert!(app.status().unwrap().contains("still reading the stack"), "{:?}", app.status());
     follow(&mut app, 0, &FRAMES, None);
     // The thread whose stack it is stays marked, less than what is selected.
     let (selected, less) = (Color::Indexed(237), Color::Indexed(235));
@@ -928,7 +937,7 @@ fn a_stack_is_gone_through_function_by_function() {
     // A stack pointer that was overwritten leads nowhere.
     let mut lost = session();
     lost.core.as_mut().unwrap().threads[0].sp = 0x10;
-    follow(&mut lost, 0, &FRAMES[..1], Some("the stack at 0x38 is not in the core file"));
+    follow(&mut lost, 0, &FRAMES[..1], Some("the core file does not have the stack at 0x38"));
     lost.tab = Tab::Threads;
     for key in [KeyCode::Char('l'), KeyCode::Enter] {
         press(&mut lost, key);
@@ -954,7 +963,7 @@ fn a_long_stack_says_what_has_no_row() {
     let mut app = session();
     let step = |i: u64| (EXE + 0x2340 + i, 0x10, &[("step(int)", "src/demo.c", 9)][..]);
     let frames: Vec<(u64, u64, Functions)> = (0..40).map(step).collect();
-    follow(&mut app, 0, &frames, Some("the stack at 0x7f0000fff0e0 is not in the core file"));
+    follow(&mut app, 0, &frames, Some("the core file does not have the stack at 0x7f0000fff0e0"));
     let mut fewest = usize::MAX;
     for h in 24..=60 {
         // The cells of another size take the cursor elsewhere.
@@ -975,7 +984,12 @@ fn a_long_stack_says_what_has_no_row() {
     let stack = |app: &mut App, w: u16, h: u16| {
         let s = render(app, w, h);
         let rows = panel(&s, "call stack of thread 4243 · 40 functions");
-        assert!(rows.iter().any(|row| row.starts_with("no further: the stack at 0x7f0000fff0e0 ")), "{s}");
+        assert!(
+            rows.iter()
+                .any(|row| row
+                    .starts_with("The stack ends here: the core file does not have the stack at 0x7f0000fff0e0")),
+            "{s}"
+        );
         let numbers = rows.iter().filter_map(|row| words(row).first()?.parse().ok()).collect::<Vec<usize>>();
         (numbers, s)
     };
@@ -1066,10 +1080,10 @@ fn the_search_and_the_keys_of_the_threads_do_not_meet() {
     keys(&mut app, "lj/\"rlnh");
     assert_eq!(state(&app), (Tab::Threads, 0, Some(1), false), "typed, not obeyed");
     press(&mut app, KeyCode::Enter);
-    assert_eq!(app.status(), Some("looking for \"rlnh\"…"));
+    assert_eq!(app.status(), Some("searching for \"rlnh\"…"));
     // While it runs, the keys are the tab's, and the line tells how far it is.
     keys(&mut app, "nj");
-    assert_eq!((state(&app), app.status()), ((Tab::Threads, 0, Some(2), false), Some("looking for \"rlnh\"…")));
+    assert_eq!((state(&app), app.status()), ((Tab::Threads, 0, Some(2), false), Some("searching for \"rlnh\"…")));
     press(&mut app, KeyCode::Esc);
     assert_eq!(state(&app), (Tab::Threads, 0, Some(2), false));
     assert_eq!(app.status(), Some("nothing found for \"rlnh\"; stopped after 0 B"));
@@ -1165,7 +1179,7 @@ fn the_inspector_says_whose_frame_the_cursor_is_in() {
     has(&mut app, &["frame #2 load demo.c:31", "16B, up to 0x7f0000ffeea0"]);
     for beside in [SP - 8, SP + 0x200] {
         app.hex.as_mut().unwrap().cursor = beside;
-        has(&mut app, &["thread 4243", "stack 296B in use", "frame none: outside the stack in use"]);
+        has(&mut app, &["thread 4243", "stack 296B in use", "frame none: this part is not in use"]);
     }
     press(&mut app, KeyCode::Esc);
     app.grid.bytes_per_cell = 4096;
@@ -1176,11 +1190,11 @@ fn the_inspector_says_whose_frame_the_cursor_is_in() {
     has(&mut app, &frames);
     // A stack that ends early can have gone on.
     let of_main = [(LIBC + 0x1234, 0x80, &[("pthread_join", "pthread_join.c", 24)][..])];
-    follow(&mut app, 1, &of_main, Some("libc.so.6: another file is at its path now"));
+    follow(&mut app, 1, &of_main, Some("libc.so.6: the file at its path is a different one"));
     app.jump_to(STACK + 0x20000 + 0x100);
     press(&mut app, KeyCode::Char('x'));
     app.hex.as_mut().unwrap().cursor = STACK + 0x20100;
-    has(&mut app, &["thread 4242 demo (main)", "stack 128B followed", "frame not known: the stack ends early"]);
+    has(&mut app, &["thread 4242 demo (main)", "stack at least 128B in use", "frame not known: the stack is cut off"]);
 }
 
 /// The keys that move in time, watch for changes or read a running program say
@@ -1201,10 +1215,14 @@ fn keys_of_a_running_program_say_why_they_do_nothing() {
     app.handle_key(KeyEvent::new(KeyCode::Char('s'), ratatui::crossterm::event::KeyModifiers::CONTROL));
     assert!(app.status().unwrap().contains("nothing to save"), "{:?}", app.status());
     press(&mut app, KeyCode::Char('W'));
-    assert!(app.status().unwrap().contains("was walked whole"), "{:?}", app.status());
+    assert!(app.status().unwrap().contains("already read the whole heap"), "{:?}", app.status());
     let mut unwalked = session();
     press(&mut unwalked, KeyCode::Char('W'));
-    assert!(unwalked.status().unwrap().contains("is being walked, or could not be"), "{:?}", unwalked.status());
+    assert!(
+        unwalked.status().unwrap().contains("still reading the heap in this core file, or could not read it"),
+        "{:?}",
+        unwalked.status()
+    );
 }
 
 /// The scans read the core file, and where part of the program's memory is not
@@ -1226,10 +1244,10 @@ fn scans_say_what_they_could_not_read() {
         }
         panic!("{key:?} did not end with {what:?}");
     };
-    let s = done('R', "blocks unreachable");
-    assert!(s.contains("1 of 2 blocks unreachable, 24B, unless from the 8M not known"), "{s}");
-    let s = done('p', "pointers,");
-    assert!(s.contains("1 pointers, 8M that may hold more are not known"), "{s}");
+    let s = done('R', "nothing points to");
+    assert!(s.contains("nothing points to 1 of 2 blocks (24B)"), "{s}");
+    let s = done('p', " found");
+    assert!(s.contains("1 found, but 8M of memory is not known"), "{s}");
     assert!(s.contains("in block 0x555555570010 (+0x0)"), "{s}");
 }
 
@@ -1250,7 +1268,10 @@ fn help_starts_with_the_core_file() {
     ] {
         assert!(s.contains(text), "{text:?} in\n{s}");
     }
-    assert!(s.contains("who allocated a ") && s.contains("                 block and when"), "wrapped, not cut:\n{s}");
+    assert!(
+        s.contains("threads were called, or") && s.contains("                 who allocated a block and when."),
+        "wrapped, not cut:\n{s}"
+    );
 }
 
 /// The program of a core file does not exit any more: Help tells of no leak
@@ -1260,8 +1281,8 @@ fn help_tells_of_no_exit() {
     let mut app = session();
     press(&mut app, KeyCode::Char('?'));
     let s = render(&mut app, 120, 300);
-    assert!(s.contains("leak scan: live blocks no pointer reaches"), "{s}");
-    assert!(!s.contains("--no-leak-scan") && !s.contains("what each site leaked"), "{s}");
+    assert!(s.contains("Look for leaks: list the live blocks that nothing points to"), "{s}");
+    assert!(!s.contains("--no-leak-scan") && !s.contains("how much each site leaked"), "{s}");
 }
 
 /// Nothing is reported of its heap after the user quits either.
