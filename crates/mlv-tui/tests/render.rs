@@ -640,6 +640,82 @@ fn the_inspector_counts_bytes_below_a_page() {
     assert!(screen.contains("64B mapped, 64B in RAM"), "the selection's own bytes");
 }
 
+/// The sample program with a full heap: 3000 blocks of `size` bytes, one every
+/// `apart` bytes as its allocator cuts them, none freed, and all in RAM.
+fn with_blocks_that_stay(size: u64, apart: u64) -> App {
+    use mlv_core::pages::{PageFlags, PageRun};
+    let mut app = sample_app();
+    let (heap, end) = (0x5555_5557_0000u64, 0x5555_5559_1000u64);
+    let agent = |body| Event { ts_ns: 2, tid: 4242, src: Source::Agent, body };
+    let runs = vec![PageRun { start: heap, end, flags: PageFlags(PageFlags::PRESENT) }];
+    let mut events = vec![
+        Event::new(2, Source::PageScan, Body::PageRuns { start: heap, end, runs }),
+        agent(Body::HeapTraced { from_start: true }),
+    ];
+    // The cache of the first thread comes before the first chunk.
+    let first = heap + 0x290 + 16;
+    events.extend((0..3000).map(|k| agent(Body::Alloc { addr: first + k * apart, size, stack: 1 })));
+    app.ingest(Message::Events(events));
+    app
+}
+
+/// malloc puts a header before each block and rounds its size up. That is
+/// overhead, not memory that was freed: a program that never frees has nothing
+/// free but the top of its heap, in one piece.
+#[test]
+fn the_stats_tab_tells_overhead_from_free_memory() {
+    let row = |app: &mut App, w: u16| {
+        app.tab = Tab::Stats;
+        let screen = render(app, w, 40);
+        let row = screen.lines().find(|l| l.contains("main arena")).unwrap_or_else(|| panic!("{screen}"));
+        (row.trim_matches('│').split_whitespace().skip(4).collect::<Vec<_>>().join(" "), screen)
+    };
+    let mut app = with_blocks_that_stay(24, 32);
+    let (row_text, screen) = row(&mut app, 120);
+    // 3000 blocks of 24 bytes take 32 each, after the 0x290 bytes of the cache.
+    assert_eq!(row_text, "132K 132K 70.3K 24.1K 3000 37.6K 37.6K - 37.6K 0%", "{screen}");
+    assert!(screen.contains("overhead: what malloc needs besides the blocks"), "{screen}");
+    // Another allocator: what it needs besides the blocks is not known, and
+    // the screen says so.
+    let mut app = with_blocks_that_stay(40, 40);
+    let (row_text, screen) = row(&mut app, 120);
+    assert_eq!(row_text, "132K 132K 117.2K ? 3000 14.8K 14.8K - 14.2K 4%", "{screen}");
+    assert!(screen.contains("overhead: not known, because the program does not use glibc's malloc"), "{screen}");
+}
+
+/// The inspector says why a full cell holds fewer bytes of blocks than it has.
+#[test]
+fn the_inspector_says_what_malloc_adds_to_the_blocks() {
+    let page = 0x5555_5557_1000u64;
+    let mut app = with_blocks_that_stay(24, 32);
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 4096;
+    app.jump_to(page);
+    let screen = render(&mut app, 140, 40);
+    assert!(screen.contains("heap    3K in 128 blocks ") && screen.contains("1K overhead, 0B free"), "{screen}");
+    assert!(screen.contains("all in live blocks"), "{screen}");
+    // The first page starts with malloc's own records: 2.5K, 1.5K and 0B are
+    // all of its 4K.
+    app.jump_to(page - 4096);
+    let screen = render(&mut app, 140, 40);
+    assert!(screen.contains("heap    2.5K in 107 blocks ") && screen.contains("1.5K overhead, 0B free"), "{screen}");
+    // 16 bytes in which a chunk ends: the last 8 of its block, and the size of
+    // the next chunk.
+    app.grid.bytes_per_cell = 16;
+    app.jump_to(page + 0x10);
+    let screen = render(&mut app, 140, 40);
+    assert!(screen.contains("heap    8B in 1 block ") && screen.contains("8B overhead, 0B free"), "{screen}");
+    app.jump_to(page - 4096);
+    let screen = render(&mut app, 140, 40);
+    assert!(screen.contains("heap    16B overhead, 0B free"), "{screen}");
+    let mut app = with_blocks_that_stay(40, 40);
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 4096;
+    app.jump_to(page);
+    let screen = render(&mut app, 140, 40);
+    assert!(screen.contains(" blocks, 0B free") && !screen.contains("overhead"), "{screen}");
+}
+
 /// A block whose stack went deeper than the frames kept: the inspector ends
 /// its stack with the cut, after the frames it shows.
 #[test]

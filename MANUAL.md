@@ -598,7 +598,8 @@ of the code that mapped it.
 
 - **In RAM or not.** The darker a cell, the less of it is in RAM (`o`).
 - **Mapped or not.** The height of a bar shows how much of the cell is mapped, or
-  in the heap, how much of it is in live blocks (`f`).
+  in the heap, how much of it is in live blocks (`f`). That includes the few bytes
+  that malloc adds to each block, so a page full of small blocks has a full bar.
 - **Recent writes.** The kernel marks pages that were written to with soft-dirty
   bits. While this color mode is on the screen, memlive clears the marks every
   second. The first write to each page then costs the program a page fault. For
@@ -638,9 +639,16 @@ memlive records every malloc, free and realloc with its call stack and its threa
   and line. Inlined functions have their own rows: `make_node (inlined) node.h:12`,
   then `build tree.cc:57`. The debug information can also be in a separate file: see
   [Names of functions](#names-of-functions).
-- **Arenas** are the separate heaps of glibc. The Stats tab shows their bloat (freed
+- **Arenas** are the separate heaps of glibc. The Stats tab shows their bloat (free
   memory that is still in RAM), their fragmentation, and how much of the bloat
   `malloc_trim(0)` would give back.
+- **Overhead.** glibc puts a header of 8 bytes before each block and rounds the size
+  up to a multiple of 16, with 32 bytes as the minimum. So a block of 24 bytes takes
+  32 bytes, and a block of 40 bytes takes 48. The Stats tab shows these extra bytes as
+  *overhead*, not as free memory. memlive calculates them from the size that the
+  program asked for. For about one block in 50, glibc adds 16 bytes more, and memlive
+  may count those as free. With another allocator, such as jemalloc, the overhead is
+  not known: the column shows `?`, and the free memory includes the overhead.
 - **The Malloc tab** shows the internal records of glibc at the latest heap walk
   (`W`): its thresholds, the memory and the free lists (bins) of each arena, and the
   cache of each thread.

@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use mlv_core::arena::ArenaId;
 use mlv_core::cells::CellSummary;
+use mlv_core::chunks::fills;
 use mlv_core::heap::StackId;
 use mlv_core::{Model, Vma};
 use ratatui::style::Color;
@@ -95,7 +96,8 @@ pub enum FillOf {
     /// The share of the cell covered by mappings.
     Mapped,
     /// In the allocator's memory while allocations are traced: the share of
-    /// the cell in live blocks.
+    /// the cell in live blocks, with what glibc's malloc takes for them (see
+    /// `mlv_core::chunks`).
     LiveBlocks,
     /// In solo mode: the share of the cell in the blocks the solo keeps.
     Solo,
@@ -204,6 +206,9 @@ pub struct Painter<'a> {
     /// Whether cells get bars: the user wants them (`f`) and the grid has
     /// room for glyphs (not in dense mode).
     bars: bool,
+    /// Whether glibc's malloc allocated the blocks, so that what it takes for
+    /// them is known.
+    chunks: bool,
     bytes_per_cell: u64,
     shades: Shades,
     /// Names of the objects seen by [`Painter::class_of`], by class key.
@@ -247,6 +252,7 @@ impl<'a> Painter<'a> {
             view,
             shading: residency_shown(app),
             bars: app.grid.bars && !app.grid.dense,
+            chunks: view.heap().in_glibc_chunks(),
             bytes_per_cell,
             shades: Shades::new(app.truecolor),
             objects: RefCell::new(HashMap::new()),
@@ -368,12 +374,33 @@ impl<'a> Painter<'a> {
     /// for the chosen blocks shows their share (`kept`, in bytes): a cell
     /// they barely touch is kept too, with a low bar.
     fn fill(&self, cell: &CellSummary, hue: &Hue, kept: Option<u64>) -> Fill {
-        if let Some(bytes) = kept {
-            return Fill { level: FillLevel::of(bytes as f64 / self.bytes_per_cell as f64), of: FillOf::Solo };
-        }
+        let live = cell.heap.allocated;
+        let taken = if !self.chunks || live == 0 {
+            live
+        } else if self.is_taken(cell) {
+            self.bytes_per_cell
+        } else {
+            cell.heap.taken
+        };
         let heap = cell.heap_like && !cell.unknown && !matches!(hue, Hue::Bloat | Hue::Shrank);
-        let (of, bytes) = if heap { (FillOf::LiveBlocks, cell.heap.allocated) } else { (FillOf::Mapped, cell.mapped) };
+        let (of, bytes) = match kept {
+            // Their part of what malloc takes for all blocks of the cell.
+            Some(bytes) if live > 0 => {
+                let part = u128::from(bytes) * u128::from(taken) / u128::from(live);
+                (FillOf::Solo, part as u64)
+            }
+            Some(bytes) => (FillOf::Solo, bytes),
+            None if heap => (FillOf::LiveBlocks, taken),
+            None => (FillOf::Mapped, cell.mapped),
+        };
         Fill { level: FillLevel::of(bytes as f64 / self.bytes_per_cell as f64), of }
+    }
+
+    /// Whether glibc's malloc took all of the cell for live blocks. It can
+    /// have, though the cell holds no byte of one: at 16 bytes a cell, what
+    /// malloc rounds a block up to fills a cell.
+    fn is_taken(&self, cell: &CellSummary) -> bool {
+        self.chunks && fills(cell.heap.taken, self.bytes_per_cell)
     }
 
     /// In the heap modes: what the blocks of the cell are, or why it has
@@ -469,7 +496,7 @@ impl<'a> Painter<'a> {
             return Hue::UnknownHeap;
         }
         // Free in the allocator, yet in RAM.
-        if cell.heap_like && h.known_free > 0 && cell.pages.resident() > 0 {
+        if cell.heap_like && h.known_free > 0 && cell.pages.resident() > 0 && !self.is_taken(cell) {
             return Hue::Bloat;
         }
         // Outside the allocator, memory a traced call mapped is the code's
@@ -735,7 +762,8 @@ mod tests {
         app.color_mode = ColorMode::Site;
         let look = Painter::new(&app).look(ARENA, &cell).unwrap();
         assert_eq!(site_of(&look.hue), "Small::make()", "its two stacks count together");
-        assert_eq!(look.fill, Some(Fill { level: FillLevel::Half, of: FillOf::LiveBlocks }));
+        let of = FillOf::LiveBlocks;
+        assert_eq!(look.fill, Some(Fill { level: FillLevel::ThreeQuarters, of }), "malloc takes 3440 of 4096 bytes");
         app.color_mode = ColorMode::Thread;
         let look = Painter::new(&app).look(ARENA, &cell).unwrap();
         assert!(matches!(look.hue, Hue::Thread { tid: 1, .. }), "{:?}", look.hue);
@@ -751,10 +779,10 @@ mod tests {
         };
         let look = solo(&mut app, Solo::Site("Small::make()".into()));
         assert_eq!(site_of(&look.hue), "Small::make()");
-        assert_eq!(look.fill, Some(Fill { level: FillLevel::Less, of: FillOf::Solo }), "1920 of 4096 bytes");
+        assert_eq!(look.fill, Some(Fill { level: FillLevel::Half, of: FillOf::Solo }), "2243 of 4096 bytes");
         let look = solo(&mut app, Solo::Site("Big::make()".into()));
         assert_eq!(site_of(&look.hue), "Big::make()", "kept, though another site holds more");
-        assert_eq!(look.fill, Some(Fill { level: FillLevel::Less, of: FillOf::Solo }), "1024 of 4096 bytes");
+        assert_eq!(look.fill, Some(Fill { level: FillLevel::Less, of: FillOf::Solo }), "1196 of 4096 bytes");
         let look = solo(&mut app, Solo::Site("Other::make()".into()));
         assert_eq!((look.hue, look.fill.map(|f| f.of)), (Hue::SoloOther, Some(FillOf::LiveBlocks)));
         // By thread: the cell holds a block of thread 2, colored by its
@@ -764,6 +792,73 @@ mod tests {
         app.color_mode = ColorMode::Size;
         let look = solo(&mut app, Solo::Site("Small::make()".into()));
         assert_eq!(look.hue, Hue::Sized(SizeClass::of(64)), "the size of the largest block kept");
+    }
+
+    /// A heap in RAM with blocks of `size` bytes, one every `apart` bytes, and
+    /// how the painter draws the cell of `bytes` bytes at `at`.
+    fn drawn_among_blocks(size: u64, apart: u64, at: u64, bytes: u64) -> Look {
+        let mut app = App::new(TargetSummary::default());
+        app.color_mode = ColorMode::Site;
+        app.grid.bytes_per_cell = bytes;
+        let perms = Perms::parse("rw-p").unwrap();
+        let name: Arc<str> = "[heap]".into();
+        let kind = classify(perms, 0, Some(&name));
+        let (start, end) = (ARENA, ARENA + 0x21000);
+        let vma = Vma { start, end, perms, offset: 0, dev: (0, 0), inode: 0, name: Some(name), kind };
+        let agent = |ts_ns, body| Event { ts_ns, tid: 1, src: Source::Agent, body };
+        app.apply_live(Event::new(1, Source::ProcPoll, Body::map(vma)));
+        app.apply_live(agent(1, Body::HeapTraced { from_start: true }));
+        for block in (ARENA + 16..ARENA + 0x8000).step_by(apart as usize) {
+            // Each takes the place of a larger block that was freed.
+            let longer = apart - 8;
+            app.apply_live(agent(2, Body::Alloc { addr: block, size: longer, stack: 1 }));
+            app.apply_live(agent(3, Body::Free { addr: block, size: None, stack: 1 }));
+            app.apply_live(agent(4, Body::Alloc { addr: block, size, stack: 1 }));
+        }
+        let cell = CellSummary {
+            mapped: bytes,
+            dominant: Some(mlv_core::VmaKind::Heap as u64),
+            mappings: 1,
+            owner: Some(ARENA),
+            heap: app.view().heap().summary(at, at + bytes),
+            heap_like: true,
+            pages: PageCounts { known: 1, present: 1, ..Default::default() },
+            ..Default::default()
+        };
+        Painter::new(&app).look(at, &cell).unwrap()
+    }
+
+    /// malloc puts a header before each block and rounds its size up. Nothing
+    /// of a page full of small blocks is free: its bar is full, not lower by
+    /// the share of those bytes.
+    #[test]
+    fn what_malloc_adds_to_a_block_is_not_drawn_as_free() {
+        let full = Some(Fill { level: FillLevel::Full, of: FillOf::LiveBlocks });
+        for bytes in [64, 1024, 4096, 16384] {
+            assert_eq!(
+                drawn_among_blocks(24, 32, ARENA + 0x1000, bytes).fill,
+                full,
+                "blocks of 24 bytes, {bytes} a cell"
+            );
+        }
+        // With 32 bytes free between two blocks, the page is not full.
+        let half = Some(Fill { level: FillLevel::Half, of: FillOf::LiveBlocks });
+        assert_eq!(drawn_among_blocks(24, 64, ARENA + 0x1000, 4096).fill, half);
+        // Another allocator, which keeps its blocks side by side.
+        assert_eq!(drawn_among_blocks(64, 64, ARENA + 0x1000, 4096).fill, full);
+        assert_eq!(drawn_among_blocks(40, 40, ARENA + 0x1000, 4096).fill, full);
+    }
+
+    /// The last bytes of a chunk can have held a block before. They are free
+    /// only where malloc can give them out.
+    #[test]
+    fn the_padding_of_a_block_is_not_bloat() {
+        // A block of 8 bytes in a chunk of 32: the last 16 bytes hold nothing.
+        let look = drawn_among_blocks(8, 32, ARENA + 0x1020, 16);
+        assert_eq!(look.hue, Hue::NoBlock);
+        // A chunk of 32 bytes in the place of one of 64: the rest is free.
+        let look = drawn_among_blocks(8, 64, ARENA + 0x1030, 16);
+        assert_eq!(look.hue, Hue::Bloat);
     }
 
     #[test]

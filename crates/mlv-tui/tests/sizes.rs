@@ -414,7 +414,7 @@ fn sites_and_stats_cut_no_value_short() {
     assert!(sites.contains("selected: trend ") && sites.contains(" · allocs 2 "), "{sites}");
     app.tab = Tab::Stats;
     let stats = rows(&mut app, 80, 24).join("\n");
-    assert!(stats.contains(" not shown: usable · blocks · free · largest free "), "{stats}");
+    assert!(stats.contains(" not shown: usable · overhead · free · largest free "), "{stats}");
 }
 
 /// A title too long for a narrow terminal loses whole parts, and a list of

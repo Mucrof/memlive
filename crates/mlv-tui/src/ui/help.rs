@@ -141,7 +141,7 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         channel(
             "bar",
             "How much of it is mapped: █ all ▆ ¾ ▄ ½ ▂ less. In the heap, the bar shows how much of it is in live \
-             blocks, if memlive traces allocations.",
+             blocks, if memlive traces allocations. That includes the few bytes that malloc adds to each block.",
         ),
         text(
             "The legend explains every color on the screen and highlights the one under the cursor. The line 'looks' \
@@ -363,9 +363,10 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         ),
         key(
             "Stats tab",
-            "Shows the memory of each arena: live, free, in RAM, bloat (freed but still in RAM), fragmentation, and \
-             trim, which is how much malloc_trim(0) would have given back at the latest heap walk (W). The lines \
-             above the table show what memlive itself costs: its CPU time, its memory and its rewind buffer.",
+            "Shows the memory of each arena: live, overhead (what malloc adds to the blocks), free, in RAM, bloat \
+             (free but still in RAM), fragmentation, and trim, which is how much malloc_trim(0) would have given \
+             back at the latest heap walk (W). The lines above the table show what memlive itself costs: its CPU \
+             time, its memory and its rewind buffer.",
         ),
         key(
             "Malloc tab: ↑ ↓",

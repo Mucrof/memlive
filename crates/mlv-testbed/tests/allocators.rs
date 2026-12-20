@@ -148,6 +148,8 @@ fn phases(name: &str, t: &mut Testbed, rx: &Receiver<Message>, snapshots: bool, 
             heap.frees_of_unknown
         );
         assert_eq!(p.model.lost_events(), 0, "{name}: calls were lost");
+        // What glibc takes for a block does not hold for its blocks.
+        assert!(!heap.in_glibc_chunks(), "{name}: its blocks are taken for glibc's");
         if from_start {
             assert_eq!(heap.frees_of_unknown, 0, "{name}: a free named a block whose allocation was not seen");
         }

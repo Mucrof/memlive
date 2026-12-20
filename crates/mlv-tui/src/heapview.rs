@@ -7,10 +7,10 @@ use std::sync::Arc;
 
 use mlv_core::Model;
 use mlv_core::arena::ArenaId;
+use mlv_core::chunks::ArenaUse;
 use mlv_core::heap::{Allocation, FastMap, Heap, HeapError, HeapErrorKind, HeldBy, Lifetimes, StackId, holding_thread};
 
 use crate::history::Trend;
-use mlv_core::pages::PAGE_SIZE;
 use mlv_core::site::SiteRule;
 use mlv_core::stacks::SourceRef;
 
@@ -652,32 +652,18 @@ pub struct ArenaRow {
     pub id: ArenaId,
     pub start: u64,
     pub end: u64,
-    /// Bytes mapped with access (the reserved, inaccessible part of an arena
-    /// does not count).
-    pub usable: u64,
-    pub resident: u64,
-    pub live: u64,
-    pub blocks: u64,
-    /// The largest stretch without a live block.
-    pub largest_free: u64,
+    pub used: ArenaUse,
+    /// Whether glibc's malloc allocated the blocks, so that what it takes for
+    /// them is known. Otherwise that counts as free.
+    pub chunks: bool,
     /// Whether the arena existed before tracing: its live figures miss the
     /// blocks allocated before.
     pub partly_unknown: bool,
 }
 
 impl ArenaRow {
-    fn new(id: ArenaId) -> ArenaRow {
-        ArenaRow {
-            id,
-            start: u64::MAX,
-            end: 0,
-            usable: 0,
-            resident: 0,
-            live: 0,
-            blocks: 0,
-            largest_free: 0,
-            partly_unknown: false,
-        }
+    fn new(id: ArenaId, chunks: bool) -> ArenaRow {
+        ArenaRow { id, start: u64::MAX, end: 0, used: ArenaUse::default(), chunks, partly_unknown: false }
     }
 
     pub fn name(&self) -> String {
@@ -689,20 +675,21 @@ impl ArenaRow {
         self.id == ArenaId::OnTheirOwn
     }
 
-    pub fn free(&self) -> u64 {
-        self.usable.saturating_sub(self.live)
+    /// What malloc takes besides the bytes asked for, where that is known.
+    pub fn overhead(&self) -> Option<u64> {
+        self.chunks.then(|| self.used.overhead())
     }
 
     /// Free but still in RAM: resident pages beyond what live blocks need.
     pub fn bloat(&self) -> u64 {
-        self.resident.saturating_sub(self.live)
+        self.used.resident.saturating_sub(self.used.usable - self.used.free)
     }
 
     /// External fragmentation: the share of free memory not in the largest
     /// free extent (0% when all free memory is in one piece).
     pub fn fragmentation(&self) -> f64 {
-        let free = self.free();
-        if free == 0 || self.standalone() { 0.0 } else { 1.0 - self.largest_free.min(free) as f64 / free as f64 }
+        let ArenaUse { free, largest_free, .. } = self.used;
+        if free == 0 || self.standalone() { 0.0 } else { 1.0 - largest_free.min(free) as f64 / free as f64 }
     }
 }
 
@@ -711,8 +698,9 @@ impl ArenaRow {
 /// apart (the map's arena colors use the same).
 pub fn arena_rows(model: &Model) -> Vec<ArenaRow> {
     let heap = model.heap();
+    let chunks = heap.in_glibc_chunks();
     let mut rows: Vec<ArenaRow> = Vec::new();
-    let mut large = ArenaRow::new(ArenaId::OnTheirOwn);
+    let mut large = ArenaRow::new(ArenaId::OnTheirOwn, chunks);
     for v in model.vmas() {
         let Some(id) = model.arena_of(v) else { continue };
         let row = if id == ArenaId::OnTheirOwn {
@@ -721,34 +709,17 @@ pub fn arena_rows(model: &Model) -> Vec<ArenaRow> {
             match rows.iter().position(|r| r.id == id) {
                 Some(i) => &mut rows[i],
                 None => {
-                    rows.push(ArenaRow::new(id));
+                    rows.push(ArenaRow::new(id, chunks));
                     rows.last_mut().expect("just pushed")
                 }
             }
         };
         row.start = row.start.min(v.start);
         row.end = row.end.max(v.end);
-        row.usable += if v.perms.is_none() { 0 } else { v.len() };
-        row.resident += model.residency().counts(v.start, v.end).present * PAGE_SIZE;
-        row.live += heap.allocated_in(v.start, v.end);
-        row.blocks += heap.overlapping(v.start, v.end).count() as u64;
+        row.used.add(&model.arena_use(v, id, chunks));
         row.partly_unknown |= !heap.is_fresh(v.start, v.end);
     }
-    // Largest free extent: the longest stretch of an arena's usable memory
-    // between live blocks.
-    for r in rows.iter_mut() {
-        let mut largest = 0u64;
-        for v in model.overlapping(r.start, r.end).filter(|v| !v.perms.is_none()) {
-            let mut pos = v.start;
-            for (a, al) in heap.overlapping(v.start, v.end) {
-                largest = largest.max(a.saturating_sub(pos));
-                pos = pos.max(a + al.size);
-            }
-            largest = largest.max(v.end.saturating_sub(pos));
-        }
-        r.largest_free = largest;
-    }
-    if large.blocks > 0 {
+    if large.used.blocks > 0 {
         rows.push(large);
     }
     rows
@@ -972,6 +943,7 @@ pub fn sites_lines_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mlv_core::pages::PAGE_SIZE;
     use mlv_core::{Body, Event, Source};
 
     fn traced(events: Vec<(u32, Body)>) -> Model {

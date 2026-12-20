@@ -455,7 +455,7 @@ fn flashes_and_ghosts() {
 /// blocks lie as glibc cuts chunks one after another, each block 16 bytes
 /// into its chunk, in an arena traced from the program's start: two blocks
 /// of one site side by side stay apart, a block whose last 8 bytes share a
-/// cell with the next chunk's header ends in a lower bar, a block spans two
+/// cell with the next chunk's header ends in a full bar, a block spans two
 /// rows, and a freed chunk between two blocks shows as free memory in RAM.
 /// The header names the stop, the ruler counts bytes in hex, and the legend
 /// names block edges.

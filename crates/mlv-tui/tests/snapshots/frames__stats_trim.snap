@@ -20,12 +20,12 @@ styles, 256 colors:
 04|┌ stats · 71.1K live in 45 blocks · 49 allocations, 4 frees · 0 frees of unknown blocks · 0 missed frees ──────────────┐
   24  50a4×120
   256 50a4×120
-05|│arena                       usable    in RAM    live      blocks   free      bloat     trim      largest free  frag   │
+05|│arena                     usable   in RAM   live     overhead  blocks   free     bloat    trim     largest free  frag │
   24  50a4×1 82f8×118 50a4×1
   256 50a4×1 82f8×118 50a4×1
-06|│main arena (brk heap) *     132K      64K       26.9K     24       105.1K    37.1K     12K       52.0K         51%    │
+06|│main arena (brk heap) *   132K     64K      26.9K    384B      24       104.8K   36.8K    12K      52.0K         50%  │
   24  50a4×1 d245×118 50a4×1
   256 50a4×1 d245×118 50a4×1
-07|│arena at 0x7f0000000000 *   132K      96K       44.2K     21       87.8K     51.8K     0B        20K           77%    │
+07|│arena at 0x7f0000000000 * 132K     96K      44.2K    320B      21       87.5K    51.5K    0B       20.0K         77%  │
   24  50a4×1 d245×118 50a4×1
   256 50a4×1 d245×118 50a4×1

@@ -20,8 +20,10 @@
 //! the headers of free chunks and of blocks from before tracing too.
 
 use mlv_core::Model;
+use mlv_core::chunks::{ALIGNMENT, MIN_CHUNK, WORD, chunk_for};
 use mlv_core::heap::{Allocation, Heap};
 use mlv_core::pages::PAGE_SIZE;
+use mlv_core::walk::CHUNK_HEADER as HEADER;
 
 /// Set in a chunk's size word when the chunk before it is in use.
 const PREV_INUSE: u64 = 1;
@@ -29,24 +31,10 @@ const PREV_INUSE: u64 = 1;
 const IS_MMAPPED: u64 = 2;
 /// The flag bits of a size word.
 const SIZE_BITS: u64 = 7;
-/// Bytes of a word, glibc's `SIZE_SZ`.
-const WORD: u64 = 8;
-/// Bytes from a chunk's start to its block's.
-const HEADER: u64 = 16;
-/// The smallest chunk on 64-bit systems.
-const MIN_CHUNK: u64 = 32;
-/// glibc aligns chunks and their sizes to this on x86-64 and on aarch64.
-const ALIGNMENT: u64 = 16;
 /// Most chunks one walk steps through: about the chunks a screen of the
 /// hex view can show, many times over. Every step goes at least
 /// [`MIN_CHUNK`] bytes forward, so a walk ends anyway at the range's end.
 const MAX_STEPS: usize = 4096;
-
-/// The chunk size glibc gives a request of `size` bytes: room for the
-/// request and the size word, aligned, and at least [`MIN_CHUNK`].
-fn chunk_for(size: u64) -> u64 {
-    size.saturating_add(WORD + ALIGNMENT - 1).max(MIN_CHUNK) & !(ALIGNMENT - 1)
-}
 
 /// Whether `field`, the word before a block of `size` bytes, is the size
 /// word of a chunk that holds the block and ends within `room` bytes of

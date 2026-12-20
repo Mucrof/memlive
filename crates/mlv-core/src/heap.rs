@@ -26,6 +26,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::chunks::{ALIGNMENT, MIN_CHUNK, chunk_for, taken};
 use crate::pages::{PAGE_SIZE, RangeSet};
 use crate::site::SiteRule;
 use crate::stacks::{FrameName, Names, StackRef, StackTable};
@@ -313,6 +314,34 @@ fn page_bytes(al: &Allocation) -> u32 {
     al.size.clamp(1, PAGE_SIZE) as u32
 }
 
+/// What malloc takes for the blocks of a page: their chunks, and what lies
+/// between two of them and has no room for a chunk ([`between`]). The last
+/// one's chunk can end a few bytes into the next page: they count in the page
+/// of its block, so that the pages of a heap add up to what its blocks take.
+fn page_taken(blocks: &[(u64, Allocation)]) -> u32 {
+    let chunks: u32 = blocks.iter().map(|(_, al)| chunk_for(al.size) as u32).sum();
+    chunks + blocks.windows(2).map(|two| between(&two[0], &two[1])).sum::<u32>()
+}
+
+/// The bytes between the chunk of the block `a` and the block `b` after it, if
+/// they are too few for a chunk: malloc gave them out with `a`.
+#[inline]
+fn between(a: &(u64, Allocation), b: &(u64, Allocation)) -> u32 {
+    let gap = b.0.saturating_sub(a.0.saturating_add(chunk_for(a.1.size)));
+    if gap < MIN_CHUNK { gap as u32 } else { 0 }
+}
+
+/// What the block at `i` makes of [`page_taken`] of `blocks`: as much more than
+/// without it, and as much less.
+#[inline]
+fn taken_by(blocks: &[(u64, Allocation)], i: usize) -> (u32, u32) {
+    let b = &blocks[i];
+    let (before, after) = (i.checked_sub(1).map(|i| &blocks[i]), blocks.get(i + 1));
+    let gaps = before.map_or(0, |a| between(a, b)) + after.map_or(0, |c| between(b, c));
+    let without = if let (Some(a), Some(c)) = (before, after) { between(a, c) } else { 0 };
+    (chunk_for(b.1.size) as u32 + gaps, without)
+}
+
 /// The bytes of the block at `addr` inside `[start, end)`, as
 /// [`Heap::summary`] counts them. A block of 0 bytes (malloc(0)) counts as
 /// one, as page records count it, so that a range shows the same at every
@@ -362,6 +391,8 @@ struct RichPage {
     blocks: Vec<(u64, Allocation)>,
     /// Bytes of the blocks.
     bytes: u32,
+    /// Bytes malloc takes for them ([`chunk_for`]).
+    taken: u32,
     /// The block with the most bytes, whose age or size colors the page in
     /// those modes: its stack, thread and bytes, by which
     /// [`Heap::largest_block`] finds it among the blocks.
@@ -474,7 +505,8 @@ impl<'de> Deserialize<'de> for Page {
             _ => {
                 let free_bytes = r.free.iter().map(|&(lo, hi)| u32::from(hi.saturating_sub(lo))).sum();
                 let top = (r.top_stack, r.top_tid, r.top_bytes);
-                let mut rich = RichPage { blocks, bytes: r.bytes, top, free: r.free, free_bytes };
+                let taken = page_taken(&blocks);
+                let mut rich = RichPage { blocks, bytes: r.bytes, taken, top, free: r.free, free_bytes };
                 // A page of one block stored no summary of its own.
                 if rich.blocks.len() < 2 {
                     rich.bytes = rich.blocks.iter().map(|(_, al)| page_bytes(al)).sum();
@@ -665,6 +697,8 @@ struct PageGroup {
 struct Sums {
     /// Bytes of the pages' own live blocks ([`Page::bytes`]).
     bytes: u32,
+    /// Bytes malloc takes for them ([`Page::taken`]).
+    taken: u32,
     /// The pages' own live blocks.
     blocks: u32,
     /// Bytes of the pages' free ranges. The pages known to be free from end
@@ -680,6 +714,7 @@ struct Sums {
 #[derive(Clone, Copy, Debug, Default)]
 struct Share {
     bytes: u32,
+    taken: u32,
     blocks: u32,
     free: u32,
     top: u32,
@@ -692,11 +727,15 @@ impl Share {
             Page::Bare(_) => Share::default(),
             Page::One(_, (_, al)) => {
                 let bytes = page_bytes(al);
-                Share { bytes, blocks: 1, free: 0, top: bytes }
+                Share { bytes, taken: chunk_for(al.size) as u32, blocks: 1, free: 0, top: bytes }
             }
-            Page::Rich(_, r) => {
-                Share { bytes: r.bytes, blocks: r.blocks.len() as u32, free: r.free_bytes, top: r.top.2 }
-            }
+            Page::Rich(_, r) => Share {
+                bytes: r.bytes,
+                taken: r.taken,
+                blocks: r.blocks.len() as u32,
+                free: r.free_bytes,
+                top: r.top.2,
+            },
         }
     }
 }
@@ -750,6 +789,7 @@ impl PageGroup {
     fn settle(&mut self, slot: u8, before: Share, after: Share) {
         let s = &mut self.sums;
         s.bytes = s.bytes - before.bytes + after.bytes;
+        s.taken = s.taken - before.taken + after.taken;
         s.blocks = s.blocks - before.blocks + after.blocks;
         s.free = s.free - before.free + after.free;
         if after.top > s.top || (after.top > 0 && after.top == s.top && slot < s.top_slot) {
@@ -1081,11 +1121,33 @@ struct LargeBlocks {
     giants: BTreeMap<u64, u64>,
 }
 
+/// What blocks across pages hold of a range.
+#[derive(Clone, Copy, Debug, Default)]
+struct LargePart {
+    bytes: u64,
+    taken: u64,
+    starts: u64,
+}
+
+impl LargePart {
+    /// Counts the part in `[start, end)` of the block of `size` bytes at
+    /// `addr`.
+    fn count(&mut self, addr: u64, size: u64, start: u64, end: u64) {
+        let part = (addr + size).min(end) - addr.max(start);
+        self.bytes += part;
+        self.taken += part + past_end(addr, size, addr + size <= end);
+        self.starts += u64::from(addr >= start);
+    }
+}
+
 /// What the blocks shorter than a group hold of one group.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct LargeSums {
     /// Their bytes in the group.
     bytes: u64,
+    /// Bytes malloc takes there for them: what it takes past a block's end
+    /// counts in the group where the block ends.
+    taken: u64,
     /// How many of them start in the group.
     starts: u32,
     /// The longest of those that start in the group, by its length and its
@@ -1139,6 +1201,12 @@ fn across_pages(addr: u64, al: &Allocation) -> Option<u64> {
     ((end - 1) / PAGE_SIZE > addr / PAGE_SIZE).then_some(end)
 }
 
+/// What malloc takes past the end of the block of `size` bytes at `addr`, for
+/// the range that holds that end (`here`).
+fn past_end(addr: u64, size: u64, here: bool) -> u64 {
+    if here { taken(addr, size) - size } else { 0 }
+}
+
 impl LargeBlocks {
     fn insert(&mut self, addr: u64, al: Allocation) {
         if let Some(old) = self.blocks.insert(addr, al) {
@@ -1154,6 +1222,7 @@ impl LargeBlocks {
             let sums = self.groups.entry(g).or_default();
             let part = end.min(base + GROUP_BYTES) - addr.max(base);
             sums.bytes += part;
+            sums.taken += part + past_end(addr, al.size, end <= base + GROUP_BYTES);
             sums.held.add(&al, part as u32);
             if addr >= base {
                 sums.starts += 1;
@@ -1185,6 +1254,7 @@ impl LargeBlocks {
             let Some(sums) = self.groups.get_mut(&g) else { continue };
             let part = end.min(base + GROUP_BYTES) - addr.max(base);
             sums.bytes -= part;
+            sums.taken -= part + past_end(addr, size, end <= base + GROUP_BYTES);
             sums.held.remove(al, part as u32);
             if addr >= base {
                 sums.starts -= 1;
@@ -1215,30 +1285,36 @@ impl LargeBlocks {
         before.into_iter().chain(self.giants.range(start..end.max(start))).map(|(a, e)| (*a, *e))
     }
 
-    /// The blocks' bytes in `[start, end)`, and how many of them start
-    /// there.
-    fn in_range(&self, start: u64, end: u64) -> (u64, u64) {
-        let direct = |start: u64, end: u64, giants: bool| {
-            self.overlapping(start, end, giants)
-                .fold((0, 0), |(b, n), (a, al)| (b + (a + al.size).min(end) - a.max(start), n + (a >= start) as u64))
+    /// The blocks' part in `[start, end)`: their bytes there, what malloc
+    /// takes for them, and how many of them start there.
+    fn in_range(&self, start: u64, end: u64) -> LargePart {
+        let mut all = LargePart::default();
+        let direct = |all: &mut LargePart, start: u64, end: u64, giants: bool| {
+            for (a, al) in self.overlapping(start, end, giants) {
+                all.count(a, al.size, start, end);
+            }
         };
         if self.blocks.is_empty() || start >= end {
-            return (0, 0);
+            return all;
         }
-        let Some((first, last)) = whole_units(start, end, GROUP_BYTES) else { return direct(start, end, true) };
+        let Some((first, last)) = whole_units(start, end, GROUP_BYTES) else {
+            direct(&mut all, start, end, true);
+            return all;
+        };
         // The parts of the range before and after its whole groups, then
         // the whole groups by their sums, then the giants over it all.
         let (from, to) = (first * GROUP_BYTES, last * GROUP_BYTES);
-        let (mut bytes, mut starts) = direct(start, from, false);
-        let (b, n) = direct(to, end, false);
-        (bytes, starts) = (bytes + b, starts + n);
+        direct(&mut all, start, from, false);
+        direct(&mut all, to, end, false);
         for sums in self.groups.range(first..last).map(|(_, s)| s) {
-            (bytes, starts) = (bytes + sums.bytes, starts + u64::from(sums.starts));
+            all.bytes += sums.bytes;
+            all.taken += sums.taken;
+            all.starts += u64::from(sums.starts);
         }
         for (a, e) in self.giants_in(start, end) {
-            (bytes, starts) = (bytes + e.min(end) - a.max(start), starts + (a >= start) as u64);
+            all.count(a, e - a, start, end);
         }
-        (bytes, starts)
+        all
     }
 
     /// The block with the most bytes in `[start, end)`, the first of equals:
@@ -1331,6 +1407,15 @@ impl Page {
         }
     }
 
+    /// Bytes malloc takes for the page's own live blocks.
+    fn taken(&self) -> u32 {
+        match self {
+            Page::Bare(_) => 0,
+            Page::One(_, (_, al)) => chunk_for(al.size) as u32,
+            Page::Rich(_, r) => r.taken,
+        }
+    }
+
     /// The stack, thread and bytes of the block with the most bytes.
     fn top(&self) -> (StackId, u32, u32) {
         match self {
@@ -1367,8 +1452,9 @@ impl Page {
         if !matches!(self, Page::Rich(..)) {
             let meta = *self.meta();
             let blocks = self.blocks().to_vec();
-            let (bytes, top) = (self.bytes(), self.top());
-            *self = Page::Rich(meta, Box::new(RichPage { blocks, bytes, top, free: Vec::new(), free_bytes: 0 }));
+            let (bytes, taken, top) = (self.bytes(), self.taken(), self.top());
+            let page = RichPage { blocks, bytes, taken, top, free: Vec::new(), free_bytes: 0 };
+            *self = Page::Rich(meta, Box::new(page));
         }
         match self {
             Page::Rich(_, r) => r,
@@ -1406,6 +1492,8 @@ impl Page {
             r.top = (b.1.stack, b.1.tid, bb);
         }
         r.blocks.insert(i, b);
+        let (more, less) = taken_by(&r.blocks, i);
+        r.taken = r.taken + more - less;
     }
 
     /// Takes out the block at position `i`, and out of `held`, its group's.
@@ -1419,6 +1507,8 @@ impl Page {
             return b;
         }
         let r = self.rich();
+        let (more, less) = taken_by(&r.blocks, i);
+        r.taken = r.taken + less - more;
         let b = r.blocks.remove(i);
         let bb = page_bytes(&b.1);
         held.remove(&b.1, bb);
@@ -1576,7 +1666,13 @@ fn by_address<'h>(
 /// the interface knows which stacks share a site's name.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HeapSummary {
+    /// Bytes of live blocks, as the program asked for them.
     pub allocated: u64,
+    /// Bytes glibc's malloc takes for those blocks (see [`crate::chunks`]),
+    /// which holds where it allocated them ([`Heap::in_glibc_chunks`]). Exact
+    /// for a range within a page. The sums of whole pages miss 16 bytes where a
+    /// chunk has them to spare and the next block is in another page.
+    pub taken: u64,
     pub count: u64,
     /// Bytes the allocator is known to have free (freed after tracing began).
     pub known_free: u64,
@@ -2153,26 +2249,50 @@ impl Heap {
         if end - start >= PAGE_SIZE && start.is_multiple_of(PAGE_SIZE) {
             // The pages the range touches, whole.
             let pages_end = end.div_ceil(PAGE_SIZE).saturating_mul(PAGE_SIZE);
-            (s.allocated, s.count) = self.pages.fold(
+            (s.allocated, s.taken, s.count) = self.pages.fold(
                 start,
                 pages_end,
-                (0, 0),
-                |(b, n), _, g| (b + u64::from(g.sums.bytes), n + u64::from(g.sums.blocks)),
-                |(b, n), _, p| (b + u64::from(p.bytes()), n + p.blocks().len() as u64),
+                (0, 0, 0),
+                |(b, t, n), _, g| {
+                    (b + u64::from(g.sums.bytes), t + u64::from(g.sums.taken), n + u64::from(g.sums.blocks))
+                },
+                |(b, t, n), _, p| (b + u64::from(p.bytes()), t + u64::from(p.taken()), n + p.blocks().len() as u64),
             );
             // Blocks across pages, by their part in the range.
-            let (bytes, starts) = self.large.in_range(start, end);
-            s.allocated += bytes;
-            s.count += starts;
+            let large = self.large.in_range(start, end);
+            s.allocated += large.bytes;
+            s.taken += large.taken;
+            s.count += large.starts;
+            // What is left has no room for a chunk.
+            if s.taken + MIN_CHUNK > end - start {
+                s.taken = end - start;
+            }
         } else {
+            // Where the chunk of the block before ends, which can be in the
+            // range when its block ends before it.
+            let chunk_of = |(a, al): (u64, &Allocation)| a.saturating_add(taken(a, al.size));
+            let mut chunk_end = self.prev_before(start).map_or(0, chunk_of);
+            let part = |from: u64, to: u64| to.min(end).saturating_sub(from.max(start));
+            s.taken = part(0, chunk_end);
             for (a, al) in self.overlapping(start, end) {
                 s.allocated += part_in(a, al, start, end);
                 if a >= start {
                     s.count += 1;
+                    // With the block before it, if there is no room for a chunk
+                    // between the two.
+                    let from = if a.saturating_sub(chunk_end) < MIN_CHUNK { chunk_end } else { a };
+                    chunk_end = chunk_of((a, al));
+                    s.taken += part(from, chunk_end);
                 }
+            }
+            // The same for the block after the range.
+            let next = chunk_end.saturating_add(MIN_CHUNK - ALIGNMENT);
+            if chunk_end < end && end <= next && self.block(next).is_some() {
+                s.taken += part(chunk_end, end);
             }
         }
         s.allocated = s.allocated.min(end - start);
+        s.taken = s.taken.min(end - start);
         s
     }
 
@@ -2257,8 +2377,12 @@ impl Heap {
                     return Err(format!("group {key:#x}, slot {slot}: {free} B free, said {}", page.free_bytes()));
                 }
                 let share = Share::of(page);
-                (want.bytes, want.blocks, want.free) =
-                    (want.bytes + share.bytes, want.blocks + share.blocks, want.free + share.free);
+                if share.taken != page_taken(page.blocks()) {
+                    let slot = page.meta().slot;
+                    return Err(format!("group {key:#x}, slot {slot}: malloc takes {} B there, said", share.taken));
+                }
+                (want.bytes, want.taken) = (want.bytes + share.bytes, want.taken + share.taken);
+                (want.blocks, want.free) = (want.blocks + share.blocks, want.free + share.free);
                 if share.top > want.top {
                     (want.top, want.top_slot) = (share.top, page.meta().slot);
                 }
@@ -2387,6 +2511,41 @@ impl Heap {
             },
         );
         whole + pieces
+    }
+
+    /// The first address in `[start, end)` known to be free in the allocator.
+    pub fn first_known_free(&self, start: u64, end: u64) -> Option<u64> {
+        if start >= end {
+            return None;
+        }
+        let whole = self.free_pages.within(start, end).next().map(|(s, _)| s);
+        let piece = self.pages.range(start / PAGE_SIZE..=(end - 1) / PAGE_SIZE).find_map(|(p, page)| {
+            let base = p * PAGE_SIZE;
+            page.free().iter().find(|&&(_, e)| base + u64::from(e) > start).map(|&(s, _)| base + u64::from(s))
+        });
+        whole.into_iter().chain(piece).min().map(|at| at.max(start)).filter(|&at| at < end)
+    }
+
+    /// Whether the live blocks lie where glibc's malloc could have put them:
+    /// each past the end of the chunk of the block before (see
+    /// [`crate::chunks`]). In the heap of another allocator many do not.
+    ///
+    /// Looks at some pages from all over the heap, so it takes as long for a
+    /// heap of any size. One pair of blocks in fifty may lie too close: a
+    /// block whose free was lost stays where newer blocks come to be.
+    pub fn in_glibc_chunks(&self) -> bool {
+        const GROUPS: usize = 32;
+        let groups = &self.pages.groups;
+        let (mut pairs, mut too_close) = (0u64, 0u64);
+        for g in groups.iter().step_by((groups.len() / GROUPS).max(1)) {
+            for page in g.pages.iter().step_by((g.pages.len() / 2).max(1)) {
+                for two in page.blocks().windows(2) {
+                    pairs += 1;
+                    too_close += u64::from(two[0].0.saturating_add(chunk_for(two[0].1.size)) > two[1].0);
+                }
+            }
+        }
+        too_close * 50 <= pairs
     }
 
     /// `[start, end)` is known to be free in the allocator. Whole pages go
@@ -3585,13 +3744,17 @@ mod tests {
     /// every large block under the range visited.
     fn summary_by_pages(h: &Heap, start: u64, end: u64) -> HeapSummary {
         let mut s = HeapSummary { known_free: known_free_by_pages(h, start, end), ..Default::default() };
-        if end - start >= PAGE_SIZE && start.is_multiple_of(PAGE_SIZE) {
+        let by_pages = end - start >= PAGE_SIZE && start.is_multiple_of(PAGE_SIZE);
+        if by_pages {
             for (_, p) in h.pages.range(start / PAGE_SIZE..end.div_ceil(PAGE_SIZE)) {
                 s.allocated += p.bytes() as u64;
+                s.taken += u64::from(page_taken(p.blocks()));
                 s.count += p.blocks().len() as u64;
             }
             for (a, al) in h.large_overlapping(start, end) {
                 s.allocated += (a + al.size).min(end) - a.max(start);
+                let ends_here = a + al.size <= end;
+                s.taken += if ends_here { a + taken(a, al.size) } else { end } - a.max(start);
                 s.count += (a >= start) as u64;
             }
         } else {
@@ -3599,9 +3762,23 @@ mod tests {
                 s.allocated += part_in(a, al, start, end);
                 s.count += (a >= start) as u64;
             }
+            s.taken = taken_by_blocks(h, start, end);
+        }
+        if by_pages && s.taken + 32 > end - start {
+            s.taken = end - start;
         }
         s.allocated = s.allocated.min(end - start);
+        s.taken = s.taken.min(end - start);
         s
+    }
+
+    /// What malloc takes of `[start, end)`, from the chunks of all blocks of
+    /// the heap, each up to the next where less than 32 bytes are between.
+    fn taken_by_blocks(h: &Heap, start: u64, end: u64) -> u64 {
+        let blocks: Vec<(u64, u64)> = h.allocations().map(|(a, al)| (a, a + taken(a, al.size))).collect();
+        let next = blocks.iter().skip(1).map(|b| b.0).chain([u64::MAX]);
+        let chunks = blocks.iter().zip(next).map(|(&(a, e), next)| (a, if next < e + 32 { next } else { e }));
+        chunks.map(|(a, e)| e.min(end).saturating_sub(a.max(start))).sum()
     }
 
     /// `known_free_in` as it was before groups kept sums.
@@ -3999,9 +4176,9 @@ mod tests {
         assert!(record(&[], &[(10, 20)], true).unwrap_err().contains("lists free ranges of its own"));
         record(&[(base, al(8)), (base + 8, al(0))], &[(100, 200), (4000, 4096)], false).unwrap();
         let summary = |bytes, top| {
-            let rich =
-                RichPage { blocks: vec![(base, al(8)), (base + 8, al(24))], bytes, top, free: vec![], free_bytes: 0 };
-            check_summary(&rich)
+            let blocks = vec![(base, al(8)), (base + 8, al(24))];
+            let taken = page_taken(&blocks);
+            check_summary(&RichPage { blocks, bytes, taken, top, free: vec![], free_bytes: 0 })
         };
         summary(32, (1, 1, 24)).unwrap();
         assert!(

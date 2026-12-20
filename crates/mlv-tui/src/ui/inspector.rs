@@ -441,8 +441,9 @@ fn block_lines(app: &App, start: u64, end: u64, width: usize, room: usize, limit
         return Vec::new();
     }
     let s = heap.summary(start, end);
+    let (overhead, free) = app.view().overhead_and_free(start, end);
     let mut lines = Vec::new();
-    if s.allocated == 0 && s.known_free == 0 && heap.pool_blocks_in(start, end).next().is_none() {
+    if s.allocated + s.known_free + overhead == 0 && heap.pool_blocks_in(start, end).next().is_none() {
         return lines;
     }
     // A cell small enough to list its blocks counts each block in it, also
@@ -451,10 +452,15 @@ fn block_lines(app: &App, start: u64, end: u64, width: usize, room: usize, limit
     // it, as its summary does.
     let count = if end - start <= BLOCK_LIST_MAX_CELL { heap.overlapping(start, end).count() as u64 } else { s.count };
     let blocks = if count == 1 { "1 block".to_string() } else { format!("{count} blocks") };
-    lines.push(kv(
-        "heap",
-        format!("{} in {blocks}, {} free", format_size_short(s.allocated), format_size_short(s.known_free)),
-    ));
+    let live = format!("{} in {blocks}", format_size_short(s.allocated));
+    let free = format!("{} free", format_size_short(free));
+    let rest = format!("{} overhead, {free}", format_size_short(overhead));
+    match (s.allocated, overhead) {
+        (_, 0) => lines.push(kv("heap", format!("{live}, {free}"))),
+        // Bytes that malloc keeps for itself, or what it rounds a block up to.
+        (0, _) => lines.push(kv("heap", rest)),
+        _ => lines.extend([kv("heap", live), kv("", rest)]),
+    }
     if end - start > BLOCK_LIST_MAX_CELL {
         lines.extend(mostly(app, start, end).map(|who| kv("mostly", clip(&who, width.saturating_sub(8)))));
         return lines;

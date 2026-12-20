@@ -506,7 +506,7 @@ fn nothing_claims_what_a_core_file_does_not_say() {
     // explained.
     const IN_RAM: [&str; 5] = [
         "in RAM: a core file does not say",
-        "not shown: in RAM · free · bloat · trim",
+        "not shown: in RAM · overhead · free · bloat · trim",
         "which pages were in RAM",
         "how much is in RAM, so bloat",
         "usable in RAM",
@@ -667,7 +667,7 @@ fn a_narrow_stats_tab_keeps_what_the_file_tells() {
     let header = s.lines().find(|l| l.contains("arena  ")).unwrap_or_else(|| panic!("{s}"));
     let columns: Vec<&str> = header.trim_matches('│').split("  ").map(str::trim).filter(|c| !c.is_empty()).collect();
     assert_eq!(columns, ["arena", "usable", "live", "blocks", "largest free", "frag"], "{s}");
-    assert!(s.contains("not shown: in RAM · free · bloat · trim"), "{s}");
+    assert!(s.contains("not shown: in RAM · overhead · free · bloat · trim"), "{s}");
     assert!(
         s.contains("it has only 10 MiB of 72 MiB")
             && s.contains("were called,│\n│ or who allocated a block and when. "),

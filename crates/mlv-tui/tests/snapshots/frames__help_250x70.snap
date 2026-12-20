@@ -89,7 +89,7 @@ styles, 256 colors:
 20|│    bar    How much of it is mapped: █ all ▆ ¾ ▄ ½ ▂ less. In the heap, the bar shows how much of it is in live                                                                                                                                         │
   24  50a4×1 4149×11 d245×237 50a4×1
   256 50a4×1 4149×11 d245×237 50a4×1
-21|│           blocks, if memlive traces allocations.                                                                                                                                                                                                       │
+21|│           blocks, if memlive traces allocations. That includes the few bytes that malloc adds to each block.                                                                                                                                           │
   24  50a4×1 d245×248 50a4×1
   256 50a4×1 d245×248 50a4×1
 22|│  The legend explains every color on the screen and highlights the one under the cursor. The line 'looks' in the                                                                                                                                        │

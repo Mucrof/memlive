@@ -550,7 +550,8 @@ pub(super) fn help_lines(app: &App, core: &CoreView, width: u16) -> Vec<Line<'st
 /// unknown.
 pub(super) fn arena_notes() -> Vec<Line<'static>> {
     [
-        " usable: memory that the program can use · live: blocks in use · free: usable minus live",
+        " usable: memory that the program can use · live: blocks in use · overhead: what malloc needs besides them · \
+         free: the rest",
         " largest free: the longest stretch without a live block · frag: how much of the free memory is outside that \
          stretch (0% = all free memory is in one piece)",
         " A core file does not say how much is in RAM, so bloat and trim are not known either",

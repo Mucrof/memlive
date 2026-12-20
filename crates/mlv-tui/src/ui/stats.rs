@@ -45,7 +45,8 @@ pub(super) fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
     let narrow = area.width < MIN_WIDTH_FOR_INSPECTOR;
     // What the walk found is numbers, whole at every width.
     let mut notes = vec![walk_line(app)];
-    notes.extend(if app.core.is_some() { arena_notes() } else { column_notes() });
+    let chunks = arenas.iter().all(|r| r.chunks);
+    notes.extend(if app.core.is_some() { arena_notes() } else { column_notes(chunks) });
     let notes = indented(notes, area.width);
     let [table_height, notes_height] = if narrow && !unwalked {
         let room = area.height.saturating_sub(own_height + losses_height + 1);
@@ -86,32 +87,35 @@ pub(super) fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
         .map(|r| {
             let cells = vec![
                 Line::from(format!("{}{}", r.name(), if r.partly_unknown { " *" } else { "" })),
-                Line::from(size(r.usable)),
-                Line::from(in_ram(r.resident)),
-                Line::from(size(r.live)),
-                Line::from(count_text(r.blocks, 8)),
-                Line::from(size(r.free())),
+                Line::from(size(r.used.usable)),
+                Line::from(in_ram(r.used.resident)),
+                Line::from(size(r.used.live)),
+                Line::from(r.overhead().map_or("?".into(), size)),
+                Line::from(count_text(r.used.blocks, 8)),
+                Line::from(size(r.used.free)),
                 Line::from(in_ram(r.bloat())),
                 Line::from(if r.standalone() { "-".into() } else { trim(r) }),
-                Line::from(if r.standalone() { "-".into() } else { size(r.largest_free) }),
+                Line::from(if r.standalone() { "-".into() } else { size(r.used.largest_free) }),
                 Line::from(if r.standalone() { "-".into() } else { format!("{:.0}%", 100.0 * r.fragmentation()) }),
             ];
             ListRow { cells, style: Style::new() }
         })
         .collect();
     // The columns that say "?" of every arena go first.
-    let [in_ram, bloat, trim] = if app.core.is_some() { [10, 11, 12] } else { [2, 3, 4] };
+    let [in_ram, bloat, trim] = if app.core.is_some() { [11, 12, 13] } else { [2, 3, 4] };
+    // All of them fit 120 columns.
     let columns = vec![
-        Column::new(0, "arena", 27, 25),
-        Column::new(7, "usable", 9, 7),
-        Column::new(in_ram, "in RAM", 9, 7),
-        Column::new(1, "live", 9, 7),
+        Column::new(0, "arena", 25, 25),
+        Column::new(7, "usable", 8, 7),
+        Column::new(in_ram, "in RAM", 8, 7),
+        Column::new(1, "live", 8, 7),
+        Column::new(10, "overhead", 9, 7),
         Column::new(6, "blocks", 8, 8),
-        Column::new(9, "free", 9, 7),
-        Column::new(bloat, "bloat", 9, 7),
-        Column::new(trim, "trim", 9, 7),
+        Column::new(9, "free", 8, 7),
+        Column::new(bloat, "bloat", 8, 7),
+        Column::new(trim, "trim", 8, 7),
         Column::new(8, "largest free", 13, 7),
-        Column::new(5, "frag", 6, 4),
+        Column::new(5, "frag", 5, 4),
     ];
     let t = heap.total();
     // Traced from the start, a free of an unknown block is a wrong one;
@@ -188,17 +192,23 @@ fn walk_line(app: &App) -> Line<'static> {
     Line::styled(walk, Style::new().fg(Color::White))
 }
 
-/// What the columns of the table mean.
-fn column_notes() -> Vec<Line<'static>> {
+/// What the columns of the table mean. With `chunks`, what malloc takes for a
+/// block is known.
+fn column_notes(chunks: bool) -> Vec<Line<'static>> {
+    let overhead = if chunks {
+        " overhead: what malloc needs besides the blocks: a header for each one, padding, and its own records · \
+         free: the rest"
+    } else {
+        " overhead: not known, because the program does not use glibc's malloc · free: usable minus live, so it \
+         includes the overhead"
+    };
     vec![
         Line::styled(
             " usable: memory that the program can use · in RAM: how much of it is in RAM · live: blocks in use",
             dim(),
         ),
-        Line::styled(
-            " free: usable minus live · bloat: memory that was freed but is still in RAM (in RAM minus live)",
-            dim(),
-        ),
+        Line::styled(overhead, dim()),
+        Line::styled(" bloat: free memory that is still in RAM", dim()),
         Line::styled(
             " trim: how much of the bloat malloc_trim(0) would have given back at the latest heap walk",
             dim(),
