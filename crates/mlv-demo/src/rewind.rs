@@ -1,4 +1,4 @@
-//! A peak that is over: going back to it.
+//! A memory spike that is over, and how to go back to it.
 
 use mlv_tui::app::Tab;
 use mlv_tui::history::Mode;
@@ -6,52 +6,53 @@ use mlv_tui::tour::{Ends, Scenario, Step, View};
 
 pub const SCENARIO: Scenario = Scenario {
     name: "rewind",
-    title: "A peak that is over: going back in time",
+    title: "Go back in time to a memory spike",
     follows_forks: false,
     steps: &[
         Step {
-            hint: "This program keeps 4 MiB of notes. Watch the RSS curve in the timeline, and go on: it makes a \
-                   report, in less than a second.",
+            hint: "This program keeps 4 MiB of notes. Watch the RSS graph in the timeline. Press `;` and the program \
+                   will create a report in less than a second.",
             view: View::Any,
             ends: Ends::Act,
         },
         Step {
-            hint: "A peak of 60 MiB, over before one could look at it. What was it? `t` shows the timeline on the \
-                   whole screen.",
+            hint: "Memory use jumped to 60 MiB and dropped again before you could look at it. What happened? Press \
+                   `t` to open the timeline in full screen.",
             view: View::Any,
             ends: Ends::Done(|app| app.time_view.is_some()),
         },
         Step {
-            hint: "The program marked the moment when its report was complete, with MLV_MARK of memlive.h. `\"` moves \
-                   the cursor back to that mark.",
+            hint: "When the report was ready, the program set a mark in the timeline, using MLV_MARK from memlive.h. \
+                   Press `\"` to move the cursor to that mark.",
             view: View::Timeline,
             ends: Ends::Done(|app| app.time_view.as_ref().is_some_and(|v| v.cursor.is_some())),
         },
         Step {
-            hint: "memlive records what happens as it goes. `Enter` goes back to the moment under the cursor: every \
-                   tab then shows the program as it was.",
+            hint: "memlive records everything as it happens. Press `Enter` to go back to the moment under the \
+                   cursor. Every tab will show the program as it was then.",
             view: View::Timeline,
             ends: Ends::Done(|app| matches!(app.mode, Mode::History { .. })),
         },
         Step {
-            hint: "Who held all that memory? `3` shows the Sites tab as of that moment.",
+            hint: "What was using all that memory? Press `3` to open the Sites tab, which lists the functions that \
+                   allocated it.",
             view: View::Past(None),
             ends: Ends::Done(|app| app.tab == Tab::Sites && app.time_view.is_none()),
         },
         Step {
-            hint: "make_report held 60 MiB, in pages of 1 MiB each. `,` steps back by one event, and the message above \
-                   says what it was.",
+            hint: "make_report was using 60 MiB, allocated 1 MiB at a time. Press `,` to step back by one event. The \
+                   message above will say what that event was.",
             view: View::Past(Some(Tab::Sites)),
             ends: Ends::Done(|app| app.status().is_some_and(|s| s.starts_with("event "))),
         },
         Step {
-            hint: "Step back as often as you like, and see it hold less. `$` returns to the present, where the program \
-                   went on meanwhile.",
+            hint: "You can keep stepping back to watch the memory shrink. Press `$` to return to the present. The \
+                   program kept running in the meantime.",
             view: View::Past(Some(Tab::Sites)),
             ends: Ends::Done(|app| app.following()),
         },
         Step {
-            hint: "Any session can be gone through like this, as far back as its buffer reaches. `q` leaves.",
+            hint: "You can rewind any session like this, as far back as memlive's recording goes. Press `q` to finish.",
             view: View::Any,
             ends: Ends::Done(|app| app.quit),
         },

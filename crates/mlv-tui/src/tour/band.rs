@@ -53,7 +53,7 @@ fn own_keys(back: bool, on: bool) -> Line<'static> {
         line.spans.extend(key(BACK, " back  "));
     }
     match on {
-        true => line.spans.extend(key(NEXT, " go on ")),
+        true => line.spans.extend(key(NEXT, " next ")),
         false => line.spans.push(Span::raw("wait… ")),
     }
     line

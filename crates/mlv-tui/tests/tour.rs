@@ -24,14 +24,14 @@ static SCENARIO: Scenario = Scenario {
     title: "A tour to try",
     follows_forks: false,
     steps: &[
-        Step { hint: "First, `3` shows the sites.", view: View::Any, ends: Ends::Done(|app| app.tab == Tab::Sites) },
+        Step { hint: "Press `3` to see the sites.", view: View::Any, ends: Ends::Done(|app| app.tab == Tab::Sites) },
         Step { hint: "Now the program does something.", view: View::Tab(Tab::Sites), ends: Ends::Act },
         Step {
-            hint: "Press `s` until they are sorted by growth.",
+            hint: "Press `s` until the list is sorted by growth.",
             view: View::Tab(Tab::Sites),
             ends: Ends::Until(|app| app.sites.sort == SiteSort::Growth),
         },
-        Step { hint: "That was all. `q` leaves.", view: View::Any, ends: Ends::Done(|app| app.quit) },
+        Step { hint: "That was all. Press `q` to finish.", view: View::Any, ends: Ends::Done(|app| app.quit) },
     ],
 };
 
@@ -42,9 +42,9 @@ static ON_THE_MAP: Scenario = Scenario {
     follows_forks: false,
     steps: &[
         Step { hint: "Look at the map.", view: View::Map, ends: Ends::Read },
-        Step { hint: "`x` shows bytes.", view: View::Map, ends: Ends::Done(|app| app.hex.is_some()) },
+        Step { hint: "Press `x` to see the bytes.", view: View::Map, ends: Ends::Done(|app| app.hex.is_some()) },
         Step { hint: "Look at the bytes.", view: View::Hex, ends: Ends::Read },
-        Step { hint: "`q` leaves.", view: View::Any, ends: Ends::Done(|app| app.quit) },
+        Step { hint: "Press `q` to finish.", view: View::Any, ends: Ends::Done(|app| app.quit) },
     ],
 };
 
@@ -59,7 +59,7 @@ static IN_A_WHILE: Scenario = Scenario {
             view: View::Any,
             ends: Ends::Shown(|app| app.view().heap().total().live_count > 0),
         },
-        Step { hint: "There it is. `q` leaves.", view: View::Any, ends: Ends::Done(|app| app.quit) },
+        Step { hint: "There it is. Press `q` to finish.", view: View::Any, ends: Ends::Done(|app| app.quit) },
     ],
 };
 
@@ -149,16 +149,16 @@ fn the_keys_a_hint_names_lead_to_the_next_one() {
     tour.expect(&["1 of 4", "Starting the program…"]);
     tour.acts();
     // The key was pressed already, and the hint is there to be read.
-    tour.expect(&["1 of 4", "First, 3 shows the sites."]);
+    tour.expect(&["1 of 4", "Press 3 to see the sites."]);
     tour.press('3');
-    tour.expect(&["2 of 4", "Now the program does something.", ": back  ; go on"]);
+    tour.expect(&["2 of 4", "Now the program does something.", ": back  ; next"]);
     assert_eq!(tour.asked.get(), 0, "the program acts only when it is asked to");
     tour.press(NEXT);
     tour.press(NEXT);
     assert_eq!(tour.asked.get(), 1, "asked once");
     tour.expect(&["2 of 4", ": back  wait…", "Now the program does something."]);
     tour.acts();
-    tour.expect(&["3 of 4", "Press s until they are sorted by growth."]);
+    tour.expect(&["3 of 4", "Press s until the list is sorted by growth."]);
     for _ in 0..4 {
         tour.expect(&["3 of 4"]);
         tour.press('s');
@@ -175,7 +175,7 @@ fn a_saved_screen_holds_the_hint() {
     let mut tour = Played::new();
     tour.acts();
     let seen = tour.screen(80, 24);
-    assert!(seen[22].contains("shows the sites."), "{seen:#?}");
+    assert!(seen[22].contains("to see the sites."), "{seen:#?}");
     tour.press('S');
     let path = std::env::temp_dir().join(format!("memlive-tour-{}.html", std::process::id()));
     let offered = tour.procs.shown().prompt.as_ref().expect("a name is asked for").input.chars().count();
@@ -200,7 +200,7 @@ fn the_next_step_can_be_asked_for() {
     tour.expect(&["2 of 4"]);
     assert_eq!(tour.procs.shown().tab, Tab::Sites);
     tour.press('6');
-    tour.expect(&["2 of 4", "This step goes on at the Sites tab: press 3."]);
+    tour.expect(&["2 of 4", "This step continues in the Sites tab. Press 3 to go there."]);
     tour.press(NEXT);
     assert_eq!((tour.procs.shown().tab, tour.asked.get()), (Tab::Sites, 0));
     tour.expect(&["2 of 4", "Now the program does something."]);
@@ -222,13 +222,13 @@ fn the_way_back_to_the_map_goes_by_what_covers_it() {
     tour.acts();
     tour.expect(&["1 of 4", "Look at the map."]);
     tour.press('e');
-    tour.expect(&["1 of 4", "This step goes on at the map: press e."]);
+    tour.expect(&["1 of 4", "This step continues on the map. Press e to go there."]);
     tour.press(NEXT);
     tour.expect(&["1 of 4", "Look at the map."]);
     tour.press('x');
-    tour.expect(&["1 of 4", "This step goes on at the map: press x."]);
+    tour.expect(&["1 of 4", "This step continues on the map. Press x to go there."]);
     tour.press('e');
-    tour.expect(&["1 of 4", "This step goes on at the map: press x."]);
+    tour.expect(&["1 of 4", "This step continues on the map. Press x to go there."]);
     tour.press(NEXT);
     tour.expect(&["1 of 4", "Look at the map."]);
 
@@ -236,9 +236,9 @@ fn the_way_back_to_the_map_goes_by_what_covers_it() {
     tour.press('x');
     tour.expect(&["3 of 4", "Look at the bytes."]);
     tour.press('e');
-    tour.expect(&["3 of 4", "This step goes on at the hex view: press e."]);
+    tour.expect(&["3 of 4", "This step continues in the hex view. Press e to go there."]);
     tour.press('x');
-    tour.expect(&["3 of 4", "This step goes on at the hex view: press x."]);
+    tour.expect(&["3 of 4", "This step continues in the hex view. Press x to go there."]);
     tour.press(NEXT);
     tour.expect(&["3 of 4", "Look at the bytes."]);
 }
@@ -252,7 +252,7 @@ fn a_hint_can_be_read_again() {
     tour.expect(&["1 of 4"]);
     tour.press('3');
     tour.press(BACK);
-    tour.expect(&["1 of 4", "First, 3 shows the sites."]);
+    tour.expect(&["1 of 4", "Press 3 to see the sites."]);
     tour.press(NEXT);
     tour.expect(&["2 of 4"]);
     assert_eq!(tour.asked.get(), 0);
@@ -269,9 +269,9 @@ fn what_is_typed_into_a_prompt_is_not_for_the_tour() {
     let typed = tour.procs.shown().prompt.as_ref().map(|p| p.input.clone());
     assert_eq!(typed, Some(format!("{NEXT}{BACK}")));
     tour.expect(&["1 of 4"]);
-    assert!(!tour.hint().contains("go on"), "it offers no key that would be typed:\n{}", tour.hint());
+    assert!(!tour.hint().contains("; next"), "it offers no key that would be typed:\n{}", tour.hint());
     tour.procs.handle_key(KeyEvent::from(KeyCode::Esc));
-    tour.expect(&["1 of 4", "; go on"]);
+    tour.expect(&["1 of 4", "; next"]);
 }
 
 /// A hint names the functions that allocate: it waits until they have names.
@@ -284,7 +284,7 @@ fn a_hint_waits_for_the_names_of_functions() {
     tour.expect(&["Starting the program…"]);
     assert!(tour.procs.tick_at(Instant::now()).is_some(), "it looks again, though nothing else may happen");
     tour.tells(Body::StackNames { id: 1, names: vec!["load".into()] });
-    tour.expect(&["First, 3 shows the sites."]);
+    tour.expect(&["Press 3 to see the sites."]);
 }
 
 /// A hint that says what will show is there until the user asks for the next,
@@ -294,7 +294,7 @@ fn a_step_waits_for_what_its_hint_says_will_show() {
     let block = |at| Body::Alloc { addr: at, size: 8, stack: 0 };
     let mut tour = Played::of(&IN_A_WHILE);
     tour.acts();
-    tour.expect(&["1 of 2", "; go on", "Soon there is a block."]);
+    tour.expect(&["1 of 2", "; next", "Soon there is a block."]);
     tour.press(NEXT);
     tour.expect(&["1 of 2", "wait…", "Soon there is a block."]);
     assert!(tour.procs.tick_at(Instant::now()).is_some(), "it looks again, though nothing else may happen");
@@ -304,7 +304,7 @@ fn a_step_waits_for_what_its_hint_says_will_show() {
     let mut tour = Played::of(&IN_A_WHILE);
     tour.tells(block(0x10));
     tour.acts();
-    tour.expect(&["1 of 2", "; go on", "Soon there is a block."]);
+    tour.expect(&["1 of 2", "; next", "Soon there is a block."]);
     tour.press(NEXT);
     tour.expect(&["2 of 2", "There it is."]);
 }
@@ -320,7 +320,7 @@ fn a_program_that_ended_is_told() {
     let exit = Event::new(9, Source::ProcPoll, Body::Exit(ExitInfo::default()));
     tour.program.send(Message::Events(vec![exit])).unwrap();
     tour.procs.ingest(Instant::now() + Duration::from_secs(1));
-    tour.expect(&["2 of 4", "; go on", "The program has ended. q goes back to the list of scenarios."]);
+    tour.expect(&["2 of 4", "; next", "The program has ended. Press q to go back to the list of lessons."]);
     tour.press(NEXT);
     assert!(tour.procs.quit());
 }
@@ -415,7 +415,7 @@ fn clicks_lead_through_a_tour() {
         };
         click(&mut tour, "3 Sites");
         tour.expect(&["2 of 4", "Now the program does something."]);
-        click(&mut tour, "go on");
+        click(&mut tour, "next");
         assert_eq!(tour.asked.get(), 1, "at {size:?}");
         tour.expect(&["wait…"]);
         tour.acts();
@@ -426,10 +426,10 @@ fn clicks_lead_through_a_tour() {
         tour.expect(&["4 of 4", "That was all."]);
         click(&mut tour, ": back");
         tour.expect(&["3 of 4"]);
-        click(&mut tour, "; go on");
+        click(&mut tour, "; next");
         tour.expect(&["4 of 4"]);
         assert!(!tour.procs.quit());
-        click(&mut tour, "q leaves");
+        click(&mut tour, "q to finish");
         assert!(tour.procs.quit(), "at {size:?}");
     }
 }
@@ -444,8 +444,12 @@ fn a_text_that_a_hint_names_is_typed_by_a_click() {
         title: "Looking for a name",
         follows_forks: false,
         steps: &[
-            Step { hint: "`/` `log_in` `Enter` looks for it, and `x` shows it.", view: View::Any, ends: Ends::Read },
-            Step { hint: "`q` leaves.", view: View::Any, ends: Ends::Done(|app| app.quit) },
+            Step {
+                hint: "Press `/`, type `log_in` and press `Enter`. Then press `x` to see it.",
+                view: View::Any,
+                ends: Ends::Read,
+            },
+            Step { hint: "Press `q` to finish.", view: View::Any, ends: Ends::Done(|app| app.quit) },
         ],
     };
     let mut tour = Played::of(&LOOKS);
@@ -464,8 +468,8 @@ fn a_text_that_a_hint_names_is_typed_by_a_click() {
     let typed = |text: &str| Some(text.to_string());
     assert_eq!(click(&mut tour, "log_in", 1000), (false, None));
     assert_eq!(tour.procs.shown().grid.cursor, Played::of(&LOOKS).procs.shown().grid.cursor);
-    assert_eq!(click(&mut tour, "/ log_in", 1000), (true, typed("")));
-    assert_eq!(click(&mut tour, "x shows", 1000), (false, typed("")));
+    assert_eq!(click(&mut tour, "/, type", 1000), (true, typed("")));
+    assert_eq!(click(&mut tour, "x to see", 1000), (false, typed("")));
     assert_eq!(click(&mut tour, "log_in", 1000), (true, typed("log_in")));
     assert_eq!(click(&mut tour, "log_in", 100), (false, typed("log_in")), "once, if clicked twice");
     assert_eq!(click(&mut tour, "Enter", 1000), (true, None));
@@ -530,5 +534,5 @@ fn y_copies_from_the_session_above_the_hint() {
         MouseEvent { kind, column: asks.find("address").unwrap() as u16, row: 20, modifiers: KeyModifiers::NONE };
     assert!(tour.procs.handle_mouse(press));
     assert_eq!(tour.procs.shown().take_copied().as_deref(), Some("0x10000"));
-    tour.expect(&["1 of 4", "Look at the map.", "; go on"]);
+    tour.expect(&["1 of 4", "Look at the map.", "; next"]);
 }

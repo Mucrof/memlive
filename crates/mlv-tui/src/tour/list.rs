@@ -27,9 +27,9 @@ use crate::{HUNG_UP, LEAVE};
 const LOOK: Duration = Duration::from_millis(250);
 
 /// Shown until a scenario has ended.
-const INTRODUCTION: &str = "Each scenario starts a small program of memlive's own and leads you through it: what to \
-                            look at, and which key to press. Take as long as you like: the program waits for you at \
-                            each step. None needs root, and q ends one at any time.";
+const INTRODUCTION: &str = "Each lesson runs a small example program and shows you what to look at and which keys to \
+                            press. Take your time: the program waits for you at every step. Press ; to go to the \
+                            next step, : to go back one, and q to leave the lesson. You don't need root.";
 
 /// The scenarios, and what became of those started.
 pub struct List {
@@ -206,14 +206,14 @@ impl List {
 /// What memlive printed after scenario `name`, from line `scroll` on. Returns
 /// the line shown first, which leaves no room empty while there is more.
 fn draw_report(f: &mut Frame, area: Rect, name: &str, report: &str, scroll: u16) -> u16 {
-    let block = Block::bordered().title(format!(" what memlive prints at the end of a run: {name} "));
+    let block = Block::bordered().title(format!(" {name} · the report memlive prints when you quit "));
     let text = Paragraph::new(report.trim_end().to_string()).wrap(Wrap { trim: false });
     let lines = text.line_count(area.width.saturating_sub(2)) as u16;
     let hidden = lines.saturating_sub(area.height.saturating_sub(2));
     let scroll = scroll.min(hidden);
     let block = match hidden {
         0 => block,
-        _ => block.title_bottom(" PgUp PgDn: the rest "),
+        _ => block.title_bottom(" PgUp PgDn scroll "),
     };
     f.render_widget(text.scroll((scroll, 0)).block(block), area);
     scroll
@@ -251,7 +251,7 @@ mod tests {
         let mut list = List::new(&SCENARIOS);
         let first = screen(&mut list, 80, 24);
         assert!(first.contains("one  The first") && first.contains("two  The second"), "{first}");
-        assert!(first.contains("None needs root") && !first.contains('✓'), "{first}");
+        assert!(first.contains("need root") && !first.contains('✓'), "{first}");
 
         list.ended("one", false, "only this\n".into());
         assert_eq!(list.selected, 0, "left before its end, it can be started again");
@@ -261,7 +261,7 @@ mod tests {
         list.ended("one", true, (1..=40).map(|i| format!("line {i}\n")).collect());
         assert_eq!(list.selected, 1);
         let ended = screen(&mut list, 80, 24);
-        assert!(ended.contains("✓ one") && ended.contains("end of a run: one"), "{ended}");
+        assert!(ended.contains("✓ one") && ended.contains("one · the report memlive prints"), "{ended}");
         assert!(ended.contains("line 1 ") && !ended.contains("line 40"), "{ended}");
         (0..20).for_each(|_| press(&mut list, KeyCode::PageDown));
         assert!(screen(&mut list, 80, 24).contains("line 40"));
@@ -287,7 +287,7 @@ mod tests {
         assert_eq!(at(&mut list, down, "The second", 24, 1000), (false, 1));
         assert_eq!(at(&mut list, down, "The second", 24, 1000), (false, 1), "too late for a double click");
         assert_eq!(at(&mut list, down, "The second", 24, 200), (true, 1));
-        for beside in ["guided tour", "None needs root", "q quit"] {
+        for beside in ["guided tour", "Take your time", "q quit"] {
             assert_eq!(at(&mut list, down, beside, 24, 1000), (false, 1));
             assert_eq!(at(&mut list, down, beside, 24, 100), (false, 1));
         }

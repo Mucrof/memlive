@@ -1,4 +1,4 @@
-//! A heap that stays large after most of it was freed.
+//! A heap that stays large although most of it was freed.
 
 use mlv_tui::app::Tab;
 use mlv_tui::palette::ColorMode;
@@ -6,47 +6,47 @@ use mlv_tui::tour::{Ends, Scenario, Step, View};
 
 pub const SCENARIO: Scenario = Scenario {
     name: "fragmentation",
-    title: "Fragmentation: a heap that stays large",
+    title: "Fragmentation: why a heap doesn't shrink",
     follows_forks: false,
     steps: &[
         Step {
-            hint: "This mailbox holds 20 000 letters of 1000 bytes, a block for each. `6` shows the Stats tab, and how \
-                   well the heap is used.",
+            hint: "This mailbox holds 20,000 letters, each in its own block of 1000 bytes. Press `6` to open the \
+                   Stats tab and see how well the heap is used.",
             view: View::Any,
             ends: Ends::Done(|app| app.tab == Tab::Stats),
         },
         Step {
-            hint: "19 MiB are live, in a heap that has 19 MiB in RAM: hardly a byte is wasted. Go on, and 9 of 10 \
-                   letters are deleted.",
+            hint: "The program uses 19 MiB, and the heap takes up 19 MiB of RAM. Almost nothing is wasted. Press `;` \
+                   and the program will delete 9 out of 10 letters.",
             view: View::Tab(Tab::Stats),
             ends: Ends::Act,
         },
         Step {
-            hint: "2 MiB are live, and the heap still has 19 MiB in RAM. To see why, `g` `[heap]` `Enter` goes to it \
-                   on the map.",
+            hint: "The program now uses 2 MiB, but the heap still takes up 19 MiB of RAM. To see why, press `g`, \
+                   type `[heap]` and press `Enter` to find it on the map.",
             view: View::Tab(Tab::Stats),
             ends: Ends::Done(|app| app.tab == Tab::Map && app.prompt.is_none()),
         },
         Step {
-            hint: "`=` `128` `Enter` makes a cell 128 bytes. 32 of them are then a page, the smallest piece that a \
-                   program can give back.",
+            hint: "Press `=`, type `128` and press `Enter` to make each cell 128 bytes. 32 cells are then one page, \
+                   the smallest piece a program can give back.",
             view: View::Map,
             ends: Ends::Done(|app| app.grid.bytes_per_cell == 128),
         },
         Step {
-            hint: "Press `c` until the colors are by page state.",
+            hint: "Press `c` until the map is colored by page state.",
             view: View::Map,
             ends: Ends::Until(|app| app.color_mode == ColorMode::Pages),
         },
         Step {
-            hint: "The few full cells are the letters that are left. The dots around them are free memory, and still \
-                   in RAM. Go on: the program calls malloc_trim.",
+            hint: "The few full cells are the letters that are left. The dots around them are free memory, still in \
+                   RAM. Press `;` and the program will call malloc_trim.",
             view: View::Map,
             ends: Ends::Act,
         },
         Step {
-            hint: "The pages without a letter went back to the kernel: 9 MiB less in RAM. A page that holds a part of \
-                   one letter had to stay. `q` leaves.",
+            hint: "malloc_trim gave back 9 MiB: every page with no letter on it. If even part of a letter is on a \
+                   page, the whole page has to stay. Press `q` to finish.",
             view: View::Map,
             ends: Ends::Done(|app| app.quit),
         },

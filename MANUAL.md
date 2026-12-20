@@ -130,7 +130,7 @@ there the full build stops at once with a message that says so.
 
 | Command | What it does |
 |---|---|
-| `demo [SCENARIO]` | Learn memlive with programs of its own (see [The guided tour](#the-guided-tour-demo)). |
+| `demo [LESSON]` | Learn memlive step by step, with small example programs (see [The guided tour](#the-guided-tour-demo)). |
 | `attach [PID]` | Watch a running process. Without a PID, pick it from the list `top` shows. |
 | `top` | List your processes (every process as root) with their resident memory and its growth over the last ten seconds. `s` sorts by memory or by growth, `/` filters, Enter watches the selected one. |
 | `run -- CMD ARGS` | Start a program and watch it from its first instruction: memlive holds it until tracing is in place. The program reads from `/dev/null` and its output is discarded unless `--program-output FILE` says where to write it. Quitting memlive ends the program. |
@@ -146,44 +146,44 @@ there the full build stops at once with a message that says so.
 
 ### The guided tour (demo)
 
-`memlive demo` shows a list of scenarios. Each starts a small program of
-memlive's own that does one thing with its memory, and leads you through what
-memlive shows of it. Nothing else is needed: no program of yours, no compiler,
-no root.
+`memlive demo` shows a list of lessons. Each lesson runs a small example
+program that does one thing with its memory, and shows you how to see that in
+memlive. You don't need root, a compiler or a program of your own.
 
-| Scenario | What it shows |
+| Lesson | What you learn |
 |---|---|
-| `map` | The map, and the difference between memory asked for and memory in RAM |
-| `leak` | The Sites tab, by growth rate, and the scan for blocks that nothing points to |
-| `rewind` | A peak that is over: the timeline, and the program as it was then |
-| `use-after-free` | The bytes of a block, its biography, and who points to it |
-| `fragmentation` | The Stats tab, pages that cannot be given back, and what `malloc_trim` does |
-| `threshold` | malloc's mmap threshold: which blocks get a mapping of their own |
-| `arenas` | The arenas that malloc gives to threads, and what is left of them |
-| `fork` | Copy-on-write, by the colors for sharing, and following a child process |
-| `secret` | The search for a text in all of memory, in freed blocks too |
+| `map` | How to read the map, and how allocated memory differs from memory in RAM |
+| `leak` | How to find a leak: sort the functions by growth rate, then look for blocks that nothing points to |
+| `rewind` | How to go back in time to a memory spike that is already over |
+| `use-after-free` | How to see what is in a block, what happened to it, and what points to it |
+| `fragmentation` | Why a heap can stay large after most of it was freed, and what `malloc_trim` does |
+| `threshold` | Which blocks malloc puts in the heap, and which get a mapping of their own |
+| `arenas` | How malloc gives threads their own arenas, and what is left of them when the threads end |
+| `fork` | How a process and its child share memory, and how to switch to the child |
+| `secret` | How to search all of memory for a text, including memory that was already freed |
 
-The bottom rows of the screen say what to look at and which key to press. The
-next hint comes once that key has done its work, or when you ask for it:
+The last lines of the screen tell you what to look at and which key to press.
+When you have pressed it, the next step appears. Two more keys move between
+the steps:
 
 | Key | What it does |
 |---|---|
-| `;` | Go on: presses the keys the hint names for you, or lets the program do what comes next |
-| `:` | Read the hint before again |
+| `;` | Go to the next step. memlive presses the keys from the hint for you, or tells the program to continue. |
+| `:` | Go back to the previous hint to read it again. |
 
-A click on a key in the hint presses it, and one on a text to type enters it
-once its prompt is open.
+You can also use the mouse: click a key in a hint to press it, or click a text
+in a hint to type it after you have opened its prompt.
 
-The program waits for you at each step, so you miss nothing while you look
-elsewhere, and every other key works as it always does. If a hint speaks of
-something that is not on screen any more, its place says how to get back there.
-`q` ends the scenario; the list is then back, with what memlive prints at the
-end of a run. `memlive demo SCENARIO` starts one at once.
+The program waits for you at every step, so you can take your time and try any
+other key. If you move away from what a hint is about, the hint tells you how to
+get back. Press `q` to leave the lesson. You then see the list again, with the
+report that memlive prints when a program ends. `memlive demo LESSON` starts a
+lesson directly.
 
-The program is built into memlive and runs from a directory of its own in your
-runtime directory (`/run/user/UID`), or in the temporary directory, or in your
-home directory, the first from which programs may be run. memlive removes it as
-it exits.
+The example program is built into memlive. memlive writes it to a private
+directory and deletes it when you quit. It uses the first of these places that
+allows programs to run: your runtime directory (`/run/user/UID`), the temporary
+directory, your home directory.
 
 ### serve and view
 

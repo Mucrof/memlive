@@ -52,21 +52,23 @@ mod tests {
     use std::os::unix::process::CommandExt;
 
     use mlv_testkit::{Need, skip};
-    use mlv_tui::tour::{Ends, fits, keys, title_fits};
+    use mlv_tui::tour::{Ends, NEXT, fits, keys, title_fits};
 
     use super::*;
 
-    /// Each hint can be read whole on the narrowest screen. It names a key where
-    /// a key ends the step, and none where the user only goes on, which the
-    /// tour itself says how to do. The last one leaves.
+    /// Each hint can be read whole on the narrowest screen, and says which keys
+    /// end its step: the tour's own where the user only goes on. The last one
+    /// leaves.
     #[test]
     fn hints_fit_and_name_the_keys_that_end_their_steps() {
         for s in SCENARIOS {
             assert!(title_fits(s), "too long: {}", s.title);
             for step in s.steps {
                 assert!(fits(step.hint), "{}: too long: {}", s.name, step.hint);
-                let pressed = matches!(step.ends, Ends::Done(_) | Ends::Until(_));
-                assert_eq!(keys(step.hint).count() > 0, pressed, "{}: {}", s.name, step.hint);
+                let named: Vec<_> = keys(step.hint).collect();
+                let goes_on = named == [NEXT.to_string()];
+                let only_goes_on = !matches!(step.ends, Ends::Done(_) | Ends::Until(_));
+                assert!(!named.is_empty() && goes_on == only_goes_on, "{}: {}", s.name, step.hint);
             }
             let last = s.steps.last().expect("steps").hint;
             assert_eq!(keys(last).collect::<Vec<_>>(), ["q"], "{}: {last}", s.name);

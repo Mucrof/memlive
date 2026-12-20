@@ -53,11 +53,11 @@ memlive demo                                  # a guided tour
 memlive run -- python3 examples/memdemo.py    # a program started under memlive
 ```
 
-The demo needs neither root nor a program of yours. It leads through what
-memlive shows, on small programs of its own: a leak, a fragmented heap, a use
-after free and more. Hints say what to look at and which key to press. With any
-other program, move with the arrow keys, zoom with `+` and `-`, press `?` for
-help and `q` to quit, which also ends a program that memlive started.
+The demo is the easiest way to start. It runs small example programs (a memory
+leak, a fragmented heap, a use-after-free bug and more) and tells you what to
+look at and which key to press. You don't need root or a program of your own.
+With any other program, move with the arrow keys, zoom with `+` and `-`, press
+`?` for help and `q` to quit. Quitting also ends a program that memlive started.
 
 Installing into `/usr/local/bin` matters for `sudo`: it usually searches
 only system directories, so `sudo memlive` would not find the binary in
@@ -97,7 +97,7 @@ memlive says when it cannot trace a program's allocator. The
 ## Usage
 
 ```
-memlive demo                 # learn memlive with programs of its own
+memlive demo                 # learn memlive step by step, with example programs
 memlive run -- cmd args      # start a program and watch it from its first instruction
 memlive attach PID           # watch a running process of yours
 memlive top                  # pick a process from a list, by memory or by growth

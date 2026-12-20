@@ -6,48 +6,48 @@ use mlv_tui::tour::{Ends, Scenario, Step, View};
 
 pub const SCENARIO: Scenario = Scenario {
     name: "leak",
-    title: "A leak, found by the function that allocates it",
+    title: "Find a memory leak and the code that causes it",
     follows_forks: false,
     steps: &[
         Step {
-            hint: "This program is a small shop, with its catalog loaded. Who allocated what it holds now? `3` lists \
-                   the functions that did.",
+            hint: "This program is a small online shop that has just loaded its catalog. Press `3` to see which \
+                   functions allocated the memory it is using.",
             view: View::Any,
             ends: Ends::Done(|app| app.tab == Tab::Sites),
         },
         Step {
-            hint: "load_catalog holds nearly all of the heap, and should: a shop needs its catalog. Go on, and \
-                   visitors come in, twenty a second.",
+            hint: "load_catalog allocated nearly all of it. That's fine: the shop needs its catalog. Press `;` and \
+                   visitors will start to arrive, 20 per second.",
             view: View::Tab(Tab::Sites),
             ends: Ends::Act,
         },
         Step {
-            hint: "A leak is not what is large, but what keeps growing. Press `s` until the sites are sorted by growth \
-                   rate.",
+            hint: "A leak isn't the biggest allocation, it's the one that keeps growing. Press `s` until the list is \
+                   sorted by growth rate.",
             view: View::Tab(Tab::Sites),
             ends: Ends::Until(|app| app.sites.sort == SiteSort::GrowthRate),
         },
         Step {
-            hint: "Within ten seconds ↗ marks the sites that have only ever grown: start_session, and not \
-                   load_catalog, however much larger it is.",
+            hint: "Within ten seconds, ↗ appears next to start_session: its memory keeps growing. load_catalog has \
+                   much more, but it doesn't grow. Press `;` to continue.",
             view: View::Tab(Tab::Sites),
             ends: Ends::Shown(leak_is_marked),
         },
         Step {
-            hint: "With the cursor on start_session, `l` shows the calls that lead there: serve_visitor, once for each \
+            hint: "With the cursor on start_session, press `l` to see what calls it: serve_visitor, once for every \
                    visitor.",
             view: View::Tab(Tab::Sites),
             ends: Ends::Done(|app| app.sites.open.as_deref().is_some_and(is_the_leak)),
         },
         Step {
-            hint: "Does the program still need those blocks? `R` looks through its memory for pointers to them, and \
-                   lists the blocks that have none.",
+            hint: "Does the program still need this memory? Press `R` to search for pointers to it. If nothing \
+                   points to a block any more, that block has leaked.",
             view: View::Tab(Tab::Sites),
             ends: Ends::Done(leaks_found),
         },
         Step {
-            hint: "Nothing points to the sessions of past visitors any more: they leaked. `q` ends the program, and \
-                   memlive then sums up its leaks by site.",
+            hint: "These sessions have leaked: the visitors are gone and nothing points to them any more. Press `q` \
+                   to quit, and memlive will show a summary of the leaks.",
             view: View::Tab(Tab::Events),
             ends: Ends::Done(|app| app.quit),
         },

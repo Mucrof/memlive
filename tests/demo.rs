@@ -238,7 +238,7 @@ impl Session {
         self.read();
         let y = self.screen.rows.len() - 3;
         let row: String = self.screen.rows[y].iter().collect();
-        let before = row.split(&format!("{NEXT} go on")).next().expect("a part");
+        let before = row.split(&format!("{NEXT} next")).next().expect("a part");
         self.click((before.chars().count(), y));
     }
 
@@ -452,14 +452,14 @@ fn the_list_comes_back_after_a_scenario() {
     (0..leak).for_each(|_| memlive.press("↓"));
     memlive.press("Enter");
     memlive.until_text("· 1 of");
-    memlive.until_text("3 lists the functions");
+    memlive.until_text("to see which functions allocated");
     memlive.press("3");
     memlive.until_text("· 2 of");
     memlive.press(&BACK.to_string());
     memlive.until_text("· 1 of");
     memlive.press("q");
     memlive.until_text(LIST);
-    memlive.until_text("what memlive prints at the end of a run: leak");
+    memlive.until_text("leak · the report memlive prints when you quit");
     memlive.until_text("load_catalog leak.c:");
     assert!(!memlive.screen.text().contains('✓'), "not led through to its end:\n{}", memlive.screen.text());
     memlive.leave();
@@ -476,26 +476,26 @@ fn the_way_back_leads_to_where_a_hint_is_true() {
     let runtime = Dir::new("back");
     let mut memlive = Session::start(&["rewind"], SMALL, &runtime.0);
     let go_on = NEXT.to_string();
-    memlive.until_text("makes a report");
+    memlive.until_text("will create a report");
     memlive.press("space");
-    memlive.until_text("This step goes on at the present: press $.");
+    memlive.until_text("This step continues in the present. Press $ to go there.");
     memlive.press(&go_on);
-    memlive.until_text("makes a report");
+    memlive.until_text("will create a report");
     for step in 2..=6 {
         memlive.press(&go_on);
         memlive.until_text(&format!("· {step} of"));
     }
-    memlive.until_text("make_report held 60 MiB");
+    memlive.until_text("make_report was using 60 MiB");
     memlive.press("$");
-    memlive.until_text("This step is about an earlier moment: ; goes back to it.");
+    memlive.until_text("This step is about an earlier moment. Press ; to go back to it.");
     assert!(memlive.screen.text().contains("LIVE"), "{}", memlive.screen.text());
     memlive.press(&go_on);
-    memlive.until_text("make_report held 60 MiB");
+    memlive.until_text("make_report was using 60 MiB");
     memlive.until_text("PAST");
     memlive.press("5");
-    memlive.until_text("This step goes on at the Sites tab: press 3.");
+    memlive.until_text("This step continues in the Sites tab. Press 3 to go there.");
     memlive.press(&go_on);
-    memlive.until_text("make_report held 60 MiB");
+    memlive.until_text("make_report was using 60 MiB");
     memlive.press("q");
     memlive.leave();
 }
@@ -509,7 +509,7 @@ fn a_search_that_finds_nothing_ends_no_step() {
     }
     let runtime = Dir::new("mistyped");
     let mut memlive = Session::start(&["use-after-free"], SMALL, &runtime.0);
-    memlive.until_text("goes to the block");
+    memlive.until_text("to find the memory block");
     ["/", "log_on", "Enter"].iter().for_each(|key| memlive.press(key));
     memlive.until_text("nothing matches log_on");
     let went_on = memlive.shows_within(Duration::from_millis(500), |screen| screen.text().contains("· 2 of"));
@@ -534,11 +534,11 @@ fn the_pages_without_a_letter_went_back() {
         // The key does nothing while the program starts, nor during an act.
         memlive.until(&format!("step {step}, ready to go on"), |screen| {
             let (_, band) = parts(screen);
-            band.contains(&format!("· {step} of 7")) && band.contains("; go on")
+            band.contains(&format!("· {step} of 7")) && band.contains("; next")
         });
         memlive.press(&NEXT.to_string());
     }
-    memlive.until_text("The pages without a letter went back");
+    memlive.until_text("malloc_trim gave back 9 MiB");
     // The line under the map that says what the cursor's cell looks like.
     let looks = |screen: &Screen, as_: &str| {
         let text = screen.text();
@@ -559,7 +559,7 @@ fn a_signal_ends_the_list_and_a_scenario() {
         return;
     }
     let runtime = Dir::new("signal");
-    for (args, shown) in [(&[][..], LIST), (&["leak"], "3 lists the functions")] {
+    for (args, shown) in [(&[][..], LIST), (&["leak"], "to see which functions allocated")] {
         let mut memlive = Session::start(args, SMALL, &runtime.0);
         memlive.until_text(shown);
         // SAFETY: plain signal delivery to our own child.
@@ -579,7 +579,7 @@ fn a_memlive_that_was_killed_leaves_nothing_for_long() {
     let runtime = Dir::new("killed");
     let mut memlive = Session::start(&["leak"], SMALL, &runtime.0);
     memlive.until_text("· 1 of");
-    memlive.until_text("3 lists the functions");
+    memlive.until_text("to see which functions allocated");
     let program = runtime.0.join(format!("memlive-demo-{}", memlive.program.id())).join("leak");
     let runs = || {
         let processes = std::fs::read_dir("/proc").expect("/proc").flatten();

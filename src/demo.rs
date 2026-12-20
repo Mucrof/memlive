@@ -29,7 +29,10 @@ const PREFIX: &str = "memlive-demo-";
 /// leaves it.
 pub(super) fn demo(name: Option<&str>) -> Result<()> {
     if mlv_demo::PROGRAM.is_empty() || !mlv_trace::agent::built_in() {
-        bail!("this memlive was built without the demo's program or the preload agent: see its build's warnings");
+        bail!(
+            "this memlive was built without the demo program or the preload agent (see the warnings printed during \
+               the build)"
+        );
     }
     // The list leaves on a signal as a session's interface does.
     signals::leave_on(&mlv_tui::LEAVE, &[libc::SIGTERM, libc::SIGHUP, libc::SIGINT]);
@@ -65,7 +68,7 @@ fn run(scenario: &'static Scenario, program: &mut Program) -> Result<(bool, Stri
     let held = prepare_launch(&command, ProgramIo::Asked(&input), &poll, &launch)?;
     drop(input);
     if let Some(why) = held.without_agent() {
-        bail!("the demo's program cannot be traced by the preload agent, which reports what it did: {why}");
+        bail!("the demo needs the preload agent to trace its program, and the agent cannot be used here: {why}");
     }
     if signals::asked_to_leave() {
         cancel_launch(held, &command, None)?;
@@ -110,12 +113,12 @@ impl Program {
                 Err(e) => refused.push(format!("{}: {e:#}", parent.display())),
             }
         }
-        bail!("no directory to run the demo's program from:\n  {}", refused.join("\n  "))
+        bail!("found no directory from which the demo program can run:\n  {}", refused.join("\n  "))
     }
 
     fn write_under(parent: &Path) -> Result<Program> {
         if !may_execute(parent) {
-            bail!("programs there may not be run (it is mounted noexec)");
+            bail!("programs cannot run from there (it is mounted noexec)");
         }
         let dir = parent.join(format!("{PREFIX}{}", std::process::id()));
         DirBuilder::new().mode(0o700).create(&dir).context("creating a directory")?;

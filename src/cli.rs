@@ -18,7 +18,7 @@ use crate::rewind::invoking_user;
 /// Examples under `memlive --help`.
 const EXAMPLES: &str = "\
 Examples:
-  memlive demo                            learn memlive with programs of its own
+  memlive demo                            learn memlive step by step, with example programs
   memlive run -- ./server --port 8080     start a program and watch it, without root
   memlive top                             pick a running process from a list
   sudo memlive attach 1234                watch a running process, its allocations too
@@ -33,12 +33,12 @@ Examples:
   memlive export s.mlvr --format pprof    the live heap per call stack, for pprof
   memlive doctor                          what memlive can see on this machine";
 
-/// The scenarios under `memlive demo --help`.
+/// The lessons under `memlive demo --help`.
 #[cfg(feature = "collect")]
-fn demo_scenarios() -> String {
+fn demo_lessons() -> String {
     let width = mlv_demo::SCENARIOS.iter().map(|s| s.name.len()).max().unwrap_or(0);
     let lines = mlv_demo::SCENARIOS.iter().map(|s| format!("  {:width$}  {}", s.name, s.title));
-    format!("Scenarios:\n{}", lines.collect::<Vec<_>>().join("\n"))
+    format!("Lessons:\n{}", lines.collect::<Vec<_>>().join("\n"))
 }
 
 #[derive(Parser)]
@@ -56,18 +56,18 @@ pub(super) struct Cli {
 #[derive(Subcommand)]
 pub(super) enum Command {
     #[cfg(feature = "collect")]
-    /// Learn memlive with programs of its own: a guided tour, without root.
+    /// Learn memlive step by step, with small example programs.
     ///
-    /// Shows a list of scenarios. Each starts a small program that does one
-    /// thing with its memory, such as leaking it, and leads through what
-    /// memlive shows of that. A hint says what to look at and which key to
-    /// press, and the program waits until you go on (`;`). Quitting a scenario
-    /// (`q`) brings the list back.
-    #[command(after_help = demo_scenarios())]
+    /// Shows a list of lessons. Each lesson runs a small program that does one
+    /// thing with its memory, such as leaking it, and shows you how to see
+    /// that in memlive. At every step, a hint tells you what to look at and
+    /// which key to press, and the program waits for you. Press `;` to go to
+    /// the next step, and `q` to go back to the list. You don't need root.
+    #[command(after_help = demo_lessons())]
     Demo {
-        /// The scenario to start with, rather than the list.
+        /// Start this lesson instead of showing the list.
         #[arg(value_parser = clap::builder::PossibleValuesParser::new(mlv_demo::SCENARIOS.iter().map(|s| s.name)),
-              hide_possible_values = true)]
+              hide_possible_values = true, value_name = "LESSON")]
         scenario: Option<String>,
     },
     #[cfg(feature = "collect")]

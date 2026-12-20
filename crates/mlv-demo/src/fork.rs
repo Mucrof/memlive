@@ -1,4 +1,4 @@
-//! What a fork shares, until one of the two writes.
+//! Memory that a process and its child share until one of them writes to it.
 
 use mlv_tui::palette::ColorMode;
 use mlv_tui::tour::{Ends, Scenario, Step, View};
@@ -7,40 +7,46 @@ use crate::is_at_match;
 
 pub const SCENARIO: Scenario = Scenario {
     name: "fork",
-    title: "A fork: what two processes share, until one writes",
+    title: "Memory shared by a process and its child",
     follows_forks: true,
     steps: &[
         Step {
-            hint: "This program holds 8 MiB of prices. `/` `load_prices` `Enter` goes to them on the map.",
+            hint: "This program holds a price list of 8 MiB. Press `/`, type `load_prices` and press `Enter` to find \
+                   it on the map.",
             view: View::Map,
             ends: Ends::Done(|app| is_at_match(app, 1)),
         },
-        Step { hint: "`Z` fits their mapping to the screen.", view: View::Map, ends: Ends::Done(|app| !app.grid.fit) },
         Step {
-            hint: "Press `c` until the colors are by sharing.",
+            hint: "Press `Z` to fit this mapping to the screen.",
+            view: View::Map,
+            ends: Ends::Done(|app| !app.grid.fit),
+        },
+        Step {
+            hint: "Press `c` until the map is colored by sharing.",
             view: View::Map,
             ends: Ends::Until(|app| app.color_mode == ColorMode::Sharing),
         },
         Step {
-            hint: "The prices are private: this process alone has them. Go on, and it forks.",
+            hint: "The prices are private: only this process uses them. Press `;` and the program will fork, which \
+                   creates a second process, its child.",
             view: View::Map,
             ends: Ends::Act,
         },
         Step {
-            hint: "Their new color says that they are shared: there are two processes now, and the prices once in RAM. \
-                   Go on, and the child writes to half of them.",
+            hint: "The new color means shared: there are two processes now, but only one copy of the prices in RAM. \
+                   Press `;` and the child will change half of them.",
             view: View::Map,
             ends: Ends::Act,
         },
         Step {
-            hint: "The kernel copied each page as it was written to, so that half is private again. The first line \
-                   lists both processes: `P` shows the child.",
+            hint: "The kernel copied every page the child wrote to, so that half is private again. The top line \
+                   lists both processes. Press `P` to switch to the child.",
             view: View::Map,
             ends: Ends::Done(|app| app.target.parent.is_some()),
         },
         Step {
-            hint: "The child has a map of its own, and all the other tabs. It shares the other half until one of the \
-                   two writes there. `q` leaves.",
+            hint: "This is the child, with its own map and its own tabs. The other half stays shared until one of \
+                   the two processes writes to it. Press `q` to finish.",
             view: View::Any,
             ends: Ends::Done(|app| app.quit),
         },

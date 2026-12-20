@@ -115,10 +115,10 @@ impl View {
     /// The way there from what `app` shows; `None` where that is it.
     fn way(self, app: &App) -> Option<Way> {
         let tab = match self {
-            View::Timeline => return app.time_view.is_none().then_some(Way::Key("t", "the timeline")),
+            View::Timeline => return app.time_view.is_none().then_some(Way::Key("t", "in the timeline")),
             View::Past(_) if app.following() => return Some(Way::Moment),
             View::Past(tab) => tab,
-            _ if !app.following() => return Some(Way::Key("$", "the present")),
+            _ if !app.following() => return Some(Way::Key("$", "in the present")),
             View::Any => None,
             View::Map | View::Hex => Some(Tab::Map),
             View::Tab(tab) => Some(tab),
@@ -129,8 +129,8 @@ impl View {
             return Some(tab_key(tab));
         }
         let place = match self {
-            View::Hex => "the hex view",
-            View::Map => "the map",
+            View::Hex => "in the hex view",
+            View::Map => "on the map",
             _ => return None,
         };
         match app.hex.is_some() == (self == View::Hex) {
@@ -144,14 +144,14 @@ impl View {
 /// The key that shows `tab`, and what that is.
 fn tab_key(tab: Tab) -> Way {
     match tab {
-        Tab::Map => Way::Key("1", "the Map tab"),
-        Tab::Mappings => Way::Key("2", "the Mappings tab"),
-        Tab::Sites => Way::Key("3", "the Sites tab"),
-        Tab::Threads => Way::Key("4", "the Threads tab"),
-        Tab::Events => Way::Key("5", "the Events tab"),
-        Tab::Stats => Way::Key("6", "the Stats tab"),
-        Tab::Malloc => Way::Key("7", "the Malloc tab"),
-        Tab::Help => Way::Key("8", "the Help tab"),
+        Tab::Map => Way::Key("1", "in the Map tab"),
+        Tab::Mappings => Way::Key("2", "in the Mappings tab"),
+        Tab::Sites => Way::Key("3", "in the Sites tab"),
+        Tab::Threads => Way::Key("4", "in the Threads tab"),
+        Tab::Events => Way::Key("5", "in the Events tab"),
+        Tab::Stats => Way::Key("6", "in the Stats tab"),
+        Tab::Malloc => Way::Key("7", "in the Malloc tab"),
+        Tab::Help => Way::Key("8", "in the Help tab"),
     }
 }
 
@@ -383,14 +383,16 @@ impl Tour {
             return self.step().hint.into();
         }
         if has_ended(procs) {
-            return "The program has ended. `q` goes back to the list of scenarios.".into();
+            return "The program has ended. Press `q` to go back to the list of lessons.".into();
         }
         if self.acting && self.acts == 0 {
             return "Starting the program…".into();
         }
         match self.step().view.way(app) {
-            Some(Way::Key(key, place)) => format!("This step goes on at {place}: press `{key}`.").into(),
-            Some(Way::Moment) => format!("This step is about an earlier moment: `{NEXT}` goes back to it.").into(),
+            Some(Way::Key(key, place)) => format!("This step continues {place}. Press `{key}` to go there.").into(),
+            Some(Way::Moment) => {
+                format!("This step is about an earlier moment. Press `{NEXT}` to go back to it.").into()
+            }
             None => self.step().hint.into(),
         }
     }
