@@ -288,7 +288,8 @@ fn terminal() -> (File, OwnedFd) {
 }
 
 /// Runs `cmd` on `terminal` as the leader of a session of its own, whose
-/// controlling terminal it is.
+/// controlling terminal it is. Ctrl-C ends it, also when these tests are a
+/// shell's job in the background, which starts with SIGINT ignored.
 fn on_terminal(cmd: &mut Command, terminal: OwnedFd) {
     cmd.stdin(Stdio::from(terminal.try_clone().unwrap()))
         .stdout(Stdio::from(terminal.try_clone().unwrap()))
@@ -299,6 +300,7 @@ fn on_terminal(cmd: &mut Command, terminal: OwnedFd) {
             if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
             Ok(())
         });
     }
