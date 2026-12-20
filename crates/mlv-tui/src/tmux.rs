@@ -102,6 +102,8 @@ fn only_roots(path: &Path) -> bool {
 /// Whether only the owner of a file with this mode can change what a path
 /// through it leads to. Not of a link: the way on from there is not looked at.
 fn only_its_owner_changes(mode: u32) -> bool {
+    // 16 bits on macOS.
+    let mode = mode as libc::mode_t;
     match mode & libc::S_IFMT {
         libc::S_IFLNK => false,
         // The sticky bit, as on /tmp, leaves each file to its owner.

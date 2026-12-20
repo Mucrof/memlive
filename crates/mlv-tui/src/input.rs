@@ -19,12 +19,13 @@
 //! crossterm's loop then spins only until memlive exits, which it does once
 //! the interface has left.
 //!
-//! The reader sleeps in an epoll of its own until the terminal sends
+//! The reader sleeps in a wait of its own until the terminal sends
 //! something, rather than in crossterm's poll with a timeout, which would
-//! wake it every few milliseconds to see whether to stop. It watches the
-//! terminal edge-triggered, as crossterm's own epoll does: crossterm may
-//! leave bytes unread until more come, and a level-triggered wait would
-//! wake for them again and again. Beside the terminal it watches a socket
+//! wake it every few milliseconds to see whether to stop. Only something new
+//! wakes it, as with crossterm's own wait: crossterm may leave bytes unread
+//! until more come, and the reader would otherwise wake for them again and
+//! again. On Linux that is an epoll, edge-triggered, and elsewhere a poll (the
+//! viewer is for macOS too). Beside the terminal it watches a socket
 //! that a resize's SIGWINCH sends on, since crossterm learns of resizes
 //! from that signal and not from the terminal, and on which it is told to
 //! stop. It then takes everything crossterm can give without waiting, and
@@ -40,7 +41,7 @@
 //! memlive, its program left running and its recording unfinished.
 
 use std::io::Write;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -50,6 +51,16 @@ use std::time::Duration;
 
 use anyhow::Result;
 use ratatui::crossterm::event::{self, Event};
+
+#[cfg(target_os = "linux")]
+mod epoll;
+#[cfg(any(test, not(target_os = "linux")))]
+mod poll;
+
+#[cfg(target_os = "linux")]
+use epoll::Wait;
+#[cfg(not(target_os = "linux"))]
+use poll::Wait;
 
 /// Events read but not yet taken: a reader that gets ahead of the interface
 /// waits once this many are queued.
@@ -156,7 +167,8 @@ impl TermInput {
 /// calls it too.
 pub fn quiet_if_hung_up() {
     for fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
-        let mut p = libc::pollfd { fd, events: 0, revents: 0 };
+        // Asked for, since macOS tells of it only then.
+        let mut p = libc::pollfd { fd, events: libc::POLLHUP, revents: 0 };
         // SAFETY: poll, open, dup2 and close on descriptors and a path that
         // are valid; all four are async-signal-safe.
         unsafe {
@@ -291,38 +303,14 @@ fn wait_and_take(
     nudged: &UnixStream,
     next: &mut impl FnMut() -> std::io::Result<Option<Event>>,
 ) -> std::io::Result<()> {
-    const TERMINAL: u64 = 0;
-    const NUDGE: u64 = 1;
-    // SAFETY: epoll_create1 with a valid flag.
-    let ep = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
-    if ep < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: the descriptor was just made, and nothing else owns it.
-    let ep = unsafe { OwnedFd::from_raw_fd(ep) };
-    let watched = [(tty.raw(), libc::EPOLLIN | libc::EPOLLET, TERMINAL), (nudged.as_raw_fd(), libc::EPOLLIN, NUDGE)];
-    for (fd, events, token) in watched {
-        let mut ev = libc::epoll_event { events: events as u32, u64: token };
-        // SAFETY: adds an open descriptor to the epoll set, with a valid
-        // event.
-        if unsafe { libc::epoll_ctl(ep.as_raw_fd(), libc::EPOLL_CTL_ADD, fd, &mut ev) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-    }
-    let mut ready = [libc::epoll_event { events: 0, u64: 0 }; 2];
+    let wait = Wait::on(tty, nudged)?;
     loop {
-        // SAFETY: waits for at most as many events as `ready` holds. A
-        // signal that interrupts it brings the loop round again.
-        let n = unsafe { libc::epoll_wait(ep.as_raw_fd(), ready.as_mut_ptr(), ready.len() as i32, -1) };
+        let hung_up = wait.sleep();
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
         // A terminal that hung up is readable for ever, and crossterm would
         // read it for ever: the interface finds the hangup on its own.
-        let hung_up = ready[..n.max(0) as usize].iter().any(|ev| {
-            let (events, token) = (ev.events, ev.u64);
-            token == TERMINAL && events & (libc::EPOLLHUP | libc::EPOLLERR) as u32 != 0
-        });
         if hung_up {
             crate::bell::wake();
             return Ok(());
@@ -377,10 +365,10 @@ impl InputFd {
         self.0.as_ref().map_or(libc::STDIN_FILENO, |f| f.as_raw_fd())
     }
 
-    /// Whether the terminal's other end has closed. A poll for no events
+    /// Whether the terminal's other end has closed. A poll for nothing else
     /// reports only that (or an error), and reads nothing.
     fn hung_up(&self) -> bool {
-        let mut p = libc::pollfd { fd: self.raw(), events: 0, revents: 0 };
+        let mut p = libc::pollfd { fd: self.raw(), events: libc::POLLHUP, revents: 0 };
         // SAFETY: polls one descriptor; `p` is a valid buffer.
         let n = unsafe { libc::poll(&mut p, 1, 0) };
         n == 1 && p.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
