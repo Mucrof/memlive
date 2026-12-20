@@ -1,33 +1,33 @@
 # mlv-ebpf
 
-The programs memlive runs inside the kernel when it is started with root
-privileges: tracepoints on the system calls that change an address space
-(`mmap`, `munmap`, `mremap`, `mprotect`, `pkey_mprotect`, `brk`, `madvise`)
-or start a thread or a process (`clone`, `clone3`); on threads and processes
-being created, renamed, scheduled and ending, and on a process executing
-another program; on the kernel's count of a process's resident memory
-(`rss_stat`) and on its choice of a process to kill when memory runs out
-(`oom/mark_victim`); and uprobes on the allocator's functions (malloc and
-its family, the frees, C++'s operator new), on `_Unwind_RaiseException`, so
-that a C++ exception thrown through a probed operator new unwinds past its
-return probe, and on the probes of `include/memlive.h`.
+memlive runs these programs inside the kernel when you start it as root. They trace:
 
-They are written in Rust with [Aya](https://aya-rs.dev) and compiled for the
-BPF target. Rust ships no precompiled core library for that target, so it is
-rebuilt from source (`-Z build-std=core`), which only a nightly toolchain
-allows. The linker for BPF objects is `bpf-linker`, which must be built for
-the LLVM of that nightly. The nightly is pinned in `rust-toolchain.toml`
-here, the one place that names it. To build them:
+- system calls that change the memory of a process (`mmap`, `munmap`, `mremap`,
+  `mprotect`, `pkey_mprotect`, `brk`, `madvise`), or that start a thread or a process
+  (`clone`, `clone3`), with tracepoints;
+- threads and processes when they start, change their name, run or end, and processes that
+  execute another program;
+- how much memory a process has in RAM (`rss_stat`), and which process the kernel ends when
+  memory runs out (`oom/mark_victim`);
+- the functions of the allocator (malloc and its family, the frees, and `operator new` of
+  C++), with uprobes;
+- `_Unwind_RaiseException`, so that an exception that is thrown through a traced
+  `operator new` passes the probe at its return correctly;
+- the probes of `include/memlive.h`.
+
+The programs are written in Rust with [Aya](https://aya-rs.dev) and compiled for BPF. Rust
+has no prebuilt core library for BPF, so it must be built from source (`-Z build-std=core`),
+which only works with a nightly toolchain. The linker, `bpf-linker`, must be built for the
+same version of LLVM as that nightly. The version of the nightly is in `rust-toolchain.toml`.
+To install both:
 
     cd crates/mlv-ebpf
-    rustup toolchain install    # the pinned nightly, with rust-src
-    # bpf-linker 0.13, built for LLVM 23: a prebuilt binary from
+    rustup toolchain install    # the nightly, with rust-src
+    # bpf-linker 0.13 for LLVM 23: a prebuilt binary from
     # https://github.com/aya-rs/bpf-linker/releases, or `cargo binstall bpf-linker`
 
-Nothing else needs nightly: the build script of `mlv-trace` compiles this
-crate with `rustup run` and the pinned toolchain, and embeds the object in
-the memlive binary, which is built with stable Rust as usual. Without the
-pinned nightly, its `rust-src` or bpf-linker the build warns, says what is
-missing, and memlive works without eBPF, polling `/proc` instead.
-`MEMLIVE_REQUIRE_EBPF=1` turns that warning into an error, for a build that
-must carry the programs and the preload agent, such as a release.
+You don't need the nightly for anything else. The build script of `mlv-trace` compiles these
+programs with `rustup run`, and puts them into the memlive binary, which is built with stable
+Rust as usual. If the nightly, its `rust-src` or bpf-linker is missing, the build prints a
+warning that says what is missing. memlive then works without eBPF and reads `/proc` instead.
+`MEMLIVE_REQUIRE_EBPF=1` turns this warning into an error, for a release for example.

@@ -1,332 +1,323 @@
 # Security
 
-memlive often runs as root and reads data it does not control. This page
-says what it trusts, what it does with each input, and where the limits are.
+memlive often runs as root, and it reads data that other programs control.
+This page explains what memlive trusts, how it handles each kind of input, and
+where the limits are.
 
 ## In short
 
-- **Never start a program you do not trust with `sudo memlive run`**, nor
-  with `sudo memlive record` or `sudo memlive serve` and the program after
-  `--`: it runs as root. memlive does not yet give up root where it does
-  not need it.
-- **`sudo memlive attach` runs the interface, and the parsers of the
-  program's files, as root.** To keep the interface out of root, collect
-  with `sudo memlive serve PID` and view with `memlive view SOCKET` as
-  yourself. The collector still parses the program's files as root.
-- **memlive talks to no other machine** unless you give `--debuginfod` (see
-  [What memlive sends](#what-memlive-sends-and-to-whom)), or have `memlive
-  view` start a command that does, such as ssh (see [Through
+- **Never use `sudo memlive run`, `sudo memlive record` or `sudo memlive
+  serve` to start a program that you don't trust.** The program would run as
+  root. memlive does not yet give up root where it doesn't need it.
+- **With `sudo memlive attach`, the interface and the code that reads the
+  program's files run as root.** To run only the collecting part as root, use
+  `sudo memlive serve PID`, and `memlive view SOCKET` as yourself. The
+  collecting part still reads the program's files as root.
+- **memlive does not connect to other machines**, with two exceptions:
+  `--debuginfod` (see [What memlive sends](#what-memlive-sends-and-to-whom)),
+  and `memlive view` with a command that connects, such as ssh (see [Through
   ssh](#through-ssh-or-into-a-container)).
-- **Recordings can hold sensitive data**: the program's command line, the
-  paths it maps, and any memory contents you kept with `X`. Look before you
-  share one (see [What a recording
-  holds](MANUAL.md#what-a-recording-holds)), or make one without them (see
-  [Leaving out what is yours](MANUAL.md#leaving-out-what-is-yours)).
+- **Recordings can contain private data**: the command line of the program,
+  the paths of its files, and the contents of memory if you saved them with
+  `X`. Check a recording before you share it (see [What a recording
+  holds](MANUAL.md#what-a-recording-holds)), or remove private data from it
+  (see [Leaving out private data](MANUAL.md#leaving-out-private-data)).
 
-## What memlive reads, and what it does with it
+## What memlive reads, and how
 
-memlive treats the program it watches as hostile, and recordings made by
-others too: under sudo it reads what they hold as root.
+memlive assumes that the program it watches may be hostile, and so may
+recordings and core files from other people. With sudo, it reads all of this as
+root.
 
-### The program's memory
+### The memory of the program
 
-Read as data (heap walks, pointer scans, searches, the hex view, the copy
-made at its exit), never run.
+memlive reads memory as data (for heap walks, pointer scans, searches, the hex
+view and the copy at the exit) and never executes it.
 
-A heap walk checks every size and address it reads. It has a time limit,
-counted from the moment it starts to stop the program's threads to the
-moment it has let the last one go, every retry included: 100 ms when
-attaching, and one second when asked for with `W`. A damaged or crafted
-heap, or one too large, ends the walk early, saying where, and the threads
-go on. `A` walks the whole heap however long that takes; a damaged heap
-still ends it at the first record that cannot be valid.
+A heap walk checks every size and address before it uses it. It also has a time
+limit, which covers everything from the moment it starts to stop the program's
+threads until the last thread runs again, including all retries: 100 ms when
+memlive attaches, one second with `W`. If the heap is damaged, manipulated or
+too large, the walk ends early and says where, and the program continues. With
+`A`, the walk has no time limit, but it still stops at the first record that
+cannot be right.
 
-As a program with the preload agent exits, memlive copies the memory it
-wrote, contents included, and looks for leaks in the copy (`--no-leak-scan`
-turns that off). The threads stand still for 100 ms at most, and a process
-is copied once, whatever it asks for. A copy of more than 64 MiB takes at
-most half of the memory available, and never more than 2 GiB. It is kept
-only until memlive has looked through it, and is neither recorded nor sent
-to a viewer.
+When a program with memlive's agent exits, memlive copies the memory that the
+program wrote, including its contents, and looks for leaks in the copy
+(`--no-leak-scan` turns this off). This stops the threads for at most 100 ms,
+and memlive copies each process only once. A copy of more than 64 MiB uses at
+most half of the available memory, and never more than 2 GiB. memlive deletes
+the copy as soon as the scan is done. It never records it or sends it to a
+viewer.
 
-### Text from the program and its `/proc` files
+### Text from the program and from `/proc`
 
-Its name, command line and threads' names, the paths it maps, its
-functions and its marks are printed with anything a terminal would act on
-(escape sequences, bidirectional-text controls) escaped, and taken out of
-every frame of the interface. A CSV field that would start a spreadsheet
-formula is written as text. What `y` copies is one line without any of it, so
-that a paste into a shell or a debugger runs nothing by itself. memlive never
-reads the clipboard.
+This includes the name and command line of the program, the names of its
+threads, the paths of its files, its functions and its marks. Everything in them
+that could control a terminal (escape sequences, characters that change the
+direction of text) is escaped when memlive prints it, and removed from the
+interface. A field in a CSV file that could start a formula in a spreadsheet is
+written as plain text. What `y` copies is always a single line without such
+characters, so nothing runs by itself if you paste it into a shell or a debugger.
+memlive never reads your clipboard.
 
-In a report and in a saved screen it is text too, never markup, and either
-tells the browser to run and load nothing. A cast holds nothing a terminal
-would act on but the colors and the places of the characters memlive draws.
+In a report or a saved picture, the browser shows this text as it is and never as
+HTML, and both files tell the browser not to run or load anything. A cast only contains colors, and the
+positions of the characters that memlive draws.
 
 ### tmux
 
-In tmux, memlive asks tmux through its `tmux` command whether the terminal
-shows images, and hands it what `y` copies. A tmux server can have the command
-that asks it run a program. Under sudo the command therefore runs as the user
-memlive works for, and root without such a user asks only a server of root's
-own.
+In tmux, memlive uses the `tmux` command to ask whether your terminal can show
+images, and to copy with `y`. A tmux server can run programs when it is asked
+something. With sudo, memlive therefore runs `tmux` as the user who ran sudo. If
+there is no such user, root only asks a tmux server of its own.
 
-### The program's files
+### The files of the program
 
-The executable and the libraries it maps are parsed for symbols, call frame
-information and probes, as root under sudo. Each is opened as the very file
-that is mapped: through `/proc/PID/map_files` as root, or inside the
-program's root directory otherwise. It is read only if it is a regular file
-of at most 1 GiB with the mapping's inode. A file replaced since it was
-mapped, or a link put at its path (to a device, a FIFO or another file), is
-never read in its place.
+memlive reads the symbols, unwind information and probes of the executable and
+its libraries, with sudo as root. It only opens the exact file that is mapped:
+through `/proc/PID/map_files` as root, or otherwise inside the root directory of
+the program. The file must be a regular file, must have the same inode as the
+mapping, and must not be larger than 1 GiB. If a file was replaced since the
+program mapped it, or if there is a link at its path (to a device, a named pipe
+or another file), memlive doesn't read it.
+
+If a file is cut short while memlive reads it, the kernel sends memlive a signal
+(SIGBUS) that would normally end it. memlive catches this signal and stops reading
+the file.
 
 ### Debug files
 
-A stripped file's names and lines are in a debug file, which memlive looks for
-by the file's build ID and by the name in its link. That name is only taken
-where it is a name: a link that holds a path, which could lead to any file, is
-not followed. What is found is opened as the program's files are, a regular
-file of at most 1 GiB, and used only if it has the same build ID; for a file
-that has none, only if its checksum is the one in the link. A debug file can
-name another that it shares parts with, by a path and a build ID: that one is
-opened in the same way, and used only if it has that build ID. None of this
-says who made a file: what a debug file holds is data like the rest.
+The names and lines of a stripped file are in a debug file. memlive looks for it
+by the build ID of the file and by the name in its link. If that link contains a
+path instead of a name, memlive ignores it, because it could point to any file. A
+debug file must be a regular file of at most 1 GiB with the same build ID. For
+files without a build ID, the checksum in the link must match. A debug file can
+refer to another one that contains shared parts. memlive opens that one in the
+same way and checks its build ID too. None of this proves who made a file, so
+memlive treats all of its contents as untrusted data.
 
-memlive inflates compressed sections itself, and stops at 1 GiB, and at a
-quarter of the memory that is available for all such files together, whatever a
-file claims to hold. A file whose debug information cannot be read, or on which
-the parser gives up, names its functions by its symbol table alone, or not at
-all. The session goes on and says so.
+memlive unpacks compressed sections itself. It stops at 1 GiB, and at a quarter of
+the available memory for all debug files together, no matter how large a file claims
+to be. If memlive cannot read the debug information of a file, it uses only the
+symbol table, or no names at all, and tells you so. The session continues.
 
-### The rings shared with the preload agent
+### The memory shared with the agent
 
-The program can write to these, and memlive, which may run as root, reads
-them as the program's data:
+The program can write to this memory, and memlive reads it as root if you use
+sudo. So memlive treats it as data from the program:
 
-- every size comes from memlive's own settings;
-- a record that does not add up is counted as lost;
-- the memory files are sealed against resizing;
-- the file descriptors copied when attaching are checked;
-- a process that the records name as the program's child is followed only
-  once the kernel confirms it is one.
+- all sizes come from memlive's own settings;
+- if a record is inconsistent, it is counted as lost;
+- nobody can change the size of the memory files;
+- memlive checks the file descriptors that it copies when it attaches;
+- memlive only follows a child process if the kernel confirms that it is a child
+  of the program.
 
-### Recordings made by others
+### Recordings from others
 
-What reading a recording may take is bounded by its size: 1 024 times
-its length, and at least 32 MiB (a capture of memory contents may take
-144 MiB). A chunk's sizes are held to that before anything is made for
-it, its CRC-32 is checked before it is decompressed, it must decompress
-to exactly what it claims, and what it decodes into is held to the same
-bound. What a chunk holds must agree with its header, and a keyframe's
-model must hold together as one made by applying events does. A damaged
-chunk is refused. In a recording without its index, and for `repair`, the
-chunks after it are looked for by the bytes they begin with; places that
-only look like chunks are read up to four times the file's length in all,
-and at least 64 MiB, then the rest is left unread. Their text is
-shown as a program's is. Otherwise, a crafted file is read as a genuine
-one: what its events claim, as the pages a scan found in RAM, can still
-make the replayed model large.
+The memory that memlive uses to read a recording is limited by the size of the
+recording: 1024 times its size, or at least 32 MiB (at least 144 MiB for saved
+contents). memlive checks the sizes of every chunk before it reserves memory for
+it, checks its CRC-32 before it unpacks it, and checks that the unpacked data has
+the expected size. The header, the contents and any saved state of the program
+must agree with each other. Damaged chunks are refused.
 
-### Core files made by others
+If a recording has no index, and with `repair`, memlive searches the file for the
+chunks. If a file contains many false chunk headers, memlive reads at most four
+times its size (and at least 64 MiB), and ignores the rest. Text from a recording
+is treated like text from a program. Apart from this, memlive trusts the numbers
+in a recording: for example, a recording can claim that the program used a lot of
+memory, which makes the replay use more memory too.
 
-A core file is read as data: nothing in it is run. Every offset, count and
-size in it is checked before use. Mappings that cannot be, such as two at
-one place, are left out and counted; at most 1 048 576 program headers,
-131 072 threads and 64 MiB of a note are read; and nothing is set aside for
-what the file only claims to hold, so that a small file that claims
-terabytes opens in little memory. The walk of its heap takes at most half of
-the memory available when it starts. A thread's call stack is followed only
-upwards, for at most 524 288 frames, all threads' for at most 1 048 576 and
-for 20 seconds, with at most 1000 operations for an expression and 1 MiB for
-an entry of the unwind information they come from. Of what glibc said before
-it ended the program, at most 1 KiB is read, and shown as the program's other
-text is.
+### Core files from others
 
-A core file names the program and the libraries it had mapped. For the code
-the core file leaves out and the names of functions, `memlive core` looks
-those paths up on this machine, and their names in the core file's own
-directory and in those given with `--files`. A path can lead anywhere you may
-read. Only a regular file of at most 1 GiB is opened, and only its ELF
-headers are read unless its build ID and program headers are those the core
-file holds. That tells one build from another, but not a genuine file from
-one made to look like it: a library that someone sends along with a core file
-is as much their data as the core file is, and is read with the same care.
+memlive never executes anything from a core file, and checks every offset, number
+and size before it uses it. It leaves out mappings that cannot exist, such as two
+mappings at the same address, and tells you how many. It reads at most 1,048,576
+program headers, 131,072 threads and 64 MiB of each note. It does not reserve
+memory just because the file claims a size, so a small file that claims terabytes
+opens with little memory. The heap walk uses at most half of the memory that is
+available when it starts. A call stack is only followed upwards, for at most
+524,288 frames per thread and 1,048,576 frames in total, and for at most
+20 seconds. An expression in the unwind information may have at most 1000
+operations, and an entry at most 1 MiB. memlive reads at most 1 KiB of the message
+that glibc left when it ended the program, and treats it like all other text from
+the program.
 
-`memlive core` needs no root: there is no reason to run it with sudo.
+A core file names the program and its libraries. To show their code and the names
+of their functions, `memlive core` looks for them at those paths on your machine,
+next to the core file, and in the directories from `--files`. Such a path can point
+to any file that you can read. memlive only opens regular files of at most 1 GiB. If
+the build ID and the program headers of a file don't match the core file, memlive
+only reads its ELF headers. This check tells one build from another, but a file can
+be made to look like the right one. So a library that someone sends you together
+with a core file is as untrusted as the core file itself, and memlive reads it just
+as carefully.
+
+`memlive core` doesn't need root, so there is no reason to run it with sudo.
 
 ## What memlive sends, and to whom
 
-Nothing, to nobody, unless you say so. memlive has no code of its own that talks
-to a network. To watch a program on another machine, `memlive view` starts the
-command you give it, ssh for one, and talks through that to the memlive there
-(see [Through ssh, or into a container](#through-ssh-or-into-a-container)).
+Nothing, to nobody, unless you ask for it. memlive itself contains no code that
+uses the network. To watch a program on another machine, `memlive view` starts the
+command that you give it, such as ssh, and talks to the other side through it (see
+[Through ssh, or into a container](#through-ssh-or-into-a-container)).
 
-With `--debuginfod`, or `MEMLIVE_DEBUGINFOD` in its environment, memlive asks
-debuginfod servers for debug files: those you name, or else those the system
-names in `DEBUGINFOD_URLS` or `/etc/debuginfod`. That variable alone, which
-distributions set for everybody, makes memlive ask nothing.
+With `--debuginfod`, or with the environment variable `MEMLIVE_DEBUGINFOD`,
+memlive asks debuginfod servers for debug files. It uses the servers that you give
+it, or the ones from `DEBUGINFOD_URLS` or `/etc/debuginfod`. Without the option or
+`MEMLIVE_DEBUGINFOD`, memlive never asks a server, even if `DEBUGINFOD_URLS` is
+set.
 
-**What is sent** is the build ID of a file, in the path of a web request, and
-nothing else of the program, of you or of memlive. It is sent once in a session
-for each stripped program and library that a call stack goes through and whose
-debug file is not on this machine, your own stripped programs included. Whoever
-runs the server sees from which address and when a build was asked for, and
-which program of which version that is, if it is one they know.
+**What is sent:** only the build ID of a file, as part of a web address, and nothing
+about you or the program. This happens once per session for each stripped program or
+library in a call stack whose debug file is missing on your machine, including your
+own stripped programs. The server sees your address and the time, and it can tell
+which version of which program you use, if it knows the build ID.
 
-**How.** `curl` asks, run as the user who ran sudo, or as `nobody` where root
-works for no one else, never as root. It takes HTTPS only, also where a server
-sends it on, except from this machine itself. It reads no configuration file,
-and has nothing of memlive's environment but `PATH` and the variables that name
-proxies and certificates. It writes into a file that memlive opened as that user,
-which the kernel keeps within 1 GiB and half the space that is free.
+**How:** memlive runs `curl` as the user who ran sudo, or as `nobody` if there is no
+such user, but never as root. curl only uses HTTPS, also when a server redirects it,
+except on your own machine. It ignores its configuration file and only gets `PATH` and
+the variables for proxies and certificates from memlive's environment. It writes to a
+file that memlive opened as that user, and the kernel limits that file to 1 GiB and to
+half of the free space.
 
-**What is recorded** is which files got no debug file, and why, not which
-server was asked. The names a server gave are in a recording like all others: an
-export with `--redact` keeps the names of functions and files, and takes home
-directories out of their paths.
+**What is recorded:** which files have no debug file and why, but not which server was
+asked. Names from a server are in the recording like all other names. `--redact` keeps
+the names of functions and files, but removes home directories from paths.
 
-**What comes** is kept only if it is an ELF file with the build ID that was asked
-for. A server can still send what it likes under that build ID, such as wrong
-names and lines, so ask only those you trust for your debugger too. What it sends
-is read with the same care as other debug files.
+**What memlive accepts:** only ELF files with the right build ID. A server could still
+send wrong names and lines for that build ID, so only use servers that you would also
+use with your debugger. memlive reads downloaded debug files as carefully as all others.
 
 ## What memlive writes as root
 
-Everything memlive writes belongs to the user who ran sudo. A recording,
-an export, a debug file fetched or a program's output is created with that
-user's identity, so only where they may write, and without following a link at
-its name. An
-existing file owned by root, or one with a second name (a hard link), is
-refused. A program's output may also go to a terminal, `/dev/null` or a
-named pipe the user may write to, which is written as it is.
+Files that memlive writes belong to the user who ran sudo: recordings, exports,
+downloaded debug files and the output of the program. memlive creates them as that
+user, so only where that user may write, and never through a link. If the file exists
+and belongs to root, or has a second name (a hard link), memlive refuses to use it. The
+output of a program can also go to a terminal, `/dev/null` or a named pipe, if the user
+may write to them.
 
-## The `serve` socket
+## The socket of `serve`
 
-The socket of `serve` belongs to the user who ran it, with mode 0600: only
-that user and root are served. But every process of that user is served,
-not only `memlive view`. Any program they run can connect and do what a
-viewer does, even where Yama's `ptrace_scope` would keep it from tracing
-the program itself.
+The socket belongs to the user who started `memlive serve`, with mode 0600, so only that
+user and root can connect. But this includes every program of that user, not only
+`memlive view`. Any program of that user can connect and do everything that a viewer can
+do, even if `ptrace_scope` does not allow it to trace the watched program itself.
 
 ### What a viewer can do
 
-- Read the memory of the processes served, anywhere, up to 1 MiB per
-  request, and look for contents in all of it that is in RAM.
-- Copy memory at a mark, walk their heaps and scan them for pointers. Each
-  of these stops their threads for a moment.
+- Read any memory of the watched processes, up to 1 MiB per request, and search all of
+  their memory in RAM.
+- Copy memory at a mark, walk heaps and search for pointers. Each of these stops the
+  threads of the program for a moment.
 - Set marks.
-- With `-f`, have `serve` follow a child of a process served.
-- Slow down the program and the other viewers. The stream waits for room
-  with a viewer that reads slowly, and the program waits with it, as with a
-  full ring. A viewer that has read nothing for 30 seconds is let go, so
-  viewers that stop reading hold the stream for 30 seconds however many
-  they are; but each may connect again.
+- With `-f`, make `serve` follow a child of a watched process.
+- Slow down the program and the other viewers. If a viewer reads too slowly, memlive
+  waits for it, and the program waits with it. memlive disconnects a viewer that reads
+  nothing for 30 seconds. Viewers that stop reading can therefore block the program for
+  up to 30 seconds, and they can connect again after that.
 
-### Which processes are served
+### Which processes memlive serves
 
-Only the program and the children it follows:
+Only the program and the children that it follows:
 
-- `serve` starts to follow a process only if the kernel names a process
-  already served as its parent when a viewer asks. So a child whose parent
-  has ended is not followed, nor a child of another user than the
-  program's (unless the program is root's).
-- It loads no agent into a child it did not follow from its fork.
-- Once a process served has ended, nothing read, copied or walked by its
-  pid reaches a viewer. The kernel later gives that pid to another process,
-  perhaps one of root's. Nothing collected after its end reaches a viewer
-  either, except the names of call stacks seen before it, which come from
-  the program's own files (`serve` says how many events it left out). Every
-  request about it is answered that the program has ended.
-- Nothing of a process is sent from the moment it runs as another user,
-  one its own may not read, as after it executes a set-user-ID program.
+- `serve` only follows a process if the kernel says, at that moment, that its parent is a
+  process that it already follows. So it never follows a child whose parent has ended. It
+  also never follows a process of another user, unless the program runs as root.
+- It only loads the agent into a child that it has followed since its fork.
+- When a process has ended, memlive sends nothing that was read with its ID, because the
+  kernel can give the ID to a new process, maybe one of root's. It also sends no more
+  events of that process, except the names for call stacks that were recorded before its
+  end. `serve` tells you how many events it left out. Every request about such a process
+  is answered with a message that it has ended.
+- If a process starts to run as another user, for example after it executed a setuid
+  program, memlive sends nothing more about it.
 
 ### What a viewer cannot do
 
-- Put anything into the stream but marks, and copies of memory at marks,
-  with labels of at most 256 bytes.
-- Send a request of more than 64 KiB, except a leak scan of at most
-  2 097 152 blocks, which takes up to 40 MiB.
-- Have more than one scan or search made at a time for it, with 4 more
-  waiting. `serve` also stops the program for only one scan at a time, and
-  makes only one search at a time, whatever the number of viewers. A request
-  to search takes about a tenth of a second, whatever it asks for: at most
-  1024 bytes to look for, and 100,000 matches.
-- Have `serve` follow more than 16 processes, the program included: as
-  many as the interface shows.
-- Be one of more than 8 viewers at once.
-- Keep `serve` from ending when told to by SIGTERM, a hangup or Ctrl-C.
-  `serve` also ends with its last viewer, unless `--stay` keeps it.
+- Add anything to the recorded data except marks, and copies of memory at marks, with
+  labels of up to 256 bytes.
+- Send a request larger than 64 KiB. The only exception is a leak scan, which can contain
+  up to 2,097,152 blocks and takes up to 40 MiB.
+- Run more than one scan or search at a time, with four more waiting. In total, `serve`
+  only does one scan and one search at a time, no matter how many viewers there are. A
+  search request is limited to a tenth of a second, 1024 bytes to search for, and 100,000
+  matches.
+- Make `serve` follow more than 16 processes, including the program itself.
+- Connect if eight viewers are already connected.
+- Stop `serve` from ending. `serve` ends on SIGTERM, Ctrl-C or when its terminal closes,
+  and when its last viewer disconnects, unless you used `--stay`.
 
-Eight viewers do hold every place for as long as they stay connected,
-whether they read or not, and no other viewer is greeted meanwhile.
-`serve` lets one that reads nothing go only once the stream has waited 30
-seconds for it, which never happens while the program is too quiet to fill
-the 8 MiB waiting for that viewer.
+Eight connected viewers block all others, even if they don't read anything. `serve` only
+disconnects a viewer that stops reading after it has waited 30 seconds for it. If the
+program produces little data, the 8 MiB buffer for each viewer never fills up, so this
+never happens.
 
 ### Known gaps
 
-Two gaps remain until the collectors hold a process by more than its pid:
+These two gaps will remain until memlive can identify a process by more than its ID:
 
-- **Stopping a reused pid.** A pointer scan, a heap walk or a copy of
-  memory stops the program's threads by its pid, and checks the pid just
-  before and once it holds them. A process given that pid in the instant
-  between the program's end and the stop would be stopped, and let go once
-  `serve` sees the end: at most 2 seconds later, mostly within a
-  millisecond. The kernel gives an ended program's pid to another process
-  that soon only once the pids have wrapped around, or to a process root
-  starts with that pid.
-- **Seeing the end late.** For a process `serve` did not start, the end is
-  seen only at the next look at `/proc`, a tenth of a second later, or a
-  second later alongside eBPF. A process given the pid within that time
-  would be collected in its place.
+- **Stopping the wrong process.** Heap walks, pointer scans and copies of memory stop the
+  program by its ID. memlive checks the ID just before it stops the threads, and again
+  after. If the program ends in the middle of this, and the kernel gives its ID to another
+  process at once, memlive would stop that process. memlive lets it continue as soon as it
+  notices that the program has ended: usually within a millisecond, at most after 2
+  seconds. The kernel only gives an ID to another process this quickly after it has used
+  all IDs once, or if root starts a process with that ID.
+- **Noticing the end late.** If `serve` did not start the program, it only sees that the
+  program has ended the next time it reads `/proc`: after a tenth of a second, or after a
+  second with eBPF. If another process gets the ID in that time, memlive would collect its
+  data instead.
 
 ## Through ssh, or into a container
 
-`memlive view -- ssh HOST memlive serve --stdio PID` opens nothing on either
-machine, no port and no socket. The connection is ssh's, with its encryption
-and its keys, and it has one viewer: the one that started the command.
+`memlive view -- ssh HOST memlive serve --stdio PID` opens no port and no socket on
+either machine. The connection is the one of ssh, with its encryption and its keys, and it
+only has one viewer: the one that started the command.
 
-- **Whoever may run the command there sees what memlive there sees.** Without
-  root, that is what they could see by running memlive there themselves.
-- **A sudo rule for `memlive` makes a user root there**: `memlive serve
-  --stdio -- CMD` starts CMD as root. The script in [the
-  manual](MANUAL.md#as-root-there) takes a process id alone and starts
-  nothing. It still reads the memory of every process of that machine, keys
-  and passwords included, so allow it only to people who may see those.
-- **The viewer treats the other side as hostile**, as it does the program.
-  What comes is bounded before it is decoded, as from a socket. Its text is
-  shown without what a terminal would act on, and so is what the command prints
-  to standard error, which plain ssh would hand to your terminal as it is. A
-  machine that lies can still show a program that is not there, and make the
-  viewer take up to 4 GiB of memory.
-- **The command is yours.** memlive starts it as you typed it, as you, without
-  a shell, and nothing from the other side becomes part of it.
+- **Everyone who may run this command on the other machine can see what memlive can see
+  there.** Without root, that is the same as if they ran memlive on that machine
+  themselves.
+- **If sudo allows a user to run `memlive`, the user is root on that machine**, because
+  `memlive serve --stdio -- CMD` starts CMD as root. The script in [the
+  manual](MANUAL.md#root-on-the-other-machine) only accepts a process ID and starts
+  nothing. But it can still read the memory of every process on that machine, including
+  keys and passwords. Only allow it for people who may see those.
+- **The viewer doesn't trust the other side**, just as it doesn't trust the program. It
+  limits the size of everything that it receives before it uses it. It removes everything
+  that could control your terminal from the text, also from what the command prints to
+  standard error, which plain ssh would pass on as it is. Still, the other machine can
+  show you a program that doesn't exist, and it can make the viewer use up to 4 GiB of
+  memory.
+- **The command is yours.** memlive starts it exactly as you typed it, as you and without
+  a shell. Nothing from the other side becomes part of it.
 
-The memlive there ends with the connection, and stops the program it started.
-If the connection hangs instead, the program goes on until 8 MiB wait for the
-viewer, and waits for half a minute at most: then `serve` gives the viewer up
-and ends.
+memlive on the other machine ends when the connection ends, and then stops the program if
+it started it. If the connection hangs, the program continues until 8 MiB of data wait for
+the viewer. After that, the program waits for half a minute at most, and then `serve`
+disconnects and ends.
 
 ## If memlive itself dies
 
-memlive can be killed at any moment (`kill -9`, the out-of-memory killer, a
-closed terminal). Three mechanisms keep that from harming the program:
+memlive can be killed at any moment, for example with `kill -9`, by the out-of-memory
+killer, or when you close its terminal. These things protect your program:
 
-- **An agent left behind stops itself.** It watches memlive's heartbeat,
-  and once that has stood still for five seconds it stops recording and
-  gives its rings' memory back. If it was loaded into a running program, it
-  also unhooks itself so that no call reaches it.
-- **A program held at its exit goes on.** It waits there for memlive to copy
-  its memory, on a word in shared memory that the kernel changes, waking the
-  program, as soon as memlive's thread has ended. Threads that memlive had
-  stopped for the copy are let go by the kernel as well. A memlive that is
-  there but does not answer is waited for a quarter of a second at most.
-- **An interrupted injection leaves the program running.** While loading
-  the agent into a running program (attaching as root), memlive borrows
-  one of its threads. Each call it makes there returns into a small stub
-  rather than into nothing. If memlive dies mid-load, that thread waits in
-  the stub, then gets its registers and signal mask back and carries on.
-  Only a death in the first millisecond of a load, before the stub can
-  tell that memlive is gone, leaves that thread parked for ever.
-  `--alloc-via uprobes` borrows no thread.
+- **An agent that is left behind stops by itself.** memlive sends the agent a heartbeat.
+  If it stops for five seconds, the agent stops recording and frees its memory. If the
+  agent was loaded into a running program, it also removes its hooks, so that no call goes
+  through it any more.
+- **A program at its exit continues.** At its exit, the program waits until memlive has
+  copied its memory. It waits on a value in shared memory, which the kernel changes as soon
+  as memlive ends, so the program continues. The kernel also lets all threads continue that
+  memlive had stopped for the copy. If memlive still runs but doesn't answer, the program
+  waits for a quarter of a second at most.
+- **An interrupted attach doesn't break the program.** When memlive loads the agent into a
+  running program, it uses one of the program's threads. Every function that memlive calls
+  in that thread returns to a small piece of code that memlive put there. If memlive dies in
+  the middle of this, the thread waits there until it notices that memlive is gone. Then its
+  registers are restored and it continues. The only exception is the first millisecond,
+  before this code can tell that memlive is gone: then this thread stops forever. With
+  `--alloc-via uprobes`, memlive doesn't use any thread of the program.

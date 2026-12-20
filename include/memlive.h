@@ -1,8 +1,8 @@
-/* memlive.h: tell memlive about your own allocators and moments
- * (the annotation API).
+/* memlive.h: tell memlive about your own memory pools, and set marks on its
+ * timeline.
  *
- * memlive sees malloc and free. A program that hands out memory of its own,
- * from a pool or an arena inside a large block, can name those blocks:
+ * memlive sees malloc and free. If your program gives out memory itself, from a
+ * pool or an arena inside a large block, you can name those blocks:
  *
  *     void *p = my_pool_get(pool, n);
  *     MLV_ALLOC("particles", p, n);
@@ -10,26 +10,24 @@
  *     MLV_FREE("particles", p);
  *     MLV_MARK("level loaded");
  *
- * memlive then lists each pool in its Sites tab, shows the pool's blocks in
- * the inspector and in address biographies, and puts each mark on the
- * timeline. Pool names and labels are copied, up to 64 bytes.
+ * The Sites tab then lists each pool, and the inspector and the history of an
+ * address show its blocks. Each mark appears on the timeline. Pool names and
+ * labels can be up to 64 bytes long.
  *
- * Under `memlive run`, memlive's preload agent provides these functions.
- * They are declared as weak references: without memlive, the dynamic
- * loader leaves them null, and each macro costs a test of a null pointer.
- * Nothing needs to be linked. (Statically linked programs never see the
- * agent. Attaching with --alloc-via agent loads it into a running program,
- * but too late for these macros: the dynamic loader resolved the addresses
- * they test, as null, when the program started. The probes below serve
- * then.)
+ * You don't have to link anything. In a program that you start with
+ * `memlive run`, memlive's agent provides these functions. They are weak
+ * references: without memlive, the dynamic loader leaves them null, and each
+ * macro only checks a null pointer. (Statically linked programs never get the
+ * agent. If memlive loads the agent into a program that is already running, it
+ * is too late for these macros, because the dynamic loader set the functions
+ * to null when the program started. memlive then uses the probes below.)
  *
- * For `sudo memlive attach`, each macro is also a USDT probe (in
- * SystemTap's format, provider "memlive"): a `nop` instruction, with a note
- * that says where it is and that its arguments are in the first three
- * argument registers. memlive puts a uprobe on it when it attaches. Without
- * that, it costs the `nop` and placing the arguments. On other machines
- * than x86-64 and aarch64, or with MEMLIVE_NO_USDT defined, the probes are
- * left out.
+ * For `sudo memlive attach`, each macro is also a USDT probe (in the format of
+ * SystemTap, with the provider "memlive"): a `nop` instruction, and a note that
+ * says where it is and that its arguments are in the first three argument
+ * registers. memlive puts a uprobe on it when it attaches. Without memlive, it
+ * costs the `nop` and the time to load the arguments. On machines other than
+ * x86-64 and aarch64, or if you define MEMLIVE_NO_USDT, there are no probes.
  */
 #ifndef MEMLIVE_H
 #define MEMLIVE_H

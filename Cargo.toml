@@ -42,7 +42,7 @@ debug = "line-tables-only"
 
 [package]
 name = "memlive"
-description = "Live, zoomable memory-layout viewer for Linux processes"
+description = "See the memory of a Linux process live, as a map that you can zoom into"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

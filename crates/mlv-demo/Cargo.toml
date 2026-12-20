@@ -1,6 +1,6 @@
 [package]
 name = "mlv-demo"
-description = "The scenarios of `memlive demo`, and the program they lead through"
+description = "The lessons of `memlive demo`, and the example program they use"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
