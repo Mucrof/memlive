@@ -73,6 +73,7 @@ use mlv_proc::mapped::{self, Mapping};
 use mlv_proc::target::Pin;
 
 use crate::codefile::CodeFile;
+use crate::cut_short::reading;
 use crate::demangle::demangle;
 use crate::fetch::DebugFiles;
 use crate::later::{At, HeldStack, Later};
@@ -476,7 +477,8 @@ fn names_from_files(
 /// time, which a perf map names, and the vDSO. It opens a file it meets
 /// only through `/proc/PID/map_files` (root's), never by its path. These
 /// names are not kept: code made at run time can be replaced by other
-/// code at the same address.
+/// code at the same address. A perf map that the program cuts short meanwhile
+/// names none of them.
 fn names_elsewhere(
     symbolizer: &Symbolizer,
     src: &Source,
@@ -491,7 +493,8 @@ fn names_elsewhere(
         return;
     }
     let picked: Vec<u64> = rest.iter().map(|&i| frames[i]).collect();
-    for (i, name) in rest.into_iter().zip(self::names(symbolizer, src, &picked)) {
+    let Ok(found) = reading(|| self::names(symbolizer, src, &picked)) else { return };
+    for (i, name) in rest.into_iter().zip(found) {
         names[i] = Some(name);
     }
 }

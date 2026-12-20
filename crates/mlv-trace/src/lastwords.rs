@@ -20,6 +20,8 @@ use mlv_core::text::printable;
 use mlv_proc::corefile::{CoreFile, CoreMapping};
 use mlv_proc::mapped;
 
+use crate::cut_short::reading;
+
 const VARIABLE: &str = "__abort_msg";
 
 /// Bytes of a message read at most. Most are a line; one of `assert` has an
@@ -35,9 +37,12 @@ pub fn last_words(core: &CoreFile) -> Option<String> {
     let file = core.file(mapping.vma.inode).ok()?;
     let mut elf = Elf::new(file.path());
     elf.debug_syms = false;
-    let inspector = Inspector::new();
-    let found = inspector.lookup(&Source::Elf(elf), &[VARIABLE]).ok()?;
-    message_at(&core.memory(), mapping.bias.wrapping_add(found.first()?.first()?.addr))
+    let found = reading(|| {
+        let inspector = Inspector::new();
+        let found = inspector.lookup(&Source::Elf(elf), &[VARIABLE]).ok()?;
+        Some(found.first()?.first()?.addr)
+    });
+    message_at(&core.memory(), mapping.bias.wrapping_add(found.ok()??))
 }
 
 /// The message that the variable at `variable` points to: glibc's `struct

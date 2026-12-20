@@ -55,6 +55,8 @@ pub(crate) struct CodeFile {
     /// Finds a function in them by its name.
     inspector: Inspector,
     origin: Origin,
+    /// It was said that one of them is not read any more.
+    told_gone: bool,
 }
 
 /// Where the names of a file's code come from.
@@ -95,6 +97,7 @@ impl CodeFile {
             sources: Vec::new(),
             inspector: Inspector::new(),
             origin: Origin::default(),
+            told_gone: false,
         };
         if headers.has_debug_information() {
             code.take(&file, &headers, path, places);
@@ -158,6 +161,20 @@ impl CodeFile {
 
     /// The source at `offset` in the file; nothing where no function is known.
     pub(crate) fn name(&mut self, symbolizer: &Symbolizer, offset: u64) -> Option<FrameName> {
+        let name = self.find(symbolizer, offset);
+        if !self.told_gone
+            && let Some(at) = self.sources.iter().position(Readable::is_gone)
+        {
+            self.told_gone = true;
+            // The debug file, where there is one, is the first of two.
+            let place = self.origin.debug_file.as_ref().filter(|_| at == 0).unwrap_or(&self.path).display();
+            self.origin.trouble =
+                Some(format!("{place} changed while memlive was using it, so memlive reads no more names from it"));
+        }
+        name
+    }
+
+    fn find(&mut self, symbolizer: &Symbolizer, offset: u64) -> Option<FrameName> {
         let address = self.headers.address_of(offset)?;
         let by_debug = match self.sources.first()?.debug(address) {
             Ok(answer) => answer,
@@ -254,6 +271,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::fs;
     use std::ops::Range;
+    use std::os::unix::fs::FileExt;
 
     use flate2::Compression;
     use mlv_testkit::elf::{COMPRESSED, compressed, section, with_sections};
@@ -402,6 +420,59 @@ mod tests {
         let program = with_sections(&split.stripped, &[(".gnu_debugdata", Some((0, &small)))]);
         let mut file = open(&dir.write("program", &program), &Places::default());
         assert_eq!(functions(&names(&mut file, split.code())), functions(&before));
+    }
+
+    /// A debug file that somebody cuts short or writes over while memlive has it
+    /// open names nothing from then on: what it holds now is not what was checked.
+    /// It is told once.
+    #[test]
+    fn a_debug_file_that_changes_is_not_read_any_more() {
+        let Some(split) = Split::get() else { return };
+        let work = offset_of(&split.whole, "split_work");
+        type Change = fn(&fs::File, u64) -> io::Result<()>;
+        let changes: [(&str, Change); 3] = [
+            ("cut to nothing", |file, _| file.set_len(0)),
+            ("cut in half", |file, size| file.set_len(size / 2)),
+            ("written over", |file, _| file.write_all_at(&[0; 4096], 0)),
+        ];
+        for (case, change) in changes {
+            let dir = Dir::new("changes");
+            let program = dir.write("program", &split.stripped);
+            let debug = dir.write("split-code-stripped.debug", &split.debug);
+            let mut file = open(&program, &Places::default());
+            assert!(file.name(&symbolizer(), work).is_some_and(|n| &**n.function() == "split_work"), "{case}");
+            assert_eq!(file.trouble(), None, "{case}");
+            change(&fs::File::options().write(true).open(&debug).unwrap(), split.debug.len() as u64).unwrap();
+            assert_eq!(file.name(&symbolizer(), work + 1), None, "{case}");
+            let told = file.trouble().expect("told");
+            assert!(told.contains(debug.to_str().unwrap()) && told.contains("changed"), "{case}: {told}");
+            assert_eq!(file.name(&symbolizer(), work + 2), None, "{case}");
+            assert_eq!(file.trouble(), None, "{case}: told once");
+        }
+    }
+
+    /// Cut short at any moment, while it is opened and while names are read of
+    /// it, a program's file or its debug file never ends memlive.
+    #[test]
+    fn a_file_cut_short_at_any_moment_ends_nothing() {
+        let Some(split) = Split::get() else { return };
+        let (start, work) = (split.code().start, offset_of(&split.whole, "split_work"));
+        let whole = fs::read(&split.whole).unwrap();
+        for round in 0..200u64 {
+            let dir = Dir::new("any-moment");
+            let debug = round % 2 == 0;
+            let program = dir.write("program", if debug { &split.stripped } else { &whole });
+            let cut = if debug { dir.write("split-code-stripped.debug", &split.debug) } else { program.clone() };
+            let cutter = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_micros(round * 5));
+                fs::File::options().write(true).open(cut).unwrap().set_len(round % 3 * 4096).unwrap();
+            });
+            if let Ok(opened) = fs::File::open(&program).and_then(MappedFile::of) {
+                let mut file = CodeFile::open(opened, &program, &Places::default());
+                names(&mut file, start..work);
+            }
+            cutter.join().unwrap();
+        }
     }
 
     /// A debug file of another build, whose names would be wrong, is left alone,

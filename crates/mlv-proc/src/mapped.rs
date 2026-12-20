@@ -174,6 +174,8 @@ pub const MAX_FILE_BYTES: u64 = 1 << 30;
 pub struct MappedFile {
     file: File,
     size: u64,
+    /// When its contents were changed last, in seconds and nanoseconds.
+    modified: (i64, i64),
     dev: u64,
     inode: u64,
 }
@@ -182,7 +184,12 @@ impl MappedFile {
     /// `file`, one that memlive made itself.
     pub fn of(file: File) -> io::Result<MappedFile> {
         let st = fstat(&file)?;
-        Ok(MappedFile { file, size: st.st_size as u64, dev: st.st_dev, inode: st.st_ino })
+        Ok(MappedFile::with(file, &st))
+    }
+
+    fn with(file: File, st: &libc::stat) -> MappedFile {
+        let modified = (st.st_mtime, st.st_mtime_nsec);
+        MappedFile { file, size: st.st_size as u64, modified, dev: st.st_dev, inode: st.st_ino }
     }
 
     pub fn file(&self) -> &File {
@@ -191,6 +198,13 @@ impl MappedFile {
 
     pub fn size(&self) -> u64 {
         self.size
+    }
+
+    /// Whether somebody wrote to the file since it was opened, or cut it
+    /// short: it may be another build by now.
+    pub fn has_changed(&self) -> bool {
+        fstat(&self.file)
+            .is_ok_and(|st| (st.st_size as u64, (st.st_mtime, st.st_mtime_nsec)) != (self.size, self.modified))
     }
 
     /// The file's device and inode, as `fstat` gives them.
@@ -339,7 +353,7 @@ fn take(fd: OwnedFd, dev: Option<(u32, u32)>, inode: Option<u64>, max_bytes: u64
     if (again.st_dev, again.st_ino) != (st.st_dev, st.st_ino) {
         return Err(refused("changed while it was opened"));
     }
-    Ok(MappedFile { file, size: st.st_size as u64, dev: st.st_dev, inode: st.st_ino })
+    Ok(MappedFile::with(file, &st))
 }
 
 /// Opens the file mapping `m` of process `pid` maps, as the very file

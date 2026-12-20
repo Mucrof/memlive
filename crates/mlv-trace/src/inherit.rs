@@ -88,6 +88,8 @@ use anyhow::{Context, Result, bail};
 use blazesym::inspect::Inspector;
 use blazesym::inspect::source::{Elf, Source};
 
+use crate::cut_short::reading;
+
 const ROOTS: [&str; 2] = ["/sys/kernel/tracing", "/sys/kernel/debug/tracing"];
 
 /// The first, 64-byte version of `struct perf_event_attr`, which is all
@@ -146,7 +148,8 @@ pub fn offsets(path: &str, symbols: &[&str]) -> Result<Vec<Option<u64>>> {
     let inspector = Inspector::new();
     let mut elf = Elf::new(path);
     elf.debug_syms = false;
-    let found = inspector.lookup(&Source::Elf(elf), symbols).with_context(|| format!("reading {path}"))?;
+    let found = reading(|| inspector.lookup(&Source::Elf(elf), symbols));
+    let found = found.with_context(|| format!("reading {path}"))?.with_context(|| format!("reading {path}"))?;
     Ok(found.iter().map(|syms| syms.iter().find_map(|s| s.file_offset)).collect())
 }
 

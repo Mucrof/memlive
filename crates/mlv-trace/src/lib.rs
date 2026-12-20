@@ -18,6 +18,7 @@ mod calls;
 pub mod cfi;
 pub mod codefile;
 pub mod corestack;
+mod cut_short;
 mod demangle;
 mod dwarf;
 mod each_processor;
@@ -65,6 +66,7 @@ use mlv_proc::poller::PendingCalls;
 use mlv_proc::target::{MapsRead, Pin};
 
 use crate::calls::Calls;
+use crate::cut_short::reading;
 use crate::grace::Grace;
 use crate::inherit::InheritedProbes;
 use crate::mapped_array::MappedArray;
@@ -1123,11 +1125,11 @@ impl<'a> Sink<'a> {
             return probes.define(fd.as_fd(), prog, file, at, ret).map_err(|e| format!("{e:#}"));
         }
         let scope = UProbeScope::OneProcess(NonZeroU32::new(self.tied).ok_or("pid 0")?);
-        let attached = match symbol {
+        let attached = reading(|| match symbol {
             "" => p.attach([at], file, scope),
             _ => p.attach([symbol], file, scope),
-        };
-        attached.map_err(|e| format!("{symbol}: {e}"))?;
+        });
+        attached.map_err(|e| format!("{symbol}: {e}"))?.map_err(|e| format!("{symbol}: {e}"))?;
         let what = match symbol {
             "" => format!("the annotations of {}", shown_path(file)),
             _ => symbol.to_string(),

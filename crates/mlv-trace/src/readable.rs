@@ -14,9 +14,11 @@
 //! shared parts (see [`mlv_proc::debugfile`]), which leads to the very file that
 //! was found and checked. How deep the debug information nests is looked at first
 //! (see [`Information::nests_too_deep`]). A panic is caught, and costs the file its
-//! debug information, not the session its names.
+//! debug information, not the session its names. Nor does memlive end where a file
+//! is cut short while it is read (see [`crate::cut_short`]); a file that was
+//! changed in any way names nothing more.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::ControlFlow;
@@ -29,11 +31,11 @@ use blazesym::helper::ElfResolver;
 use blazesym::inspect::{self, Inspector, SymInfo};
 use blazesym::symbolize::{CodeInfo, FindSymOpts, InlinedFn, SrcLang, Symbolize, Symbolizer};
 use blazesym::symbolize::{Input, Symbolized, source};
-use mlv_core::fault::contained;
 use mlv_core::{FrameName, SourceLine};
 use mlv_proc::elffile::{Contents, ElfHeaders, Section};
 use mlv_proc::mapped::{MAX_FILE_BYTES, MappedFile};
 
+use crate::cut_short::{Failure, reading};
 use crate::demangle::{COPIED, SAME, demangle, without, without_version};
 use crate::dwarf::{Information, Names};
 
@@ -208,6 +210,9 @@ pub(crate) struct Readable {
     names: Option<(Names, Option<Plain>)>,
     /// It has the table that names all its functions.
     symbols: bool,
+    /// It was changed, or cut short, since memlive opened it: what it holds now
+    /// is not what the program has, and is not read any more.
+    gone: Cell<bool>,
 }
 
 impl Readable {
@@ -218,17 +223,17 @@ impl Readable {
         let file = Plain::of(file, headers, shared.as_ref()).map_err(|e| e.to_string())?;
         let symbols = headers.has_symbols();
         if !headers.has_debug_information() {
-            return Ok(Readable { file, debug: RefCell::new(None), names: None, symbols });
+            return Ok(Readable { file, debug: RefCell::new(None), names: None, symbols, gone: Cell::new(false) });
         }
         let own = Information::of(&file.file).ok_or("it cannot be mapped")?;
-        if reading(|| own.nests_too_deep())? {
+        if reading(|| own.nests_too_deep()).map_err(|e| e.to_string())? {
             return Err("its entries nest deeper than those of any program".into());
         }
         // No directories to look for links in: there are no links.
-        let parsed = reading(|| ElfResolver::open_with_debug_dirs(file.file.path(), [] as [&Path; 0]))?;
-        let debug = RefCell::new(Some(parsed.map_err(|e| format!("{e:#}"))?));
+        let parsed = reading(|| ElfResolver::open_with_debug_dirs(file.file.path(), [] as [&Path; 0]));
+        let debug = RefCell::new(Some(parsed.map_err(|e| e.to_string())?.map_err(|e| format!("{e:#}"))?));
         let names = Some((Names::new(own, shared.as_ref().map(|s| &*s.file)), shared));
-        Ok(Readable { file, debug, names, symbols })
+        Ok(Readable { file, debug, names, symbols, gone: Cell::new(false) })
     }
 
     /// The symbol tables of `file` alone.
@@ -237,7 +242,28 @@ impl Readable {
         let packed = TABLES.iter().any(|name| headers.section(name).is_some_and(is_packed));
         let file = if small || packed { Plain::copy(file, headers, &TABLES, None)? } else { Plain::as_it_is(file) };
         let symbols = small || headers.has_symbols();
-        Ok(Readable { file, debug: RefCell::new(None), names: None, symbols })
+        Ok(Readable { file, debug: RefCell::new(None), names: None, symbols, gone: Cell::new(false) })
+    }
+
+    /// Runs `f`, which reads the file, unless the file has changed since it was
+    /// opened.
+    fn read<T>(&self, f: impl FnOnce() -> T) -> Result<T, String> {
+        let shared = self.names.iter().filter_map(|(_, shared)| shared.as_ref());
+        if !self.gone.get() && [&self.file].into_iter().chain(shared).any(|file| file.file.has_changed()) {
+            self.gone.set(true);
+        }
+        if self.gone.get() {
+            return Err("it has changed since memlive opened it".into());
+        }
+        reading(f).map_err(|e| {
+            self.gone.set(e == Failure::CutShort);
+            e.to_string()
+        })
+    }
+
+    /// Whether the file is not read any more, since it has changed.
+    pub(crate) fn is_gone(&self) -> bool {
+        self.gone.get()
     }
 
     /// Whether it has the table that names all its functions.
@@ -246,12 +272,12 @@ impl Readable {
     }
 
     /// The function at `address` by the debug information, or by the symbol
-    /// table of the file where that has none there. The error is a panic's: the
-    /// debug information is damaged, and is not asked again.
+    /// table of the file where that has none there. An error says why the debug
+    /// information cannot be read; it is not asked again.
     pub(crate) fn debug(&self, address: u64) -> Result<Option<Answer>, String> {
         let asked = self.debug.borrow();
         let Some(parsed) = asked.as_ref() else { return Ok(None) };
-        let found = reading(|| {
+        let found = self.read(|| {
             let sym = parsed.find_sym(address, &FindSymOpts::CodeInfoAndInlined).ok()?.ok()?;
             Some(Answer::new(sym.addr, sym.size, sym.name, sym.lang, sym.code_info.as_deref(), &sym.inlined))
         });
@@ -261,7 +287,7 @@ impl Readable {
             && answer.partial
         {
             // Without them, the names stay as blazesym gave them.
-            answer.whole = reading(|| names.complete(address, &mut answer.lines)).unwrap_or(false);
+            answer.whole = self.read(|| names.complete(address, &mut answer.lines)).unwrap_or(false);
         }
         Ok(found)
     }
@@ -272,7 +298,7 @@ impl Readable {
         let mut elf = source::Elf::new(self.file.file.path());
         elf.debug_syms = false;
         let asked = source::Source::Elf(elf);
-        let found = reading(|| match symbolizer.symbolize_single(&asked, Input::VirtOffset(address)) {
+        let found = self.read(|| match symbolizer.symbolize_single(&asked, Input::VirtOffset(address)) {
             Ok(Symbolized::Sym(sym)) => Some(Answer::new(sym.addr, sym.size, &sym.name, SrcLang::Unknown, None, &[])),
             _ => None,
         });
@@ -281,7 +307,7 @@ impl Readable {
 
     /// Whether the symbol tables have one called `name` at `start`.
     pub(crate) fn has(&self, inspector: &Inspector, name: &str, start: u64) -> bool {
-        let there = reading(|| {
+        let there = self.read(|| {
             let found = inspector.lookup(&self.to_inspect(), &[name]).ok()?;
             Some(found.iter().flatten().any(|symbol| symbol.addr == start))
         });
@@ -300,14 +326,8 @@ impl Readable {
         inspector: &Inspector,
         each: &mut dyn FnMut(&SymInfo<'_>) -> ControlFlow<()>,
     ) -> Result<(), String> {
-        reading(|| inspector.for_each(&self.to_inspect(), each))?.map_err(|e| e.to_string())
+        self.read(|| inspector.for_each(&self.to_inspect(), each))?.map_err(|e| e.to_string())
     }
-}
-
-/// Runs `f`, which reads a file nobody vouches for; the error says how it
-/// panicked.
-fn reading<T>(f: impl FnOnce() -> T) -> Result<T, String> {
-    contained(f).map_err(|how| format!("its reader {how}"))
 }
 
 /// A copy in memory of the sections of `file` named in `wanted`, inflated, with
