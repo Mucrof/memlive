@@ -423,6 +423,36 @@ fn sites_and_stats_cut_no_value_short() {
     assert!(stats.contains(" not shown: usable · overhead · free · largest free "), "{stats}");
 }
 
+/// The names that are too long for a list are cut where they still tell one
+/// from the other: the function's, not the class's, and the file's, not that of
+/// its directories.
+#[test]
+fn names_too_long_for_a_list_still_differ() {
+    let mut app = with_blocks();
+    let by = |body| Event { ts_ns: 3 * S, tid: 1, src: Source::Agent, body };
+    let mut events = Vec::new();
+    for (id, function) in [(11, "AllocateBuffer"), (12, "AllocateHeader")] {
+        let name = format!("acme::storage::BufferPool::{function}(unsigned long)");
+        events.push(by(Body::Stack { id, frames: vec![0x1000 * u64::from(id), 0x100], cut: false }));
+        events.push(by(Body::StackNames { id, names: vec![name.as_str().into(), "main".into()] }));
+        events.push(by(Body::Alloc { addr: ARENA + 0x4_0000 + 0x100 * u64::from(id), size: 64, stack: id }));
+    }
+    let library = "/usr/lib/x86_64-linux-gnu/a-directory-of-many-letters-more/libstorage.so.1.2.3";
+    events.push(map(ARENA - 0x9000, ARENA - 0x8000, "r--p", Some(library)));
+    app.ingest(Message::Events(events));
+    for w in [60, 80, 100, 120, 160, 250] {
+        // The narrowest table has room for a part of the file's name only.
+        let library = if w == 60 { "libstorag…" } else { "libstorage.so.1.2.3" };
+        for (tab, names) in [(Tab::Sites, &["AllocateBuffer", "AllocateHeader"][..]), (Tab::Mappings, &[library])] {
+            app.tab = tab;
+            let rows = rows(&mut app, w, 24);
+            for name in names {
+                assert!(rows.iter().any(|r| r.contains(name)), "{name} at {w}: {rows:#?}");
+            }
+        }
+    }
+}
+
 /// A title too long for a narrow terminal loses whole parts, and a list of
 /// files shows the names that tell them apart.
 #[test]

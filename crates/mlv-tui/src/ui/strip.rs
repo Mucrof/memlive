@@ -22,7 +22,7 @@ use crate::palette::to_color;
 use crate::ui::corefile::frames_in_short;
 use crate::ui::fit::{Part, joined};
 use crate::ui::inspector::{ERROR, little_endian, look_reasons, look_swatch, mostly, page_state, selection_totals};
-use crate::ui::{CURSOR_RGB, clip, dim, mapping_name};
+use crate::ui::{CURSOR_RGB, clip, dim, mapping_name, names};
 
 /// The rows the map keeps before the strip takes any: its borders, the ruler
 /// and four rows of cells.
@@ -125,7 +125,7 @@ fn cell_contents(app: &App, cursor: u64, seen: &Seen, width: usize) -> Vec<Part>
             })
             .collect();
     };
-    let label = clip(&legend::hue_label(app, &look.hue), NAME);
+    let label = names::short(&legend::hue_label(app, &look.hue), NAME);
     let mut parts =
         vec![(0, vec![Span::styled("looks ", dim()), look_swatch(app, look), Span::raw(format!(" {label}"))])];
     let [contents, in_ram, fill] = look_reasons(app, look);
@@ -148,7 +148,7 @@ fn cell_contents(app: &App, cursor: u64, seen: &Seen, width: usize) -> Vec<Part>
             let mut what = format_size_short(b.size);
             // Who allocated it is in no core file.
             if app.core.is_none() || b.stack != WALKED {
-                what += &format!(" {}", clip(&site_text(heap, b.stack), NAME));
+                what += &format!(" {}", names::short(&site_text(heap, b.stack), NAME));
             }
             parts.push(part(2, &which, what));
         }

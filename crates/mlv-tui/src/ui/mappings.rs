@@ -11,7 +11,7 @@ use crate::heapview::call_site_name;
 use crate::lists::List;
 use crate::palette::{kind_rgb, to_color};
 use crate::ui::table::{Column, ListRow, Listing, draw_listing, shows_all};
-use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, addr_text, address_digits, clip, mapping_name};
+use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, addr_text, address_digits, mapping_name, names};
 
 /// The columns, with addresses of `digits`, and with who made each mapping
 /// if `made`.
@@ -93,6 +93,10 @@ const MADE_BY_FROM: u16 = 140;
 fn made_by(app: &App, addr: u64) -> String {
     let view = app.view();
     view.origin_at(addr)
-        .map(|o| clip(&format!("{} {}", view.call_name(o), call_site_name(view, o.stack)), MADE_BY_WIDTH - 1))
+        .map(|o| {
+            let call = format!("{} ", view.call_name(o));
+            let room = (MADE_BY_WIDTH - 1).saturating_sub(call.len());
+            call + &names::short(&call_site_name(view, o.stack), room)
+        })
         .unwrap_or_default()
 }

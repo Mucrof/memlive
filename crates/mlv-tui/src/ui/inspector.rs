@@ -26,7 +26,7 @@ use crate::ui::corefile;
 use crate::ui::fit::{drop_to_fit, wrapped};
 use crate::ui::map::cell_style;
 use crate::ui::minimap::{MINIMAP_ROWS, draw_minimap_braille, draw_minimap_image};
-use crate::ui::{CURSOR_RGB, clip, dim, faint, thread_label};
+use crate::ui::{CURSOR_RGB, clip, dim, faint, names, thread_label};
 
 /// Lines of the inspector kept for the description of the cursor's cell
 /// when the legend is long.
@@ -501,7 +501,7 @@ fn block_lines(app: &App, start: u64, end: u64, width: usize, room: usize, limit
             Span::styled(when, dim()),
         ]));
         if !site.is_empty() {
-            lines.push(Line::styled(clip(&format!("  {site}"), width), dim()));
+            lines.push(Line::styled(format!("  {}", names::short(&site, width.saturating_sub(2))), dim()));
         }
     }
     let after = blocks.len().saturating_sub(first + limits.blocks);
@@ -573,13 +573,16 @@ fn call_stack_lines(
     let rows = stack_rows(&st);
     let ends = |shown| stack_end(&st, rows.len(), shown).is_some() || !st.is_named();
     let shown = stack_shown(rows.len(), most, room.saturating_sub(self::rows(&lines, width)), ends);
+    if shown == 0 {
+        return vec![kv("stack", "no room for it here (e: show all)")];
+    }
     for (i, row) in rows.iter().enumerate().take(shown) {
         let style = match st.site_line {
             Some(site) if i == site => Style::new().bold(),
             Some(site) if i < site => dim(),
             _ => Style::new(),
         };
-        lines.push(Line::styled(clip(&format!("  {row}"), width), style));
+        lines.push(Line::styled(format!("  {}", names::short(row, width.saturating_sub(2))), style));
     }
     if let Some(end) = stack_end(&st, rows.len(), shown) {
         lines.push(Line::styled(clip(&end, width), dim()));
@@ -635,11 +638,10 @@ fn stack_end(st: &mlv_core::stacks::Stack, rows: usize, shown: usize) -> Option<
 fn origin_lines(app: &App, start: u64, end: u64, most: usize, width: usize, room: usize) -> Vec<Line<'static>> {
     let view = app.view();
     let Some(o) = view.origin_at(start).or_else(|| view.origins_in(start, end).next()) else { return Vec::new() };
+    let call = format!("{} in ", view.call_name(o));
+    let site = names::short(&call_site_name(view, o.stack), width.saturating_sub(8 + call.len()));
     let mut lines = vec![
-        kv(
-            "made by",
-            clip(&format!("{} in {}", view.call_name(o), call_site_name(view, o.stack)), width.saturating_sub(8)),
-        ),
+        kv("made by", call + &site),
         kv(
             "",
             clip(
@@ -664,7 +666,7 @@ fn origin_lines(app: &App, start: u64, end: u64, most: usize, width: usize, room
             None => dim(),
             _ => Style::new(),
         };
-        lines.push(Line::styled(clip(&format!("  {row}"), width), style));
+        lines.push(Line::styled(format!("  {}", names::short(row, width.saturating_sub(2))), style));
     }
     if let Some(end) = stack_end(&st, rows.len(), shown) {
         lines.push(Line::styled(clip(&end, width), dim()));

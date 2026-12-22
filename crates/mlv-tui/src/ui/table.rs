@@ -14,7 +14,7 @@ use crate::app::{App, Order};
 use crate::lists::List;
 use crate::spots::Spot;
 use crate::ui::fit::{cut_marked, drop_until, joined, numbers_whole};
-use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, dim, note_rows, table_block};
+use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, dim, names, note_rows, table_block};
 
 /// A column of a table.
 pub(super) struct Column {
@@ -30,6 +30,8 @@ pub(super) struct Column {
     wants: u16,
     /// Whatever is cut in it ends with an ellipsis, a name too.
     marked: bool,
+    /// Its names are cut where they still differ from each other.
+    names: bool,
     /// The order that a click on its title gives the list.
     order: Option<Order>,
 }
@@ -38,7 +40,7 @@ impl Column {
     /// A column of `width`, whose longest value takes `needs`.
     pub(super) fn new(rank: u8, title: &'static str, width: u16, needs: u16) -> Self {
         let wants = needs.max(title.chars().count() as u16);
-        Self { rank, title, width: Constraint::Length(width), needs, wants, marked: false, order: None }
+        Self { rank, title, width: Constraint::Length(width), needs, wants, marked: false, names: false, order: None }
     }
 
     /// A column that takes what the others leave, at least `least`.
@@ -47,15 +49,17 @@ impl Column {
     }
 
     /// The column of names, which takes what the others leave, at least
-    /// `least`, and reads well from `wants` on.
+    /// `least`, and reads well from `wants` on. Those that have no room are cut
+    /// where they still differ ([`names::apart`]).
     pub(super) fn names(title: &'static str, least: u16, wants: u16) -> Self {
-        Self { rank: 0, title, width: Constraint::Min(least), needs: least, wants, marked: false, order: None }
+        let width = Constraint::Min(least);
+        Self { rank: 0, title, width, needs: least, wants, marked: false, names: true, order: None }
     }
 
-    /// The same column, where a name that is cut says so as a number does: its
-    /// values end with what tells them apart, as a line number.
+    /// The same column, where a name is cut at its end, and says so as a number
+    /// does: its values end with what tells them apart, as a line number.
     pub(super) fn marked(self) -> Self {
-        Self { marked: true, ..self }
+        Self { marked: true, names: false, ..self }
     }
 
     /// The same column, by which the list can be sorted.
@@ -215,7 +219,9 @@ pub(super) fn draw_listing_with(f: &mut Frame, area: Rect, app: &App, listing: L
     if let Some(line) = under {
         block = block.title_bottom(line);
     }
-    // A name may be cut, but not the number in one.
+    for &(i, width) in shown.iter().filter(|&&(i, _)| columns[i].names) {
+        cut_names(rows.iter_mut().map(|row| &mut row.cells[i]), width.into());
+    }
     let cells = |row: &mut ListRow| -> Vec<Cell<'static>> {
         let cell = |&(i, width): &(usize, u16)| {
             let value = std::mem::take(&mut row.cells[i]);
@@ -259,6 +265,29 @@ pub(super) fn draw_listing_with(f: &mut Frame, area: Rect, app: &App, listing: L
     f.render_stateful_widget(table, with_titles, &mut state);
     f.render_widget(Paragraph::new(notes), under);
     places
+}
+
+/// Cuts the names in `cells` to `width` columns (see [`names::apart`]). The
+/// name of a cell is its widest span. What stands beside it, a mark or a count,
+/// keeps its room unless that takes most of the columns.
+fn cut_names<'a>(cells: impl Iterator<Item = &'a mut Line<'static>>, width: usize) {
+    // No text takes more columns than bytes.
+    let long = |cell: &&mut Line| cell.spans.iter().map(|s| s.content.len()).sum::<usize>() > width;
+    let mut named: Vec<(&mut Span<'static>, usize)> = Vec::new();
+    for cell in cells.filter(long) {
+        let whole = cell.width();
+        let Some(name) = cell.spans.iter().map(Span::width).max().filter(|_| whole > width) else { continue };
+        let room = width.saturating_sub(whole - name);
+        if room < width / 2 {
+            *cell = cut_marked(std::mem::take(cell), width);
+        } else if let Some(span) = cell.spans.iter_mut().find(|span| span.width() == name) {
+            named.push((span, room));
+        }
+    }
+    let cut = names::apart(&named.iter().map(|(name, room)| (&*name.content, *room)).collect::<Vec<_>>());
+    for ((name, _), text) in named.into_iter().zip(cut) {
+        name.content = text.into();
+    }
 }
 
 #[cfg(test)]

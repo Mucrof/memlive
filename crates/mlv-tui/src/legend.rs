@@ -29,7 +29,7 @@ use crate::palette::{
     ColorMode, HeatAge, Hue, InRam, PageState, ShadeSet, Sharing, SizeClass, kind_rgb, perms_label, perms_letters,
 };
 use crate::spots::Spot;
-use crate::ui::{GHOST, HIT, clip, dim, hit_style, thread_label};
+use crate::ui::{GHOST, HIT, clip, dim, hit_style, names, thread_label};
 
 /// How long a color stays listed after it was last drawn, while the view
 /// stays where it is. The C++ testbed's phases each free and allocate
@@ -241,7 +241,7 @@ fn short_label(app: &App, hue: &Hue) -> String {
         Hue::Sized(SizeClass::Small) => "to 1 KiB",
         Hue::Sized(SizeClass::Medium) => "to 128 KiB",
         Hue::Sized(SizeClass::Large) => "larger",
-        _ => return clip(&hue_label(app, hue), 24),
+        _ => return names::short(&hue_label(app, hue), 24),
     };
     short.to_string()
 }
@@ -353,7 +353,8 @@ pub(crate) fn lines(app: &App, seen: &Seen, width: usize, budget: usize, now: In
     let entry = |hue: &Hue, room: usize| {
         let mut spans = swatch(hue, shading, truecolor);
         let style = if cursor == Some(hue) { Style::new().fg(Color::White).bold() } else { dim() };
-        spans.push(Span::styled(format!(" {}", clip(&hue_label(app, hue), room.saturating_sub(SWATCH + 1))), style));
+        let label = names::short(&hue_label(app, hue), room.saturating_sub(SWATCH + 1));
+        spans.push(Span::styled(format!(" {label}"), style));
         spans
     };
     // The generated colors one per line; the fixed palettes two per line

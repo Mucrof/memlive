@@ -68,6 +68,7 @@ mod malloc;
 mod map;
 mod mappings;
 mod minimap;
+pub(crate) mod names;
 mod sites;
 mod stats;
 mod strip;
