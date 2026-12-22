@@ -267,6 +267,9 @@ fn run_command() -> Result<()> {
         }
         #[cfg(feature = "collect")]
         Command::Doctor { pid } => {
+            // Of no process there is nothing to check, as there is none to
+            // attach to.
+            pid.map(target::read_status).transpose()?;
             let mut report = mlv_proc::doctor::run(pid);
             // The target's own section, last, takes how attaching traces it.
             if let (Some(pid), Some((title, checks))) = (pid, report.sections.last_mut())
@@ -274,8 +277,10 @@ fn run_command() -> Result<()> {
             {
                 checks.extend(doctor::target_checks(pid));
             }
-            if let Some(pid) = pid {
-                report.sections.push((format!("Names of the functions in {pid}"), doctor::names_checks(pid)));
+            if let Some((pid, names)) = pid.map(|pid| (pid, doctor::names_checks(pid)))
+                && !names.is_empty()
+            {
+                report.sections.push((format!("Names of the functions in {pid}"), names));
             }
             if let Some((_, settings)) = report.sections.get_mut(1) {
                 settings.push(doctor::debuginfod_check());

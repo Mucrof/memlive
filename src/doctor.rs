@@ -10,13 +10,24 @@ use mlv_trace::frameless::Functions;
 use crate::collectors::{AttachPath, attach_path};
 use crate::debuginfod::known_servers;
 
+/// Whether `pid` is a process whose memory memlive sees. If not, the report's
+/// part about the target says why, and what else there would be to say of it
+/// would be made up.
+fn sees(pid: u32) -> bool {
+    mlv_proc::target::inspect(pid).is_ok() && mlv_proc::target::has_memory(pid)
+}
+
 /// How attaching to `pid` traces its allocations: as root, the path memlive
 /// would take and why, with what it costs a call and, under uprobes,
 /// whether the program's code keeps the frame pointers their stacks follow;
-/// as anyone else, that attaching traces none.
+/// as anyone else, that attaching traces none. Nothing about what memlive does
+/// not see (see [`sees`]).
 pub(super) fn target_checks(pid: u32) -> Vec<doctor::Check> {
     let check = |label: &str, status, detail: String| Check { label: label.into(), status, detail };
     let mut checks = Vec::new();
+    if !sees(pid) {
+        return checks;
+    }
     // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } != 0 {
         checks.push(check(
@@ -174,8 +185,12 @@ pub(super) fn debuginfod_check() -> Check {
 }
 
 /// What names the functions of the files that process `pid` maps code of, and
-/// where those names come from.
+/// where those names come from. Nothing about what memlive does not see (see
+/// [`sees`]).
 pub(super) fn names_checks(pid: u32) -> Vec<Check> {
+    if !sees(pid) {
+        return Vec::new();
+    }
     let files = match mlv_trace::codefile::origins(pid) {
         Ok(files) => files,
         Err(e) => vec![("its files".into(), Err(format!("not known: {e}")))],

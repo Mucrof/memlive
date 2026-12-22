@@ -169,6 +169,11 @@ pub fn run(pid: Option<u32>) -> Report {
     if let Some(pid) = pid {
         let mut checks = Vec::new();
         match target::inspect(pid) {
+            Ok(info) if !target::has_memory(pid) => checks.push(check(
+                "process",
+                Status::No,
+                format!("{} has ended, so there is nothing left to watch", printable(&info.name)),
+            )),
             Ok(info) => {
                 let mut cmdline = info.cmdline.clone();
                 if cmdline.chars().count() > 100 {
@@ -187,11 +192,7 @@ pub fn run(pid: Option<u32>) -> Report {
                     )),
                 }
             }
-            Err(e) => checks.push(check(
-                "/proc/PID/maps readable",
-                Status::No,
-                printable_lines(&format!("{e:#}")).into_owned(),
-            )),
+            Err(e) => checks.push(check("process", Status::No, printable_lines(&format!("{e:#}")).into_owned())),
         }
         report.sections.push((format!("Target {pid}"), checks));
     }

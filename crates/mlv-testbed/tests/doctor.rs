@@ -4,7 +4,8 @@
 //! own, one on a Rust allocator crate, one stopped by job control and one a
 //! debugger traces cannot take it, and uprobes trace them where eBPF is
 //! built in. It answers as the user too: reading a program's files and
-//! threads in /proc needs no root.
+//! threads in /proc needs no root. Of a process that memlive cannot attach
+//! to it says why, and nothing about how it would trace it.
 
 mod common;
 
@@ -129,4 +130,49 @@ fn doctor_names_how_attaching_traces_six_programs() {
     cannot_take_the_agent(traced.pid(), "is already traced by", "traced");
     // The test's own end lets go of it, killed by `Running`.
     let _ = std::io::stdout().flush();
+}
+
+#[test]
+fn doctor_makes_nothing_up_about_what_it_cannot_see() {
+    let doctor = |pid: u32| {
+        let out = Command::new(common::memlive()).args(["doctor", &pid.to_string()]).output().expect("running doctor");
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        (out.status.success(), text(&out.stdout), text(&out.stderr))
+    };
+    let traced = |text: &str| text.contains("allocations, if you attach") || text.contains("Names of the functions");
+
+    // It has ended, and its parent, this test, has not asked how.
+    let mut ended = Command::new("true").spawn().expect("starting true");
+    let pid = ended.id();
+    let stat = format!("/proc/{pid}/stat");
+    while !std::fs::read_to_string(&stat).unwrap().contains(") Z") {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (_, out, _) = doctor(pid);
+    assert!(out.contains("true has ended, so there is nothing left to watch"), "{out}");
+    assert!(!traced(&out), "{out}");
+
+    // Now there is no such process.
+    ended.wait().unwrap();
+    let (fine, out, err) = doctor(pid);
+    assert!(!fine && out.is_empty(), "{out}");
+    assert_eq!(err, format!("Error: there is no process with ID {pid}\n"));
+
+    // One of this test's threads is no process.
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // SAFETY: a plain system call.
+        let _ = tell.send(unsafe { libc::gettid() } as u32);
+        std::thread::sleep(Duration::from_secs(10));
+    });
+    let (_, out, _) = doctor(told.recv().unwrap());
+    assert!(out.contains(&format!("is a thread of process {}", std::process::id())), "{out}");
+    assert!(!traced(&out), "{out}");
+
+    // The first process, unless this test may see it.
+    if std::fs::read("/proc/1/maps").is_err() {
+        let (_, out, _) = doctor(1);
+        assert!(out.contains("the process belongs to another user"), "{out}");
+        assert!(!traced(&out), "{out}");
+    }
 }
