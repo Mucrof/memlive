@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use mlv_core::vma::Vma;
-use mlv_core::walk::{BinTally, Chunk, ChunkState, DOES_NOT_FIT, HeapWalk, WalkedArena, WalkedCache};
+use mlv_core::walk::{BinTally, Chunk, DOES_NOT_FIT, HeapWalk, WalkedArena, WalkedCache};
 
 use crate::heapwalk::arenas::{
     Arenas, anonymous_areas, brk_heap, is_main, read_cache, struct_sized, tcache_bin, tls_offsets, tls_words,
@@ -13,9 +13,10 @@ use crate::heapwalk::chunks::{
     ChunkSet, Chunks, FAST, FINGERPRINT_AT, Raw, Seg, fingerprint, segment_below, walk_chunks, walk_segment,
 };
 use crate::heapwalk::layout::GLIBC_2_30;
+use crate::heapwalk::mapped::{MAPPED_RESYNC_PAGES, MAPPED_SCAN_PAGES, mapped_block, search_every_page};
 use crate::heapwalk::memory::{Window, read_bytes, word};
-use crate::heapwalk::trim::{DEFAULT_TRIM_THRESHOLD, MAPPED_RESYNC_PAGES, MAPPED_SCAN_PAGES, Trim, mapped_block};
-use crate::heapwalk::{CHUNK_HDR, Glibc, HEAP_MAX, Layout, MINSIZE, PAGE, SIZE_BITS, Unfinished, WINDOW};
+use crate::heapwalk::trim::{DEFAULT_TRIM_THRESHOLD, Trim};
+use crate::heapwalk::{CHUNK_HDR, Glibc, HEAP_MAX, Layout, MINSIZE, PAGE, SIZE_BITS, Unfinished, WINDOW, without};
 use crate::stop::StoppedThread;
 
 /// How many words of threads' storage that point outside the memory a
@@ -266,12 +267,12 @@ pub(super) fn walk_arenas(
     // of a main arena whose memory is not contiguous. Each area is walked
     // block after block from its start; where nothing follows, the next is
     // looked for at the following pages, for a while.
-    // What is left of each anonymous mapping once the heaps walked so far
+    // What is left of the anonymous mappings once the heaps walked so far
     // are taken out: the kernel merges a thread arena's heap with an
     // anonymous mapping that touches it, a part of the main arena or a
-    // block mapped on its own.
-    let mut walked = out.regions.clone();
-    walked.sort_unstable();
+    // block mapped on its own. Mappings that touch count as one: the kernel
+    // splits that of a block where the program asks for huge pages for a part of
+    // it, or locks one in RAM.
     let mut areas: Vec<(u64, u64)> = Vec::new();
     for v in maps.iter().filter(|v| {
         v.inode == 0
@@ -279,17 +280,14 @@ pub(super) fn walk_arenas(
             && !v.perms.shared
             && (v.name.is_none() || scattered.is_some() && v.name.as_deref() == Some("[heap]"))
     }) {
-        let mut pos = v.start;
-        for &(s, e) in walked.iter().filter(|&&(s, e)| s < v.end && e > v.start) {
-            if s > pos {
-                areas.push((pos, s));
-            }
-            pos = pos.max(e);
-        }
-        if pos < v.end {
-            areas.push((pos, v.end));
+        match areas.last_mut() {
+            Some(last) if last.1 == v.start => last.1 = v.end,
+            _ => areas.push((v.start, v.end)),
         }
     }
+    let mut walked = out.regions.clone();
+    walked.sort_unstable();
+    let areas = without(&areas, &walked);
     let mut segments: Vec<(u64, u64, Vec<Raw>)> = Vec::new();
     if let Some(sc) = &scattered
         && let Some(f) = sc.first
@@ -308,10 +306,10 @@ pub(super) fn walk_arenas(
                 (pos, search) = (seg_end, MAPPED_RESYNC_PAGES);
                 continue;
             }
-            if let Some((chunk, usable, block_end)) = mapped_block(w, pos, end) {
-                mapped.push(Chunk { addr: chunk, size: usable + CHUNK_HDR, state: ChunkState::Mapped });
-                out.regions.push((pos, block_end));
-                (pos, search) = (block_end, MAPPED_RESYNC_PAGES);
+            if let Some(block) = mapped_block(w, pos, end) {
+                mapped.push(block.chunk);
+                out.regions.push(block.region);
+                (pos, search) = (block.region.1, MAPPED_RESYNC_PAGES);
                 continue;
             }
             if let Some(sc) = &scattered
@@ -370,12 +368,34 @@ pub(super) fn walk_arenas(
             ));
         }
     }
+    // malloc's own count of the blocks it mapped says whether there are more.
+    let counted = par.map(|p| p.mapped as usize);
+    if let Some(more) = counted.and_then(|n| n.checked_sub(mapped.len())).filter(|&n| n > 0) {
+        let mut taken = out.regions.clone();
+        taken.sort_unstable();
+        for block in search_every_page(w, &without(&areas, &taken), more) {
+            mapped.push(block.chunk);
+            out.regions.push(block.region);
+        }
+        mapped.sort_unstable_by_key(|c| c.addr);
+    }
     if let Some((at, _)) = w.budget.spent_at {
-        let parts = match scattered {
-            Some(_) => "separately mapped blocks and parts of the main arena",
-            None => "separately mapped blocks",
+        let parts = match (&scattered, counted) {
+            (Some(_), Some(_)) => Some("parts of the main arena"),
+            (Some(_), None) => Some("separately mapped blocks and parts of the main arena"),
+            (None, None) => Some("separately mapped blocks"),
+            (None, Some(_)) => None,
         };
-        out.skipped.push(format!("the remaining {parts}, from {at:#x} on: {}", w.budget.left_out()));
+        if let Some(parts) = parts {
+            out.skipped.push(format!("the remaining {parts}, from {at:#x} on: {}", w.budget.left_out()));
+        }
+    }
+    if let Some(n) = counted.filter(|&n| n > mapped.len()) {
+        let why = match w.spent() {
+            true => w.budget.left_out(),
+            false => "memlive did not find them".into(),
+        };
+        out.skipped.push(format!("{} of {n} separately mapped blocks: {why}", n - mapped.len()));
     }
     // The chunks read are classified next, within the same budget. None can be
     // told from a cached one before the caches and the fast bins are known,

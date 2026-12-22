@@ -9,6 +9,17 @@ pub trait MemoryReader: Send {
     /// that need byte-exact results should not read across page boundaries.
     fn read(&self, addr: u64, buf: &mut [u8]) -> Result<usize, String>;
 
+    /// Reads the same number of bytes at each of `at` into `buf`, one place's
+    /// after the other's: zeros for a place where not all can be read.
+    fn read_each(&self, at: &[u64], buf: &mut [u8]) {
+        let each = buf.len() / at.len().max(1);
+        for (&at, part) in at.iter().zip(buf.chunks_exact_mut(each.max(1))) {
+            if self.read(at, part) != Ok(each) {
+                part.fill(0);
+            }
+        }
+    }
+
     /// The parts of `[start, end)` (whole pages) that can hold anything but
     /// zeros, in address order: pages in RAM, other than the kernel's shared
     /// page of zeros, and pages swapped out. `None` when that is not known.

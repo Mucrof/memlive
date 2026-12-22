@@ -51,6 +51,21 @@ impl<'a> Window<'a> {
         (self.read(addr, &mut b) == 8).then(|| u64::from_le_bytes(b))
     }
 
+    /// The first two words of each of `pages`, zeros where they cannot be read.
+    pub(super) fn heads(&mut self, pages: &[u64]) -> Vec<[u64; 2]> {
+        self.budget.until_clock = 0;
+        let mut heads = vec![0; pages.len() * 16];
+        self.mem.read_each(pages, &mut heads);
+        heads.as_chunks::<16>().0.iter().map(|b| [word(b, 0), word(b, 8)]).collect()
+    }
+
+    /// The parts of `[start, end)` that the program wrote, all of it where that
+    /// is not known (see [`MemoryReader::written`]).
+    pub(super) fn written(&mut self, start: u64, end: u64) -> Vec<(u64, u64)> {
+        self.budget.until_clock = 0;
+        self.mem.written(start, end).unwrap_or_else(|| vec![(start, end)])
+    }
+
     /// Whether the word at `addr` is in the window. One that would end past the
     /// top of the address space never is: the program's records can hold any
     /// address.

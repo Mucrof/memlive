@@ -293,6 +293,10 @@ fn heap_image(l: &Layout, seed: u64, scattered: bool) -> Image {
         mem.put_u64(tc + 16 + l.tcache_entries as u64 + 8 * i as u64, head);
     }
     par(&mem, l, data + 0x1000, b);
+    // The blocks mapped on their own now, and the most there were.
+    for off in [0, 8] {
+        mem.put(data + 0x1000 + l.par_ints as u64 + off, &1i32.to_le_bytes());
+    }
     if scattered {
         mem.put(main + 4, &NONCONTIGUOUS.to_le_bytes());
     }

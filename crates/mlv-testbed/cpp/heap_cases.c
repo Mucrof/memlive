@@ -1,8 +1,8 @@
 /* Heaps for the heap walker to read, built by the testbed dynamically and
  * statically, and by the glibc matrix in containers:
  *
- *   heap-cases [scattered] [threads] [stay] [tick] [many=N] [reserve=GIB]
- *              [zeros] [idle=N]
+ *   heap-cases [scattered] [threads] [mapped] [stay] [tick] [many=N]
+ *              [reserve=GIB] [zeros] [idle=N]
  *
  * The main thread allocates blocks of many sizes (and, with "threads", two
  * more threads do the same, each in an arena of its own), writes to them so
@@ -14,6 +14,9 @@
  * walk within a short budget. With "scattered", the main arena's memory is made
  * not contiguous first: after its first allocation a page is mapped where the
  * brk heap would grow, so that glibc has to take mappings of its own instead.
+ * With "mapped", it also holds blocks that glibc maps on their own, each beside
+ * 1 MiB that the program mapped and wrote itself, and the kernel shows the first
+ * one in two parts, since the program keeps a page of it out of core files.
  * With "reserve=GIB", GIB GiB of memory are mapped read-write without reserving
  * swap for them and never touched, as sanitizers and some runtimes reserve
  * address space, and "reserved ADDRESS BYTES" is printed before "ready": the
@@ -72,6 +75,9 @@
 
 #define N 3000
 static void *blocks[3][N];
+/* With "mapped": the blocks mapped on their own. */
+#define MAPPED 10
+static void *mapped_blocks[MAPPED];
 /* The block that starts the main arena, with "scattered". */
 static void *first;
 static sem_t done;
@@ -127,6 +133,22 @@ static void fill(int k, long n) {
     }
     many_blocks[k] = b;
     many_count[k] = b ? n : 0;
+}
+
+/* Allocates blocks too large for an arena, with memory of the program's own
+ * between them. */
+static int map_blocks(void) {
+    size_t own = 1 << 20, page = sysconf(_SC_PAGESIZE);
+    for (int i = 0; i < MAPPED; i++) {
+        char *m = mmap(NULL, own, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        mapped_blocks[i] = malloc(300000);
+        if (m == MAP_FAILED || !mapped_blocks[i])
+            return 0;
+        memset(m, 7, own);
+        memset(mapped_blocks[i], 0xa5, 300000);
+    }
+    char *start = (char *)((unsigned long)mapped_blocks[0] & ~(unsigned long)(page - 1));
+    return madvise(start + page, page, MADV_DONTDUMP) == 0;
 }
 
 /* With "tick": each ticking thread's longest time between two wakings,
@@ -281,10 +303,11 @@ static long resident(void) {
 }
 
 int main(int argc, char **argv) {
-    int scattered = 0, threads = 0, stay = 0, tick = 0;
+    int scattered = 0, threads = 0, mapped = 0, stay = 0, tick = 0;
     for (int i = 1; i < argc; i++) {
         scattered |= strcmp(argv[i], "scattered") == 0;
         threads |= strcmp(argv[i], "threads") == 0;
+        mapped |= strcmp(argv[i], "mapped") == 0;
         stay |= strcmp(argv[i], "stay") == 0;
         tick |= strcmp(argv[i], "tick") == 0;
         if (strncmp(argv[i], "many=", 5) == 0)
@@ -320,8 +343,15 @@ int main(int argc, char **argv) {
         sem_wait(&done);
         sem_wait(&done);
     }
+    if (mapped && !map_blocks()) {
+        perror("mapping blocks");
+        return 1;
+    }
     if (first)
         printf("block %p %zu\n", first, malloc_usable_size(first));
+    for (int i = 0; i < MAPPED; i++)
+        if (mapped_blocks[i])
+            printf("block %p %zu\n", mapped_blocks[i], malloc_usable_size(mapped_blocks[i]));
     for (int k = 0; k < 3; k++)
         for (int i = 0; i < N; i++)
             if (blocks[k][i])

@@ -179,9 +179,8 @@ fn a_walk_past_its_deadline_before_classifying_names_every_heap() {
 
 /// A walk whose steps run out names each part it had not reached, and each
 /// reads as one sentence in the warning that says what the walk left out:
-/// the heap it was in, the heaps after it, and the blocks mapped on their
-/// own (with the parts of a main arena that is not contiguous, which are
-/// found among them).
+/// the heap it was in, the heaps after it, the parts of a main arena that is
+/// not contiguous, and how many of the blocks mapped on their own.
 #[test]
 fn a_walk_out_of_steps_names_each_part_it_had_not_reached() {
     for scattered in [false, true] {
@@ -201,10 +200,10 @@ fn a_walk_out_of_steps_names_each_part_it_had_not_reached() {
         let at = img.chunks.iter().map(|c| c.0).filter(|a| (first..first + IMAGE_BYTES / 2).contains(a)).nth(9);
         let at = at.expect("ten chunks in the heap");
         let gone = "the walk took too many steps";
-        let parts = if scattered { "blocks and parts of the main arena" } else { "blocks" };
-        let not_reached =
-            format!("the heap walk left out the remaining separately mapped {parts}, from {at:#x} on: {gone}");
-        assert!(said.contains(&not_reached), "scattered {scattered}: {said:#?}");
+        let blocks = format!("the heap walk left out 1 of 1 separately mapped blocks: {gone}");
+        assert!(said.contains(&blocks), "scattered {scattered}: {said:#?}");
+        let parts = format!("the heap walk left out the remaining parts of the main arena, from {at:#x} on: {gone}");
+        assert_eq!(said.contains(&parts), scattered, "{said:#?}");
         if !scattered {
             let main = format!(
                 "the heap walk left out the main arena: it is damaged at {at:#x} (memlive gave up there after twice as \
@@ -212,11 +211,7 @@ fn a_walk_out_of_steps_names_each_part_it_had_not_reached() {
             );
             assert_eq!(
                 said,
-                [
-                    main,
-                    format!("the heap walk left out the heap at {h:#x}: {gone} (memlive got to {at:#x})"),
-                    not_reached
-                ]
+                [main, format!("the heap walk left out the heap at {h:#x}: {gone} (memlive got to {at:#x})"), blocks]
             );
         }
     }

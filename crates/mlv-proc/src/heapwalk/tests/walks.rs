@@ -250,3 +250,44 @@ fn a_heap_image_is_walked_whole() {
         }
     }
 }
+
+/// Blocks mapped on their own with more of the program's memory between them
+/// than a walk looks at for the next one: malloc's count says that there are
+/// more, and the walk finds them. One of them lies in two mappings, as where the
+/// program locked a part of it. How many are missing after that is said.
+#[test]
+fn blocks_between_memory_of_the_program_are_found_by_mallocs_count() {
+    let l = GLIBC_2_43;
+    let mut img = heap_image(&l, 7, false);
+    let (own, block) = (100 * PAGE, 40 * PAGE);
+    let at = 0x7c00_0000_0000u64;
+    let end = at + 3 * (own + block);
+    img.mem.0.borrow_mut().insert(at, vec![7; (end - at) as usize]);
+    let made: Vec<u64> = (0..3).map(|i| at + own + i * (own + block)).collect();
+    for &start in &made {
+        img.mem.put_u64(start, 0);
+        img.mem.put_u64(start + 8, (block - CHUNK_HDR) | IS_MMAPPED);
+    }
+    let split = made[1] + PAGE;
+    img.maps.extend([anon(at, split, "rw-p"), anon(split, end, "rw-p")]);
+    img.maps.sort_unstable_by_key(|v| v.start);
+    let glibc = Glibc::with_layout("libc.so.6", l);
+    let walk_with_count = |n: i32| {
+        // Now, and at most so far.
+        for off in [0, 8] {
+            img.mem.put(img.parts[3].0 + 0x1000 + l.par_ints as u64 + off, &n.to_le_bytes());
+        }
+        let walk = walk(&img.mem, &img.maps, &img.threads, &glibc, false, far()).unwrap().unwrap();
+        assert!(walk.chunks.is_sorted_by_key(|c| c.addr), "in address order");
+        let mapped = walk.chunks.iter().filter(|c| c.state == ChunkState::Mapped);
+        (mapped.map(|c| (c.addr, c.usable())).collect::<Vec<_>>(), walk.regions, walk.skipped)
+    };
+    // The image has one more, in an area of its own.
+    let mut all: Vec<(u64, u64)> = made.iter().map(|&start| (start, block - CHUNK_HDR - 8)).collect();
+    all.push((img.parts[2].0, 0x1_0000 - CHUNK_HDR));
+    let (found, regions, skipped) = walk_with_count(4);
+    assert_eq!((&found, skipped), (&all, Vec::new()));
+    assert!(made.iter().all(|&start| regions.contains(&(start, start + block))), "{regions:x?}");
+    let (found, _, skipped) = walk_with_count(6);
+    assert_eq!((found, skipped), (all, vec!["2 of 6 separately mapped blocks: memlive did not find them".into()]));
+}

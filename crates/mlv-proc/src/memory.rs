@@ -8,6 +8,7 @@ use mlv_core::pages::{PAGE_SIZE, PageFlags, PageRun};
 
 use crate::pagemap::{Method, PageScanner};
 use crate::target;
+use crate::written::{ByThread, Bytes};
 
 /// The most pages [`ProcessMemory::written`] looks at in one range through
 /// the page map's slow fallback (kernels before 6.7), which reads eight
@@ -137,6 +138,15 @@ pub(crate) fn explain(err: &io::Error) -> String {
 impl MemoryReader for ProcessMemory {
     fn read(&self, addr: u64, buf: &mut [u8]) -> Result<usize, String> {
         self.read_bytes(addr, buf).map_err(|e| explain(&e))
+    }
+
+    /// In one system call, at up to 1024 places.
+    fn read_each(&self, at: &[u64], buf: &mut [u8]) {
+        let each = (buf.len() / at.len().max(1)) as u64;
+        let places: Vec<(u64, u64)> = at.iter().map(|&at| (at, at.saturating_add(each))).collect();
+        // The thread that reads since the main thread let go of the memory.
+        let thread = *self.thread.lock().unwrap_or_else(|e| e.into_inner());
+        ByThread(thread.map_or(self.pid, |(tid, _)| tid)).read_ranges(&places, buf);
     }
 
     /// From the program's page map, which reports pages without touching

@@ -1,8 +1,9 @@
 //! The heap walker reads glibc's records in a program linked statically, which
-//! does not say which glibc it carries and keeps its arena in its own data, and
-//! in a main arena whose memory is not contiguous (brk could not grow, so glibc
-//! took mappings instead). In each, every block the program says it holds must
-//! be a chunk in use with the usable size malloc_usable_size gave, no part may
+//! does not say which glibc it carries and keeps its arena in its own data, in a
+//! main arena whose memory is not contiguous (brk could not grow, so glibc took
+//! mappings instead), and in blocks mapped on their own between memory that the
+//! program mapped. In each, every block the program says it holds must be a
+//! chunk in use with the usable size malloc_usable_size gave, no part may
 //! be left out, and every cached chunk's thread must be known. The program is
 //! the test's child, so no root is needed. Needs gcc, and glibc's static
 //! library for the static program; without them the tests say they skip.
@@ -63,7 +64,7 @@ fn check(walk: &HeapWalk, blocks: &BTreeMap<u64, u64>) {
         walk.chunks.iter().map(|c| (c.block(), (c.usable(), c.state))).collect();
     for (&addr, &usable) in blocks {
         match chunks.get(&addr) {
-            Some(&(u, ChunkState::InUse)) => assert_eq!(u, usable, "the block at {addr:#x}"),
+            Some(&(u, ChunkState::InUse | ChunkState::Mapped)) => assert_eq!(u, usable, "the block at {addr:#x}"),
             other => panic!("the block at {addr:#x} ({usable} bytes) is {other:?} in the walk"),
         }
     }
@@ -105,6 +106,14 @@ fn scattered(walk: &HeapWalk) {
 fn a_main_arena_that_is_not_contiguous_is_walked() {
     let Some(program) = built!("MLV_HEAP_CASES") else { return };
     scattered(&walk_case(program, &["scattered", "threads"]));
+}
+
+#[test]
+fn blocks_mapped_between_memory_of_the_program_are_found() {
+    let Some(program) = built!("MLV_HEAP_CASES") else { return };
+    let walk = walk_case(program, &["mapped", "threads"]);
+    let found = walk.chunks.iter().filter(|c| c.state == ChunkState::Mapped).count();
+    assert_eq!(found, 10);
 }
 
 #[test]

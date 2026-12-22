@@ -67,8 +67,8 @@
 //! - `chunks`: the steps along chunks, and the index of the chunks read.
 //! - `classify`: the walk of every arena, and the classification of its
 //!   chunks.
-//! - `trim`: what `malloc_trim` would give back, and the blocks mapped on
-//!   their own.
+//! - `mapped`: the blocks malloc mapped on their own.
+//! - `trim`: what `malloc_trim` would give back.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -98,6 +98,7 @@ mod arenas;
 mod chunks;
 mod classify;
 mod layout;
+mod mapped;
 mod memory;
 #[cfg(test)]
 mod tests;

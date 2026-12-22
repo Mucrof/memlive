@@ -1,5 +1,4 @@
-//! What `malloc_trim(0)` would give back of the chunks a walk read, and
-//! the blocks malloc mapped on their own.
+//! What `malloc_trim(0)` would give back of the chunks a walk read.
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
@@ -8,8 +7,7 @@ use mlv_core::pages::PageFlags;
 use mlv_core::walk::{HeapWalk, TrimRange};
 
 use crate::heapwalk::chunks::Raw;
-use crate::heapwalk::memory::Window;
-use crate::heapwalk::{CHUNK_HDR, HEAP_MAX, IS_MMAPPED, MINSIZE, PAGE, SIZE_BITS};
+use crate::heapwalk::{CHUNK_HDR, HEAP_MAX, MINSIZE, PAGE};
 
 /// Reads which pages of the ranges `malloc_trim(0)` would give back are in
 /// RAM, while the threads are still stopped, so that the figure is of the same
@@ -163,69 +161,4 @@ fn free_pages(p: u64, size: u64) -> Option<(u64, u64)> {
     let first = (p + KEPT).next_multiple_of(PAGE);
     let rest = size - (first - p);
     (rest >= PAGE).then(|| (first, first + rest / PAGE * PAGE))
-}
-
-/// Pages looked at for blocks mapped on their own in one walk, and after
-/// the end of a block (or the start of an area) before the area is left:
-/// they bound the time the threads stand still in an anonymous area that
-/// holds no blocks.
-pub(super) const MAPPED_SCAN_PAGES: u32 = 1 << 16;
-
-pub(super) const MAPPED_RESYNC_PAGES: u32 = 64;
-
-/// The block mapped on its own whose mapping starts at `pos`, a page that
-/// is not past `end`: its chunk, the block's usable size as
-/// malloc_usable_size gives it, and where its mapping ends. The chunk is
-/// at `pos`, or, for a block aligned beyond 16 bytes (memalign and its
-/// relatives), where the block meets the alignment, with its distance from
-/// `pos` in its first word. Its mapping ends at a page boundary right
-/// after the chunk (the block may use all but the header), or 16 bytes
-/// after it, as glibc 2.43 maps them (a next chunk's header, whose first
-/// word the block may use, as in an arena).
-pub(super) fn mapped_block(w: &mut Window, pos: u64, end: u64) -> Option<(u64, u64, u64)> {
-    // Sums are checked: a size that wrapped around the address space would end
-    // the block before it starts, and the scan would go back.
-    let at = |w: &mut Window, chunk: u64| -> Option<(u64, u64, u64)> {
-        if chunk.checked_add(MINSIZE)? > end || w.u64(chunk)? != chunk - pos {
-            return None;
-        }
-        let field = w.u64(chunk + 8)?;
-        let size = field & !SIZE_BITS;
-        if field & IS_MMAPPED == 0 || size < MINSIZE || !size.is_multiple_of(16) {
-            return None;
-        }
-        let tight = chunk.checked_add(size)?;
-        let loose = tight.checked_add(CHUNK_HDR)?;
-        if tight <= end && tight.is_multiple_of(PAGE) {
-            Some((chunk, size - CHUNK_HDR, tight))
-        } else if loose <= end && loose.is_multiple_of(PAGE) {
-            Some((chunk, size - CHUNK_HDR / 2, loose))
-        } else {
-            None
-        }
-    };
-    // memalign's chunk lies where the block meets the alignment: at the
-    // first multiple of it (less the header) past the mapping's start, or
-    // one alignment further (older versions want a minimum chunk before
-    // it). glibc made it by mapping a plain chunk first and moving it
-    // there, keeping its end, and that first header stays at the start: the
-    // aligned chunk is looked for only behind such a header, ending where
-    // it does (so a page without a block costs a read or two), and the
-    // chunk at the start is taken when there is none.
-    let plain = at(w, pos)?;
-    let mut align = 32u64;
-    while pos.checked_add(align).is_some_and(|a| a < plain.2) {
-        let chunk = (pos + CHUNK_HDR).next_multiple_of(align) - CHUNK_HDR;
-        for chunk in [chunk, chunk + align] {
-            if chunk > pos
-                && let Some(found) = at(w, chunk)
-                && found.2 == plain.2
-            {
-                return Some(found);
-            }
-        }
-        let Some(next) = align.checked_mul(2) else { break };
-        align = next;
-    }
-    Some(plain)
 }
