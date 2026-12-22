@@ -222,11 +222,11 @@ impl Flashes {
                 let end = size.map_or_else(|| block_end(*addr), |s| addr.saturating_add(s.max(1)));
                 self.note(*addr, end, ts, Change::Freed)
             }
-            Body::PoolFree { addr, .. } => {
+            Body::PoolFree { pool, addr } => {
                 let end = model
                     .heap()
                     .pool_blocks_in(*addr, addr + 1)
-                    .find(|(a, _)| a == addr)
+                    .find(|(a, b)| a == addr && b.pool == *pool)
                     .map_or(addr + 1, |(a, b)| a.saturating_add(b.size.max(1)));
                 self.note(*addr, end, ts, Change::Freed)
             }

@@ -164,11 +164,12 @@ pub fn summarize_row(
 }
 
 /// The block with the most bytes in `[start, end)`: a block of one of the
-/// program's pools before the heap block that holds the pool. A block of 0
-/// bytes (malloc(0)) counts as one byte, as the cell's summary counts it.
+/// program's pools before the heap block that holds the pool, and before a
+/// block of another pool that it was cut from. A block of 0 bytes (malloc(0))
+/// counts as one byte, as the cell's summary counts it.
 fn block_in(heap: &crate::heap::Heap, start: u64, end: u64) -> Option<u64> {
     let inside = |a: u64, size: u64| (a + size.max(1)).min(end).saturating_sub(a.max(start));
-    let pooled = heap.pool_blocks_in(start, end).max_by_key(|(a, b)| inside(*a, b.size)).map(|(a, _)| a);
+    let pooled = heap.pool_shares_in(start, end).into_iter().max_by_key(|(.., bytes)| *bytes).map(|(a, ..)| a);
     pooled.or_else(|| heap.overlapping(start, end).max_by_key(|(a, al)| inside(*a, al.size)).map(|(a, _)| a))
 }
 

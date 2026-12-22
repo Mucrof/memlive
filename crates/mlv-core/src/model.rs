@@ -657,7 +657,7 @@ impl Model {
             }
             Body::PoolFree { pool, addr } => {
                 if !self.lean {
-                    self.heap.pool_free(pool, *addr);
+                    self.heap.pool_free(pool, *addr, ts);
                 }
                 false
             }

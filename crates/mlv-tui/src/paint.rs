@@ -517,7 +517,8 @@ impl<'a> Painter<'a> {
 
     /// The pool holding most of the cell at `addr`, by its name as the
     /// legend shows it ("pool frames"), with its bytes in the cell, if the
-    /// program names pools.
+    /// program names pools. Where a pool is cut from another's blocks, its own
+    /// blocks count, not those around them.
     fn pool_in(&mut self, addr: u64) -> Option<(Arc<str>, u64)> {
         let heap = self.view.heap();
         if heap.pools().is_empty() {
@@ -525,8 +526,7 @@ impl<'a> Painter<'a> {
         }
         let end = addr.saturating_add(self.bytes_per_cell);
         let mut bytes: Vec<(&Arc<str>, u64)> = Vec::new();
-        for (a, b) in heap.pool_blocks_in(addr, end) {
-            let inside = (a + b.size.max(1)).min(end).saturating_sub(a.max(addr));
+        for (_, b, inside) in heap.pool_shares_in(addr, end) {
             match bytes.iter_mut().find(|(p, _)| **p == b.pool) {
                 Some((_, n)) => *n += inside,
                 None => bytes.push((&b.pool, inside)),

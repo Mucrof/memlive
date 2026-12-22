@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::chunks::{ALIGNMENT, MIN_CHUNK, chunk_for, taken};
 use crate::pages::{PAGE_SIZE, RangeSet};
+use crate::pools::PoolBlocks;
 use crate::site::SiteRule;
 use crate::stacks::{FrameName, Names, StackRef, StackTable};
 use crate::walk::{ChunkState, HeapWalk, MallocReport, WalkSummary};
@@ -1895,7 +1896,7 @@ pub struct Heap {
     /// Blocks of the program's own pools, reported through the annotation
     /// API. They usually lie inside blocks from malloc, so they are kept
     /// apart from those, with figures per pool.
-    pool_blocks: BTreeMap<u64, PoolBlock>,
+    pool_blocks: PoolBlocks,
     pools: HashMap<Arc<str>, Tally>,
     /// The latest heap walk.
     pub last_walk: Option<WalkSummary>,
@@ -3021,6 +3022,9 @@ impl Heap {
     /// which an unmap that comes late, or a /proc snapshot (see
     /// [`crate::reconcile::correction`]), knows nothing of.
     pub fn forget_range(&mut self, start: u64, end: u64, ts: u64) {
+        for b in self.pool_blocks.take(start, end, |b| b.born_ns <= ts) {
+            self.left_pool(b);
+        }
         if self.pages.is_empty() && self.large.is_empty() && self.free_pages.is_empty() && self.fresh.is_empty() {
             return;
         }
@@ -3038,11 +3042,6 @@ impl Heap {
         self.remove_free(start, end);
         self.fresh.remove(start, end);
         self.forget_walked_free(start, end);
-        let pooled: Vec<u64> =
-            self.pool_blocks_in(start, end).filter(|(_, b)| b.born_ns <= ts).map(|(a, _)| a).collect();
-        for a in pooled {
-            self.take_pool_block(a);
-        }
     }
 
     /// The mappings were compared with a /proc snapshot read from
@@ -3055,38 +3054,38 @@ impl Heap {
 
     /// The program allocated `[addr, addr + size)` from its pool `pool` at
     /// `ts`. A block of the same pool there before was freed without the
-    /// program saying so: it is replaced.
+    /// program saying so: it is replaced. A block of another pool there stays:
+    /// this one is cut from it.
     pub fn pool_alloc(&mut self, pool: Arc<str>, addr: u64, size: u64, tid: u32, stack: StackId, ts: u64) {
-        let end = addr + size.max(1);
-        let stale: Vec<u64> = self.pool_blocks_in(addr, end).filter(|(_, b)| b.pool == pool).map(|(a, _)| a).collect();
-        for a in stale {
-            self.take_pool_block(a);
+        let block = PoolBlock { pool: pool.clone(), size, born_ns: ts, tid, stack };
+        for old in self.pool_blocks.insert(addr, block) {
+            self.left_pool(old);
         }
-        self.pools.entry(pool.clone()).or_default().add(size);
-        self.pool_blocks.insert(addr, PoolBlock { pool, size, born_ns: ts, tid, stack });
+        self.pools.entry(pool).or_default().add(size);
     }
 
-    /// The program freed its pool block at `addr`.
-    pub fn pool_free(&mut self, pool: &str, addr: u64) {
-        if self.pool_blocks.get(&addr).is_some_and(|b| &*b.pool == pool) {
-            self.take_pool_block(addr);
+    /// The program freed its block at `addr` of `pool` at `ts`.
+    pub fn pool_free(&mut self, pool: &str, addr: u64, ts: u64) {
+        if let Some(b) = self.pool_blocks.remove(pool, addr, ts) {
+            self.left_pool(b);
         }
     }
 
-    fn take_pool_block(&mut self, addr: u64) {
-        if let Some(b) = self.pool_blocks.remove(&addr) {
-            self.pools.entry(b.pool).or_default().remove(b.size);
-        }
+    /// The tallies of a pool's block that is gone.
+    fn left_pool(&mut self, b: PoolBlock) {
+        self.pools.entry(b.pool).or_default().remove(b.size);
     }
 
-    /// Pool blocks that intersect `[start, end)`, in address order.
+    /// Pool blocks that intersect `[start, end)`, in address order. A pool may
+    /// be cut from the blocks of another: at one address, those come first.
     pub fn pool_blocks_in(&self, start: u64, end: u64) -> impl Iterator<Item = (u64, &PoolBlock)> {
-        // Pool blocks may overlap (pools inside pools), so the one starting
-        // last before `start` is not the only candidate: look back a bit.
-        let before = self.pool_blocks.range(..start).rev().take(8).filter(move |(a, b)| **a + b.size.max(1) > start);
-        let mut v: Vec<(u64, &PoolBlock)> = before.map(|(a, b)| (*a, b)).collect();
-        v.reverse();
-        v.into_iter().chain(self.pool_blocks.range(start..end.max(start)).map(|(a, b)| (*a, b)))
+        self.pool_blocks.overlapping(start, end)
+    }
+
+    /// The same blocks, each with its bytes in `[start, end)` that no other
+    /// pool's block was cut from.
+    pub fn pool_shares_in(&self, start: u64, end: u64) -> Vec<(u64, &PoolBlock, u64)> {
+        self.pool_blocks.shares(start, end)
     }
 
     /// Live and total figures per pool.
@@ -3558,6 +3557,31 @@ mod tests {
         h.free(0xa000, None, 3, 60);
         h.alloc(0xb000, 64, 1, 7, 55);
         assert_eq!(h.frees_of_unknown, 1);
+    }
+
+    /// Chunks of a pool from which another pool's blocks are cut, the first at
+    /// the start of its chunk: every free finds the block of its own pool.
+    #[test]
+    fn a_pool_cut_from_the_blocks_of_another_keeps_its_own_figures() {
+        let mut h = Heap::default();
+        for round in 0..3 {
+            h.pool_alloc("chunks".into(), 0x10000, 4096, 1, 7, 100 * round + 1);
+            for i in 0..32 {
+                h.pool_alloc("particles".into(), 0x10000 + 64 * i, 64, 1, 8, 100 * round + 2);
+            }
+            let live = |h: &Heap, pool| (h.pools()[pool].live_count, h.pools()[pool].live_bytes);
+            assert_eq!((live(&h, "chunks"), live(&h, "particles")), ((1, 4096), (32, 2048)));
+            for i in 0..32 {
+                h.pool_free("particles", 0x10000 + 64 * i, 100 * round + 3);
+            }
+            h.pool_free("chunks", 0x10000, 100 * round + 4);
+            assert_eq!((live(&h, "chunks"), live(&h, "particles")), ((0, 0), (0, 0)));
+        }
+        assert_eq!((h.pools()["chunks"].frees, h.pools()["particles"].frees), (3, 96));
+        // Pools in memory where nothing was seen allocated go with it.
+        h.pool_alloc("chunks".into(), 0x10000, 4096, 1, 7, 400);
+        h.forget_range(0x10000, 0x11000, 500);
+        assert_eq!((h.pools()["chunks"].live_count, h.pool_blocks_in(0, u64::MAX).count()), (0, 0));
     }
 
     /// An unmap that comes after newer events takes the blocks of its time,
