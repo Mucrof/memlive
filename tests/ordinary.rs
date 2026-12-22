@@ -1080,6 +1080,80 @@ fn a_program_with_another_loader() {
     assert_eq!((did.output.as_str(), did.status), ("nothing is to be loaded\n", 0));
 }
 
+/// A program without the startup code of glibc, which needs the C library that it was
+/// built with, or a newer one.
+const WITHOUT_STARTUP_CODE: &str = r#"
+#include <stdio.h>
+#include <stdlib.h>
+#ifdef __x86_64__
+__attribute__((force_align_arg_pointer))
+#endif
+void _start(void) {
+    free(malloc(100));
+    puts("it runs");
+    exit(0);
+}
+"#;
+
+const EXECUTES_ANOTHER: &str = r#"
+#include <unistd.h>
+int main(int argc, char **argv) {
+    execv(argv[1], argv + 1);
+    return 1;
+}
+"#;
+
+/// A program can bring glibc's loader and a C library, as those of Nix do, and
+/// programs that are to run on every distribution. If that library is too old for the
+/// agent, the loader would not start the program with it.
+#[test]
+fn a_program_with_an_older_c_library_of_its_own() {
+    let dir = Dir::new("own");
+    let source = dir.file("own.c", WITHOUT_STARTUP_CODE);
+    let loader = if cfg!(target_arch = "aarch64") { "ld-linux-aarch64.so.1" } else { "ld-linux-x86-64.so.2" };
+    let named = |what: &str| format!("-Wl,{what}{}", dir.0.display());
+    let linked = [&named("-rpath,"), &format!("{}/{loader}", named("--dynamic-linker="))];
+    if !dir.build("gcc", &["-O1", "-nostartfiles", linked[0], linked[1], "-o", "own", &source]) {
+        return skip(Need::Gcc, "gcc could not build the program");
+    }
+    let of_the_system = |name: &str| {
+        let path = Command::new("gcc").arg(format!("-print-file-name={name}")).output().unwrap().stdout;
+        String::from_utf8(path).unwrap().trim_end().to_string()
+    };
+    for file in [loader, "libgcc_s.so.1"] {
+        fs::copy(of_the_system(file), dir.path(file)).unwrap();
+    }
+    // The system's, without the version that the agent needs of it.
+    let mut library = fs::read(of_the_system("libc.so.6")).unwrap();
+    let needed = b"GLIBC_2.34\0";
+    let Some(at) = library.windows(needed.len()).position(|w| w == needed) else {
+        return skip(Need::System, "the agent needs nothing here that an older C library does not have");
+    };
+    library[at + needed.len() - 2] = b'x';
+    fs::write(dir.path("libc.so.6"), library).unwrap();
+    for file in [loader, "libc.so.6"] {
+        fs::set_permissions(dir.path(file), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let program = dir.path("own");
+    let did = same(&dir, &EVERY_WAY, &[&program]);
+    assert_eq!((did.output.as_str(), did.status), ("it runs\n", 0), "{did:?}");
+    // One that names the same loader, but was started through that of the system.
+    let source = dir.file("another.c", EXECUTES_ANOTHER);
+    assert!(dir.build("gcc", &["-O1", linked[1], "-o", "another", &source]));
+    let through = format!("exec {} {} {program}", of_the_system(loader), dir.path("another"));
+    let did = same(&dir, &EVERY_WAY, &["sh", "-c", &through]);
+    assert_eq!((did.output.as_str(), did.status), ("it runs\n", 0), "{did:?}");
+    // memlive starts it itself.
+    let said = dir.path("said");
+    let mut cmd = Command::new(MEMLIVE);
+    cmd.args(["record", "-o", &dir.path("own.mlvr"), "--program-output", &dir.path("output"), "--", &program]);
+    let ended = cmd.stdin(Stdio::null()).stderr(fs::File::create(&said).unwrap()).status().unwrap();
+    let said = fs::read_to_string(&said).unwrap();
+    assert!(ended.success() && fs::read_to_string(dir.path("output")).unwrap() == "it runs\n", "{said}");
+    let why = format!("the agent needs a newer C library than the program's, {}", dir.path("libc.so.6"));
+    assert!(said.contains(&why), "{said}");
+}
+
 /// A program that lets any process trace it, says its number, and ends once the
 /// file that its argument names is there.
 const TRACEABLE: &str = r#"

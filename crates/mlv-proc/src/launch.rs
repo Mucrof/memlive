@@ -297,46 +297,75 @@ pub fn c_library(program: &Path) -> Option<PathBuf> {
 /// capabilities, nor for one whose dynamic loader is not glibc's (see
 /// [`is_glibc_loader`]): asking would run it.
 pub fn loaded_objects(program: &Path) -> Vec<(String, PathBuf)> {
-    loaded_with(program, None)
+    loaded_with(program, None).0
 }
 
 /// The same for `program` started with `library` in LD_PRELOAD, which is among
-/// them if the program can load it. A program under a profile of AppArmor may open
-/// only some files.
-pub fn loaded_with(program: &Path, library: Option<&Path>) -> Vec<(String, PathBuf)> {
+/// them if the program can open it. A program under a profile of AppArmor may open
+/// only some files. And why the program would not start with it, if so: it can bring
+/// a C library of its own that is too old for `library`, or have none of GCC's.
+pub fn loaded_with(program: &Path, library: Option<&Path>) -> (Vec<(String, PathBuf)>, Option<String>) {
     match inspect_program(program) {
         Ok(f) if f.dynamic && !f.privileged && f.glibc_loader() => {}
-        _ => return Vec::new(),
+        _ => return Default::default(),
     }
+    let Some((list, errors)) = ask_loader(program, library) else { return Default::default() };
+    let alone = || ask_loader(program, None).map_or(String::new(), |(list, _)| list);
+    let lacks = library.and_then(|library| lacking(library, &list, &errors, alone));
+    (listed(&list), lacks)
+}
+
+/// What the loader of `program` lists that it would load, with `library` in
+/// LD_PRELOAD, and what it complains of.
+fn ask_loader(program: &Path, library: Option<&Path>) -> Option<(String, String)> {
     let mut cmd = Command::new(program);
     if let Some(library) = library {
         cmd.env("LD_PRELOAD", preloading(library));
     }
-    let Ok(mut child) = cmd
-        .env("LD_TRACE_LOADED_OBJECTS", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return Vec::new();
-    };
+    cmd.env("LD_TRACE_LOADED_OBJECTS", "1").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().ok()?;
     let deadline = Instant::now() + Duration::from_secs(2);
     // Until it ends, reaped here or by another (see `terminate`).
     while matches!(child.try_wait(), Ok(None)) {
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            return Vec::new();
+            return None;
         }
         thread::sleep(Duration::from_millis(5));
     }
-    let mut out = String::new();
-    if child.stdout.take().is_none_or(|mut o| o.read_to_string(&mut out).is_err()) {
-        return Vec::new();
+    let (mut list, mut errors) = (String::new(), String::new());
+    child.stdout.take()?.read_to_string(&mut list).ok()?;
+    child.stderr.take()?.read_to_string(&mut errors).ok()?;
+    Some((list, errors))
+}
+
+/// What `library` needs that a program's loader does not find, by the loader's list
+/// and its errors. For a C library that is too old, the errors name a version of
+/// GLIBC that is "not found (required by LIBRARY)". For a missing library, the list
+/// says "\tlibgcc_s.so.1 => not found". What the program itself lacks is missing in
+/// the list of the program `alone` too: it does not start then, and says so.
+fn lacking(library: &Path, list: &str, errors: &str, alone: impl FnOnce() -> String) -> Option<String> {
+    let needed = format!("' not found (required by {})", library.display());
+    if errors.lines().any(|l| l.contains(": version `GLIBC_") && l.ends_with(&needed)) {
+        let (_, c_library) = listed(list).into_iter().find(|(name, _)| name.starts_with("libc.so"))?;
+        return Some(format!("a newer C library than the program's, {}", c_library.display()));
     }
-    // Lines such as "\tlibc.so.6 => /usr/lib/x86_64-linux-gnu/libc.so.6 (0x7f…)",
-    // or, for a preloaded library, "\t/usr/lib/libjemalloc.so.2 (0x7f…)".
+    let not_found = |list: &str| -> Vec<String> {
+        list.lines().filter_map(|l| l.trim().strip_suffix(" => not found")).map(String::from).collect()
+    };
+    let mut missing = not_found(list);
+    if !missing.is_empty() {
+        let own = not_found(&alone());
+        missing.retain(|name| !own.contains(name));
+    }
+    Some(format!("{}, which the program's dynamic loader does not find", missing.first()?))
+}
+
+/// The libraries in what a loader lists: lines such as
+/// "\tlibc.so.6 => /usr/lib/x86_64-linux-gnu/libc.so.6 (0x7f…)", or, for a preloaded
+/// library, "\t/usr/lib/libjemalloc.so.2 (0x7f…)".
+fn listed(out: &str) -> Vec<(String, PathBuf)> {
     out.lines()
         .filter_map(|l| {
             let l = l.trim();
@@ -570,6 +599,41 @@ mod tests {
         assert!(p.glibc_loader(), "{p:?}");
         let exe = std::env::current_exe().unwrap();
         assert!(inspect_program(&exe).unwrap().dynamic);
+    }
+
+    /// What a library needs that a program's loader does not find: glibc's says so in
+    /// these words. What the program itself lacks is not the library's.
+    #[test]
+    fn what_a_library_lacks() {
+        let list = "\tlinux-vdso.so.1 (0x00007ffc)\n\t/run/agent.so (0x00007f01)\n\tlibc.so.6 => /opt/own/libc.so.6 \
+                    (0x00007f02)\n\t/opt/own/ld-linux-x86-64.so.2 (0x00007f03)\n";
+        let objects = listed(list);
+        let paths: Vec<_> = objects.iter().map(|(name, path)| (name.as_str(), path.to_str().unwrap())).collect();
+        assert_eq!(
+            paths,
+            [
+                ("agent.so", "/run/agent.so"),
+                ("libc.so.6", "/opt/own/libc.so.6"),
+                ("ld-linux-x86-64.so.2", "/opt/own/ld-linux-x86-64.so.2")
+            ]
+        );
+        let lacks = |list: &str, errors: &str| {
+            lacking(Path::new("/run/agent.so"), list, errors, || "\tlibown.so => not found\n".into())
+        };
+        assert_eq!(lacks(list, ""), None);
+        let confined = "ERROR: ld.so: object '/run/agent.so' from LD_PRELOAD cannot be preloaded: ignored.\n";
+        assert_eq!(lacks(list, confined), None);
+        let old =
+            |by: &str| format!("./program: /opt/own/libc.so.6: version `GLIBC_2.34' not found (required by {by})\n");
+        assert_eq!(
+            lacks(list, &old("/run/agent.so")).unwrap(),
+            "a newer C library than the program's, /opt/own/libc.so.6"
+        );
+        assert_eq!(lacks(list, &old("./program")), None);
+        let own = format!("{list}\tlibown.so => not found\n");
+        assert_eq!(lacks(&own, ""), None);
+        let gcc = lacks(&format!("{own}\tlibgcc_s.so.1 => not found\n"), "").unwrap();
+        assert_eq!(gcc, "libgcc_s.so.1, which the program's dynamic loader does not find");
     }
 
     /// The names glibc gives its dynamic loader, and others'.

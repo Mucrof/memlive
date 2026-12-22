@@ -6,7 +6,8 @@
 //! runs, and it cannot always load the library:
 //!
 //! - in another root (`chroot`, a container) there is no such file, or the
-//!   libraries that the agent needs are older ones, or not there;
+//!   libraries that the agent needs are older ones, or not there. That is so too for
+//!   a program that brings a C library of its own;
 //! - under a profile of AppArmor the program may not open it;
 //! - a program of 32 bits, or of another C library than glibc, cannot use it.
 //!
@@ -86,7 +87,7 @@ static NEXT: [AtomicUsize; NAMES.len()] = [const { AtomicUsize::new(0) }; NAMES.
 
 /// Finds them as the agent is loaded: those of the next library that has them.
 pub(crate) unsafe fn look_up() {
-    remember_root();
+    remember_home();
     for (name, next) in NAMES.iter().zip(&NEXT) {
         next.store(libc::dlsym(libc::RTLD_NEXT, name.as_ptr()) as usize, Ordering::Release);
     }
@@ -94,7 +95,7 @@ pub(crate) unsafe fn look_up() {
 
 /// Finds them in a running program: those that its calls were bound to.
 pub(crate) unsafe fn look_up_in_program() {
-    remember_root();
+    remember_home();
     for (name, next) in NAMES.iter().zip(&NEXT) {
         let f = got::definition(name);
         if f != 0 {
@@ -376,27 +377,64 @@ unsafe fn program_fits(fd: c_int, header: &[u8], loader: &mut Path, glibc: u32) 
         if segment.p_type == libc::PT_INTERP {
             read_at(fd, &mut loader.0[..255], segment.p_offset);
             let loader = loader.0.as_ptr().cast();
-            return got::is_loader(loader) && (in_the_same_root() || needs_are_met(loader, glibc));
+            return got::is_loader(loader) && (at_home(loader) || needs_are_met(loader, glibc));
         }
     }
     true
 }
 
-/// The root directory where the agent was loaded: its device and its inode.
-static ROOT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// A file or a directory: its device and its inode. Zeros if it is not known.
+struct File([AtomicU64; 2]);
 
-unsafe fn remember_root() {
-    let (dev, ino) = environment::identity(libc::AT_FDCWD, c"/".as_ptr()).unwrap_or_default();
-    ROOT[0].store(dev, Ordering::Relaxed);
-    ROOT[1].store(ino, Ordering::Relaxed);
+impl File {
+    const fn unknown() -> File {
+        File([const { AtomicU64::new(0) }; 2])
+    }
+
+    unsafe fn remember(&self, path: *const c_char) {
+        let (dev, ino) = environment::identity(libc::AT_FDCWD, path).unwrap_or_default();
+        self.0[0].store(dev, Ordering::Relaxed);
+        self.0[1].store(ino, Ordering::Relaxed);
+    }
+
+    unsafe fn is_at(&self, path: *const c_char) -> bool {
+        let file = (self.0[0].load(Ordering::Relaxed), self.0[1].load(Ordering::Relaxed));
+        file != (0, 0) && environment::identity(libc::AT_FDCWD, path) == Some(file)
+    }
 }
 
-/// Whether the program still has that root. What the agent needs is there, as it
-/// was loaded.
-unsafe fn in_the_same_root() -> bool {
-    let [dev, ino] = &ROOT;
-    let root = (dev.load(Ordering::Relaxed), ino.load(Ordering::Relaxed));
-    environment::identity(libc::AT_FDCWD, c"/".as_ptr()) == Some(root)
+/// The root directory where the agent was loaded, and the loader that loaded it.
+static ROOT: File = File::unknown();
+static LOADER: File = File::unknown();
+
+unsafe fn remember_home() {
+    ROOT.remember(c"/".as_ptr());
+    if let Some(loader) = own_loader() {
+        LOADER.remember(loader);
+    }
+}
+
+/// The path of the loader that started this program, as its file has it. None if it
+/// was started through a loader (`ld-linux-x86-64.so.2 ./program`), which need not be
+/// the one that the file names.
+unsafe fn own_loader() -> Option<*const c_char> {
+    let first = libc::getauxval(libc::AT_PHDR) as *const libc::Elf64_Phdr;
+    // That is where the kernel loaded the loader, unless it started that alone.
+    if first.is_null() || libc::getauxval(libc::AT_BASE) == 0 {
+        return None;
+    }
+    // SAFETY: the kernel says where the program's headers are, and how many.
+    let segments = core::slice::from_raw_parts(first, libc::getauxval(libc::AT_PHNUM) as usize);
+    let find = |kind| segments.iter().find(|s| s.p_type == kind).map(|s| s.p_vaddr as usize);
+    // Their own entry tells how far the program lies from the addresses in its file.
+    let moved = (first as usize).wrapping_sub(find(libc::PT_PHDR)?);
+    Some(moved.wrapping_add(find(libc::PT_INTERP)?) as *const c_char)
+}
+
+/// Whether `loader` is the one that loaded the agent here, and the program still has
+/// the same root. What the agent needs is there then.
+unsafe fn at_home(loader: *const c_char) -> bool {
+    LOADER.is_at(loader) && ROOT.is_at(c"/".as_ptr())
 }
 
 /// Whether the libraries are there that the agent needs: that of GCC, and glibc in
@@ -487,9 +525,13 @@ mod tests {
             file.push(0);
             file
         };
-        let glibc = b"/lib64/ld-linux-x86-64.so.2";
+        // SAFETY: the path in the test's own headers.
+        let glibc = unsafe { CStr::from_ptr(own_loader().unwrap()) }.to_bytes();
         let (c64, c32) = (libc::ELFCLASS64, libc::ELFCLASS32);
         let mine = write("glibc", &program(c64, MACHINE, glibc));
+        // Without the libraries that the agent needs beside it.
+        let own = write("ld-linux.so.2", b"");
+        let own = write("own", &program(c64, MACHINE, own.trim_end_matches('\0').as_bytes()));
         let musl = write("musl", &program(c64, MACHINE, b"/lib/ld-musl-x86_64.so.1"));
         let script =
             |name: &str, of: &str| write(name, format!("#! {} -x\necho\n", of.trim_end_matches('\0')).as_bytes());
@@ -497,6 +539,7 @@ mod tests {
         let cases = [
             (mine.clone(), true),
             (musl.clone(), false),
+            (own, false),
             (write("small", &program(c32, MACHINE, glibc)), false),
             (write("foreign", &program(c64, MACHINE + 1, glibc)), false),
             (script("glibc.sh", &mine), true),
