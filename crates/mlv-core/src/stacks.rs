@@ -68,7 +68,9 @@ pub struct SourceLine {
 /// inlined there come first, each at the line of its code there; the last
 /// is the function whose code holds the address, at the line of the call
 /// to the first inlined one, or of the address itself. Never empty: a frame
-/// nothing names has its address, written as `0x…`, for function.
+/// nothing names has for function the place in its file, `libfoo.so+0x1234`,
+/// or outside of any file its address, `0x…`. An older recording has the
+/// address for both.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FrameName(Arc<[SourceLine]>);
 

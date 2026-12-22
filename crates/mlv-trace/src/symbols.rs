@@ -58,7 +58,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::thread::{self, JoinHandle};
@@ -309,7 +309,8 @@ pub fn names(symbolizer: &Symbolizer, src: &Source, frames: &[u64]) -> Vec<Frame
     }
 }
 
-/// How a frame that nothing names reads: as its return address.
+/// How a frame reads that nothing names and that lies in no file: as its return
+/// address.
 pub(crate) fn address(a: u64) -> FrameName {
     format!("{a:#x}").into()
 }
@@ -358,6 +359,19 @@ fn in_library(maps: &[Mapping], a: u64, name: FrameName) -> FrameName {
     library.map_or(name.clone(), |library| library.of(&name))
 }
 
+/// How a frame in a file reads that has no function there: as the place its
+/// call returns to, `libfoo.so+0x1234`. Unlike its address in the program, that
+/// says whose code it is, and is the same in every run.
+///
+/// `call` is the address of the call as the file counts addresses, which is what
+/// `addr2line`, `objdump` and gdb ask for. Of a file that could not be opened,
+/// only the offset of the call is known, which is given instead. The two differ
+/// in what LLD links.
+fn place(path: &Path, call: u64) -> FrameName {
+    let file = path.file_name().unwrap_or(path.as_os_str());
+    format!("{}+{:#x}", file.to_string_lossy(), call.saturating_add(1)).into()
+}
+
 /// blazesym as memlive asks it: for names as the files have them, which
 /// [`demangle`] then makes readable, and from no file but the one it is given.
 pub(crate) fn symbolizer() -> Symbolizer {
@@ -387,38 +401,31 @@ pub(crate) type FileId = ((u32, u32), u64);
 /// offset is named once, and every frame there shares the name.
 struct OpenFile {
     code: CodeFile,
+    /// The path it is mapped by.
+    path: PathBuf,
     /// The library that the file is, if it is one of [`Library`].
     library: Option<Library>,
-    /// How the frames at each offset asked for are named. While the file
-    /// is open, no other file can take its identity, so the names hold.
-    names: HashMap<u64, Named>,
-}
-
-/// How the frames at an offset of a file are named.
-enum Named {
-    /// By the source the file has there: the functions at the offset, with
-    /// their files and lines where its debug information says.
-    Function(FrameName),
-    /// By the return address `at`, as the file has no function there: a
-    /// stripped binary keeps no names for its local functions. The same
-    /// offset mapped at another address stands as that address.
-    Address { at: u64, text: FrameName },
+    /// How the frames at each offset asked for are named: by the source the
+    /// file has there, the functions at the offset, with their files and lines
+    /// where its debug information says, or by the place itself ([`place`])
+    /// where the file has no function: a stripped binary keeps no names for
+    /// its local functions. While the file is open, no other file can take
+    /// its identity, so the names hold.
+    names: HashMap<u64, FrameName>,
 }
 
 impl OpenFile {
-    /// How the frame at `offset` in the file, of return address `a`, is named.
-    fn name(&mut self, symbolizer: &Symbolizer, offset: u64, a: u64) -> FrameName {
-        let OpenFile { code, library, names } = self;
-        let placed = |name: FrameName| library.as_ref().map_or(name.clone(), |library| library.of(&name));
-        let named = names.entry(offset).or_insert_with(|| match code.name(symbolizer, offset) {
-            Some(name) => Named::Function(placed(name)),
-            None => Named::Address { at: a, text: placed(address(a)) },
-        });
-        match named {
-            Named::Function(name) => name.clone(),
-            Named::Address { at, text } if *at == a => text.clone(),
-            Named::Address { .. } => placed(address(a)),
-        }
+    /// How the frame at `offset` in the file is named.
+    fn name(&mut self, symbolizer: &Symbolizer, offset: u64) -> FrameName {
+        let OpenFile { code, path, library, names } = self;
+        names
+            .entry(offset)
+            .or_insert_with(|| {
+                let function = code.name(symbolizer, offset);
+                let name = function.unwrap_or_else(|| place(path, code.address(offset).unwrap_or(offset)));
+                library.as_ref().map_or(name.clone(), |library| library.of(&name))
+            })
+            .clone()
     }
 }
 
@@ -439,7 +446,8 @@ impl Files {
             }
             let code = CodeFile::open(file, m.path(), &places(pid));
             self.later.ask(key, &code);
-            self.open.insert(key, OpenFile { code, library: Library::at(m), names: HashMap::new() });
+            let (path, library) = (m.path().to_path_buf(), Library::at(m));
+            self.open.insert(key, OpenFile { code, path, library, names: HashMap::new() });
         }
         self.open.get_mut(&key)
     }
@@ -466,9 +474,7 @@ impl Files {
 
     fn names_of(&mut self, symbolizer: &Symbolizer, stack: &HeldStack) -> Vec<FrameName> {
         let name = |(a, at): (u64, At)| match at {
-            At::File(id, offset) => {
-                self.open.get_mut(&id).map_or_else(|| address(a), |f| f.name(symbolizer, offset, a))
-            }
+            At::File(id, offset) => self.open.get_mut(&id).map_or_else(|| address(a), |f| f.name(symbolizer, offset)),
             At::Named(name) => name,
         };
         stack.frames().map(name).collect()
@@ -501,8 +507,8 @@ pub(crate) fn places(pid: Option<u32>) -> Places {
 /// `exit_mm` comes before `exit_fs`), cannot take it away in between.
 /// `pid` is None once the process has ended: its files are then found by
 /// their paths alone. Each offset of a file is named once (see
-/// [`OpenFile`]): as its function, or as the frame's address where the
-/// file has none.
+/// [`OpenFile`]): as its function, or as the place it is where the file has
+/// none.
 fn names_from_files(
     symbolizer: &Symbolizer,
     pid: Option<u32>,
@@ -518,7 +524,7 @@ fn names_from_files(
         let addr = a.saturating_sub(1);
         let Some(m) = mapping_at(maps, addr).filter(|m| m.is_file()) else { continue };
         let Some(file) = files.get(pid, m) else { continue };
-        names[i] = Some(file.name(symbolizer, addr - m.start + m.offset, a));
+        names[i] = Some(file.name(symbolizer, addr - m.start + m.offset));
     }
 }
 
@@ -682,7 +688,14 @@ fn run(
                     if by_pid && !program.replaced {
                         names_elsewhere(&symbolizer, &src, &program.maps, frames, &mut n);
                     }
-                    let unnamed = |a| in_library(&program.maps, a, address(a));
+                    // In no file, or in one that could not be opened, whose own
+                    // addresses are not known: its offset has to do.
+                    let unnamed = |a: u64| {
+                        let call = a.saturating_sub(1);
+                        let mapped = mapping_at(&program.maps, call).filter(|m| m.is_file());
+                        let name = mapped.map_or_else(|| address(a), |m| place(m.path(), call - m.start + m.offset));
+                        in_library(&program.maps, a, name)
+                    };
                     n.into_iter().zip(frames).map(|(n, &a)| n.unwrap_or_else(|| unnamed(a))).collect::<Vec<_>>()
                 };
                 let by_pid = !over;
@@ -742,6 +755,9 @@ fn refresh(pid: u32, pin: Option<&Pin>, over: &mut bool) -> Option<(Vec<Mapping>
 
 #[cfg(test)]
 mod tests {
+    use mlv_testkit::programs;
+    use object::{Object, ObjectSegment};
+
     use super::*;
 
     #[test]
@@ -758,8 +774,8 @@ mod tests {
 
     /// A return address that many stacks share is named once: the frames
     /// of the second stack get the very names the first one got, the
-    /// function's, and the address's where the file has no function. The
-    /// names go when the file is no longer mapped.
+    /// function's, and the place's where the file has no function. The names
+    /// go when the file is no longer mapped.
     #[test]
     fn an_address_shared_by_stacks_is_named_once() {
         let maps = mapped::read(std::process::id()).unwrap();
@@ -776,7 +792,8 @@ mod tests {
         let first: Vec<FrameName> = first.into_iter().map(|n| n.expect("named")).collect();
         let function = first[0].function();
         assert!(function.contains("an_address_shared_by_stacks_is_named_once"), "{function}");
-        assert_eq!(**first[1].function(), format!("{:#x}", frames[1]));
+        let file = exe.file_name().unwrap().to_str().unwrap();
+        assert_eq!(**first[1].function(), format!("{file}+0x11"), "where the call returns to");
         for (a, b) in first.iter().zip(second) {
             assert!(Arc::ptr_eq(a.function(), b.expect("named").function()), "named twice: {a:?}");
         }
@@ -825,6 +842,23 @@ mod tests {
         assert_eq!(files, expected.map(|f| Some(f.to_string())));
         assert_eq!(agent.unwrap().of(&address(0x10)).lines()[0].file.as_deref(), Some("libmlv_agent.so"));
         assert!(other.is_none());
+    }
+
+    /// The place of a frame without a function is an address of its file, not
+    /// an offset in it. In this one the two are far apart.
+    #[test]
+    fn a_place_is_an_address_as_its_file_counts() {
+        let Some(path) = programs::shared_names().map(Path::new) else { return };
+        let contents = std::fs::read(path).unwrap();
+        let elf = object::File::parse(&*contents).unwrap();
+        let header = elf.segments().find(|s| s.file_range().0 == 0).expect("the ELF header is loaded").address();
+        assert_ne!(header, 0, "the addresses of this file are its offsets");
+        let file = mapped::MappedFile::of(std::fs::File::open(path).unwrap()).unwrap();
+        let code = CodeFile::open(file, path, &Places::default());
+        let mut file = OpenFile { code, path: path.to_path_buf(), library: None, names: HashMap::new() };
+        // The ELF header is no function.
+        let name = file.name(&symbolizer(), 0x10);
+        assert_eq!(**name.function(), format!("shared-names+{:#x}", header + 0x11));
     }
 
     #[test]

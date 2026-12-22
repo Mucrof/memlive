@@ -327,6 +327,10 @@ fn whose(f: &Parts<'_>, inlined: bool) -> Whose {
     if name.starts_with('<') {
         return of_implementation(name);
     }
+    // The place of a function without a name, `libfoo.so+0x1234`, is no name.
+    if name.contains("+0x") {
+        return Whose::Program;
+    }
     let first = name.split([':', '<', '(', '{', '[', ' ']).next().unwrap_or_default();
     let rest = &name[first.len()..];
     // A C++ program can have a namespace `alloc` or `core` of its own.
@@ -602,6 +606,7 @@ mod tests {
             // Functions in a library's file, by any name.
             ("parse_expression", "libc.so.6/posix/regcomp.c", Fit::Unnamed),
             ("0x7c4bc4ca43c7", "/usr/lib/x86_64-linux-gnu/libc.so.6", Fit::Unnamed),
+            ("libc.so.6+0x9cf2", "/usr/lib/x86_64-linux-gnu/libc.so.6", Fit::Unnamed),
             ("0x7c4bc4ca43c7", "libmlv_agent.so", Fit::Library),
             ("(anonymous namespace)::pool::pool()", "/usr/lib/x86_64-linux-gnu/libstdc++.so.6.0.34", Fit::Unnamed),
             ("uses_make_shared()", "/usr/include/c++/15/bits/basic_string.h", Fit::Program),
@@ -611,6 +616,8 @@ mod tests {
         ] {
             assert_eq!(fit(name, Some(file), false), expected, "{name} in {file}");
         }
+        // The place of a function without a name, in a file of the program's.
+        assert_eq!(fit("getline.bin+0x1234", None, false), Fit::Program);
     }
 
     #[test]

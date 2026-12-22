@@ -506,7 +506,7 @@ fn a_program_started_by_another_at_once_starts_an_epoch_of_its_own() {
 /// says who the program is, so memlive reads the second `execs`'s mappings
 /// while it runs and keeps that reading: the stack of its blocks has its
 /// main named. Its C library's frames are named from a later reading, or
-/// stand as addresses when that reading shows heap-workers, which maps
+/// stand as addresses if that reading shows heap-workers, which maps
 /// libstdc++ where `execs` had the C library: never with names of
 /// heap-workers. A reading taken without that check would name them so,
 /// and one refused for a wrong identity would leave main as an address.
@@ -522,7 +522,9 @@ fn a_program_started_by_another_at_once_is_named_from_its_own_mappings() {
     // The names `execs`'s frames may have, from its own files: the blocks
     // are allocated in main.
     let own = |f: &str| {
-        f.starts_with("0x") || ["main", "_start"].contains(&f) || f.starts_with("__libc_start") || f.contains("malloc")
+        ["0x", "libc.so.6+0x", "__libc_start"].iter().any(|start| f.starts_with(start))
+            || ["main", "_start"].contains(&f)
+            || f.contains("malloc")
     };
     for run in 1..=3 {
         let mut cmd = Command::new(execs);

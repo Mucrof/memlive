@@ -185,6 +185,12 @@ impl CodeFile {
         }
     }
 
+    /// The address of the byte at `offset` in the file, as the file counts
+    /// addresses.
+    pub(crate) fn address(&self, offset: u64) -> Option<u64> {
+        self.headers.address_of(offset)
+    }
+
     /// The source at `offset` in the file; nothing where no function is known.
     pub(crate) fn name(&mut self, symbolizer: &Symbolizer, offset: u64) -> Option<FrameName> {
         let name = self.find(symbolizer, offset);

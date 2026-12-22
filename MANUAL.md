@@ -961,9 +961,10 @@ different stacks needs about twice the memory. With uprobes, memlive always keep
 ### Names of functions
 
 memlive reads the names of functions from the files of the program and its libraries. Files from
-distributions are usually stripped: they only contain the names of exported functions, so all
-other frames are shown as addresses. The other names, together with the files and lines, are in a
-separate **debug file**. memlive uses the debug files that are on your machine:
+distributions are usually stripped: they only contain the names of exported functions. For all
+other frames, memlive shows the position in the file, such as `libc.so.6+0x9cf2`, which you can
+give to `addr2line`. The other names, together with the files and lines, are in a separate
+**debug file**. memlive uses the debug files that are on your machine:
 
 - those in `/usr/lib/debug`, from packages such as `libc6-dbg`, Ubuntu's `-dbgsym` packages or
   Fedora's `-debuginfo` packages. For a program in a container, memlive looks in the container
@@ -1523,8 +1524,9 @@ what was lost and why. Some common problems:
 - **memlive refuses to open a recording.** It was made by a newer memlive, or by one before format
   version 32. The message says which version and commit wrote it. Open it with that version. If your
   version is older, you can also use a newer one.
-- **Functions are addresses, or have no lines.** The file has no names in it. `memlive doctor PID` lists
-  such files, and `--debuginfod` downloads the names (see [Names of functions](#names-of-functions)).
+- **Functions look like `libc.so.6+0x9cf2`, or have no lines.** The file has no names in it.
+  `memlive doctor PID` lists such files, and `--debuginfod` downloads the names (see
+  [Names of functions](#names-of-functions)).
 - **The mouse doesn't work in tmux.** Add `set -g mouse on` to your tmux configuration.
 - **`y` says that it copied something, but pasting gives nothing.** Some terminals don't accept text from
   programs, or only if you turn it on. tmux 3.2 and later passes the text on if memlive runs on the same

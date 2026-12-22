@@ -400,10 +400,15 @@ pub fn line_text(l: SourceRef<'_>, inlined: bool) -> String {
 }
 
 /// Where a function of a call stack is: the last part of its file and its
-/// line, "node.h:12", or the file alone where the line is not known.
+/// line, "node.h:12", or the file alone where the line is not known. Nothing
+/// for a frame that is told by its place, "libc.so.6+0x9cf2", which has the
+/// file already.
 pub fn location(l: SourceRef<'_>) -> Option<String> {
     let file = l.file?;
     let file = file.rsplit('/').next().unwrap_or(file);
+    if l.function.strip_prefix(file).is_some_and(|rest| rest.starts_with("+0x")) {
+        return None;
+    }
     Some(if l.line > 0 { format!("{file}:{}", l.line) } else { file.to_string() })
 }
 
@@ -419,8 +424,8 @@ pub fn site_text(heap: &Heap, stack: StackId) -> String {
 
 /// The function of the call site of `stack` (see [`Model::call_site`]),
 /// named as allocation sites are, so that code that both allocates and
-/// maps memory has one color in the site mode. A function of a stripped
-/// library has no name: its file says more than its address.
+/// maps memory has one color in the site mode. An older recording has the
+/// address of a function that has no name: its file says more.
 pub fn call_site_key(model: &Model, stack: StackId) -> Option<String> {
     let st = model.heap().stack(stack)?;
     let site = model.call_site(stack)?;
@@ -969,6 +974,18 @@ mod tests {
             (1, Body::Stack { id, frames, cut: false }),
             (1, Body::StackNames { id, names: names.iter().map(|n| (*n).into()).collect() }),
         ]
+    }
+
+    /// A frame that is told by its place in a library does not name the library
+    /// again as the file of its source.
+    #[test]
+    fn a_place_names_its_file_once() {
+        let text = |function: &str| {
+            let (function, file) = (function.into(), "/usr/lib/libc.so.6".into());
+            line_text(SourceRef { frame: 0, function: &function, file: Some(&file), line: 0, inlined: false }, true)
+        };
+        assert_eq!(text("libc.so.6+0x9cf2"), "libc.so.6+0x9cf2");
+        assert_eq!(text("strdup"), "strdup libc.so.6");
     }
 
     #[test]

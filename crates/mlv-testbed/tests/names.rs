@@ -134,9 +134,11 @@ fn as_built(dir: &Dir) -> BTreeMap<u64, (String, bool, Option<String>, u32)> {
     sites
 }
 
-/// Whether the function of each site is an address.
+/// Whether each site has a place in the program's file in place of a function:
+/// "program+0x1234".
 fn nameless(sites: &BTreeMap<u64, (String, bool, Option<String>, u32)>) -> bool {
-    sites.values().all(|(function, _, file, _)| function.starts_with("0x") && file.is_none())
+    let place = |text: &str| text.strip_prefix("program+0x").is_some_and(|at| u64::from_str_radix(at, 16).is_ok());
+    sites.values().all(|(function, _, file, _)| place(function) && file.is_none())
 }
 
 #[test]
