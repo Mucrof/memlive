@@ -8,7 +8,7 @@ use std::sync::mpsc::Receiver;
 
 use mlv_core::contents::{Capture, CaptureRequest, MAX_CAPTURE_BYTES};
 use mlv_core::pages::PAGE_SIZE;
-use mlv_core::pointers::{PointerHit, Reachability};
+use mlv_core::pointers::{Pointers, Reachability};
 use mlv_core::units::{counted, format_size};
 use mlv_core::walk::{DOES_NOT_FIT, WalkBound};
 use mlv_format::biography::{self, Biography};
@@ -60,7 +60,7 @@ pub enum FindingsState {
 }
 
 pub enum Found {
-    Pointers(Vec<PointerHit>),
+    Pointers(Pointers),
     Leaks(Reachability),
 }
 
@@ -68,7 +68,7 @@ impl FindingsView {
     /// Number of lines that can be selected.
     pub fn len(&self) -> usize {
         match &self.state {
-            FindingsState::Done(Found::Pointers(p)) => p.len(),
+            FindingsState::Done(Found::Pointers(p)) => p.hits.len(),
             FindingsState::Done(Found::Leaks(r)) => r.unreachable.len(),
             _ => 0,
         }
@@ -81,7 +81,7 @@ impl FindingsView {
     /// The address the selected line is about.
     pub fn selected_address(&self) -> Option<u64> {
         match &self.state {
-            FindingsState::Done(Found::Pointers(p)) => match p.get(self.selected)?.holder {
+            FindingsState::Done(Found::Pointers(p)) => match p.hits.get(self.selected)?.holder {
                 mlv_core::pointers::Holder::Memory(at) => Some(at),
                 mlv_core::pointers::Holder::Register { .. } => None,
             },

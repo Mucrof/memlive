@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use mlv_core::memory::MemoryReader;
-use mlv_core::pointers::{Holder, PointerHit};
+use mlv_core::pointers::{Holder, PointerHit, Pointers};
 use mlv_core::vma::classify;
 use mlv_core::walk::{HeapWalk, WalkedArena};
 use mlv_core::{Body, Event, FrameName, Message, Perms, Source, SourceLine, Vma};
@@ -255,7 +255,7 @@ fn each_tab_has_its_own_to_copy() {
     let hit = PointerHit { holder: Holder::Memory(BUFFER + 0x40), value: NODE };
     app.findings = Some(FindingsView {
         what: FindingsKind::WhoPoints { start: NODE, end: NODE + 24 },
-        state: FindingsState::Done(Found::Pointers(vec![hit])),
+        state: FindingsState::Done(Found::Pointers(Pointers { hits: vec![hit], ..Pointers::default() })),
         selected: 0,
     });
     app.tab = Tab::Events;

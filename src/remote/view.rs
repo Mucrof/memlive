@@ -12,7 +12,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use mlv_core::contents::CaptureRequest;
 use mlv_core::focus::Focus;
-use mlv_core::pointers::{PointerHit, PointerScanner, Reachability};
+use mlv_core::pointers::{PointerScanner, Pointers, Reachability};
 use mlv_core::search::{ContentSearcher, Pattern, Step};
 use mlv_core::{Message, Model};
 use mlv_format::Recorder;
@@ -114,7 +114,7 @@ struct RemotePointers(Arc<Client>, u32);
 const SCAN_TIMEOUT: Duration = Duration::from_secs(120);
 
 impl PointerScanner for RemotePointers {
-    fn who_points(&self, start: u64, end: u64, limit: usize) -> Result<Vec<PointerHit>, String> {
+    fn who_points(&self, start: u64, end: u64, limit: usize) -> Result<Pointers, String> {
         let limit = limit as u32;
         match self.0.call(self.1, |id| Request::WhoPoints { id, start, end, limit }, SCAN_TIMEOUT)? {
             Reply::Pointers(r) => r,

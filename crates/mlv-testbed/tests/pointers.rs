@@ -1,7 +1,8 @@
 //! Pointer navigation on a program whose pointers are known: the conservative
-//! leak scan finds exactly the blocks it leaked, a cycle included, and "who
-//! points here" finds the global that holds its list and the node that points
-//! at the next one.
+//! leak scan finds exactly the blocks it leaked, a cycle included, and not the
+//! one whose only pointer lies in memory that can no longer be written, and
+//! "who points here" finds the global that holds its list and the node that
+//! points at the next one.
 //!
 //! The program is a child of the test, which may stop and read it without
 //! root. Needs gcc; without it the test says it skips and passes.
@@ -35,14 +36,15 @@ fn leaks_and_the_pointers_to_a_block_are_found() {
     let pid = child.0.id();
     let mut out = BufReader::new(child.0.stdout.take().unwrap());
     let mut lines = Vec::new();
-    while lines.len() < 3 {
+    while lines.len() < 4 {
         let mut l = String::new();
         out.read_line(&mut l).unwrap();
         lines.push(l.split_whitespace().map(String::from).collect::<Vec<_>>());
     }
     let leak = hex(&lines[0][1]);
     let cycle = [hex(&lines[1][1]), hex(&lines[1][2])];
-    let (head, global) = (hex(&lines[2][1]), hex(&lines[2][3]));
+    let kept = hex(&lines[2][1]);
+    let (head, global) = (hex(&lines[3][1]), hex(&lines[3][3]));
 
     // The live blocks, from a walk of the heap.
     let (_, walk) =
@@ -57,6 +59,7 @@ fn leaks_and_the_pointers_to_a_block_are_found() {
     let scanner = ProcessPointers::new(pid);
     let r = scanner.reachability(&blocks).expect("leak scan");
     let unreachable: Vec<u64> = r.unreachable.iter().map(|b| b.0).collect();
+    assert!(blocks.iter().any(|b| b.0 == kept), "the walk found the block that read-only memory points to");
     eprintln!(
         "{} blocks, {} reachable; unreachable {unreachable:x?}; read {} bytes of roots, {} of blocks; stopped {:.2} ms",
         r.blocks,
@@ -71,10 +74,10 @@ fn leaks_and_the_pointers_to_a_block_are_found() {
 
     // The head of the list is held by the global, each node by the one
     // before it, at its `next` field (its first word).
-    let hits = scanner.who_points(head, head + 32, 16).expect("who points");
+    let hits = scanner.who_points(head, head + 32, 16).expect("who points").hits;
     assert!(hits.iter().any(|h| h.holder == Holder::Memory(global)), "{hits:x?}");
     let second = blocks.iter().map(|b| b.0).find(|&b| {
-        let hits = scanner.who_points(b, b + 1, 4).unwrap();
+        let hits = scanner.who_points(b, b + 1, 4).unwrap().hits;
         hits.iter().any(|h| h.holder == Holder::Memory(head))
     });
     assert!(second.is_some(), "the head node points at the second one");

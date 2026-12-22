@@ -491,7 +491,8 @@ fn a_pointer_scan_reads_only_what_the_file_has() {
     std::fs::OpenOptions::new().write(true).open(&file.0).unwrap().set_len(size + (1 << 40)).unwrap();
     let t0 = Instant::now();
     let scanner = file.open().pointers();
-    let at: Vec<_> = scanner.who_points(target, target + 1, 100).unwrap().into_iter().map(|h| h.holder).collect();
+    let hits = scanner.who_points(target, target + 1, 100).unwrap().hits;
+    let at: Vec<_> = hits.into_iter().map(|h| h.holder).collect();
     use mlv_core::pointers::Holder::Memory;
     assert_eq!(at, [Memory(below), Memory(HEAP + 0x88), Memory(THREADS + PAGE + 0x1100)]);
     // Of two blocks, the one those words point at is reached.

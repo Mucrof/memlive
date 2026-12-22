@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use mlv_core::memory::MemoryReader;
 use mlv_core::pages::{PageFlags, PageRun};
-use mlv_core::pointers::{Holder, PointerHit};
+use mlv_core::pointers::{Holder, PointerHit, Pointers};
 use mlv_core::vma::classify;
 use mlv_core::walk::{HeapWalk, WalkedArena};
 use mlv_core::{Body, Event, Message, Perms, Source, Vma};
@@ -83,7 +83,7 @@ fn show_findings(app: &mut App) {
     let found = (0..MANY).map(|i| PointerHit { holder: Holder::Memory(block(i)), value: EXE });
     app.findings = Some(FindingsView {
         what: FindingsKind::WhoPoints { start: EXE, end: EXE + 8 },
-        state: FindingsState::Done(Found::Pointers(found.collect())),
+        state: FindingsState::Done(Found::Pointers(Pointers { hits: found.collect(), ..Pointers::default() })),
         selected: 0,
     });
     app.tab = Tab::Events;

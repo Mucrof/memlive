@@ -13,6 +13,7 @@ use mlv_core::memory::MemoryReader;
 
 use super::elf::Source;
 use crate::mapped::MappedFile;
+use crate::written::Bytes;
 
 /// A page.
 const PAGE: u64 = 4096;
@@ -94,6 +95,38 @@ impl CoreMemory {
         &self.parts[first..first + len]
     }
 
+    /// The parts of `[start, end)` that the core file itself has data for, and
+    /// not a file that was mapped there.
+    pub(super) fn held_in(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
+        inside(self.data_in(start, end, false), start, end)
+    }
+
+    /// The pages of `[start, end)` that have data in the core file or, with
+    /// `mapped`, in a file that was mapped there, in address order and apart.
+    fn data_in(&self, start: u64, end: u64, mapped: bool) -> Vec<(u64, u64)> {
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        let mut add = |s: u64, e: u64| match out.last_mut() {
+            Some(last) if last.1 >= s => last.1 = last.1.max(e),
+            _ => out.push((s, e)),
+        };
+        for p in self.parts_in(start, end) {
+            let (s, e) = (p.start.max(start), p.end.min(end));
+            match p.place {
+                Place::Core(offset) => {
+                    let at = |o: u64| o - offset + p.start;
+                    let (from, to) = (offset + (s - p.start), offset + (e - p.start));
+                    self.src.for_each_extent(from, to, &mut |d, h| {
+                        add(at(d) & !(PAGE - 1), at(h).next_multiple_of(PAGE).min(e.next_multiple_of(PAGE)));
+                        true
+                    });
+                }
+                Place::Mapped(..) if mapped => add(s, e),
+                Place::Mapped(..) => {}
+            }
+        }
+        out
+    }
+
     /// Reads the bytes of `part` from `addr` on, as many as it has.
     fn read_part(&self, part: &Part, addr: u64, buf: &mut [u8]) -> Result<usize, String> {
         let want = buf.len().min((part.end - addr) as usize);
@@ -117,6 +150,37 @@ impl CoreMemory {
             }
         };
         Ok(n)
+    }
+}
+
+/// `ranges`, cut to `[start, end)`.
+fn inside(ranges: Vec<(u64, u64)>, start: u64, end: u64) -> Vec<(u64, u64)> {
+    ranges.into_iter().map(|(s, e)| (s.max(start), e.min(end))).filter(|(s, e)| s < e).collect()
+}
+
+impl Bytes for CoreMemory {
+    fn read_ranges(&self, ranges: &[(u64, u64)], room: &mut [u8]) -> u64 {
+        let (mut rest, mut unread) = (room, 0);
+        for &(start, end) in ranges {
+            let (mut here, after) = rest.split_at_mut((end - start) as usize);
+            let mut at = start;
+            while !here.is_empty() {
+                // To the end of the page, where nothing is known of it.
+                let read = match self.read(at, here) {
+                    Ok(n @ 1..) => n,
+                    _ => {
+                        let n = ((PAGE - at % PAGE) as usize).min(here.len());
+                        here[..n].fill(0);
+                        unread += n as u64;
+                        n
+                    }
+                };
+                here = &mut here[read..];
+                at += read as u64;
+            }
+            rest = after;
+        }
+        unread
     }
 }
 
@@ -146,33 +210,13 @@ impl MemoryReader for CoreMemory {
     /// The parts that have data in their file: a hole in a core file holds
     /// zeros, for memory the program never touched or that held nothing else.
     fn written(&self, start: u64, end: u64) -> Option<Vec<(u64, u64)>> {
-        let mut out: Vec<(u64, u64)> = Vec::new();
-        let mut add = |s: u64, e: u64| match out.last_mut() {
-            Some(last) if last.1 >= s => last.1 = last.1.max(e),
-            _ => out.push((s, e)),
-        };
-        for p in self.parts_in(start, end) {
-            let (s, e) = (p.start.max(start), p.end.min(end));
-            match p.place {
-                Place::Core(offset) => {
-                    let at = |o: u64| o - offset + p.start;
-                    let (from, to) = (offset + (s - p.start), offset + (e - p.start));
-                    self.src.for_each_extent(from, to, &mut |d, h| {
-                        add(at(d) & !(PAGE - 1), at(h).next_multiple_of(PAGE).min(e.next_multiple_of(PAGE)));
-                        true
-                    });
-                }
-                Place::Mapped(..) => add(s, e),
-            }
-        }
-        Some(out)
+        Some(self.data_in(start, end, true))
     }
 
     /// What the file has data for: a damaged file can claim more memory than
     /// could ever be read, in holes or with nothing in the file at all.
     fn worth_reading(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
-        let parts = self.written(start, end).unwrap_or_default();
-        parts.into_iter().map(|(s, e)| (s.max(start), e.min(end))).filter(|(s, e)| s < e).collect()
+        inside(self.data_in(start, end, true), start, end)
     }
 
     fn first_touched(&self, start: u64, end: u64) -> Option<Option<(u64, bool)>> {

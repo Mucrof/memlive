@@ -307,6 +307,10 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
             "memlive also does this when the program exits, unless you use --no-leak-scan. The Sites tab then shows \
              how much each site leaked, and memlive prints a report after you quit.",
         ));
+        lines.push(also(
+            "p and R stop the program for 1 second at most. They only read memory that is in RAM. If some memory is \
+             swapped out, a line above the list says how much.",
+        ));
     }
     lines.extend([
         key(

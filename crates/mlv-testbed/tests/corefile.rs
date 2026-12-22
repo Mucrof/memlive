@@ -459,7 +459,7 @@ fn a_core_file_says_what_the_live_program_says() {
     let (a, b) = (of_core.reachability(&in_use).unwrap(), of_live.reachability(&in_use).unwrap());
     assert_eq!((&a.unreachable, a.blocks, a.reachable), (&b.unreachable, b.blocks, b.reachable));
     let pointers = |scanner: &dyn PointerScanner, (start, end): (u64, u64)| {
-        let mut hits: Vec<PointerHit> = scanner.who_points(start, end, 10_000).expect("a scan");
+        let mut hits: Vec<PointerHit> = scanner.who_points(start, end, 10_000).expect("a scan").hits;
         hits.sort_by_key(|h| format!("{h:?}"));
         hits
     };

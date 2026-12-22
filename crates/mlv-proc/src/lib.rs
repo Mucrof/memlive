@@ -36,6 +36,7 @@ pub mod sequencer;
 pub mod sharing;
 pub mod stop;
 pub mod target;
+mod written;
 
 pub use memory::ProcessMemory;
 pub use poller::{PollConfig, Poller};

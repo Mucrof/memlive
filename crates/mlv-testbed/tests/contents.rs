@@ -1,8 +1,8 @@
 //! The search for contents on a program that says where it keeps a text: the
 //! text is found in its block, live and in a core file of it, and the search
-//! leaves the program's memory as it was. Then through the interface, on a
-//! terminal, where `/` names the block by its size and the function that made
-//! it.
+//! leaves the program's memory as it was, as the scans for pointers do. Then
+//! through the interface, on a terminal, where `/` names the block by its size
+//! and the function that made it.
 //!
 //! The program is a child of the test, or of memlive, which may read it without
 //! root. Needs gcc, and gdb for the core file; without them the tests say they
@@ -16,8 +16,10 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use mlv_core::pointers::PointerScanner;
 use mlv_core::search::{ContentSearcher, Hit, LeftOut, Pattern};
 use mlv_proc::corefile::CoreFile;
+use mlv_proc::pointers::ProcessPointers;
 use mlv_proc::search::ProcessContents;
 use mlv_testkit::{Need, built, skip};
 
@@ -127,6 +129,24 @@ fn contents_are_found_and_the_program_s_memory_stays_as_it_was() {
         assert!(read > 0 && read < 64 << 20, "{read} bytes were read, some of them never touched");
     }
     assert_eq!(p.uses(), before);
+}
+
+/// So do the scans for pointers, `p` and `R`, with the program stopped. Reading
+/// shared memory that nobody touched would make the kernel allocate it.
+#[test]
+fn scans_for_pointers_leave_the_memory_as_it_was() {
+    let Some(program) = built!("MLV_CONTENTS") else { return };
+    let p = Program::start(program, &[]);
+    let before = p.uses();
+    let scanner = ProcessPointers::new(p.pid());
+    let end = p.block + p.size;
+    let found = scanner.who_points(p.block, end, 1000).expect("a scan");
+    assert!(found.hits.iter().any(|h| h.value == p.block), "{found:x?}");
+    assert_eq!((found.late, found.left_out, found.more), (0, LeftOut::default(), false));
+    let r = scanner.reachability(&[(p.block, end)]).expect("a leak scan");
+    assert_eq!((r.reachable, r.left_out), (1, LeftOut::default()));
+    assert_eq!(p.uses(), before);
+    assert!(r.root_bytes < 8 << 20, "{} bytes were read, some of them never touched", r.root_bytes);
 }
 
 /// The same in a core file of it.

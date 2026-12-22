@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mlv_core::memory::MemoryReader;
-use mlv_core::pointers::{PointerHit, PointerScanner, Reachability};
-use mlv_core::search::{ContentSearcher, Hit, Pattern, Step};
+use mlv_core::pointers::{PointerHit, PointerScanner, Pointers, Reachability};
+use mlv_core::search::{ContentSearcher, Hit, LeftOut, Pattern, Step};
 use mlv_core::vma::classify;
 use mlv_core::walk::{Chunk, ChunkState, HeapWalk};
 use mlv_core::{Body, Event, FrameName, Message, Perms, Source, SourceLine, Vma};
@@ -98,13 +98,17 @@ fn known() -> Vec<(u64, u64)> {
 /// A scan whose result is known beforehand.
 struct Scans;
 
+const NOT_HELD: LeftOut = LeftOut { swapped: 0, unreadable: 0, unknown: 8 << 20 };
+
 impl PointerScanner for Scans {
-    fn who_points(&self, start: u64, _: u64, _: usize) -> Result<Vec<PointerHit>, String> {
-        Ok(vec![PointerHit { holder: mlv_core::pointers::Holder::Memory(HEAP + 0x10), value: start }])
+    fn who_points(&self, start: u64, _: u64, _: usize) -> Result<Pointers, String> {
+        let hits = vec![PointerHit { holder: mlv_core::pointers::Holder::Memory(HEAP + 0x10), value: start }];
+        Ok(Pointers { hits, left_out: NOT_HELD, ..Pointers::default() })
     }
 
     fn reachability(&self, blocks: &[(u64, u64)]) -> Result<Reachability, String> {
-        Ok(Reachability { unreachable: blocks[..1].to_vec(), blocks: blocks.len(), ..Reachability::default() })
+        let unreachable = blocks[..1].to_vec();
+        Ok(Reachability { unreachable, blocks: blocks.len(), left_out: NOT_HELD, ..Reachability::default() })
     }
 }
 
@@ -1246,8 +1250,11 @@ fn scans_say_what_they_could_not_read() {
     };
     let s = done('R', "nothing points to");
     assert!(s.contains("nothing points to 1 of 2 blocks (24B)"), "{s}");
+    let not_known = "memlive did not search 8 MiB that the core file does not have. ";
+    assert!(s.contains(&format!("{not_known}If only that memory points to a block, the block is in this")), "{s}");
     let s = done('p', " found");
-    assert!(s.contains("1 found, but 8M of memory is not known"), "{s}");
+    assert!(s.contains("· 1 found ·"), "{s}");
+    assert!(s.contains(&format!("{not_known}There may be more there.")), "{s}");
     assert!(s.contains("in block 0x555555570010 (+0x0)"), "{s}");
 }
 

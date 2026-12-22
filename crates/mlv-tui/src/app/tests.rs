@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use mlv_core::focus::Focus;
 use mlv_core::memory::MemoryReader;
 use mlv_core::pages::PageFlags;
-use mlv_core::pointers::{PointerHit, PointerScanner, Reachability};
+use mlv_core::pointers::{PointerScanner, Pointers, Reachability};
 use mlv_core::symbols::{MappedFile, SymbolFinder};
 use mlv_core::vma::classify;
 use mlv_core::walk::{DOES_NOT_FIT, WalkBound};
@@ -35,9 +35,9 @@ fn what_stops_or_reads_the_program_is_refused_once_it_has_ended() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     struct Scans(Arc<AtomicUsize>);
     impl PointerScanner for Scans {
-        fn who_points(&self, _: u64, _: u64, _: usize) -> Result<Vec<PointerHit>, String> {
+        fn who_points(&self, _: u64, _: u64, _: usize) -> Result<Pointers, String> {
             self.0.fetch_add(1, Ordering::Relaxed);
-            Ok(Vec::new())
+            Ok(Pointers::default())
         }
         fn reachability(&self, _: &[(u64, u64)]) -> Result<Reachability, String> {
             self.0.fetch_add(1, Ordering::Relaxed);

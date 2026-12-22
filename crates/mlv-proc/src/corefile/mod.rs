@@ -54,7 +54,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use mlv_core::memory::MemoryReader;
-use mlv_core::pointers::{PointerHit, PointerScanner, Reachability};
+use mlv_core::pointers::{PointerScanner, Pointers, Reachability};
 use mlv_core::units::format_size;
 use mlv_core::vma::{Perms, Vma, classify};
 
@@ -67,9 +67,10 @@ use self::notes::{AT_ENTRY, AT_EXECFN, AT_PAGESZ, AT_PHDR, AT_RANDOM, AT_SYSINFO
 pub use self::signal::{Cause, Signal};
 use crate::heapwalk::{self, Glibc};
 use crate::mapped::{self, MappedFile};
-use crate::pointers::scan;
+use crate::pointers::scan::{NotMade, Scan};
 use crate::search::CoreContents;
 use crate::stop::StoppedThread;
+use crate::written::{Written, areas};
 
 /// How long finding the heap may take while the file is opened: glibc's data is
 /// searched for its records, a few hundred KiB in most programs.
@@ -286,7 +287,10 @@ impl CoreFile {
 
     /// The pointer scans over this file.
     pub fn pointers(&self) -> CorePointers {
-        CorePointers { memory: self.memory(), maps: self.vmas(), threads: self.threads.clone() }
+        // Pointers can be wherever the program may have written.
+        let written = self.mappings.iter().filter(|m| m.access.write != Some(false));
+        let unknown = written.map(|m| m.vma.len().saturating_sub(m.held + m.from_file)).sum();
+        CorePointers { memory: self.memory(), maps: self.vmas(), threads: self.threads.clone(), unknown }
     }
 
     /// The search for contents in this file.
@@ -300,15 +304,40 @@ pub struct CorePointers {
     memory: CoreMemory,
     maps: Vec<Vma>,
     threads: Vec<StoppedThread>,
+    /// Bytes that the program could write, and so keep pointers in, whose
+    /// contents are not known.
+    unknown: u64,
+}
+
+impl CorePointers {
+    /// Has `scan` look at what the program wrote.
+    fn scan<T>(&self, scan: impl FnOnce(&Scan) -> T) -> T {
+        let mut written = Written { unknown: self.unknown, ..Written::default() };
+        for (area, v) in areas(&self.maps) {
+            written.areas.push(area);
+            // Of memory that the program cannot write any more, only what the
+            // core file has: the rest is as in the file mapped there.
+            let ranges = match v.perms.write {
+                true => self.memory.worth_reading(v.start, v.end),
+                false => self.memory.held_in(v.start, v.end),
+            };
+            written.ranges.extend(ranges);
+        }
+        scan(&Scan { written: &written, memory: &self.memory, threads: &self.threads, deadline: None })
+    }
 }
 
 impl PointerScanner for CorePointers {
-    fn who_points(&self, start: u64, end: u64, limit: usize) -> Result<Vec<PointerHit>, String> {
-        Ok(scan::who_points(&self.memory, &self.maps, &self.threads, start, end, limit))
+    fn who_points(&self, start: u64, end: u64, limit: usize) -> Result<Pointers, String> {
+        Ok(self.scan(|scan| scan.who_points(start, end, limit)))
     }
 
     fn reachability(&self, blocks: &[(u64, u64)]) -> Result<Reachability, String> {
-        Ok(scan::LeakScan::read(&self.memory, &self.maps, &self.threads, blocks)?.reachability(blocks))
+        match self.scan(|scan| scan.leaks(blocks)) {
+            Ok(read) => Ok(read.reachability(blocks)),
+            Err(NotMade::Failed(why)) => Err(why),
+            Err(NotMade::TooSlow(_)) => unreachable!("nothing waits for the scan of a core file"),
+        }
     }
 }
 

@@ -1,7 +1,8 @@
 // pointers: a program whose pointers are known, for memlive's pointer
 // scans. It builds a list of five nodes reachable from a global, leaks one
 // block (its only pointer is overwritten) and a cycle of two blocks (each
-// points at the other, nothing else at them), prints their addresses, and waits
+// points at the other, nothing else at them), keeps the only pointer to one
+// more in memory that it can no longer write, prints their addresses, and waits
 // for a line on stdin.
 //
 // Built without optimization, so that the pointers it clears are really
@@ -11,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 struct node {
     struct node *next;
@@ -41,6 +43,15 @@ __attribute__((noinline)) static void leak_some(void) {
     a = b = NULL;
 }
 
+// A table that is protected once it is filled in.
+__attribute__((noinline)) static int keep_in_read_only_memory(void) {
+    void **table = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (table == MAP_FAILED) return 0;
+    table[1] = malloc(100);
+    printf("kept %p\n", table[1]);
+    return mprotect(table, 4096, PROT_READ) == 0;
+}
+
 // Overwrites the stack below the caller's frame, where the frames of
 // returned calls left copies of the leaked pointers.
 __attribute__((noinline)) static void scrub_stack(void) {
@@ -51,6 +62,7 @@ __attribute__((noinline)) static void scrub_stack(void) {
 int main(void) {
     build_list();
     leak_some();
+    if (!keep_in_read_only_memory()) return 1;
     scrub_stack();
     printf("head %p at %p\n", (void *)head, (void *)&head);
     fflush(stdout);

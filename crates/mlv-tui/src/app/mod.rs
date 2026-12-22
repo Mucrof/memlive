@@ -59,6 +59,7 @@ mod tabs;
 mod tests;
 
 pub use contents::ContentSearch;
+pub(crate) use contents::{NOT_IN_THE_CORE_FILE, not_searched};
 pub use copy::Offer;
 pub use grid::{
     GridHits, GridState, HILBERT_SIDE, LandedOn, Landing, ScreenRow, ZOOM_FACTOR, ZOOM_STOPS, screen_rows, stop_name,

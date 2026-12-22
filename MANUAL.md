@@ -437,8 +437,8 @@ the cells in every row.
 | `W` | walk the heap. This stops the program for at most a second |
 | `A` | walk the whole heap, no matter how long the program is stopped |
 | `B` | history: every recorded event that changed the cell under the cursor, or the selection |
-| `p` | find what points here, in memory and in registers |
-| `R` | look for leaks: live blocks that nothing points to |
+| `p` | find what points here, in memory and in registers (see [Pointers and leaks](#pointers-and-leaks)). This stops the program for at most a second |
+| `R` | look for leaks: live blocks that nothing points to. This stops the program for at most a second |
 | `E` | go to the latest bad free, with the call stacks of both frees |
 | `x` | hex view of the memory at the cursor |
 | `X` | save the contents of memory to the recording, at a new mark |
@@ -763,6 +763,20 @@ of a range, up to 64 MiB, at a new mark. The program is stopped while memlive co
 them. You can see them in the hex view when you pause or replay. Be careful when you
 share such a recording: it contains everything that was in that memory, including
 passwords and keys.
+
+### Pointers and leaks
+
+Press `p` to see what points to the block under the cursor, and `R` to see the live blocks
+that nothing points to any more. memlive stops the program and searches its data, its
+stacks, its registers and its heap.
+
+- **It takes 1 second at most**, and usually a few milliseconds. If the program has too much
+  memory for that, `p` lists the pointers that it found in time and says how much memory it
+  did not search. `R` then has no result, because it could call a block leaked although the
+  rest of the memory points to it.
+- **memlive only reads memory that is in RAM**, so the program uses as much memory after the
+  search as before. If some memory is swapped out, a line above the list says how much,
+  because there may be more pointers in it.
 
 ### Child processes (`-f`)
 

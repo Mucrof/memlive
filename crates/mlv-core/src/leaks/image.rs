@@ -67,6 +67,25 @@ pub struct Part<'a> {
     pub room: &'a mut [u8],
 }
 
+/// `ranges` of the program, in address order, cut into parts of `most` bytes
+/// and a last one.
+pub fn cut(ranges: impl IntoIterator<Item = (u64, u64)>, most: u64) -> impl Iterator<Item = Vec<(u64, u64)>> {
+    let mut ranges = ranges.into_iter();
+    let mut rest = ranges.next();
+    std::iter::from_fn(move || {
+        let (mut part, mut room) = (Vec::new(), most);
+        while room > 0
+            && let Some((start, end)) = rest
+        {
+            let upto = end.min(start + room);
+            part.push((start, upto));
+            room -= upto - start;
+            rest = if upto < end { Some((upto, end)) } else { ranges.next() };
+        }
+        (!part.is_empty()).then_some(part)
+    })
+}
+
 impl PartialEq for MemoryImage {
     /// The same copy, not an equal one: copies are not compared.
     fn eq(&self, other: &MemoryImage) -> bool {
@@ -100,22 +119,8 @@ impl MemoryImage {
     /// The room for the copied bytes cut into parts of `most` bytes and a
     /// last one, which several threads can fill at once.
     pub fn parts(&mut self, most: usize) -> Vec<Part<'_>> {
-        let mut parts = Vec::with_capacity(self.bytes.len() / most + 1);
-        let mut pieces = self.pieces.iter().map(|p| (p.0, p.1));
-        let mut piece = pieces.next();
-        for room in self.bytes.chunks_mut(most) {
-            let (mut ranges, mut left) = (Vec::new(), room.len() as u64);
-            while left > 0
-                && let Some((start, end)) = piece
-            {
-                let upto = end.min(start + left);
-                ranges.push((start, upto));
-                left -= upto - start;
-                piece = if upto < end { Some((upto, end)) } else { pieces.next() };
-            }
-            parts.push(Part { ranges, room });
-        }
-        parts
+        let ranges = cut(self.pieces.iter().map(|p| (p.0, p.1)), most as u64);
+        ranges.zip(self.bytes.chunks_mut(most)).map(|(ranges, room)| Part { ranges, room }).collect()
     }
 
     /// Bytes copied.

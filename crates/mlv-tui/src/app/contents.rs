@@ -43,6 +43,19 @@ enum Searched {
     Kept(Vec<u64>),
 }
 
+/// Of memory whose contents nobody has, what a message says.
+pub(crate) const NOT_IN_THE_CORE_FILE: &str = "that the core file does not have";
+
+/// What a search did not look at, in a sentence without its full stop; `None`
+/// if it looked at everything. `unknown` says which memory is not known.
+pub(crate) fn not_searched(left: LeftOut, unknown: &str) -> Option<String> {
+    let left =
+        [(left.swapped, "that is swapped out"), (left.unreadable, "that is not readable"), (left.unknown, unknown)];
+    let left = left.iter().filter(|(bytes, _)| *bytes > 0);
+    let left: Vec<String> = left.map(|(bytes, why)| format!("{} {why}", format_size(*bytes))).collect();
+    (!left.is_empty()).then(|| format!("memlive did not search {}", left.join(" and ")))
+}
+
 /// Why a search ended before it was done.
 enum Cut {
     /// The user asked for it.
@@ -315,16 +328,11 @@ impl App {
         };
         let (what, unknown) = match (&c.searched, self.core.is_some()) {
             (Searched::Kept(_), _) => ("of saved contents", "that the rewind buffer no longer has"),
-            (_, true) => ("of the core file", "that the core file does not have"),
+            (_, true) => ("of the core file", NOT_IN_THE_CORE_FILE),
             _ => ("in RAM", "in an unknown state"),
         };
-        let left = c.left_out;
-        let left =
-            [(left.swapped, "that is swapped out"), (left.unreadable, "that is not readable"), (left.unknown, unknown)];
-        let left = left.iter().filter(|(bytes, _)| *bytes > 0);
-        let left: Vec<String> = left.map(|(bytes, why)| format!("{} {why}", format_size(*bytes))).collect();
-        if !left.is_empty() {
-            notes.push_str(&format!("; memlive did not search {}", left.join(" and ")));
+        if let Some(left) = not_searched(c.left_out, unknown) {
+            notes.push_str(&format!("; {left}"));
         }
         if c.hits.is_empty() {
             let text = match cut {

@@ -142,12 +142,6 @@ impl CoreView {
         }
     }
 
-    /// Bytes of memory the program could write, and so keep pointers in, whose
-    /// contents are not known.
-    pub fn pointers_not_known(&self) -> u64 {
-        self.mappings.iter().filter(|m| m.access[1] != b'-').map(CoreMap::unknown).sum()
-    }
-
     /// Where the map starts, in a sentence; `None` where it is shown from its
     /// beginning.
     pub fn start_text(&self) -> Option<String> {

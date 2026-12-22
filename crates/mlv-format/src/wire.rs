@@ -14,7 +14,7 @@
 use std::io::{self, Read, Write};
 
 use mlv_core::contents::CaptureRequest;
-use mlv_core::pointers::{PointerHit, Reachability};
+use mlv_core::pointers::{Pointers, Reachability};
 use mlv_core::search::{Pattern, Step};
 use mlv_core::{Event, Model, stored};
 use serde::de::DeserializeOwned;
@@ -128,7 +128,7 @@ pub struct Process {
 /// model, and the heap's peak there; version 22, the search for contents of
 /// memory; version 23, where events are missing from a damaged recording, as
 /// events and in the model; version 24, the first viewer's go-ahead over a
-/// socket too ([`go_ahead`]).
+/// socket too ([`go_ahead`]), and what a scan for pointers did not search.
 /// New fields go into [`Process`], which comes after the version is
 /// checked, not into [`Hello`], whose fields an older or newer viewer must
 /// still decode to find the version.
@@ -167,7 +167,7 @@ pub enum ToViewer {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Reply {
     Memory(Result<Vec<u8>, String>),
-    Pointers(Result<Vec<PointerHit>, String>),
+    Pointers(Result<Pointers, String>),
     Reach(Result<Reachability, String>),
     Found(Result<Step, String>),
 }

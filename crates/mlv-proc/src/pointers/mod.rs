@@ -3,20 +3,27 @@
 //! and which live blocks nothing reachable points at (see
 //! `mlv_core::pointers`).
 //!
-//! This module stops the program, reads its mappings and lets it go. What is
-//! read of its memory, and what is made of it, is in `scan`.
+//! This module stops the program, finds out what it wrote and lets it go, all
+//! within [`SCAN_BUDGET`]. What is read of its memory, and what is made of it,
+//! is in `scan`.
 
 use std::sync::Arc;
-use std::time::Duration;
 
-use mlv_core::pointers::{PointerHit, PointerScanner, Reachability};
-use mlv_core::vma::Vma;
+use mlv_core::pointers::{PointerScanner, Pointers, Reachability, SCAN_BUDGET};
+use mlv_core::units::format_size;
 
-use crate::ProcessMemory;
-use crate::stop::Stopped;
-use crate::target::Pin;
+use crate::stop::{Stopped, TooLong};
+use crate::target::{MapsRead, Pin, read_maps};
+use crate::written::{Also, ByThread, Unknown, what_it_wrote};
 
-pub mod scan;
+pub(crate) mod scan;
+
+use scan::{NotMade, Scan};
+
+/// Why a scan that takes too long is not made, after what takes so long.
+fn too_long(what: String) -> String {
+    format!("{what} takes longer than {} s, the longest that memlive may stop the program for", SCAN_BUDGET.as_secs())
+}
 
 pub struct ProcessPointers {
     pid: u32,
@@ -46,33 +53,52 @@ impl ProcessPointers {
         }
     }
 
-    fn stop_and_map(&self) -> Result<(Stopped, Vec<Vma>), String> {
+    /// Stops the program, and has `scan` look at what it wrote; `also` says
+    /// what is read besides. Returns what `scan` did, and for how long the
+    /// program stood still.
+    fn stopped<T>(&self, also: Also, scan: impl FnOnce(&Scan) -> Result<T, NotMade>) -> Result<(T, u64), String> {
         self.ended()?;
-        let stopped = Stopped::all(self.pid, Duration::from_secs(2)).map_err(|e| format!("{e:#}"))?;
-        match crate::target::read_maps(self.pid) {
-            Ok(crate::target::MapsRead::Live(maps)) => self.ended().map(|()| (stopped, maps)),
-            Ok(_) => Err("the process has exited".into()),
-            Err(e) => Err(format!("{e:#}")),
+        let stopped = Stopped::all(self.pid, SCAN_BUDGET).map_err(|e| match e.downcast_ref::<TooLong>() {
+            Some(t) => format!("{t}, the longest that memlive may stop it for"),
+            None => format!("{e:#}"),
+        })?;
+        let deadline = stopped.since() + SCAN_BUDGET.saturating_sub(stopped.let_go_time());
+        let maps = match read_maps(self.pid) {
+            Ok(MapsRead::Live(maps)) => maps,
+            Ok(MapsRead::Gone) => return Err("the process has exited".into()),
+            Err(e) => return Err(format!("{e:#}")),
+        };
+        let written = what_it_wrote(self.pid, &maps, also, deadline).map_err(|e| match e {
+            Unknown::TooLarge(size) => {
+                too_long(format!("searching {} of mappings for the pages in RAM", format_size(size)))
+            }
+            Unknown::Failed(why) => why,
+        })?;
+        let memory = ByThread(stopped.threads().first().map_or(self.pid, |t| t.tid));
+        let threads = stopped.threads();
+        let found = scan(&Scan { written: &written, memory: &memory, threads, deadline: Some(deadline) });
+        let stopped_ns = stopped.resume().as_nanos() as u64;
+        // What was read by the pid is the program's only if it had not ended.
+        self.ended()?;
+        match found {
+            Ok(found) => Ok((found, stopped_ns)),
+            Err(NotMade::TooSlow(size)) => Err(too_long(format!("searching {} of memory", format_size(size)))),
+            Err(NotMade::Failed(why)) => Err(why),
         }
     }
 }
 
 impl PointerScanner for ProcessPointers {
-    fn who_points(&self, start: u64, end: u64, limit: usize) -> Result<Vec<PointerHit>, String> {
-        let (stopped, maps) = self.stop_and_map()?;
-        let mem = ProcessMemory::new(self.pid);
-        let hits = scan::who_points(&mem, &maps, stopped.threads(), start, end, limit);
-        drop(stopped);
-        self.ended().map(|()| hits)
+    fn who_points(&self, start: u64, end: u64, limit: usize) -> Result<Pointers, String> {
+        // A program can hold a pointer in a page it has not written: one that
+        // the linker put into the file.
+        let also = Also { files: true, ..Also::default() };
+        let (found, stopped_ns) = self.stopped(also, |scan| Ok(scan.who_points(start, end, limit)))?;
+        Ok(Pointers { stopped_ns, ..found })
     }
 
     fn reachability(&self, blocks: &[(u64, u64)]) -> Result<Reachability, String> {
-        let (stopped, maps) = self.stop_and_map()?;
-        let mem = ProcessMemory::new(self.pid);
-        let read = scan::LeakScan::read(&mem, &maps, stopped.threads(), blocks)?;
-        let stopped_ns = stopped.elapsed().as_nanos() as u64;
-        drop(stopped);
-        self.ended()?;
+        let (read, stopped_ns) = self.stopped(Also::default(), |scan| scan.leaks(blocks))?;
         Ok(Reachability { stopped_ns, ..read.reachability(blocks) })
     }
 }

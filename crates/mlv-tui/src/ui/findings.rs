@@ -1,7 +1,8 @@
 //! What the Events tab shows in place of the log: the findings of a
 //! pointer scan, and the biography of an address range.
 
-use mlv_core::units::{addr_width, counted, format_size_short};
+use mlv_core::pointers::SCAN_BUDGET;
+use mlv_core::units::{addr_width, counted, format_size, format_size_short};
 use mlv_core::walk::ChunkState;
 use mlv_core::{Body, Event};
 use ratatui::Frame;
@@ -9,13 +10,13 @@ use ratatui::layout::{Margin, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
-use crate::app::{App, BiographyState, FindingsKind, FindingsState, Found};
+use crate::app::{App, BiographyState, FindingsKind, FindingsState, Found, NOT_IN_THE_CORE_FILE, not_searched};
 use crate::heapview::{short_name, site_name};
 use crate::lists::List;
 use crate::ui::events::{Places, event_line, filter_label, rel_secs};
 use crate::ui::inspector::free_chunk_place;
 use crate::ui::{
-    MIN_WIDTH_FOR_INSPECTOR, addr_text, address_digits, dim, draw_lines, message, note_rows, thread_label,
+    MIN_WIDTH_FOR_INSPECTOR, addr_text, address_digits, dim, draw_lines, fit, message, note_rows, thread_label,
 };
 
 /// The result of a pointer scan: who points into a range, or the blocks a leak
@@ -27,7 +28,6 @@ pub(super) fn draw_findings(f: &mut Frame, area: Rect, app: &App) {
     let (own, all) = address_digits(app.live());
     let aw = if area.width < MIN_WIDTH_FOR_INSPECTOR { own } else { all };
     let keys = "j k: select · Enter: go there · Esc: back";
-    let not_known = app.core.as_ref().map_or(0, |core| core.pointers_not_known());
     let what = match view.what {
         FindingsKind::WhoPoints { start, end } => format!("pointers into {start:#x}-{end:#x}"),
         FindingsKind::Leaks => "leak scan".to_string(),
@@ -41,12 +41,14 @@ pub(super) fn draw_findings(f: &mut Frame, area: Rect, app: &App) {
             format!(" {what} · searching the program's memory "),
             message(
                 area,
-                "The program is stopped while memlive searches its memory. This usually takes a few milliseconds.",
+                "The program is stopped while memlive searches its memory. This usually takes a few milliseconds, and \
+                 1 second at most.",
             ),
         ),
         FindingsState::Failed(why) => (format!(" {what} "), message(area, &format!("failed: {why}"))),
-        FindingsState::Done(Found::Pointers(hits)) => {
-            let lines = hits
+        FindingsState::Done(Found::Pointers(found)) => {
+            let lines = found
+                .hits
                 .iter()
                 .map(|h| match h.holder {
                     mlv_core::pointers::Holder::Memory(at) => {
@@ -78,11 +80,8 @@ pub(super) fn draw_findings(f: &mut Frame, area: Rect, app: &App) {
                     ]),
                 })
                 .collect();
-            let unread = match not_known {
-                0 => String::new(),
-                n => format!(", but {} of memory is not known", format_size_short(n)),
-            };
-            (format!(" {what} · {} found{unread} · {keys} ", hits.len()), lines)
+            let more = if found.more { "more than " } else { "" };
+            (format!(" {what} · {more}{} found · {keys} ", found.hits.len()), lines)
         }
         FindingsState::Done(Found::Leaks(r)) => {
             let bytes: u64 = r.unreachable.iter().map(|(s, e)| e - s).sum();
@@ -107,15 +106,10 @@ pub(super) fn draw_findings(f: &mut Frame, area: Rect, app: &App) {
                 .collect();
             (
                 format!(
-                    " {what} · nothing points to {} of {} ({}){} · searched {} of data and {} of blocks{} · \
-                     {keys} ",
+                    " {what} · nothing points to {} of {} ({}) · searched {} of data and {} of blocks{} · {keys} ",
                     r.unreachable.len(),
                     counted(r.blocks as u64, "block"),
                     format_size_short(bytes),
-                    match not_known {
-                        0 => String::new(),
-                        n => format!(", but {} of memory is not known", format_size_short(n)),
-                    },
                     format_size_short(r.root_bytes),
                     format_size_short(r.block_bytes),
                     match app.core {
@@ -127,16 +121,56 @@ pub(super) fn draw_findings(f: &mut Frame, area: Rect, app: &App) {
             )
         }
     };
+    let notes = notes(app, &view.state).into_iter();
+    let notes = notes.map(|text| Line::styled(format!(" {text}"), Style::new().fg(Color::Yellow)));
+    let mut rows = fit::indented(notes.collect(), area.width.saturating_sub(2));
+    // The list keeps a few rows on the smallest screen.
+    rows.truncate(height.saturating_sub(3));
+    let inner = area.inner(Margin::new(1, 1));
+    let list = Rect { y: inner.y + rows.len() as u16, height: inner.height.saturating_sub(rows.len() as u16), ..inner };
+    let height = height - rows.len();
     let first = app.lists.borrow_mut().first_row(List::Findings, view.selected, height, view.len());
-    note_rows(app, area.inner(Margin::new(1, 1)), List::Findings, first..view.len());
-    let lines: Vec<Line> = lines
+    note_rows(app, list, List::Findings, first..view.len());
+    let lines = lines
         .into_iter()
         .enumerate()
         .skip(first)
         .take(height)
-        .map(|(i, l)| if i == view.selected && !view.is_empty() { l.style(Style::new().reversed()) } else { l })
-        .collect();
-    draw_lines(f, area, title, lines);
+        .map(|(i, l)| if i == view.selected && !view.is_empty() { l.style(Style::new().reversed()) } else { l });
+    rows.extend(lines);
+    draw_lines(f, area, title, rows);
+}
+
+/// What the scan did not search, and what that means for its result, each in a
+/// sentence or two.
+fn notes(app: &App, state: &FindingsState) -> Vec<String> {
+    let unknown = if app.core.is_some() { NOT_IN_THE_CORE_FILE } else { "in an unknown state" };
+    let mut out = Vec::new();
+    match state {
+        FindingsState::Done(Found::Pointers(found)) => {
+            if found.more {
+                out.push(format!("There are more pointers. memlive only lists the first {}.", found.hits.len()));
+            }
+            let may_be =
+                if found.hits.is_empty() { "There may be pointers there." } else { "There may be more there." };
+            if found.late > 0 {
+                out.push(format!(
+                    "memlive did not search {} that is in RAM, because it stops the program for {} at most. {may_be}",
+                    format_size(found.late),
+                    counted(SCAN_BUDGET.as_secs(), "second")
+                ));
+            }
+            out.extend(not_searched(found.left_out, unknown).map(|text| format!("{text}. {may_be}")));
+        }
+        // Where every block is pointed to, more pointers change nothing.
+        FindingsState::Done(Found::Leaks(r)) if !r.unreachable.is_empty() => {
+            out.extend(not_searched(r.left_out, unknown).map(|text| {
+                format!("{text}. If only that memory points to a block, the block is in this list but still in use.")
+            }));
+        }
+        _ => {}
+    }
+    out
 }
 
 /// The biography of an address range, read from the recording: every event that
@@ -256,12 +290,69 @@ fn biography_line(app: &App, e: &Event, start: u64, end: u64, places: Places) ->
 
 #[cfg(test)]
 mod tests {
-    use mlv_core::pointers::{Holder, PointerHit};
+    use mlv_core::pointers::{Holder, PointerHit, Pointers, Reachability};
+    use mlv_core::search::LeftOut;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
     use super::*;
     use crate::app::{FindingsView, TargetSummary};
+    use crate::spots::Spot;
+
+    /// What a scan did not search is said above its list, in lines that fit, and
+    /// what that means for the result. The list keeps the rows below, and a
+    /// click finds them there.
+    #[test]
+    fn what_was_not_searched_stands_above_the_list() {
+        let drawn = |found: Found| {
+            let mut app = App::new(TargetSummary::default());
+            let what = match &found {
+                Found::Pointers(_) => FindingsKind::WhoPoints { start: 0x1000, end: 0x1040 },
+                Found::Leaks(_) => FindingsKind::Leaks,
+            };
+            app.findings = Some(FindingsView { what, state: FindingsState::Done(found), selected: 0 });
+            let mut term = Terminal::new(TestBackend::new(80, 12)).unwrap();
+            term.draw(|f| draw_findings(f, f.area(), &app)).unwrap();
+            let rows: Vec<String> = (0..12)
+                .map(|y| (1..79).map(|x| term.backend().buffer()[(x, y)].symbol()).collect::<String>())
+                .collect();
+            (rows, app)
+        };
+        let hits: Vec<PointerHit> =
+            (0..3).map(|i| PointerHit { holder: Holder::Memory(0x5000 + 8 * i), value: 0x1000 }).collect();
+        let left_out = LeftOut { swapped: 3 << 20, ..LeftOut::default() };
+        let found = Pointers { hits: hits.clone(), late: 5 << 30, left_out, ..Pointers::default() };
+        let (rows, app) = drawn(Found::Pointers(found));
+        assert!(rows[0].contains("· 3 found ·"), "{rows:#?}");
+        let first = rows.iter().position(|r| r.contains("5000 holds 0x1000")).expect("the list");
+        let notes = rows[1..first].iter().map(|r| r.trim()).collect::<Vec<_>>().join(" ");
+        assert_eq!(
+            notes,
+            "memlive did not search 5 GiB that is in RAM, because it stops the program for 1 second at most. There may \
+             be more there. memlive did not search 3 MiB that is swapped out. There may be more there."
+        );
+        let row_at = |y: usize| app.spots.borrow().at(5, y as u16).map(|(_, spot)| spot);
+        assert_eq!([0, 2].map(|i| row_at(first + i)), [0, 2].map(|i| Some(Spot::Row(List::Findings, i))));
+        assert_eq!(row_at(first - 1), None, "a note is no row of the list");
+
+        // All of it was searched, up to the pointers there was room for.
+        let (rows, _) = drawn(Found::Pointers(Pointers { hits: hits.clone(), more: true, ..Pointers::default() }));
+        assert!(rows[0].contains("more than 3 found"), "{rows:#?}");
+        assert!(rows[1].contains("There are more pointers. memlive only lists the first 3."), "{rows:#?}");
+        let (rows, _) = drawn(Found::Pointers(Pointers { left_out, ..Pointers::default() }));
+        let text = rows[1..].iter().map(|r| r.trim()).collect::<Vec<_>>().join(" ");
+        assert!(text.contains("3 MiB that is swapped out. There may be pointers there."), "{text}");
+        let (rows, _) = drawn(Found::Pointers(Pointers { hits, ..Pointers::default() }));
+        assert!(rows[1].contains("5000 holds 0x1000"), "{rows:#?}");
+
+        // A leak scan's says why a block in the list may be in use, if there is one.
+        let leaks = |unreachable| Reachability { unreachable, blocks: 2, left_out, ..Reachability::default() };
+        let (rows, _) = drawn(Found::Leaks(leaks(vec![(0x7000, 0x7020)])));
+        let text = rows[1..].iter().map(|r| r.trim()).collect::<Vec<_>>().join(" ");
+        assert!(text.contains("swapped out. If only that memory points to a block, the block is in this"), "{text}");
+        let (rows, _) = drawn(Found::Leaks(leaks(Vec::new())));
+        assert!(!rows.iter().any(|r| r.contains("did not search")), "{rows:#?}");
+    }
 
     /// A register holding a pointer is named after the machine that ran
     /// the program, which `serve` or the recording reports, not after the
@@ -273,10 +364,10 @@ mod tests {
             let mut app = App::new(TargetSummary { arch: arch.into(), ..TargetSummary::default() });
             app.findings = Some(FindingsView {
                 what: FindingsKind::WhoPoints { start: 0x1000, end: 0x1040 },
-                state: FindingsState::Done(Found::Pointers(vec![PointerHit {
-                    holder: Holder::Register { tid: 7, reg },
-                    value: 0x1008,
-                }])),
+                state: FindingsState::Done(Found::Pointers(Pointers {
+                    hits: vec![PointerHit { holder: Holder::Register { tid: 7, reg }, value: 0x1008 }],
+                    ..Pointers::default()
+                })),
                 selected: 0,
             });
             let mut term = Terminal::new(TestBackend::new(80, 5)).unwrap();

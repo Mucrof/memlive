@@ -4,8 +4,16 @@
 //! read its memory and its threads' registers), so `mlv-proc` implements them
 //! and the interface asks through [`PointerScanner`].
 
+use std::time::Duration;
+
 use mlv_ebpf_common::arch;
 use serde::{Deserialize, Serialize};
+
+use crate::search::LeftOut;
+
+/// How long a scan may stop the program, its threads stopped and let go
+/// included: as long as a heap walk that the user asks for.
+pub const SCAN_BUDGET: Duration = crate::walk::WALK_BUDGET;
 
 /// Where a pointer was found.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +44,22 @@ pub struct PointerHit {
     pub value: u64,
 }
 
+/// What a search for pointers into a range found.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pointers {
+    /// The registers first, then the words in memory in address order.
+    pub hits: Vec<PointerHit>,
+    /// Whether there are more than were asked for.
+    pub more: bool,
+    /// Memory that was not searched, and why.
+    pub left_out: LeftOut,
+    /// Bytes in RAM that were not searched, since the program had been stopped
+    /// for as long as it may.
+    pub late: u64,
+    /// How long the program's threads were stopped.
+    pub stopped_ns: u64,
+}
+
 /// The result of a leak scan.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reachability {
@@ -49,15 +73,19 @@ pub struct Reachability {
     /// Bytes of roots (data, stacks) and of reachable blocks read.
     pub root_bytes: u64,
     pub block_bytes: u64,
+    /// Memory that was not searched, and why: a block that only a word there
+    /// points at counts as unreachable.
+    pub left_out: LeftOut,
     /// How long the program's threads were stopped.
     pub stopped_ns: u64,
 }
 
-/// Scans a live program's memory for pointers.
+/// Scans a program's memory for pointers. Of a running program only what is in
+/// RAM is read, so that a scan leaves its memory as it was.
 pub trait PointerScanner: Send + Sync {
-    /// Every word of the program's writable memory, and every register of
-    /// its threads, that points into `[start, end)`, at most `limit`.
-    fn who_points(&self, start: u64, end: u64, limit: usize) -> Result<Vec<PointerHit>, String>;
+    /// Every word of the memory the program wrote, and every register of its
+    /// threads, that points into `[start, end)`, at most `limit`.
+    fn who_points(&self, start: u64, end: u64, limit: usize) -> Result<Pointers, String>;
 
     /// Which of `blocks` (live blocks, `[start, end)`, sorted and disjoint)
     /// can be reached from the program's roots: its writable data, the live
