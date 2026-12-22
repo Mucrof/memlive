@@ -288,6 +288,12 @@ pub mod programs {
         crate::built!("MLV_MAPS_ANEW")
     }
 
+    /// `grows.c`: a program that always allocates and leaks nothing, for the
+    /// tests of memlive's leak scan.
+    pub fn grows() -> Option<&'static str> {
+        crate::built!("MLV_GROWS")
+    }
+
     /// `held_calls.c`: a program whose system calls stay in progress until
     /// it is told to let them return, for the tests of tracing them in
     /// mlv-testbed.

@@ -458,7 +458,7 @@ fn a_core_file_says_what_the_live_program_says() {
 
     let (of_core, of_live) = (core.pointers(), ProcessPointers::new(pid));
     let heap = KnownHeap::from(in_use.clone());
-    let (a, b) = (of_core.reachability(&heap).unwrap(), of_live.reachability(&heap).unwrap());
+    let (a, b) = (of_core.reachability(&heap, None).unwrap(), of_live.reachability(&heap, None).unwrap());
     assert_eq!((&a.unreachable, a.blocks, a.reachable), (&b.unreachable, b.blocks, b.reachable));
     let pointers = |scanner: &dyn PointerScanner, (start, end): (u64, u64)| {
         let mut hits: Vec<PointerHit> = scanner.who_points(start, end, 10_000).expect("a scan").hits;

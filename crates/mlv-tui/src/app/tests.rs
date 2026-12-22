@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use mlv_core::focus::Focus;
 use mlv_core::leaks::KnownHeap;
+use mlv_core::leaks::moment::HeapAsker;
 use mlv_core::memory::MemoryReader;
 use mlv_core::pages::PageFlags;
 use mlv_core::pointers::{PointerScanner, Pointers, Reachability};
@@ -40,7 +41,7 @@ fn what_stops_or_reads_the_program_is_refused_once_it_has_ended() {
             self.0.fetch_add(1, Ordering::Relaxed);
             Ok(Pointers::default())
         }
-        fn reachability(&self, _: &KnownHeap) -> Result<Reachability, String> {
+        fn reachability(&self, _: &KnownHeap, _: Option<&HeapAsker>) -> Result<Reachability, String> {
             self.0.fetch_add(1, Ordering::Relaxed);
             Ok(Reachability::default())
         }

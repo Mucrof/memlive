@@ -12,7 +12,7 @@ use mlv_proc::search::ITSELF;
 use mlv_proc::{ProcessMemory, target};
 
 use super::*;
-use crate::remote::serve::process::{ENDED, Handles, Stream, Unsent};
+use crate::remote::serve::process::{ENDED, Handles, Unsent};
 
 /// What serve reads of a process by its pid is the process's only while it
 /// has not ended: once the pid names another process, as when the program
@@ -52,7 +52,7 @@ fn nothing_is_read_once_the_pid_names_another_process() {
             capturer: None,
             pointers: Some(Arc::new(mlv_proc::pointers::ProcessPointers::new(pid))),
         })),
-        stream: Mutex::new(Stream { model: Model::default(), viewers: Vec::new(), forks: Vec::new() }),
+        stream: Mutex::default(),
         collectors: Mutex::new(None),
         ended: AtomicBool::new(false),
         exited: AtomicBool::new(false),
@@ -130,7 +130,7 @@ fn nothing_after_the_end_reaches_a_viewer() {
             capturer: None,
             pointers: None,
         })),
-        stream: Mutex::new(Stream { model: Model::default(), viewers: Vec::new(), forks: Vec::new() }),
+        stream: Mutex::default(),
         collectors: Mutex::new(None),
         ended: AtomicBool::new(false),
         exited: AtomicBool::new(false),
@@ -263,7 +263,7 @@ fn a_process_that_comes_to_run_as_another_user_is_served_no_more() {
             capturer: None,
             pointers: None,
         })),
-        stream: Mutex::new(Stream { model: Model::default(), viewers: Vec::new(), forks: Vec::new() }),
+        stream: Mutex::default(),
         collectors: Mutex::new(None),
         ended: AtomicBool::new(false),
         exited: AtomicBool::new(false),

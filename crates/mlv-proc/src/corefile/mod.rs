@@ -54,6 +54,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use mlv_core::leaks::KnownHeap;
+use mlv_core::leaks::moment::HeapAsker;
 use mlv_core::memory::MemoryReader;
 use mlv_core::pointers::{PointerScanner, Pointers, Reachability};
 use mlv_core::units::format_size;
@@ -333,7 +334,7 @@ impl PointerScanner for CorePointers {
         Ok(self.scan(|scan| scan.who_points(start, end, limit)))
     }
 
-    fn reachability(&self, heap: &KnownHeap) -> Result<Reachability, String> {
+    fn reachability(&self, heap: &KnownHeap, _: Option<&HeapAsker>) -> Result<Reachability, String> {
         match self.scan(|scan| scan.leaks(&heap.blocks)) {
             Ok(read) => Ok(read.reachability(heap)),
             Err(NotMade::Failed(why)) => Err(why),

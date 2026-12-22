@@ -362,11 +362,12 @@ impl App {
                 );
             }
         }
+        let asker = self.heap_asks.asker(crate::bell::wake);
         let (tx, rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new().name("mlv-pointers".into()).spawn(move || {
             let result = match what {
                 FindingsKind::WhoPoints { start, end } => scanner.who_points(start, end, 1000).map(Found::Pointers),
-                FindingsKind::Leaks => scanner.reachability(&heap).map(Found::Leaks),
+                FindingsKind::Leaks => scanner.reachability(&heap, Some(&asker)).map(Found::Leaks),
             };
             let _ = tx.send(result);
         });

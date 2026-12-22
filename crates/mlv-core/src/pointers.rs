@@ -10,6 +10,7 @@ use mlv_ebpf_common::arch;
 use serde::{Deserialize, Serialize};
 
 use crate::leaks::KnownHeap;
+use crate::leaks::moment::HeapAsker;
 use crate::search::LeftOut;
 
 /// How long a scan may stop the program, its threads stopped and let go
@@ -92,6 +93,8 @@ pub trait PointerScanner: Send + Sync {
     /// Which of the blocks of `heap` the program can reach: from its
     /// registers, its data, the parts of its stacks in use and whatever other
     /// memory it wrote, through pointers to anywhere inside a block (see
-    /// `leaks`). A scan made elsewhere goes by what is known of the heap there.
-    fn reachability(&self, heap: &KnownHeap) -> Result<Reachability, String>;
+    /// `leaks`). `heap` is what is known by now. Of a program that runs,
+    /// `asker` is asked for the heap as of the moment it was stopped, which the
+    /// scan then goes by. A scan made elsewhere goes by what is known there.
+    fn reachability(&self, heap: &KnownHeap, asker: Option<&HeapAsker>) -> Result<Reachability, String>;
 }

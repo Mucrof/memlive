@@ -10,9 +10,11 @@
 use std::sync::Arc;
 
 use mlv_core::leaks::KnownHeap;
+use mlv_core::leaks::moment::{HeapAnswer, HeapAsker};
 use mlv_core::pointers::{PointerScanner, Pointers, Reachability, SCAN_BUDGET};
 use mlv_core::units::format_size;
 
+use crate::clock::monotonic_ns;
 use crate::stop::{Stopped, TooLong};
 use crate::target::{MapsRead, Pin, read_maps};
 use crate::written::{Also, ByThread, Unknown, what_it_wrote};
@@ -98,8 +100,12 @@ impl PointerScanner for ProcessPointers {
         Ok(Pointers { stopped_ns, ..found })
     }
 
-    fn reachability(&self, heap: &KnownHeap) -> Result<Reachability, String> {
-        let (read, stopped_ns) = self.stopped(Also::default(), |scan| scan.leaks(&heap.blocks))?;
-        Ok(Reachability { stopped_ns, ..read.reachability(heap) })
+    fn reachability(&self, heap: &KnownHeap, asker: Option<&HeapAsker>) -> Result<Reachability, String> {
+        let ((read, answer), stopped_ns) = self.stopped(Also::default(), |scan| {
+            let answer = asker.map(|asker| asker.ask(monotonic_ns()));
+            Ok((scan.leaks(&heap.blocks)?, answer))
+        })?;
+        let then = answer.and_then(HeapAnswer::wait);
+        Ok(Reachability { stopped_ns, ..read.reachability(then.as_ref().unwrap_or(heap)) })
     }
 }

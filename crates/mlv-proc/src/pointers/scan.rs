@@ -144,19 +144,14 @@ impl Scan<'_> {
         image.guards = self.written.guards.clone();
         image.threads = self.threads.iter().map(thread).collect();
         let mut unread = fill(&mut image, self.memory, PART, &progress);
-        let span = heap.first().map_or(0, |a| a.start)..heap.last().map_or(0, |a| a.end);
-        let in_heap = |w: u64| {
-            // Most words are far from every block.
-            span.contains(&w) && {
-                let next = heap.partition_point(|a| a.end <= w);
-                heap.get(next).is_some_and(|a| a.start <= w)
-            }
-        };
+        let heap = Mappings(heap.iter().map(|a| (a.start, a.end)).collect());
+        let span = heap.span();
         let words = Mutex::new(Vec::new());
         unread += self.read_through(cut(read_through, PART as u64).collect(), |part, len| {
             let mut here = Vec::new();
             part.for_each(|_, w| {
-                if in_heap(w) {
+                // Most words are far from every block.
+                if span.contains(&w) && heap.hold(w) {
                     here.push(w);
                 }
             });
@@ -170,7 +165,7 @@ impl Scan<'_> {
             return Err(NotMade::TooSlow(copy_bytes + root_bytes));
         }
         let words = words.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
-        Ok(LeakScan { image, words, root_bytes, left_out: self.left_out(unread) })
+        Ok(LeakScan { image, words, root_bytes, heap, left_out: self.left_out(unread) })
     }
 
     /// What a scan did not look at, of which so many bytes could not be read.
@@ -219,6 +214,22 @@ impl Words<'_> {
     }
 }
 
+/// Some of a program's mappings, `[start, end)`, in address order.
+#[derive(Debug, Default)]
+struct Mappings(Vec<(u64, u64)>);
+
+impl Mappings {
+    /// From the start of the first to the end of the last.
+    fn span(&self) -> std::ops::Range<u64> {
+        self.0.first().map_or(0, |m| m.0)..self.0.last().map_or(0, |m| m.1)
+    }
+
+    /// Whether `at` lies in one of them.
+    fn hold(&self, at: u64) -> bool {
+        self.0.get(self.0.partition_point(|m| m.1 <= at)).is_some_and(|m| m.0 <= at)
+    }
+}
+
 /// What a leak scan read of a program while nothing changed it.
 #[derive(Debug, Default)]
 pub(crate) struct LeakScan {
@@ -229,12 +240,18 @@ pub(crate) struct LeakScan {
     /// and the bytes of that memory.
     words: Vec<u64>,
     root_bytes: u64,
+    /// The mappings that held blocks as far as was known by then.
+    heap: Mappings,
     left_out: LeftOut,
 }
 
 impl LeakScan {
-    /// Which blocks of `heap` the program can still reach.
-    pub fn reachability(self, heap: &KnownHeap) -> Reachability {
+    /// Which blocks of `heap` the program can still reach, `heap` being that of
+    /// the moment the memory was read.
+    pub fn reachability(mut self, heap: &KnownHeap) -> Reachability {
+        // What points into the other mappings was not looked for in all of the
+        // memory: a block that turned out to lie in one counts as reached.
+        self.words.extend(heap.blocks.iter().map(|b| b.0).filter(|&at| !self.heap.hold(at)));
         let found = reach(&self.image, &self.words, heap);
         Reachability { root_bytes: found.root_bytes + self.root_bytes, left_out: self.left_out, ..found }
     }

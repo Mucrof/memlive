@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use mlv_core::contents::CaptureRequest;
 use mlv_core::focus::Focus;
+use mlv_core::leaks::moment::HeapAsks;
 use mlv_core::memory::MemoryReader;
 use mlv_core::pointers::PointerScanner;
 use mlv_core::search::{ContentSearcher, Pattern};
@@ -321,6 +322,9 @@ pub struct App {
     /// time)`, for the Sites tab's leaked column; a block counts as long as
     /// it lives.
     pub leaks: Option<(u64, Vec<(u64, u64)>)>,
+    /// What a leak scan asks of the present, which goes by the blocks of the
+    /// moment it stopped the program at.
+    heap_asks: HeapAsks,
     /// The copy made at the program's exit, while a thread looks through it
     /// for leaks, and what it held, until the stream brings it back.
     judging: Option<Receiver<Event>>,
@@ -532,6 +536,7 @@ impl App {
             symbols: None,
             findings: None,
             leaks: None,
+            heap_asks: HeapAsks::default(),
             judging: None,
             judged: None,
             minimap: false,
@@ -803,6 +808,7 @@ impl App {
                 if let (Some(now), Some(latest)) = (&self.clock, events.iter().map(|e| e.ts_ns).max()) {
                     self.delay.comes(now(), latest);
                 }
+                let asked = self.heap_asks.any();
                 for e in events {
                     self.timeline.observe(&e);
                     // A fork reported for the first time, of a child that
@@ -822,6 +828,9 @@ impl App {
                     let said = self.message_of(&e);
                     if !drawn_soon(&e.body) {
                         self.prompt_events += 1;
+                    }
+                    if asked {
+                        self.heap_asks.before(e.ts_ns, self.live.heap());
                     }
                     self.live.apply_ref(&e);
                     // What the model draws from a heap walk, the parts it
@@ -926,6 +935,7 @@ impl App {
     /// changed and needs drawing.
     pub fn tick(&mut self, elapsed: Duration) -> bool {
         self.flush_outbox();
+        self.heap_asks.settle(self.live.heap());
         let read =
             self.poll_biography() | self.poll_findings() | self.poll_samples() | self.poll_save() | self.poll_judged();
         let read = read | self.poll_contents();

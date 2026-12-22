@@ -58,7 +58,7 @@ fn leaks_and_the_pointers_to_a_block_are_found() {
         .map(|c| (c.block(), c.block() + c.usable()))
         .collect();
     let scanner = ProcessPointers::new(pid);
-    let r = scanner.reachability(&KnownHeap::from(blocks.clone())).expect("leak scan");
+    let r = scanner.reachability(&KnownHeap::from(blocks.clone()), None).expect("leak scan");
     let unreachable: Vec<u64> = r.unreachable.iter().map(|b| b.0).collect();
     // What the program keeps is known, the block mapped on its own in one
     // mapping with the memory that points at it.

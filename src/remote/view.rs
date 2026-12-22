@@ -13,6 +13,7 @@ use anyhow::{Context, Result, bail};
 use mlv_core::contents::CaptureRequest;
 use mlv_core::focus::Focus;
 use mlv_core::leaks::KnownHeap;
+use mlv_core::leaks::moment::HeapAsker;
 use mlv_core::pointers::{PointerScanner, Pointers, Reachability};
 use mlv_core::search::{ContentSearcher, Pattern, Step};
 use mlv_core::{Message, Model};
@@ -125,7 +126,7 @@ impl PointerScanner for RemotePointers {
 
     /// Among the blocks that serve's model has, which is nearer to the program
     /// than this one.
-    fn reachability(&self, _: &KnownHeap) -> Result<Reachability, String> {
+    fn reachability(&self, _: &KnownHeap, _: Option<&HeapAsker>) -> Result<Reachability, String> {
         match self.0.call(self.1, |id| Request::Reach { id }, SCAN_TIMEOUT)? {
             Reply::Reach(r) => r,
             _ => Err("memlive serve sent an unexpected answer".into()),

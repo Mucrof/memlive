@@ -16,7 +16,7 @@ use mlv_proc::{ProcessMemory, target};
 
 use super::*;
 use crate::monotonic_ns;
-use crate::remote::serve::process::{Asking, ENDED, Handles, MARK_LABEL_MAX, Stream};
+use crate::remote::serve::process::{Asking, ENDED, Handles, MARK_LABEL_MAX};
 use crate::remote::serve::viewer::SCANS_WAITING;
 
 /// `serve` against a child of the test (which may read its memory
@@ -221,7 +221,7 @@ fn a_copy_refused_is_said_to_its_viewer_alone() {
             capturer: Some(capturer),
             pointers: None,
         })),
-        stream: Mutex::new(Stream { model: Model::default(), viewers: Vec::new(), forks: Vec::new() }),
+        stream: Mutex::default(),
         collectors: Mutex::new(None),
         ended: AtomicBool::new(false),
         exited: AtomicBool::new(false),
@@ -526,7 +526,7 @@ fn what_a_viewer_asked_for_and_was_not_made_is_said_to_it_alone() {
             capturer: Some(capturer),
             pointers: None,
         })),
-        stream: Mutex::new(Stream { model: Model::default(), viewers: Vec::new(), forks: Vec::new() }),
+        stream: Mutex::default(),
         collectors: Mutex::new(None),
         ended: AtomicBool::new(false),
         exited: AtomicBool::new(false),

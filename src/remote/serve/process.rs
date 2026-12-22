@@ -9,6 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use mlv_core::contents::CaptureRequest;
 use mlv_core::focus::Focus;
+use mlv_core::leaks::moment::{HeapAsker, HeapAsks};
 use mlv_core::leaks::{Judge, KnownHeap};
 use mlv_core::memory::MemoryReader;
 use mlv_core::pointers::PointerScanner;
@@ -26,10 +27,13 @@ use crate::remote::serve::viewer::{Scan, Viewer};
 use crate::remote::serve::{PROGRAM_RUNS, Server};
 
 /// What a process's stream goes through on serve.
+#[derive(Default)]
 pub(super) struct Stream {
     /// Every event sent so far applied: what a viewer that joins starts
     /// from.
     pub(super) model: Model,
+    /// What leak scans ask of the model.
+    pub(super) asks: HeapAsks,
     /// The viewers it goes to.
     pub(super) viewers: Vec<Arc<Viewer>>,
     /// The model at the fork of each child collected from its fork, until
@@ -130,7 +134,7 @@ impl Process {
             can,
             memory: ProcessMemory::new(pid),
             handles: Mutex::new(Some(handles)),
-            stream: Mutex::new(Stream { model, viewers: Vec::new(), forks: Vec::new() }),
+            stream: Mutex::new(Stream { model, ..Stream::default() }),
             collectors: Mutex::new(Some(c)),
             ended: AtomicBool::new(false),
             exited: AtomicBool::new(false),
@@ -346,7 +350,10 @@ impl Process {
                 viewer.scan(Scan {
                     make: Box::new(move || {
                         let reach = scanned(&process.pin, || match &pointers {
-                            Some(p) => p.reachability(&KnownHeap::of(lock(&process.stream).model.heap())),
+                            Some(p) => {
+                                let (heap, asker) = process.heap();
+                                p.reachability(&heap, Some(&asker))
+                            }
                             None => Err("memlive serve cannot stop this program".into()),
                         });
                         ToViewer::Reply { id, reply: Reply::Reach(reach) }
@@ -370,6 +377,18 @@ impl Process {
                 });
             }
         }
+    }
+
+    /// What is known of its heap by now, and what tells more: how it was at a
+    /// moment.
+    fn heap(self: &Arc<Process>) -> (KnownHeap, HeapAsker) {
+        let s = lock(&self.stream);
+        let p = self.clone();
+        let asker = s.asks.asker(move || {
+            let Stream { model, asks, .. } = &mut *lock(&p.stream);
+            asks.settle(model.heap());
+        });
+        (KnownHeap::of(s.model.heap()), asker)
     }
 
     /// The process exited: its handles go, which act on it by its pid, a
@@ -732,6 +751,8 @@ fn forward(server: &Arc<Server>, p: &Arc<Process>, collected: mpsc::Receiver<Mes
                 // model is the one that knows the blocks, and the copy
                 // itself is not sent. Where each goes, after the copy's.
                 let mut found = Vec::new();
+                let s = &mut *s;
+                let asked = s.asks.any();
                 for (at, e) in events.iter().enumerate() {
                     // A child collected from its fork starts from its
                     // parent's model then, as the interface copies it
@@ -744,6 +765,9 @@ fn forward(server: &Arc<Server>, p: &Arc<Process>, collected: mpsc::Receiver<Mes
                         }
                         _ => None,
                     };
+                    if asked {
+                        s.asks.before(e.ts_ns, s.model.heap());
+                    }
                     s.model.apply_ref(e);
                     if let Some(judge) = Judge::of(s.model.heap(), e) {
                         let e = judge.run();

@@ -19,6 +19,9 @@
 //! recording keeps and every model holds. The copy itself is never recorded
 //! nor sent.
 //!
+//! A scan of a program that goes on waits for the model instead (see
+//! [`moment`]).
+//!
 //! # What counts as leaked
 //!
 //! A block is leaked when no word the program can still follow points into
@@ -44,6 +47,7 @@ use crate::pointers::Reachability;
 use crate::units::format_size;
 
 pub mod image;
+pub mod moment;
 mod roots;
 
 /// What a leak scan at the program's exit came to (see
