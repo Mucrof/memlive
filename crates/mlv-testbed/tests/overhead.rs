@@ -36,23 +36,33 @@ impl Drop for Reap {
 #[test]
 fn a_block_takes_what_malloc_says() {
     const MAPPED_FROM: u64 = 128 << 10;
+    // What malloc adds to the size before a block that it mapped on its own.
+    const IS_MMAPPED: u64 = 2;
     // Otherwise glibc raises the limit each time a mapped block is freed, also
     // by the other test.
     // SAFETY: it only sets a number of malloc's.
     assert_eq!(unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, MAPPED_FROM as i32) }, 1);
-    let sizes = (0..=5000).chain([20_000, 100_000, 200_000, 300_000, 1 << 20]);
+    // A block from the limit on still comes from the arena if that much is free
+    // there: glibc 2.43 enlarges an arena by 2 MiB at a time on aarch64. No
+    // arena of a thread has room for the last one.
+    let sizes = (0..=5000).chain([20_000, 100_000, 200_000, 300_000, 1 << 20, 100 << 20]);
     let (mut blocks, mut mapped, mut spare) = (0, 0, 0);
     for size in sizes {
         // SAFETY: the block is this loop's alone, and is asked about before it
-        // is freed.
-        let (addr, usable) = unsafe {
+        // is freed. Its size is in the word before it.
+        let (addr, usable, on_its_own) = unsafe {
             let block = libc::malloc(size as usize);
             assert!(!block.is_null());
             let usable = libc::malloc_usable_size(block) as u64;
+            let on_its_own = *block.cast::<u64>().sub(1) & IS_MMAPPED != 0;
             libc::free(block);
-            (block as u64, usable)
+            (block as u64, usable, on_its_own)
         };
-        let on_its_own = size >= MAPPED_FROM;
+        assert!(size >= MAPPED_FROM || !on_its_own, "{size} bytes have a mapping of their own");
+        if !on_its_own && size >= MAPPED_FROM && addr % PAGE_SIZE == CHUNK_HEADER {
+            // It lies by chance where a block with a mapping of its own would.
+            continue;
+        }
         let takes = if on_its_own { page_ceil(usable + CHUNK_HEADER) - CHUNK_HEADER } else { usable + WORD };
         let expected = taken(addr, size);
         // The rest of a free chunk stays with the block when it is too small to
@@ -63,7 +73,7 @@ fn a_block_takes_what_malloc_says() {
         mapped += u64::from(on_its_own);
         spare += u64::from(more > 0);
     }
-    assert_eq!(mapped, 3);
+    assert!(mapped > 0);
     assert!(spare * 20 < blocks, "{spare} of {blocks} blocks have 16 bytes to spare");
 }
 

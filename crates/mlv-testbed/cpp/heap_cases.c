@@ -39,7 +39,9 @@
  * in the order they were made.
  *
  * Prints "block ADDRESS USABLE" for every block still held (as
- * malloc_usable_size says), "freed ADDRESS" for one that is in the main
+ * malloc_usable_size says), "mapped ADDRESS" for each of them that glibc mapped
+ * on its own (as its mark before the block says: a large block comes from an
+ * arena that has enough memory free), "freed ADDRESS" for one that is in the main
  * thread's cache, but that it went on writing to after it freed it, then
  * "ready", and waits for lines on its input: "trim" calls malloc_trim(0) and
  * prints "trim RSS_BEFORE RSS_AFTER", the program's resident anonymous bytes
@@ -393,8 +395,11 @@ int main(int argc, char **argv) {
     if (most)
         printf("block %p %zu\n", most, malloc_usable_size(most));
     for (int i = 0; i < MAPPED; i++)
-        if (mapped_blocks[i])
+        if (mapped_blocks[i]) {
             printf("block %p %zu\n", mapped_blocks[i], malloc_usable_size(mapped_blocks[i]));
+            if (((size_t *)mapped_blocks[i])[-1] & 2)
+                printf("mapped %p\n", mapped_blocks[i]);
+        }
     for (int k = 0; k < 3; k++)
         for (int i = 0; i < N; i++)
             if (blocks[k][i])

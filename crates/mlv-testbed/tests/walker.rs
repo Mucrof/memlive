@@ -10,7 +10,7 @@
 //! Needs gcc, and glibc's static library for the static program; without them
 //! the tests say they skip.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdout, Command, Stdio};
 
@@ -18,11 +18,13 @@ use mlv_core::walk::{ChunkState, HeapWalk};
 use mlv_testkit::{built, built_part};
 
 /// The program, running: its output after "ready", the blocks it said it holds
-/// (address, usable size), and the one it wrote to after it freed it.
+/// (address, usable size), those of them that glibc mapped on their own, and the
+/// one it wrote to after it freed it.
 struct Running {
     child: Child,
     out: BufReader<ChildStdout>,
     blocks: BTreeMap<u64, u64>,
+    mapped: BTreeSet<u64>,
     freed: u64,
 }
 
@@ -45,7 +47,7 @@ fn launch(program: &str, args: &[&str], tunables: &str) -> Running {
         .spawn()
         .expect("starting heap-cases");
     let mut out = BufReader::new(child.stdout.take().expect("piped"));
-    let (mut blocks, mut freed) = (BTreeMap::new(), 0);
+    let (mut blocks, mut mapped, mut freed) = (BTreeMap::new(), BTreeSet::new(), 0);
     let address = |word: &str| u64::from_str_radix(word.trim_start_matches("0x"), 16).expect("an address");
     let mut line = String::new();
     loop {
@@ -55,17 +57,21 @@ fn launch(program: &str, args: &[&str], tunables: &str) -> Running {
             ["block", addr, usable] => {
                 blocks.insert(address(addr), usable.parse().expect("a size"));
             }
+            ["mapped", addr] => {
+                mapped.insert(address(addr));
+            }
             ["freed", addr] => freed = address(addr),
             ["ready"] => break,
             _ => {}
         }
     }
-    Running { child, out, blocks, freed }
+    Running { child, out, blocks, mapped, freed }
 }
 
-/// Every block held is a chunk in use of its usable size, and so is every block
-/// mapped on its own; nothing was left out, malloc's parameters were found,
-/// every cache has its thread, and the block freed is in one.
+/// Every block held is a chunk in use of its usable size, and those mapped on
+/// their own are the ones the program named; nothing was left out, malloc's
+/// parameters were found, every cache has its thread, and the block freed is in
+/// one.
 fn check(walk: &HeapWalk, running: &Running) {
     let blocks = &running.blocks;
     assert!(walk.skipped.is_empty(), "parts not walked: {:?}", walk.skipped);
@@ -80,9 +86,8 @@ fn check(walk: &HeapWalk, running: &Running) {
     }
     let state = chunks.get(&running.freed).map(|c| c.1);
     assert!(matches!(state, Some(ChunkState::Tcache { .. })), "the block freed: {state:?}");
-    let mapped = walk.chunks.iter().filter(|c| c.state == ChunkState::Mapped);
-    let not_held: Vec<_> = mapped.filter(|c| !blocks.contains_key(&c.block())).collect();
-    assert!(not_held.is_empty(), "freed blocks mapped on their own that count as in use: {not_held:x?}");
+    let mapped = walk.chunks.iter().filter(|c| c.state == ChunkState::Mapped).map(|c| c.block()).collect();
+    assert_eq!(running.mapped, mapped, "the blocks mapped on their own, as the program and the walk say");
     let unknown = walk
         .chunks
         .iter()
@@ -140,8 +145,10 @@ fn a_brk_heap_that_the_program_split_is_walked() {
 fn blocks_mapped_between_memory_of_the_program_are_found() {
     let Some(program) = built!("MLV_HEAP_CASES") else { return };
     let walk = walk_case(program, &["mapped", "threads"]);
+    // All ten, unless an arena has room for some: on aarch64, glibc 2.43 enlarges
+    // it by 2 MiB at a time.
     let found = walk.chunks.iter().filter(|c| c.state == ChunkState::Mapped).count();
-    assert_eq!(found, 10);
+    assert!(found >= 3, "only {found} blocks are mapped on their own");
 }
 
 /// From version 2.39, glibc names the memory it maps where it is asked to.

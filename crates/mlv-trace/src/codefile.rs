@@ -676,7 +676,9 @@ mod tests {
     #[test]
     fn a_function_in_two_ranges_keeps_its_lines() {
         let Some(split) = Split::get() else { return };
-        let (work, cold) = (offset_of(&split.whole, "split_work"), offset_of(&split.whole, "split_work.cold"));
+        // GCC can give the first instruction of the part moved away the line of the
+        // function before it, as it does for aarch64.
+        let (work, cold) = (offset_of(&split.whole, "split_work"), offset_of(&split.whole, "split_work.cold") + 16);
         let mut file = open(&split.whole, &Places::default());
         let address = file.headers.address_of(work + 4).unwrap();
         let said = file.sources[0].debug(address).unwrap().map(|a| (a.start, a.sized));

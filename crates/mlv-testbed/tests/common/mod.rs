@@ -178,11 +178,15 @@ impl Pipeline {
 
 /// What a collector said in `batch`, a warning or its failure, which a test
 /// takes for a failure unless it expects it. A warning about a mistake in the
-/// kernel that the tests run on is left out.
+/// kernel that the tests run on is left out, and so is one that memlive gives
+/// for every C++ program on a processor that signs return addresses.
 pub fn said(batch: &[Event]) -> Option<String> {
-    let of_the_kernel = |text: &str| mlv_trace::sandbox::warning().as_deref() == Some(text);
+    let of_the_machine = |text: &str| {
+        mlv_trace::sandbox::warning().as_deref() == Some(text)
+            || mlv_trace::signs_return_addresses() && text.starts_with("this processor signs return addresses")
+    };
     batch.iter().find_map(|e| match &e.body {
-        Body::Warning { text, .. } if of_the_kernel(text) => None,
+        Body::Warning { text, .. } if of_the_machine(text) => None,
         Body::Warning { text, .. } | Body::Fault { text, .. } => Some(text.to_string()),
         _ => None,
     })
