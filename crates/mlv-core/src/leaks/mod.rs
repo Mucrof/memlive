@@ -45,7 +45,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::event::{Body, Event};
-use crate::heap::{FastMap, Heap, StackId};
+use crate::heap::{Allocation, FastMap, Heap, StackId, TCACHE_STRUCT};
 use crate::leaks::image::{AreaKind, MemoryImage};
 use crate::pointers::Reachability;
 use crate::stored;
@@ -259,6 +259,12 @@ impl From<Vec<(u64, u64)>> for KnownHeap {
     }
 }
 
+/// The blocks of `heap` that the program allocated. The others are glibc's caches of
+/// threads: where nothing points to one, its thread has ended, and glibc has freed it.
+fn programs(heap: &Heap) -> impl Iterator<Item = (u64, &Allocation)> {
+    heap.allocations().filter(|(_, al)| al.stack != TCACHE_STRUCT)
+}
+
 /// Blocks looked at to tell whether malloc is glibc's.
 const LOOKED_AT: usize = 64;
 
@@ -270,10 +276,10 @@ impl KnownHeap {
     fn but_for_free(heap: &Heap) -> KnownHeap {
         let mut blocks = Vec::new();
         blocks.reserve_exact(heap.len());
-        blocks.extend(heap.allocations().map(|(at, al)| (at, at + al.size)));
+        blocks.extend(programs(heap).map(|(at, al)| (at, at + al.size)));
         let mut born = Vec::new();
         born.reserve_exact(blocks.len());
-        born.extend(heap.allocations().map(|(_, al)| al.born_ns));
+        born.extend(programs(heap).map(|(_, al)| al.born_ns));
         let known = (!heap.all_known()).then(|| heap.known_ranges().collect());
         KnownHeap { blocks, born, known, free: Vec::new() }
     }
@@ -309,7 +315,7 @@ impl HeapThen {
         }
         let mut stacks = Vec::new();
         stacks.reserve_exact(heap.len());
-        stacks.extend(heap.allocations().map(|(_, al)| (al.stack, heap.forked_with(al))));
+        stacks.extend(programs(heap).map(|(_, al)| (al.stack, heap.forked_with(al))));
         let complete = heap.all_known() || heap.last_walk.is_some_and(|w| w.skipped == 0 && w.unguarded == 0);
         HeapThen { heap: known, stacks, glibcs, complete }
     }
@@ -559,9 +565,11 @@ fn for_each_gap(start: u64, end: u64, blocks: &[(u64, u64)], out: &[(u64, u64)],
 mod tests {
     use super::*;
     use crate::event::Source;
+    use crate::heap::WALKED;
     use crate::leaks::image::{Area, ImageThread};
     use crate::model::Model;
     use crate::pages::PAGE_SIZE;
+    use crate::walk::{Chunk, ChunkState, HeapWalk};
 
     const BRK: u64 = 0x5000_0000;
     const DATA: u64 = 0x4000_0000;
@@ -746,6 +754,27 @@ mod tests {
         let listed: Vec<u64> = r.unreachable.iter().map(|b| b.0).collect();
         assert_eq!(listed[..3], [table, alone, ring[0]]);
         assert!(listed[3..].is_sorted() && listed.len() == 9 && r.reachable == 1, "{listed:x?}");
+    }
+
+    /// Of the blocks that only a heap walk tells of, glibc's caches of threads are not
+    /// the program's. Once a thread has ended, nothing points to its cache.
+    #[test]
+    fn a_threads_cache_is_no_leak() {
+        let mut p = Program::new(false);
+        let (cache, lost, kept) = (p.chunk(0x2f8), p.chunk(100), p.chunk(100));
+        p.write(DATA, kept);
+        let chunk = |block, size, state| Chunk { addr: block - roots::CHUNK_HEADER, size, state };
+        let chunks = vec![
+            chunk(cache, 0x300, ChunkState::TcacheStruct { tid: 2 }),
+            chunk(lost, 0x70, ChunkState::InUse),
+            chunk(kept, 0x70, ChunkState::InUse),
+        ];
+        let walk = HeapWalk { regions: vec![(BRK, p.top)], chunks, ..HeapWalk::default() };
+        p.apply(Body::HeapWalk(Arc::new(walk)));
+        assert_eq!(p.model.heap().total().live_count, 3);
+        assert_eq!(p.leaked(), [(WALKED, 0x68, 1)]);
+        let r = reach(&p.image(), &[], &KnownHeap::of(p.model.heap()));
+        assert_eq!((r.unreachable, r.blocks), (vec![(lost, lost + 0x68)], 2));
     }
 
     /// A scan that the user asks for goes by the same words. Those in a mapping

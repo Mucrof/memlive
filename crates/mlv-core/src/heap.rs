@@ -2818,6 +2818,21 @@ impl Heap {
         Some(al)
     }
 
+    /// Thread `tid` has ended. glibc frees the thread's cache at that moment, and no
+    /// traced call tells.
+    pub fn thread_ended(&mut self, tid: u32) {
+        let caches = self.malloc.iter().flat_map(|walked| &walked.caches);
+        let its: Vec<u64> = caches.filter(|c| c.tid == tid).map(|c| c.addr).collect();
+        for at in its {
+            // Another block can be there by now.
+            let cache = self.block(at).filter(|al| (al.stack, al.tid) == (TCACHE_STRUCT, tid));
+            if let Some(size) = cache.map(|al| al.size) {
+                self.take(at);
+                self.insert_free(at, at + size);
+            }
+        }
+    }
+
     fn take(&mut self, addr: u64) -> Option<Allocation> {
         let al = self.remove_block(addr)?;
         self.total.remove(al.size);
@@ -2965,6 +2980,10 @@ impl Heap {
             // The walk stopped a thread inside malloc, and saw the block
             // this allocation reports: nothing was missed.
             if old.stack == WALKED && a == addr && ts - old.born_ns <= WALK_IN_PROGRESS_NS {
+                continue;
+            }
+            // Its thread has ended (see `thread_ended`).
+            if old.stack == TCACHE_STRUCT {
                 continue;
             }
             self.inferred_frees += 1;
@@ -3391,19 +3410,24 @@ impl Heap {
 
     /// Before the walk's chunk `[start, end)` is recorded: evicts the blocks
     /// born at or before `ts` that overlap it, which the walk shows were
-    /// freed, and returns how many there were.
+    /// freed. Returns how many of their frees were missed: that of a thread's cache
+    /// cannot be traced.
     fn evict_for_walk(&mut self, start: u64, end: u64, ts: u64) -> u64 {
         if !self.any_overlapping(start, end) {
             return 0;
         }
         let stale: Vec<(u64, Allocation)> =
             self.overlapping(start, end).filter(|(_, al)| al.born_ns <= ts).map(|(a, al)| (a, *al)).collect();
-        for &(a, old) in &stale {
+        let mut missed = 0;
+        for (a, old) in stale {
             self.take(a);
-            self.inferred_frees += 1;
-            self.evictions.push(a, old, ts);
+            if old.stack != TCACHE_STRUCT {
+                missed += 1;
+                self.evictions.push(a, old, ts);
+            }
         }
-        stale.len() as u64
+        self.inferred_frees += missed;
+        missed
     }
 }
 

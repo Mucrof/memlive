@@ -537,6 +537,7 @@ impl Model {
                         st.owner = None;
                     }
                 }
+                self.heap.thread_ended(*tid);
                 self.heap.forget_ended_threads(|tid| self.threads.contains_key(&tid));
                 true
             }
@@ -1527,6 +1528,7 @@ mod tests {
     use crate::event::{Source, VmaSnapshot};
     use crate::heap::NO_STACK;
     use crate::vma::{Perms, VmaKind};
+    use crate::walk::{Chunk, ChunkState, HeapWalk, WalkedCache};
 
     fn file_vma(start: u64, end: u64, offset: u64) -> Vma {
         Vma {
@@ -1655,6 +1657,36 @@ mod tests {
         m.apply(ev(Body::Exit(ExitInfo::from_wait_status(3 << 8))));
         assert_eq!(m.exited().and_then(|e| e.code), Some(3));
         assert_eq!(m.event_log().len(), 4);
+    }
+
+    /// glibc frees a thread's cache as the thread ends, and no traced call tells. The
+    /// cache is no block any more then, and no free of it was missed, whether the
+    /// thread's end is told first, a new block in its place, or a second walk.
+    #[test]
+    fn a_threads_cache_goes_with_the_thread() {
+        let walk = |ts, state: fn(u32) -> ChunkState| {
+            let at = |tid: u32| 0x1000 * u64::from(tid);
+            let chunk = |tid| Chunk { addr: at(tid), size: 0x300, state: state(tid) };
+            let cache = |tid| WalkedCache { tid, addr: at(tid) + 0x10, bins: Vec::new() };
+            let regions = [3, 4, 5, 6].map(|tid| (at(tid), at(tid) + 0x300)).into();
+            let (chunks, caches) = ([3, 4, 5, 6].map(chunk).into(), [3, 4, 5, 6].map(cache).into());
+            let walk = HeapWalk { regions, chunks, caches, ..HeapWalk::default() };
+            Event::new(ts, Source::Agent, Body::HeapWalk(Arc::new(walk)))
+        };
+        let mut m = Model::default();
+        m.apply(walk(10, |tid| ChunkState::TcacheStruct { tid }));
+        assert_eq!(m.heap().total().live_count, 4);
+        m.apply(Event::new(20, Source::Agent, Body::ThreadExit { tid: 3 }));
+        assert!(m.heap().at(0x3010).is_none());
+        assert_eq!(m.heap().known_free_in(0x3000, 0x4000), 0x2f8);
+        // The end of thread 4 is told late.
+        m.apply(Event::new(30, Source::Agent, Body::Alloc { addr: 0x4010, size: 0x20, stack: 7 }));
+        m.apply(Event::new(31, Source::Agent, Body::ThreadExit { tid: 4 }));
+        assert_eq!(m.heap().at(0x4010).map(|(_, al)| al.stack), Some(7));
+        assert_eq!(m.heap().total().live_count, 3);
+        m.apply(walk(40, |tid| if tid == 6 { ChunkState::TcacheStruct { tid } } else { ChunkState::Binned }));
+        assert_eq!(m.heap().total().live_count, 1, "the cache of thread 6");
+        assert_eq!(m.heap().inferred_frees, 1, "the free of the block at 0x4010");
     }
 
     #[test]
