@@ -251,7 +251,7 @@ pub fn walk_process_within(
         let locked = Locked::Wait(&may_wait);
         let mut result = walk_unfinished(&mem, &maps, stopped.threads(), glibc, &locked, deadline, budget);
         if let Ok(Ok(unfinished)) = &mut result {
-            measure_trim(pid, &mut unfinished.walk, deadline);
+            measure_trim(pid, unfinished, deadline);
         }
         spent += stopped.resume();
         match result {
@@ -652,6 +652,8 @@ fn walk_within(
 /// it took when they were copied.
 struct Unfinished {
     walk: HeapWalk,
+    /// The arenas of `walk` a heap of which is damaged.
+    damaged: HashSet<usize>,
     /// The chunks of the arenas' heaps, as read, a heap's after the
     /// other's: in address order but for the parts of a main arena that is
     /// not contiguous, and those of heaps that overlap. The first `keep`
@@ -679,6 +681,7 @@ impl Unfinished {
     fn nothing(walk: HeapWalk, l: Layout) -> Unfinished {
         Unfinished {
             walk,
+            damaged: HashSet::new(),
             raws: Vec::new(),
             keep: 0,
             keyed: ChunkSet::new(0),
@@ -694,7 +697,7 @@ impl Unfinished {
     /// The walk's result: every chunk kept, with its state, in address
     /// order.
     fn finish(self) -> HeapWalk {
-        let Unfinished { mut walk, mut raws, keep, keyed, unknown, mapped, l, structs, owner, cached_by } = self;
+        let Unfinished { mut walk, mut raws, keep, keyed, unknown, mapped, l, structs, owner, cached_by, .. } = self;
         raws.truncate(keep);
         // The memory of the chunks left unknown, runs of them joined.
         let mut holes: Vec<(u64, u64)> = Vec::new();

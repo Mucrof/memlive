@@ -96,7 +96,7 @@ impl Raw {
 /// value, and a size that wrapped around the address space would move the
 /// walk back. So each step moves forward by [`MINSIZE`] at least. A size of
 /// 2^48 or more is none either: [`Raw`] has no room for it.
-fn chunk_end(p: u64, field: u64, end: u64) -> Option<u64> {
+pub(super) fn chunk_end(p: u64, field: u64, end: u64) -> Option<u64> {
     let size = field & !SIZE_BITS;
     if size < MINSIZE || !size.is_multiple_of(16) || size > RAW_SIZE {
         return None;
@@ -104,80 +104,139 @@ fn chunk_end(p: u64, field: u64, end: u64) -> Option<u64> {
     p.checked_add(size).filter(|&next| next <= end)
 }
 
+/// Where a walk along the chunks of a heap ended.
+#[derive(Debug, PartialEq)]
+pub(super) enum End {
+    /// At the heap's end.
+    Heap,
+    /// At the chunk at this address, where the heap is damaged, and how. The
+    /// chunks before it hold together.
+    Damage(u64, String),
+}
+
 /// Walks the chunks of `[start, end)` from `start`, adding them to `out`.
 /// In the heap holding the arena's top chunk the walk must end exactly at
 /// `top`; an older heap of a thread arena ends in a fencepost in its last
-/// 32 bytes (a 16-byte chunk and a header of size 0). Returns where the
-/// sequence broke, if it did, `out` then as it was. Each step moves
+/// 32 bytes (a 16-byte chunk and a header of size 0). Each step moves
 /// forward (see [`chunk_end`]), so at most (end − start) / MINSIZE chunks
-/// are read, and the walk's budget is counted (see [`Window::step`]).
+/// are read, and the walk's budget is counted (see [`Window::step`]): an
+/// error once it has run out, with `out` as it was.
+///
+/// A size written over with another that glibc could have made leads the walk
+/// astray, and it breaks off some way behind the damage. The chunk after a free
+/// one repeats that one's size: if the two disagreed on the way, the damage is
+/// taken to be there.
 pub(super) fn walk_chunks(
     w: &mut Window,
     out: &mut Vec<Raw>,
     start: u64,
     end: u64,
     top: Option<u64>,
-) -> Result<(), String> {
+) -> Result<End, String> {
     let first = out.len();
-    let mut walk = || {
-        let mut p = start;
-        // Chunks of MINSIZE bytes, then the top chunk or a fencepost.
-        for _ in 0..=end.saturating_sub(start) / MINSIZE + 1 {
-            w.step(p)?;
-            let Some(field) = p.checked_add(8).and_then(|h| w.u64(h)) else {
-                return Err(format!("unreadable chunk header at {p:#x}"));
-            };
-            let size = field & !SIZE_BITS;
-            if out.len() > first {
-                out.last_mut().expect("a chunk of this walk").set_in_use(field & PREV_INUSE != 0);
+    let mut disagree = None;
+    let ended = match along_chunks(w, out, start, end, top, &mut disagree) {
+        Ok(End::Heap) => return Ok(End::Heap),
+        Ok(End::Damage(at, why)) => match disagree {
+            Some((chunks, before, why)) if before < at => {
+                out.truncate(first + chunks);
+                End::Damage(before, why)
             }
-            if Some(p) == top {
-                if p.checked_add(size) != Some(end) || size > RAW_SIZE {
-                    return Err(format!(
-                        "it is damaged at {p:#x} (the top chunk's size field {field:#x} does not end at {end:#x})"
-                    ));
+            _ => End::Damage(at, why),
+        },
+        Err(why) => {
+            out.truncate(first);
+            return Err(why);
+        }
+    };
+    // Whether the last chunk is in use, the header after it says, which is
+    // damaged: the chunk's links tell.
+    if let Some(last) = out[first..].last_mut() {
+        last.set_in_use(!in_a_bin(w, last));
+    }
+    Ok(ended)
+}
+
+/// [`walk_chunks`], with every chunk it read in `out`. `disagree` gets the first
+/// place where a chunk does not repeat the size of the free one before it: how
+/// many chunks were read before it, its address, and how.
+fn along_chunks(
+    w: &mut Window,
+    out: &mut Vec<Raw>,
+    start: u64,
+    end: u64,
+    top: Option<u64>,
+    disagree: &mut Option<(usize, u64, String)>,
+) -> Result<End, String> {
+    let first = out.len();
+    let mut p = start;
+    // Chunks of MINSIZE bytes, then the top chunk or a fencepost.
+    for _ in 0..=end.saturating_sub(start) / MINSIZE + 1 {
+        w.step(p)?;
+        let Some(field) = p.checked_add(8).and_then(|h| w.u64(h)) else {
+            return Ok(End::Damage(p, "memlive could not read the chunk's header".into()));
+        };
+        let size = field & !SIZE_BITS;
+        let read = out.len() - first;
+        if read > 0 {
+            let last = out.last_mut().expect("a chunk of this walk");
+            last.set_in_use(field & PREV_INUSE != 0);
+            if !last.in_use() && disagree.is_none() {
+                let (is, says) = (last.size(), w.u64(p).unwrap_or(0));
+                if is != says {
+                    *disagree = Some((read, p, format!("the free chunk before it has {is:#x} bytes, not {says:#x}")));
                 }
-                out.push(Raw::new(p, size, TOP, 0, 0));
-                return Ok(());
-            }
-            if top.is_none()
-                && (size == CHUNK_HDR && p.checked_add(2 * CHUNK_HDR) == Some(end)
-                    || size == 0 && p.checked_add(CHUNK_HDR) == Some(end))
-            {
-                // The fencepost glibc leaves at the end of an older heap when
-                // it moves on to a newer one: a 16-byte chunk and a header of
-                // size 0 in the heap's last 32 bytes, or the latter alone in
-                // its last 16 when there was no room for more. A header of
-                // size 0 or 16 anywhere else is damage (zeros written over a
-                // header, say): taken for the heap's end, it would leave what
-                // follows it unwalked and unnamed, and the chunk before it
-                // taken for free.
-                return Ok(());
-            }
-            let Some(next) = chunk_end(p, field, end).filter(|_| field & IS_MMAPPED == 0) else {
-                return Err(format!("it is damaged at {p:#x} (the chunk's size field {field:#x} is impossible)"));
-            };
-            // Read now, while the window holds them: chains of cached chunks
-            // jump across the heap, and following them through memory would
-            // read a window per link.
-            let link = w.u64(p + CHUNK_HDR).unwrap_or(0);
-            let second = w.u64(p + CHUNK_HDR + 8).unwrap_or(0);
-            out.push(Raw::new(p, size, IN_USE, link, second));
-            p = next;
-            if p >= end {
-                return match top {
-                    Some(t) => Err(format!("the chunks end at {p:#x} without reaching the top chunk at {t:#x}")),
-                    None => Ok(()),
-                };
             }
         }
-        Err(format!("it is damaged at {p:#x} (there are more chunks than fit between {start:#x} and {end:#x})"))
-    };
-    let walked = walk();
-    if walked.is_err() {
-        out.truncate(first);
+        if Some(p) == top {
+            if p.checked_add(size) != Some(end) || size > RAW_SIZE {
+                let why = format!("the top chunk's size field {field:#x} does not end at {end:#x}");
+                return Ok(End::Damage(p, why));
+            }
+            out.push(Raw::new(p, size, TOP, 0, 0));
+            return Ok(End::Heap);
+        }
+        if top.is_none()
+            && (size == CHUNK_HDR && p.checked_add(2 * CHUNK_HDR) == Some(end)
+                || size == 0 && p.checked_add(CHUNK_HDR) == Some(end))
+        {
+            // The fencepost glibc leaves at the end of an older heap when it
+            // moves on to a newer one: a 16-byte chunk and a header of size 0
+            // in the heap's last 32 bytes, or the latter alone in its last 16
+            // when there was no room for more. A header of size 0 or 16
+            // anywhere else is damage (zeros written over a header, say):
+            // taken for the heap's end, it would leave what follows it
+            // unwalked and unnamed, and the chunk before it taken for free.
+            return Ok(End::Heap);
+        }
+        let Some(next) = chunk_end(p, field, end).filter(|_| field & IS_MMAPPED == 0) else {
+            return Ok(End::Damage(p, format!("the chunk's size field {field:#x} is impossible")));
+        };
+        if let Some(top) = top.filter(|&top| next > top) {
+            let why = format!("the chunk's size field {field:#x} leads past the top chunk at {top:#x}");
+            return Ok(End::Damage(p, why));
+        }
+        // Read now, while the window holds them: chains of cached chunks jump
+        // across the heap, and following them through memory would read a
+        // window per link.
+        let link = w.u64(p + CHUNK_HDR).unwrap_or(0);
+        let second = w.u64(p + CHUNK_HDR + 8).unwrap_or(0);
+        out.push(Raw::new(p, size, IN_USE, link, second));
+        p = next;
+        if p >= end {
+            return Ok(End::Heap);
+        }
     }
-    walked
+    Ok(End::Damage(p, format!("there are more chunks than fit between {start:#x} and {end:#x}")))
+}
+
+/// Whether the chunk is in one of its arena's lists of free chunks: both its
+/// neighbours there link back to it.
+fn in_a_bin(w: &mut Window, chunk: &Raw) -> bool {
+    let (next, previous) = (CHUNK_HDR, CHUNK_HDR + 8);
+    let mut link = |chunk: u64, at: u64| chunk.checked_add(at).and_then(|link| w.word(link));
+    let Some(before) = link(chunk.addr, previous) else { return false };
+    link(chunk.link, previous) == Some(chunk.addr) && link(before, next) == Some(chunk.addr)
 }
 
 /// Walks a segment of a main arena whose memory is not contiguous, from

@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use mlv_core::units::format_size;
 use mlv_core::vma::Vma;
 use mlv_core::walk::{BinTally, Chunk, DOES_NOT_FIT, HeapWalk, WalkedArena, WalkedCache};
 
@@ -10,7 +11,8 @@ use crate::heapwalk::arenas::{
     Arenas, anonymous_areas, brk_heap, is_main, read_cache, struct_sized, tcache_bin, tls_offsets, tls_words,
 };
 use crate::heapwalk::chunks::{
-    ChunkSet, Chunks, FAST, FINGERPRINT_AT, Raw, Seg, fingerprint, segment_below, walk_chunks, walk_segment,
+    ChunkSet, Chunks, End, FAST, FINGERPRINT_AT, Raw, Seg, chunk_end, fingerprint, segment_below, walk_chunks,
+    walk_segment,
 };
 use crate::heapwalk::layout::GLIBC_2_30;
 use crate::heapwalk::mapped::{MAPPED_RESYNC_PAGES, MAPPED_SCAN_PAGES, mapped_block, search_every_page};
@@ -23,6 +25,11 @@ use crate::stop::StoppedThread;
 /// walk read it follows at most, reading the size field there, to tell
 /// whether they can name a cache structure (see [`walk_arenas`]).
 const TLS_POINTER_READS: u32 = 1024;
+
+/// Where a heap starts is searched for, the walk goes along the chunks from each
+/// place that may be it. So many that fit, one after the other, do not come by
+/// chance: the heap starts there, though it is damaged further on.
+const SURE: usize = 64;
 
 /// A heap of an arena to walk: the walk finds them all in the arenas'
 /// records first, and walks them in address order after (see
@@ -217,19 +224,23 @@ pub(super) fn walk_arenas(
     // Which chunks of `raws` each heap or segment holds.
     let mut segs: Vec<Seg> = Vec::new();
     let mut walked_heaps: Vec<(usize, usize, (u64, u64))> = Vec::new();
+    // The arenas a heap of which is damaged, and what the walk leaves out there.
+    let mut damaged: HashSet<usize> = HashSet::new();
+    let mut left_out: Vec<(u64, u64)> = Vec::new();
     for p in &plan {
         let first = raws.len();
         let walked = match p.start {
-            Some(start) => walk_chunks(w, &mut raws, start, p.end, p.top).map(|()| start),
+            Some(start) => walk_chunks(w, &mut raws, start, p.end, p.top).map(|ended| (start, ended)),
             None => {
                 let mut found = None;
                 for at in (p.from..p.search_end).step_by(16) {
-                    if w.spent() {
-                        break;
-                    }
-                    if walk_chunks(w, &mut raws, at, p.end, p.top).is_ok() {
-                        found = Some(at);
-                        break;
+                    match walk_chunks(w, &mut raws, at, p.end, p.top) {
+                        Ok(End::Damage(..)) if raws.len() - first < SURE => raws.truncate(first),
+                        Ok(ended) => {
+                            found = Some((at, ended));
+                            break;
+                        }
+                        Err(_) => break,
                     }
                 }
                 found.ok_or_else(|| match w.spent() {
@@ -238,17 +249,41 @@ pub(super) fn walk_arenas(
                 })
             }
         };
-        let (name, region, heap) = match walked {
-            Ok(start) if p.main => ("the main arena".to_string(), (start, p.heap), (start, p.heap)),
-            Ok(_) => (format!("the heap at {:#x}", p.heap), (p.heap, p.heap + HEAP_MAX), (p.heap, p.end)),
-            Err(why) if p.main => {
-                out.skipped.push(format!("the main arena: {why}"));
-                continue;
+        let name = match p.main {
+            true => "the main arena".to_string(),
+            false => format!("the heap at {:#x}", p.heap),
+        };
+        let (start, damage) = match walked {
+            Ok((start, End::Heap)) => (start, None),
+            Ok((start, End::Damage(at, why))) => {
+                damaged.insert(p.arena);
+                left_out.push((at, if p.main { p.heap } else { p.end }));
+                let Some(last) = raws[first..].last() else {
+                    out.skipped.push(format!("{name}: it is damaged at {at:#x} ({why})"));
+                    continue;
+                };
+                // The commonest damage: the program wrote past the end of this
+                // block.
+                let (block, usable) = (last.addr + CHUNK_HDR, format_size(last.size() - CHUNK_HDR / 2));
+                out.skipped.push(format!(
+                    "{name} from {at:#x} on: it is damaged there ({why}), right after the {}block at {block:#x} \
+                     ({usable})",
+                    if last.in_use() { "" } else { "free " }
+                ));
+                (start, Some(at))
             }
             Err(why) => {
-                out.skipped.push(format!("the heap at {:#x}: {why}", p.heap));
+                out.skipped.push(format!("{name}: {why}"));
                 continue;
             }
+        };
+        let (region, heap) = match (p.main, damage) {
+            (true, at) => {
+                let part = (start, at.unwrap_or(p.heap));
+                (part, part)
+            }
+            (false, None) => ((p.heap, p.heap + HEAP_MAX), (p.heap, p.end)),
+            (false, Some(at)) => ((p.heap, at), (p.heap, at)),
         };
         segs.push(Seg { arena: p.arena, chunks: first..raws.len(), region, heap, name });
         out.regions.push(region);
@@ -527,40 +562,39 @@ pub(super) fn walk_arenas(
             l.safe_linking = masked;
         }
     }
-    // Which cache each cached chunk is in: follow the masked chains.
+    let mut lists = Lists { chunks: &by_addr, safe_linking: l.safe_linking, left_out: &left_out, reads: LISTED_READS };
+    // Which cache each cached chunk is in: follow the masked chains, whose
+    // links lead from block to block.
     let mut cached_by: HashMap<u64, u32> = HashMap::new();
     for (block, heads) in &structs {
         let tid = owner.get(block).copied().unwrap_or(0);
         for &(_, head) in heads {
             let mut e = head;
-            while let Some(c) = by_addr.get(e.wrapping_sub(CHUNK_HDR)).filter(|c| c.in_use()) {
-                if w.budget.late() {
+            while let Some(c) = lists.chunk(w, e.wrapping_sub(CHUNK_HDR), true) {
+                // A chunk met before: only a damaged heap has a loop.
+                if w.budget.late() || cached_by.insert(c.addr, tid).is_some() {
                     break;
                 }
-                if cached_by.insert(c.addr, tid).is_some() {
-                    // A loop: only a damaged heap has one.
-                    break;
-                }
-                e = if l.safe_linking { (e >> 12) ^ c.link } else { c.link };
+                e = lists.unmasked(&c);
             }
         }
     }
     // The fast bins' chunks (glibc before 2.43) look in use too: each list
     // starts in the arena's state and goes on through the chunks' first
     // words, masked like the cache's.
-    let mut fast = ChunkSet::new(raws.len());
+    let mut fast = Met::new(raws.len());
     for s in &states {
         for &head in &s.fastbins {
             let mut p = head;
-            while let Some((i, c)) = by_addr.at(p).filter(|(_, c)| c.in_use()) {
-                if w.budget.late() || !fast.insert(i) {
+            while let Some(c) = lists.chunk(w, p, true) {
+                if w.budget.late() || !fast.insert(&c) {
                     break;
                 }
-                let at = c.addr + CHUNK_HDR;
-                p = if l.safe_linking { (at >> 12) ^ c.link } else { c.link };
+                p = lists.unmasked(&c);
             }
         }
     }
+    let fast = fast.read;
     // The key that marks a cached chunk: one random value, or (glibc 2.29
     // to 2.33) the address of its thread's cache structure. A chunk keeps
     // only a fingerprint of the word that would hold it (see `Raw`): where
@@ -665,12 +699,12 @@ pub(super) fn walk_arenas(
     // second time means damaged lists (a loop, or two lists that join), and the
     // list is cut there, so that all of them together take a step a chunk at
     // most.
-    let mut listed = ChunkSet::new(raws.len());
+    let mut listed = Met::new(raws.len());
     let mut joined: Option<u64> = None;
-    let mut list = |i: usize, addr: u64| {
-        let first = listed.insert(i);
+    let mut list = |c: &Listed| {
+        let first = listed.insert(c);
         if !first {
-            joined.get_or_insert(addr);
+            joined.get_or_insert(c.addr);
         }
         first
     };
@@ -679,12 +713,10 @@ pub(super) fn walk_arenas(
             let mut tally = BinTally::new(i as u16 + 1);
             let mut p = fd;
             while p != s.bin_self(i) && !w.budget.late() {
-                // A list that leaves the chunks read (a part not walked)
-                // is cut there.
-                let Some((_, c)) = by_addr.at(p).filter(|&(i, c)| !c.in_use() && !c.top() && list(i, c.addr)) else {
-                    break;
-                };
-                tally.add(c.size());
+                // A list that leads into a part not walked is cut there, unless
+                // that is the rest of a damaged heap.
+                let Some(c) = lists.chunk(w, p, false).filter(&mut list) else { break };
+                c.count_in(&mut tally);
                 p = c.link;
             }
             if tally.count > 0 {
@@ -695,11 +727,10 @@ pub(super) fn walk_arenas(
             let mut tally = BinTally::new(j as u16);
             let mut p = head;
             while !w.budget.late()
-                && let Some((_, c)) = by_addr.at(p).filter(|&(i, c)| c.in_use() && list(i, c.addr))
+                && let Some(c) = lists.chunk(w, p, true).filter(&mut list)
             {
-                tally.add(c.size());
-                let at = c.addr + CHUNK_HDR;
-                p = if l.safe_linking { (at >> 12) ^ c.link } else { c.link };
+                c.count_in(&mut tally);
+                p = lists.unmasked(&c);
             }
             if tally.count > 0 {
                 arena.fast.push(tally);
@@ -718,11 +749,10 @@ pub(super) fn walk_arenas(
             let mut tally = BinTally::new(i as u16);
             let mut e = head;
             while !w.budget.late()
-                && let Some((_, c)) =
-                    by_addr.at(e.wrapping_sub(CHUNK_HDR)).filter(|&(i, c)| c.in_use() && list(i, c.addr))
+                && let Some(c) = lists.chunk(w, e.wrapping_sub(CHUNK_HDR), true).filter(&mut list)
             {
-                tally.add(c.size());
-                e = if l.safe_linking { (e >> 12) ^ c.link } else { c.link };
+                c.count_in(&mut tally);
+                e = lists.unmasked(&c);
             }
             if tally.count > 0 {
                 bins.push(tally);
@@ -759,7 +789,7 @@ pub(super) fn walk_arenas(
     }
     let free = |r: &Raw| !r.top() && (!r.in_use() || r.fast());
     for (ai, (s, arena)) in states.iter().zip(out.arenas.iter_mut()).enumerate() {
-        if s.mutex != 0 || s.unused() {
+        if s.mutex != 0 || s.unused() || damaged.contains(&ai) {
             continue;
         }
         let parts = segs[..classified].iter().filter(|g| g.arena == ai).map(|g| &raws[g.chunks.clone()]);
@@ -775,7 +805,92 @@ pub(super) fn walk_arenas(
     out.regions.sort_unstable();
     let keep = segs.get(classified).map_or(raws.len(), |s| s.chunks.start);
     let structs = structs.into_keys().collect();
-    Unfinished { walk: out, raws, keep, keyed, unknown, mapped, l, structs, owner, cached_by }
+    Unfinished { walk: out, damaged, raws, keep, keyed, unknown, mapped, l, structs, owner, cached_by }
+}
+
+/// How many chunks a walk reads at most to follow glibc's lists through memory
+/// it left out (see [`Lists`]), each with a system call.
+const LISTED_READS: u32 = 1 << 14;
+
+/// glibc's lists of free chunks, followed through the chunks the walk read and,
+/// in what it left out of a damaged heap, through others: a list that leads
+/// there and back would lose the chunks behind.
+struct Lists<'a> {
+    chunks: &'a Chunks<'a>,
+    /// Whether the links of fast bins and caches are masked.
+    safe_linking: bool,
+    left_out: &'a [(u64, u64)],
+    /// How many chunks may still be read there.
+    reads: u32,
+}
+
+/// A chunk that a list leads to.
+struct Listed {
+    addr: u64,
+    /// Not known where the heap is damaged, if it is the chunk there whose size
+    /// was written over.
+    size: Option<u64>,
+    /// The first word of its block, which leads on.
+    link: u64,
+    /// Its place among the chunks the walk read, if it read it.
+    read: Option<usize>,
+}
+
+impl Listed {
+    /// Counts the chunk in `tally`, unless its size is not known.
+    fn count_in(&self, tally: &mut BinTally) {
+        if let Some(size) = self.size {
+            tally.add(size);
+        }
+    }
+}
+
+impl Lists<'_> {
+    /// The chunk at `addr`, if there is one. The walk must have read whether it
+    /// looks in use as `in_use` says, unless it left it out.
+    fn chunk(&mut self, w: &mut Window, addr: u64, in_use: bool) -> Option<Listed> {
+        if let Some((i, c)) = self.chunks.at(addr) {
+            let fits = c.in_use() == in_use && !c.top();
+            return fits.then(|| Listed { addr, size: Some(c.size()), link: c.link, read: Some(i) });
+        }
+        let &(damage, end) = self.left_out.iter().find(|&&(s, e)| (s..e).contains(&addr))?;
+        if !addr.is_multiple_of(16) || self.reads == 0 {
+            return None;
+        }
+        self.reads -= 1;
+        let b = read_bytes(w.mem, addr + 8, 16)?;
+        // An impossible size says that no chunk is here, except right where the
+        // walk found the damage: there is one, and its list leads on.
+        let size = chunk_end(addr, word(&b, 0), end).map(|next| next - addr);
+        (size.is_some() || addr == damage).then_some(Listed { addr, size, link: word(&b, 8), read: None })
+    }
+
+    /// The address that `c` leads to in a fast bin or a cache.
+    fn unmasked(&self, c: &Listed) -> u64 {
+        if self.safe_linking { ((c.addr + CHUNK_HDR) >> 12) ^ c.link } else { c.link }
+    }
+}
+
+/// The chunks met along lists.
+struct Met {
+    /// Of those the walk read.
+    read: ChunkSet,
+    others: HashSet<u64>,
+}
+
+impl Met {
+    /// None yet, of `n` chunks read.
+    fn new(n: usize) -> Met {
+        Met { read: ChunkSet::new(n), others: HashSet::new() }
+    }
+
+    /// Adds `c`: whether it was not met before.
+    fn insert(&mut self, c: &Listed) -> bool {
+        match c.read {
+            Some(i) => self.read.insert(i),
+            None => self.others.insert(c.addr),
+        }
+    }
 }
 
 /// Whether the caches' links are masked (safe-linking), as their chains

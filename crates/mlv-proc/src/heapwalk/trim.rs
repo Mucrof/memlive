@@ -4,24 +4,25 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 
 use mlv_core::pages::PageFlags;
-use mlv_core::walk::{HeapWalk, TrimRange};
+use mlv_core::walk::TrimRange;
 
 use crate::heapwalk::chunks::Raw;
-use crate::heapwalk::{CHUNK_HDR, HEAP_MAX, MINSIZE, PAGE};
+use crate::heapwalk::{CHUNK_HDR, HEAP_MAX, MINSIZE, PAGE, Unfinished};
 
 /// Reads which pages of the ranges `malloc_trim(0)` would give back are in
 /// RAM, while the threads are still stopped, so that the figure is of the same
 /// moment as the records. Pages of the kernel's shared zero page cost no RAM
 /// and are not counted. Past the walk's `deadline`, what is left stays unknown.
-pub(super) fn measure_trim(pid: u32, walk: &mut HeapWalk, deadline: Instant) {
+pub(super) fn measure_trim(pid: u32, unfinished: &mut Unfinished, deadline: Instant) {
     let Ok(mut scanner) = crate::pagemap::PageScanner::open(pid) else { return };
     let mut runs = Vec::new();
-    for arena in &mut walk.arenas {
+    let Unfinished { walk, damaged, .. } = unfinished;
+    for (i, arena) in walk.arenas.iter_mut().enumerate() {
         // Past the deadline nothing more is read, and an arena whose heaps
-        // were not all classified has no ranges worked out: either way, what
-        // malloc_trim would give back of it is not known.
+        // were not all classified, or are damaged, has no ranges worked out:
+        // either way, what malloc_trim would give back of it is not known.
         let mut in_time = Instant::now() < deadline;
-        let mut known = in_time;
+        let mut known = in_time && !damaged.contains(&i);
         for r in &mut arena.trim {
             in_time = in_time && Instant::now() < deadline;
             if !in_time {

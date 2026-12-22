@@ -720,7 +720,7 @@ fn what_a_heap_walk_left_out_is_printed_and_logged() {
     let _ = target.wait();
     let text = printed(&run);
     assert!(run.status.success(), "{text}");
-    const WHY: &str = "the heap walk left out the main arena: it is damaged at";
+    const WHY: &str = "the heap walk left out the main arena from";
     assert!(text.contains(&format!("warning: the heap walker: {WHY}")), "record prints it:\n{text}");
     logged(&log, &format!("warning: the heap walker: {WHY}"));
     let model = replayed(&path);

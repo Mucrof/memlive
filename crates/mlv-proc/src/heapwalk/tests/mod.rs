@@ -12,7 +12,7 @@ use mlv_core::walk::ChunkState;
 
 use super::*;
 use crate::heapwalk::arenas::{TLS_BELOW, tcache_bin};
-use crate::heapwalk::chunks::{Raw, walk_chunks};
+use crate::heapwalk::chunks::{End, Raw, walk_chunks};
 use crate::heapwalk::layout::GLIBC_2_43;
 use crate::heapwalk::memory::Window;
 use crate::stop::{REGISTER_NAMES, StoppedThread};
@@ -32,10 +32,14 @@ fn tls_at(tp: u64, offset: u64) -> u64 {
     if TLS_BELOW { tp - offset } else { tp + offset }
 }
 
-/// The chunks [`walk_chunks`] reads.
+/// The chunks [`walk_chunks`] reads, up to the heap's end; or where the heap is
+/// damaged, and how.
 fn chunks(w: &mut Window, start: u64, end: u64, top: Option<u64>) -> Result<Vec<Raw>, String> {
     let mut out = Vec::new();
-    walk_chunks(w, &mut out, start, end, top).map(|()| out)
+    match walk_chunks(w, &mut out, start, end, top)? {
+        End::Heap => Ok(out),
+        End::Damage(at, why) => Err(format!("damaged at {at:#x}: {why}")),
+    }
 }
 
 /// A deadline no test reaches.

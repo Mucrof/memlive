@@ -8,7 +8,7 @@ use anyhow::Result;
 use mlv_core::walk::ChunkState;
 
 use super::*;
-use crate::heapwalk::chunks::walk_segment;
+use crate::heapwalk::chunks::{End, walk_chunks, walk_segment};
 
 /// A size that wraps around the address space would move the walk back, and
 /// two such chunks would make a loop that never ends, adding a chunk at
@@ -79,10 +79,10 @@ fn heaps_that_link_in_a_loop_are_walked_once() {
 /// only at the next malloc that takes from the top. A walk in between that
 /// took the top chunk as its size says would find a free chunk running far
 /// past [heap], and the model would evict every block it knows above it.
-/// The main arena is left out instead, damaged at its top, and the blocks
-/// the model knows keep their stacks.
+/// The walk of the main arena ends there instead, and the blocks the model
+/// knows keep their stacks.
 #[test]
-fn a_top_chunk_whose_size_runs_past_the_heap_leaves_the_main_arena_out() {
+fn a_top_chunk_whose_size_runs_past_the_heap_is_no_free_memory() {
     use mlv_core::heap::Heap;
     let (b, m) = (0x5600_0000_0000u64, 0x7d00_0000_0000u64);
     for overflow in [false, true] {
@@ -110,10 +110,10 @@ fn a_top_chunk_whose_size_runs_past_the_heap_leaves_the_main_arena_out() {
         let free_bytes = heap.last_walk.map_or(0, |s| s.free_bytes);
         assert!(free_bytes < IMAGE_BYTES, "overflow {overflow}: {free_bytes:#x} bytes free");
         if overflow {
-            let damaged = format!("the main arena: it is damaged at {top:#x}");
+            let damaged = format!("the main arena from {top:#x} on: it is damaged there");
             assert!(walk.skipped.iter().any(|s| s.starts_with(&damaged)), "{:?}", walk.skipped);
-            assert!(walk.chunks.iter().all(|c| !main.contains(&c.addr)), "a chunk of the main arena");
-            assert!(walk.regions.iter().all(|r| !main.contains(&r.0)));
+            assert!(walk.chunks.iter().all(|c| c.addr != top), "the top chunk");
+            assert!(walk.regions.contains(&(b, top)), "{:x?}", walk.regions);
         } else {
             assert!(walk.skipped.is_empty(), "{:?}", walk.skipped);
             assert!(walk.chunks.iter().any(|c| c.addr == top && c.state == ChunkState::Top));
@@ -150,10 +150,73 @@ fn a_header_of_size_0_inside_an_older_heap_is_damage() {
         mem.put_u64(0x1048, field);
         assert_eq!(
             found(&mem),
-            Err(format!("it is damaged at 0x1040 (the chunk's size field {field:#x} is impossible)")),
+            Err(format!("damaged at 0x1040: the chunk's size field {field:#x} is impossible")),
             "B's header {field:#x}"
         );
     }
+}
+
+/// The program wrote past the end of a block, over the header of the next: what
+/// lies before is walked, since the block written past is what the user looks
+/// for, each chunk in its state, though the lists of free ones lead through the
+/// rest too. The walk names that block, and leaves out the rest, whose memory
+/// it does not account for.
+#[test]
+fn a_damaged_heap_is_walked_up_to_the_damage() {
+    for l in image_layouts() {
+        for (seed, part) in [(1, 0), (2, 1), (3, 0), (4, 1)] {
+            let img = heap_image(&l, seed, false);
+            let (start, end) = img.parts[part];
+            let made: Vec<(u64, ChunkState)> =
+                img.chunks.iter().filter(|c| (start..end).contains(&c.0)).copied().collect();
+            let (before, rest) = made.split_at(made.len() / 2);
+            let (at, last) = (rest[0].0, before[before.len() - 1]);
+            let last_is_free = img.free.contains(&last.0);
+            img.mem.put(at, &[0x41; 16]);
+            let glibc = Glibc::with_layout("libc.so.6", l);
+            let walk = walk(&img.mem, &img.maps, &img.threads, &glibc, false, far()).unwrap().unwrap();
+            let found = walk.chunks.iter().filter(|c| (start..end).contains(&c.addr));
+            assert_eq!(found.map(|c| (c.addr, c.state)).collect::<Vec<_>>(), before, "{l:?}, seed {seed}");
+            assert!(walk.regions.contains(&(start, at)), "{:x?}", walk.regions);
+            let heap = if part == 0 { "the main arena".into() } else { format!("the heap at {start:#x}") };
+            let free = if last_is_free { "free " } else { "" };
+            let said = format!(
+                "{heap} from {at:#x} on: it is damaged there (the chunk's size field 0x4141414141414141 is \
+                 impossible), right after the {free}block at {:#x} (",
+                last.0 + CHUNK_HDR
+            );
+            assert!(walk.skipped.iter().any(|s| s.starts_with(&said)), "{said}: {:?}", walk.skipped);
+        }
+    }
+}
+
+/// A size written over with another that glibc could have made leads the walk
+/// astray: here a zero byte written past the end of a block, the commonest
+/// overflow, makes the next chunk shorter and the block look free. The chunks
+/// up to that block are kept, not what the walk took for chunks after it.
+#[test]
+fn chunks_read_after_a_wrong_size_are_not_kept() {
+    let mem = Fake::default();
+    mem.0.borrow_mut().insert(0x1000, vec![0; 0x1000]);
+    // Blocks A, B and C in use, then the top chunk.
+    header(&mem, 0x1000, 0x40, true);
+    header(&mem, 0x1040, 0x40, true);
+    header(&mem, 0x1080, 0x130, true);
+    header(&mem, 0x11b0, 0xe50, true);
+    // C's memory from where its header leads then holds what looks like
+    // chunks, for a while.
+    header(&mem, 0x1180, 0x20, true);
+    header(&mem, 0x11a0, 0x7, true);
+    let walked = |mem: &Fake| {
+        let mut out = Vec::new();
+        let end = walk_chunks(&mut window(mem), &mut out, 0x1000, 0x2000, Some(0x11b0));
+        (end.unwrap(), out.iter().map(|r| (r.addr, r.in_use())).collect::<Vec<_>>())
+    };
+    let whole = vec![(0x1000, true), (0x1040, true), (0x1080, true), (0x11b0, false)];
+    assert_eq!(walked(&mem), (End::Heap, whole));
+    mem.put(0x1088, &[0]);
+    let why = "the free chunk before it has 0x40 bytes, not 0x0".to_string();
+    assert_eq!(walked(&mem), (End::Damage(0x1080, why), vec![(0x1000, true), (0x1040, true)]));
 }
 
 /// A list of free chunks that loops is counted once through, and the walk

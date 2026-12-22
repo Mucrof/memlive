@@ -28,13 +28,13 @@ fn a_broken_chain_is_reported_not_guessed() {
 fn a_cache_whose_structure_lies_in_a_heap_left_out_still_tells_its_chunks() {
     for l in image_layouts() {
         let img = heap_image(&l, 3, false);
-        // The thread arena's heap damaged right after the structure:
-        // the walk leaves it out.
+        // The thread arena's heap damaged right after the structure: the
+        // walk leaves out what follows.
         let (h, tc) = (img.parts[1].0, image_cache(&img, &l));
         img.mem.put_u64(tc - CHUNK_HDR + l.tcache_struct_chunk + 8, 0xffff_ffff_ffff_ffc1);
         let glibc = Glibc::with_layout("libc.so.6", l);
         let walk = walk(&img.mem, &img.maps, &img.threads, &glibc, false, far()).unwrap().unwrap();
-        let damaged = format!("the heap at {h:#x}: it is damaged at");
+        let damaged = format!("the heap at {h:#x} from ");
         assert!(walk.skipped.iter().any(|m| m.starts_with(&damaged)), "{l:?}: {:?}", walk.skipped);
         assert!(!walk.skipped.iter().any(|m| m.contains("cache")), "{l:?}: {:?}", walk.skipped);
         let (b, e) = img.parts[0];
@@ -52,7 +52,15 @@ fn a_cache_whose_structure_lies_in_a_heap_left_out_still_tells_its_chunks() {
             }
         }
         assert!(cached > 0, "{l:?}: no chunk of the main arena cached");
-        assert!(walk.caches.iter().any(|c| c.addr == tc && c.tid == 42), "{l:?}: {:?}", walk.caches);
+        let cache = walk.caches.iter().find(|c| c.addr == tc && c.tid == 42);
+        let cache = cache.unwrap_or_else(|| panic!("{l:?}: {:?}", walk.caches));
+        // Its numbers count the cached chunks of both heaps, but not the
+        // damaged one, whose size is not known.
+        let damaged = tc - CHUNK_HDR + l.tcache_struct_chunk;
+        let made = |&&(addr, made): &&(u64, ChunkState)| matches!(made, ChunkState::Tcache { .. }) && addr != damaged;
+        let counted: u64 = cache.bins.iter().map(|b| b.count as u64).sum();
+        assert_eq!(counted, img.chunks.iter().filter(made).count() as u64, "{l:?}");
+        assert!(cache.bins.iter().all(|b| b.max < IMAGE_BYTES), "{l:?}: {:?}", cache.bins);
     }
 }
 

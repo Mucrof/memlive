@@ -219,9 +219,10 @@ fn address(word: &str) -> u64 {
 /// 32 does: the walker went from one to the other forever, adding chunks until
 /// memory ran out, while the program stood still), in the main arena and in a
 /// thread's, is walked within the walk's budget. The walk says where each arena
-/// is damaged and walks the third whole; the program lives on, and once it puts
-/// its heap back, a walk finds every block it holds. It runs with the other
-/// tests here, as root, but needs none: the program is its child.
+/// is damaged, keeps the block that lies right before, and walks the third
+/// arena whole; the program lives on, and once it puts its heap back, a walk
+/// finds every block it holds. It runs with the other tests here, as root, but
+/// needs none: the program is its child.
 #[test]
 fn a_heap_the_program_damaged_is_walked_within_the_budget() {
     let _one = one_at_a_time();
@@ -266,12 +267,15 @@ fn a_heap_the_program_damaged_is_walked_within_the_budget() {
         walk.skipped
     );
     assert!(walk.stopped_ns < WALK_BUDGET.as_nanos() as u64, "threads stopped {} ns", walk.stopped_ns);
-    for at in &changed {
-        let damaged = format!("damaged at {at:#x}");
-        assert!(walk.skipped.iter().any(|s| s.contains(&damaged)), "{damaged:?} not said: {:?}", walk.skipped);
-    }
     assert_eq!(walk.arenas.len(), 3, "the main arena and two thread arenas");
-    assert_eq!(walk.arenas.iter().filter(|a| !a.heaps.is_empty()).count(), 1, "the arena not damaged, walked");
+    for at in &changed {
+        let damaged = format!("from {at:#x} on: it is damaged there");
+        assert!(walk.skipped.iter().any(|s| s.contains(&damaged)), "{damaged:?} not said: {:?}", walk.skipped);
+        let last = walk.chunks.iter().find(|c| c.addr + c.size == *at).expect("the chunk before the damage");
+        assert_eq!((blocks.get(&last.block()), last.state), (Some(&last.usable()), ChunkState::InUse));
+        assert!(walk.arenas.iter().any(|a| a.heaps.iter().any(|h| h.1 == *at)), "what was walked of {at:#x}'s arena");
+    }
+    assert_eq!(walk.skipped.len(), changed.len(), "the arena not damaged, walked whole: {:?}", walk.skipped);
     // The program lives on, and puts its heap back.
     writeln!(stdin, "restore").expect("asking heap-cases to put its heap back");
     next_line(&lines, "restored");
