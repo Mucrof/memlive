@@ -60,9 +60,10 @@ fn launch(program: &str, args: &[&str], tunables: &str) -> Running {
 }
 
 /// Every block held is a chunk in use of its usable size, nothing was left
-/// out, and every cache has its thread.
+/// out, malloc's parameters were found, and every cache has its thread.
 fn check(walk: &HeapWalk, blocks: &BTreeMap<u64, u64>) {
     assert!(walk.skipped.is_empty(), "parts not walked: {:?}", walk.skipped);
+    assert!(walk.params.is_some(), "malloc's parameters were not found");
     let chunks: BTreeMap<u64, (u64, ChunkState)> =
         walk.chunks.iter().map(|c| (c.block(), (c.usable(), c.state))).collect();
     for (&addr, &usable) in blocks {

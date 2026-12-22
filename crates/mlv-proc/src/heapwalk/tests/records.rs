@@ -68,6 +68,12 @@ fn malloc_parameters_are_read() {
     assert_eq!((p.mmap_threshold, p.trim_threshold, p.top_pad), (0x20000, 0x20000, 0x20000));
     assert_eq!((p.mapped, p.mapped_limit, p.dynamic_threshold), (0, 65536, true));
     assert_eq!((p.sbrk_base, p.tcache_bins, p.tcache_max_bytes, p.tcache_count), (0xd9ed80, 64, 0x411, 16));
+    // After `realloc` of a block mapped on its own, once it is freed.
+    let mut resized = b.clone();
+    resized[88..96].copy_from_slice(&16u64.to_le_bytes());
+    resized[96..104].copy_from_slice(&0xdc010u64.to_le_bytes());
+    let p = parse_par(&resized, &GLIBC_2_43, 0x4b0720).expect("plausible");
+    assert_eq!((p.mapped_bytes, p.mapped_bytes_peak), (16, 0xdc010));
     // Read with 2.35's layout, the same bytes do not agree.
     assert!(parse_par(&b[..136], &GLIBC_2_35, 0).is_none());
     assert!(parse_par(&[0; 144], &GLIBC_2_43, 0).is_none(), "zeros are no mp_");

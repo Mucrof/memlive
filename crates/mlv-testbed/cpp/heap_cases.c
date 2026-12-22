@@ -15,8 +15,9 @@
  * not contiguous first: after its first allocation a page is mapped where the
  * brk heap would grow, so that glibc has to take mappings of its own instead.
  * With "mapped", it also holds blocks that glibc maps on their own, each beside
- * 1 MiB that the program mapped and wrote itself, and the kernel shows the first
- * one in two parts, since the program keeps a page of it out of core files.
+ * 1 MiB that the program mapped and wrote itself. The kernel shows the first
+ * one in two parts, since the program keeps a page of it out of core files, and
+ * the second is resized.
  * With "reserve=GIB", GIB GiB of memory are mapped read-write without reserving
  * swap for them and never touched, as sanitizers and some runtimes reserve
  * address space, and "reserved ADDRESS BYTES" is printed before "ready": the
@@ -147,8 +148,9 @@ static int map_blocks(void) {
         memset(m, 7, own);
         memset(mapped_blocks[i], 0xa5, 300000);
     }
+    mapped_blocks[1] = realloc(mapped_blocks[1], 500000);
     char *start = (char *)((unsigned long)mapped_blocks[0] & ~(unsigned long)(page - 1));
-    return madvise(start + page, page, MADV_DONTDUMP) == 0;
+    return mapped_blocks[1] && madvise(start + page, page, MADV_DONTDUMP) == 0;
 }
 
 /* With "tick": each ticking thread's longest time between two wakings,

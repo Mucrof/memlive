@@ -684,8 +684,9 @@ fn find_main_arena(
 
 /// `mp_` read with layout `l` from `b`, if its fields agree with each
 /// other: counts and their peaks, a threshold glibc would accept (at most
-/// half a thread arena's heap), mapped bytes in whole pages, cache
-/// settings within the layout's.
+/// half a thread arena's heap), cache settings within the layout's. The mapped
+/// bytes are whole pages, but for 16 bytes that glibc 2.43 counts too many each
+/// time it resizes a block it mapped on its own.
 pub(super) fn parse_par(b: &[u8], l: &Layout, addr: u64) -> Option<MallocParams> {
     let int = |at: usize| i32::from_le_bytes(b[at..at + 4].try_into().expect("4 bytes"));
     let (n_mmaps, n_mmaps_max, max_n_mmaps, no_dyn) =
@@ -716,8 +717,8 @@ pub(super) fn parse_par(b: &[u8], l: &Layout, addr: u64) -> Option<MallocParams>
         && (no_dyn == 0 || no_dyn == 1)
         && p.mmap_threshold <= HEAP_MAX / 2
         && p.mapped_bytes <= p.mapped_bytes_peak
-        && p.mapped_bytes.is_multiple_of(4096)
-        && p.mapped_bytes_peak.is_multiple_of(4096)
+        && p.mapped_bytes.is_multiple_of(16)
+        && p.mapped_bytes_peak.is_multiple_of(16)
         && (1..=l.tcache_bins as u64).contains(&p.tcache_bins)
         && p.tcache_count <= u64::from(u16::MAX)
         && p.arena_test >= 1
