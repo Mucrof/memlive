@@ -2805,6 +2805,9 @@ impl Heap {
                     owner.freed_by_others += 1;
                 }
                 self.threads.entry(freer).or_default().frees_done += 1;
+                // What the thread allocated before is no longer its last.
+                self.last_blocks.remove(&tid);
+                self.count_lifetime(addr, Allocation { size, born_ns: ts, tid, stack }, freer, freed_at);
             }
             return;
         }
@@ -3019,6 +3022,12 @@ impl Heap {
             owner.freed_by_others += 1;
             self.threads.entry(tid).or_default().frees_done += 1;
         }
+        self.count_lifetime(addr, al, tid, ts);
+    }
+
+    /// Counts how long the block `al` at `addr` lived, which `tid` freed at
+    /// `ts`, and whether it was temporary.
+    fn count_lifetime(&mut self, addr: u64, al: Allocation, tid: u32, ts: u64) {
         // Its thread's last allocation, freed by that thread before it
         // allocated again. Another thread may have freed that one and been
         // given its address.
@@ -3037,7 +3046,8 @@ impl Heap {
 
     /// Pairs a late free of `addr` at `ts` with the block it frees, if an
     /// eviction or an unmap took it out of the heap before. Its bytes were
-    /// counted as freed then; what is left is who freed it.
+    /// counted as freed then; what is left is who freed it, and how long it
+    /// lived.
     fn pair_late_free(&mut self, addr: u64, tid: u32, ts: u64) -> bool {
         let al = if let Some(al) = self.evictions.take(addr, ts) {
             self.inferred_frees -= 1;
@@ -3051,6 +3061,7 @@ impl Heap {
             self.threads.entry(al.tid).or_default().freed_by_others += 1;
         }
         self.threads.entry(tid).or_default().frees_done += 1;
+        self.count_lifetime(addr, al, tid, ts);
         true
     }
 
@@ -3496,6 +3507,34 @@ mod tests {
         h.alloc(0x2000, 16, 1, WALKED, 3_000_000);
         h.free(0x2000, None, 1, 4_000_000);
         assert!(!h.lifetimes().contains_key(&WALKED));
+    }
+
+    /// A block lived as long as it did, whether its free comes in time, or after
+    /// a newer block took its place, its memory was unmapped, or before its own
+    /// allocation.
+    #[test]
+    fn blocks_told_late_are_counted_by_how_long_they_lived() {
+        let mut h = Heap::default();
+        // How many blocks of stack 7 were freed, lived 3 µs, and were temporary.
+        let lived = |h: &Heap| {
+            let l = h.lifetimes()[&7];
+            (l.count(), l.buckets[Lifetimes::bucket(3_000)], l.temporary)
+        };
+        h.alloc(0x1000, 16, 1, 7, 10_000);
+        h.alloc(0x1000, 16, 2, 8, 14_000);
+        h.free(0x1000, None, 1, 13_000);
+        assert_eq!(lived(&h), (1, 1, 1));
+        h.alloc(0x20_0000, 300 << 10, 1, 7, 20_000);
+        h.forget_range(0x20_0000, 0x30_0000, 24_000);
+        h.free(0x20_0000, None, 1, 23_000);
+        assert_eq!(lived(&h), (2, 2, 2));
+        // Thread 1 allocated it after another, which is then no longer its last.
+        h.alloc(0x3000, 16, 1, 9, 30_000);
+        h.free(0x4000, None, 2, 34_000);
+        h.alloc(0x4000, 16, 1, 7, 31_000);
+        h.free(0x3000, None, 1, 35_000);
+        assert_eq!(lived(&h), (3, 3, 2));
+        assert_eq!((h.lifetimes()[&9].count(), h.lifetimes()[&9].temporary), (1, 0));
     }
 
     #[test]
