@@ -4,7 +4,7 @@
 //! said not to be recorded.
 #![cfg(feature = "collect")]
 
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -160,14 +160,45 @@ fn a_crash_that_cannot_be_saved_is_no_success() {
     assert!(said.contains(&format!("To replay it: memlive replay {}\n", hidden.display())), "{said}");
     assert!(holds_a_crash(&hidden), "{said}");
 
-    // The next flight recorder clears away what others left unfinished, but
-    // this was kept on purpose.
+    // The next flight recorder deletes a file in which nothing can be read, but
+    // this one was kept on purpose.
     std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o1777)).unwrap();
     let left = dir.0.join(".crash.mlvr.rolling-4194304");
     std::fs::write(&left, b"cut short").unwrap();
+    // Both files are of the same user: memlive leaves those of others alone.
+    std::os::unix::fs::chown(&left, Some(hidden.metadata().unwrap().uid()), None).unwrap();
     let (done, said) = ended(record(&["--keep-last", "30s"], &output, &["true"]));
     assert!(done && said.contains("nothing was saved, because no trigger fired"), "{said}");
     assert!(hidden.exists() && !left.exists(), "{:?}", dir.files());
+}
+
+/// A flight recorder that is killed cannot save anything, but its hidden file has
+/// the last minutes. The next one with the same output keeps that file as a save.
+#[test]
+fn what_a_killed_flight_recorder_recorded_is_kept() {
+    let dir = Dir::new("killed");
+    let (output, go) = (dir.0.join("crash.mlvr"), dir.0.join("go"));
+    let script = format!("until [ -e {} ]; do sleep 0.05; done", go.display());
+    let mut memlive = record(&["--keep-last", "30s"], &output, &["sh", "-c", &script]);
+    let killed = memlive.0.as_mut().unwrap();
+    let hidden = dir.0.join(format!(".crash.mlvr.rolling-{}", killed.id()));
+    wait_until("it records", || Reader::open(&hidden).is_ok_and(|r| Player::new(r).total_events() > 0));
+    killed.kill().unwrap();
+    killed.wait().unwrap();
+    // Its program goes on without it, and ends now.
+    std::fs::write(&go, b"").unwrap();
+
+    let (done, said) = ended(record(&["--keep-last", "30s"], &output, &["true"]));
+    let kept = format!(
+        "an earlier flight recorder was killed, but the last part that it recorded is in {0}. Its index is missing. To \
+         repair it: memlive repair {0}\n",
+        output.display()
+    );
+    assert!(done && said.contains(&kept), "{said}");
+    let next = dir.0.join("crash-2.mlvr");
+    assert!(said.contains(&format!("saves them to {} (", next.display())), "{said}");
+    assert_eq!(Reader::open(&output).unwrap().header().target_name, "sh");
+    assert_eq!(dir.files(), ["crash.mlvr", "go"]);
 }
 
 /// Where the flight recorder cannot write, it says so and blames no file

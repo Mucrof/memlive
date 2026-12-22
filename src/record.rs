@@ -80,29 +80,44 @@ fn rolling_path(output: &Path) -> PathBuf {
     output.with_file_name(format!(".{name}.rolling-{}", std::process::id()))
 }
 
-/// Deletes the rolling files that flight recorders killed before they could
-/// clean up left next to `output`: those whose memlive is gone. One that is
-/// closed properly was kept on purpose (see [`keep_rolling_file`]).
-fn remove_stale_rolling_files(output: &Path) {
+/// Takes care of the rolling files that flight recorders left next to `output`
+/// because they were killed, or the machine went down. The minutes before that
+/// are saved nowhere else: a file that can be read gets the name of a save, and
+/// the user is told. One that holds nothing is deleted. One that is closed
+/// properly was kept on purpose (see [`keep_rolling_file`]), and one that is
+/// another user's is not touched.
+#[cfg(feature = "collect")]
+fn take_over_rolling_files(output: &Path) {
+    use std::os::unix::fs::MetadataExt;
     let name = output.file_name().map_or_else(|| "recording".into(), |n| n.to_string_lossy().into_owned());
     let prefix = format!(".{name}.rolling-");
     let dir = output.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    // SAFETY: geteuid has no preconditions.
+    let user = invoking_user().map_or_else(|| unsafe { libc::geteuid() }, |(uid, _)| uid);
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
-        let file = entry.file_name().to_string_lossy().into_owned();
+        let (file, path) = (entry.file_name().to_string_lossy().into_owned(), entry.path());
         let Some(Ok(owner)) = file.strip_prefix(&prefix).map(str::parse::<u32>) else { continue };
-        if is_stale(&entry.path(), owner) && !mlv_format::file::is_closed(&entry.path()) {
-            let _ = std::fs::remove_file(entry.path());
+        let own = entry.metadata().is_ok_and(|m| m.is_file() && m.uid() == user);
+        if !own || !is_stale(&path, owner) || mlv_format::file::is_closed(&path) {
+            continue;
+        }
+        if Reader::open(&path).is_ok_and(|r| !r.chunks().is_empty()) {
+            say!("an earlier flight recorder was killed, but {}", keep_rolling_file(&path, output));
+        } else {
+            let _ = output::as_owner(invoking_user(), || std::fs::remove_file(&path));
         }
     }
 }
 
 /// Gives the flight recorder's rolling file the name of a save, the first
 /// that is free, and says where it is: it holds the end of the session, which
-/// is saved nowhere else once a save failed, or once recording `stopped`. A
-/// second name for the file takes no room, which a copy may not have had.
+/// is saved nowhere else once a save failed, once recording stopped, or once
+/// memlive was killed. A second name for the file takes no room, which a copy
+/// may not have had.
 #[cfg(feature = "collect")]
-fn keep_rolling_file(rolling: &Path, output: &Path, stopped: Option<&anyhow::Error>) -> String {
+fn keep_rolling_file(rolling: &Path, output: &Path) -> String {
+    let closed = mlv_format::file::is_closed(rolling);
     let renamed = output::as_owner(invoking_user(), || {
         let mut n = 1;
         loop {
@@ -122,9 +137,10 @@ fn keep_rolling_file(rolling: &Path, output: &Path, stopped: Option<&anyhow::Err
         }
     };
     let path = path.display();
-    match stopped.and_then(|e| e.chain().find_map(|c| c.downcast_ref::<mlv_format::Stopped>())) {
-        Some(s) if !s.ended => format!("{whole}. Its index is missing. To repair it: memlive repair {path}"),
-        _ => format!("{whole}. To replay it: memlive replay {path}"),
+    if closed {
+        format!("{whole}. To replay it: memlive replay {path}")
+    } else {
+        format!("{whole}. Its index is missing. To repair it: memlive repair {path}")
     }
 }
 
@@ -169,7 +185,7 @@ pub(super) fn record(
     // The flight recorder rolls in a file next to where it saves.
     let rolling = flight.as_ref().map(|_| rolling_path(path));
     if rolling.is_some() {
-        remove_stale_rolling_files(path);
+        take_over_rolling_files(path);
         check_rolling_file(path)?;
     } else {
         check_recording_path(path)?;
@@ -371,7 +387,7 @@ pub(super) fn record(
             }
             all_saved = finished.is_ok() && load(&stats.saves_failed) == 0;
             if finished.is_err() || stats.unsaved.load(std::sync::atomic::Ordering::Relaxed) {
-                say!("flight recorder: {}", keep_rolling_file(rolling, path, finished.as_ref().err()));
+                say!("flight recorder: {}", keep_rolling_file(rolling, path));
             } else {
                 let _ = output::as_owner(invoking_user(), || std::fs::remove_file(rolling));
             }
@@ -795,19 +811,20 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (rolling, output) = (dir.join(".c.mlvr.rolling-7"), dir.join("c.mlvr"));
         std::fs::write(&output, b"an earlier crash").unwrap();
-        std::fs::write(&rolling, b"the window").unwrap();
-        let said = keep_rolling_file(&rolling, &output, None);
+        let window = mlv_format::Writer::create(&rolling, &Header::default(), WriterConfig::default()).unwrap();
+        window.finish().unwrap();
+        let window = std::fs::read(&rolling).unwrap();
+        let said = keep_rolling_file(&rolling, &output);
         let kept = dir.join("c-2.mlvr");
         let expected =
             format!("the last part that it recorded is in {0}. To replay it: memlive replay {0}", kept.display());
         assert_eq!(said, expected);
-        assert_eq!(std::fs::read(&kept).unwrap(), b"the window");
+        assert_eq!(std::fs::read(&kept).unwrap(), window);
         assert_eq!(std::fs::read(&output).unwrap(), b"an earlier crash");
         assert!(!rolling.exists());
-        // Recording stopped, and its end could not be written either.
-        std::fs::write(&rolling, b"the window").unwrap();
-        let stopped = anyhow::Error::new(mlv_format::Stopped::default()).context("recording stopped");
-        let said = keep_rolling_file(&rolling, &output, Some(&stopped));
+        // The end of the file could not be written either.
+        std::fs::write(&rolling, &window[..window.len() - 1]).unwrap();
+        let said = keep_rolling_file(&rolling, &output);
         let kept = dir.join("c-3.mlvr").display().to_string();
         assert!(said.ends_with(&format!(". Its index is missing. To repair it: memlive repair {kept}")), "{said}");
         std::fs::remove_dir_all(&dir).unwrap();
