@@ -200,9 +200,11 @@ impl HeapEnd {
                         at(ts)
                     )
                 }
-                None => format!("{} of the heap were lost, so these numbers may be wrong", {
-                    model.ledger().lost_since(Layer::Heap)
-                }),
+                None => {
+                    let lost = model.ledger().lost_since(Layer::Heap);
+                    let were = if lost.starts_with("1 ") && !lost.contains(" and ") { "was" } else { "were" };
+                    format!("{lost} of the heap {were} lost, so these numbers may be wrong")
+                }
             });
         }
         end.replaced(model, at);
@@ -684,9 +686,11 @@ peak: 76.2 KiB live at +3.700s; 13 allocations, 0 frees";
             assert_eq!(after(false, before, None), (vec![TRACED.to_string(), unknown(&why)], false));
         }
         // A trace with holes knows no more than the blocks it saw.
-        let lost = Body::Lost { loss: mlv_core::Loss::AgentRing, count: 12 };
-        let doubt = "12 records of the heap were lost, so these numbers may be wrong".to_string();
-        assert_eq!(after(true, vec![lost], None), (vec![TRACED.to_string(), doubt], false));
+        for (count, were) in [(12, "12 records of the heap were"), (1, "1 record of the heap was")] {
+            let lost = Body::Lost { loss: mlv_core::Loss::AgentRing, count };
+            let doubt = format!("{were} lost, so these numbers may be wrong");
+            assert_eq!(after(true, vec![lost], None), (vec![TRACED.to_string(), doubt], false));
+        }
         // Nor does a recording of some of the blocks.
         let recorded = "every recorded block was freed; no leak scan: SIGTERM ended it".to_string();
         assert_eq!(after(false, vec![], Some("blocks of at least 1.0 MiB")), (vec![recorded], false));

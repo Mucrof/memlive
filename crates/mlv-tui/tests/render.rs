@@ -531,7 +531,7 @@ fn traced_heaps_show_sites_blocks_and_unknown_memory() {
     assert!(screen.contains("Cache::grow(unsigned long)") && screen.contains("4.0K"), "the Sites tab");
     app.tab = Tab::Stats;
     let screen = render(&mut app, 140, 30);
-    assert!(screen.contains("main arena (brk heap) *"), "the Stats tab");
+    assert!(screen.contains("main arena ([heap]) *"), "the Stats tab");
 }
 
 /// A cell is the site's that holds the most bytes in it, not the largest
@@ -668,7 +668,7 @@ fn the_stats_tab_tells_overhead_from_free_memory() {
         app.tab = Tab::Stats;
         let screen = render(app, w, 40);
         let row = screen.lines().find(|l| l.contains("main arena")).unwrap_or_else(|| panic!("{screen}"));
-        (row.trim_matches('│').split_whitespace().skip(4).collect::<Vec<_>>().join(" "), screen)
+        (row.trim_matches('│').split_whitespace().skip(3).collect::<Vec<_>>().join(" "), screen)
     };
     let mut app = with_blocks_that_stay(24, 32);
     let (row_text, screen) = row(&mut app, 120);
@@ -1045,7 +1045,7 @@ fn a_heap_walk_turns_unknown_memory_into_blocks_and_free_chunks() {
     app.tab = Tab::Stats;
     let screen = render(&mut app, 140, 30);
     assert!(screen.contains("heap walk at +") && screen.contains(" 1 block from before tracing,"));
-    assert!(screen.contains("main arena (brk heap) ") && !screen.contains("main arena (brk heap) *"), "complete");
+    assert!(screen.contains("main arena ([heap]) ") && !screen.contains("main arena ([heap]) *"), "complete");
 }
 
 /// The minimap: braille dots for the whole address space under the inspector,

@@ -136,8 +136,8 @@ const SHOWN: &[(&str, &[&[Seen]])] = &[
         "arenas",
         &[
             &[Text("in 200 blocks")],
-            &[Text("threads · 1"), Text("brk")],
-            &[Text("threads · 4"), Text("brk")],
+            &[Text("threads · 1"), Text("main arena")],
+            &[Text("threads · 4"), Text("main arena")],
             &[Text("main a"), Text("391.5K"), Text("390.6K")],
             &[Text("in 203 blocks"), Text("0B")],
         ],

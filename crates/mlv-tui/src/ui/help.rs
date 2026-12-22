@@ -33,7 +33,13 @@ fn session_lines(app: &App) -> Vec<Line<'static>> {
     };
     lines.push(field("data from", method));
     if !app.target.residency.is_empty() {
-        lines.push(field("pages in RAM", app.target.residency.clone()));
+        let pages = match app.target.residency.as_str() {
+            // The names of the two methods say little alone.
+            "PAGEMAP_SCAN" => "read with PAGEMAP_SCAN",
+            "pagemap read (slow fallback)" => "read from the pagemap file, which is slower than PAGEMAP_SCAN",
+            other => other,
+        };
+        lines.push(field("pages in RAM", pages.to_string()));
     }
     let heap = app.view().heap();
     lines.push(field(
@@ -69,7 +75,9 @@ fn session_lines(app: &App) -> Vec<Line<'static>> {
             (None, None, None) => format!("{}: complete", layer.name()),
         });
     }
-    lines.push(field("layers", if states.is_empty() { "all complete".to_string() } else { states.join(" · ") }));
+    if !states.is_empty() {
+        lines.push(field("affected", states.join(" · ")));
+    }
     let lost = ledger.losses().iter().map(|(loss, t)| loss.told(t.count));
     let missing = missing_events(ledger).map(|events| format!("{events} missing, because the recording is damaged"));
     let mut lost: Vec<String> = lost.chain(missing).collect();

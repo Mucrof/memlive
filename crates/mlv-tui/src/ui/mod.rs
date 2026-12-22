@@ -531,7 +531,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
             PromptKind::Goto if narrow => "go to (address or name): ".into(),
             PromptKind::Goto => "go to (hex address, mapping, function or variable): ".into(),
             PromptKind::Granularity if narrow => "bytes per cell: ".into(),
-            PromptKind::Granularity => "bytes per cell (4K … 64G, power of two): ".into(),
+            PromptKind::Granularity => "bytes per cell (a power of two, from 1 to 64G): ".into(),
             PromptKind::Search if narrow => "search (name, size, tid N, \"text\", x:ff, =42): ".into(),
             PromptKind::Search => "search (name; size 1K-4K, >1M; tid N; contents \"text\", x:de ad, =42): ".into(),
             PromptKind::EventFilter => "show only events: ".into(),

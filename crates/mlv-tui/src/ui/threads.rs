@@ -125,7 +125,7 @@ pub(super) fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
             let arena = match arenas.get(&t.tid) {
                 Some(&(id, share)) => {
                     let name = match id {
-                        mlv_core::arena::ArenaId::Main => "brk".to_string(),
+                        mlv_core::arena::ArenaId::Main => "main arena".to_string(),
                         mlv_core::arena::ArenaId::At(base) => format!("{base:x}"),
                         mlv_core::arena::ArenaId::OnTheirOwn => "own maps".to_string(),
                     };

@@ -290,11 +290,11 @@ fn watch_sharing(
                 if !said {
                     said = true;
                     let text = match (sc.counts(), capped) {
-                        (false, _) => "sharing: without root, memlive only sees whether a page is shared, not how \
-                                       many mappings share it"
+                        (false, _) => "without root, memlive only sees whether a page is shared, not how many \
+                                       mappings share it"
                             .to_string(),
                         (true, true) => format!(
-                            "sharing: there are more than {} MiB of RAM in view, so memlive only checks the first part",
+                            "there are more than {} MiB of RAM in view, so memlive only checks the first part",
                             (MAX_PAGES * PAGE_SIZE) >> 20
                         ),
                         (true, false) => String::new(),

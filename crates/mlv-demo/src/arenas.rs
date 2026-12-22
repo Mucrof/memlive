@@ -15,8 +15,8 @@ pub const SCENARIO: Scenario = Scenario {
             ends: Ends::Done(|app| app.tab == Tab::Threads),
         },
         Step {
-            hint: "The thread got its memory from the main arena. It is called brk here, and it's the same as \
-                   [heap]. Press `;` and three more threads will start.",
+            hint: "The thread got its memory from the main arena, which is the mapping called [heap]. Press `;` and \
+                   three more threads will start.",
             view: View::Tab(Tab::Threads),
             ends: Ends::Act,
         },

@@ -35,7 +35,7 @@ pub enum ArenaId {
 impl ArenaId {
     pub fn label(self) -> String {
         match self {
-            ArenaId::Main => "main arena (brk heap)".to_string(),
+            ArenaId::Main => "main arena ([heap])".to_string(),
             ArenaId::At(base) => format!("arena at {base:#x}"),
             ArenaId::OnTheirOwn => "blocks mapped separately".to_string(),
         }

@@ -634,7 +634,14 @@ pub fn site_rows_with(
     }
     rows.sort_by(|a, b| {
         if sort == SiteSort::GrowthRate {
-            let key = |r: &SiteRow| r.trend.map_or((false, f64::MIN), |t| (t.only_grows, t.rate));
+            // One without history enough for a trend may be growing: it comes
+            // before those that are known not to.
+            let key = |r: &SiteRow| match r.trend {
+                Some(t) if t.only_grows => (3, t.rate),
+                Some(t) if t.rate > 0.0 => (2, t.rate),
+                None => (1, r.live_bytes as f64),
+                Some(t) => (0, t.rate),
+            };
             let (ka, kb) = (key(a), key(b));
             return kb.0.cmp(&ka.0).then(kb.1.total_cmp(&ka.1)).then_with(|| a.name.cmp(&b.name));
         }
@@ -1039,6 +1046,22 @@ mod tests {
         let paths = site_paths(m.heap(), None, "make_buffer(int)", SiteSort::Live);
         let got: Vec<_> = paths.iter().map(|p| (p.callers.join(" < "), p.live_bytes, p.cut)).collect();
         assert_eq!(got, [("parse < main".to_string(), 64, false), ("parse < main < …".to_string(), 32, true)]);
+    }
+
+    /// Sorted by growth rate, a site without history enough for a trend stands
+    /// above those known not to grow: it may be the one that does.
+    #[test]
+    fn a_young_site_stands_above_those_that_do_not_grow() {
+        let mut events = Vec::new();
+        for (id, name, size) in [(1, "cache", 4096), (2, "young", 64), (3, "leak", 32), (4, "younger", 32)] {
+            events.extend(stack(id, &[name, "main"]));
+            events.push((1, Body::Alloc { addr: 0x1000 * u64::from(id), size, stack: id }));
+        }
+        let m = traced(events);
+        let trend = |only_grows, rate| Trend { only_grows, rate };
+        let trends = Trends::from([("cache".into(), trend(false, 0.0)), ("leak".into(), trend(true, 3.0))]);
+        let rows = site_rows_with(m.heap(), None, SiteSort::GrowthRate, Some(&trends));
+        assert_eq!(rows.iter().map(|r| &*r.name).collect::<Vec<_>>(), ["leak", "young", "younger", "cache"]);
     }
 
     /// Counting a range from the heap's tallies finds what counting its

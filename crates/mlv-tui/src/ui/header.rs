@@ -151,7 +151,9 @@ fn second_line(app: &App, width: u16) -> (Line<'static>, Line<'static>) {
             ],
         );
         if app.following() && app.heap_rate > 0.0 {
-            part(6, vec![Span::styled(format!(" · {} calls/s", format_count(app.heap_rate)), dim())]);
+            let rate = format_count(app.heap_rate);
+            let calls = if rate == "1" { "call" } else { "calls" };
+            part(6, vec![Span::styled(format!(" · {rate} {calls}/s"), dim())]);
         }
         part(2, vec![Span::styled(cost_text(app), dim())]);
     }

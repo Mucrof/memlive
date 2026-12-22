@@ -45,10 +45,11 @@ fn trend_cell(series: Option<&crate::history::SiteSeries>, playhead: u64, trend:
 }
 
 /// The histogram of `l` in one line, from its shortest lifetimes to its
-/// longest, with the median and the temporary allocations of `allocs`.
-fn lifetime_line(l: &Lifetimes, allocs: u64) -> Line<'static> {
+/// longest, with the median and the temporary allocations of `allocs`: those of
+/// a site or a call path, as `of` says.
+fn lifetime_line(of: &str, l: &Lifetimes, allocs: u64) -> Line<'static> {
     let Some(median) = l.median_bucket() else {
-        return Line::styled(" lifetimes: no block has been freed yet", dim());
+        return Line::styled(format!(" lifetimes: no block of the selected {of} has been freed yet"), dim());
     };
     let first = l.buckets.iter().position(|&b| b > 0).unwrap_or(0);
     let last = l.buckets.iter().rposition(|&b| b > 0).unwrap_or(first);
@@ -269,8 +270,8 @@ pub(super) fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
     app.sites.chosen.note(selected, row, places.first, places.drawn(&lines).iter().map(SitesThing::of).collect());
     app.sites.selected = row;
     let lifetimes = match lines.get(row.min(lines.len().saturating_sub(1))) {
-        Some(SitesLine::Site(r)) => Some(lifetime_line(&r.lifetimes, r.allocs)),
-        Some(SitesLine::Path { path, .. }) => Some(lifetime_line(&path.lifetimes, path.allocs)),
+        Some(SitesLine::Site(r)) => Some(lifetime_line("site", &r.lifetimes, r.allocs)),
+        Some(SitesLine::Path { path, .. }) => Some(lifetime_line("call path", &path.lifetimes, path.allocs)),
         None => None,
     };
     if let Some(line) = lifetimes {

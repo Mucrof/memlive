@@ -339,7 +339,8 @@ From top to bottom:
   - the size of a cell;
   - the memory in RAM (RSS), split into anonymous, file and shared memory, its
     peak, the swapped memory, the virtual size, and the numbers of mappings and
-    threads;
+    threads. These are the kernel's figures for the whole process, so they
+    include the memory that memlive's agent uses in it;
   - the color mode, where the data comes from, and what tracing costs the program
     for each call;
   - `drift`, with eBPF: every two seconds, memlive compares its map with `/proc`.

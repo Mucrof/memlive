@@ -31,7 +31,7 @@ styles, 256 colors:
 02| 1 Map  2 Mappings  3 Sites  4 Threads  5 Events  6 Stats  7 Malloc  8 Help
   24  7a69×69 abf8×6 7a69×5
   256 7a69×69 abf8×6 7a69×5
-03|┌ help · lines 1–14 of 375 · j/k PgUp/PgDn scroll · ? Esc back ────────────────┐
+03|┌ help · lines 1–14 of 374 · j/k PgUp/PgDn scroll · ? Esc back ────────────────┐
   24  50a4×80
   256 50a4×80
 04|│This session                                                                  │
@@ -40,42 +40,42 @@ styles, 256 colors:
 05|│  data from      eBPF                                                         │
   24  50a4×1 4149×17 d245×61 50a4×1
   256 50a4×1 4149×17 d245×61 50a4×1
-06|│  pages in RAM   PAGEMAP_SCAN                                                 │
+06|│  pages in RAM   read with PAGEMAP_SCAN                                       │
   24  50a4×1 4149×17 d245×61 50a4×1
   256 50a4×1 4149×17 d245×61 50a4×1
 07|│  allocations    traced since +2.0s                                           │
   24  50a4×1 4149×17 d245×61 50a4×1
   256 50a4×1 4149×17 d245×61 50a4×1
-08|│  layers         all complete                                                 │
+08|│  losses         none                                                         │
   24  50a4×1 4149×17 d245×61 50a4×1
   256 50a4×1 4149×17 d245×61 50a4×1
-09|│  losses         none                                                         │
+09|│  messages       none                                                         │
   24  50a4×1 4149×17 d245×61 50a4×1
   256 50a4×1 4149×17 d245×61 50a4×1
-10|│  messages       none                                                         │
-  24  50a4×1 4149×17 d245×61 50a4×1
-  256 50a4×1 4149×17 d245×61 50a4×1
-11|│                                                                              │
+10|│                                                                              │
   24  50a4×1 d245×78 50a4×1
   256 50a4×1 d245×78 50a4×1
-12|│Reading the map                                                               │
+11|│Reading the map                                                               │
   24  50a4×1 3e3c×15 d245×63 50a4×1
   256 50a4×1 3e3c×15 d245×63 50a4×1
-13|│  Each row of the map starts at the address on the left. Each cell stands for │
+12|│  Each row of the map starts at the address on the left. Each cell stands for │
   24  50a4×1 d245×78 50a4×1
   256 50a4×1 d245×78 50a4×1
-14|│  a small piece of memory; the map's title says how big. Long stretches with  │
+13|│  a small piece of memory; the map's title says how big. Long stretches with  │
   24  50a4×1 d245×78 50a4×1
   256 50a4×1 d245×78 50a4×1
-15|│  nothing to show are folded into one ┄ line: unmapped memory, reserved       │
+14|│  nothing to show are folded into one ┄ line: unmapped memory, reserved       │
   24  50a4×1 d245×78 50a4×1
   256 50a4×1 d245×78 50a4×1
-16|│  memory, and memory that belongs to memlive. A cell tells you three things:  │
+15|│  memory, and memory that belongs to memlive. A cell tells you three things:  │
   24  50a4×1 d245×78 50a4×1
   256 50a4×1 d245×78 50a4×1
-17|│    color  What kind of memory it is. Press c to color the map by something   │
+16|│    color  What kind of memory it is. Press c to color the map by something   │
   24  50a4×1 4149×11 d245×67 50a4×1
   256 50a4×1 4149×11 d245×67 50a4×1
+17|│           else, such as permissions, file or allocation site.                │
+  24  50a4×1 d245×78 50a4×1
+  256 50a4×1 d245×78 50a4×1
 18|└──────────────────────────────────────────────────────────────────────────────┘
   24  50a4×80
   256 50a4×80

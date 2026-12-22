@@ -895,13 +895,15 @@ fn entry(p: &Process, shown: bool, moment: Option<Moment>) -> Vec<Span<'static>>
     let app = &p.app;
     let (glyph, color) = STATES[state(p, moment)];
     let t = &app.target;
+    // A child has its parent's name until it executes another program.
+    let child = if t.parent.is_some() { " (child)" } else { "" };
     let name = ui::clip(&t.name, 20);
     let style =
         if shown { Style::new().fg(Color::White).add_modifier(Modifier::BOLD | Modifier::UNDERLINED) } else { dim() };
     vec![
         Span::raw(" "),
         Span::styled(glyph, Style::new().fg(color)),
-        Span::styled(format!(" {} {name} ", t.pid), style),
+        Span::styled(format!(" {} {name}{child} ", t.pid), style),
     ]
 }
 
