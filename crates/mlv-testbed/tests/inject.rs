@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use common::{Pipeline, snapshot};
 use mlv_core::{Body, Message, Model};
-use mlv_testkit::{Need, built, built_part, skip};
+use mlv_testkit::{Need, built, built_part, skip, skip_part};
 use mlv_trace::agent::{Agent, AgentConfig};
 
 const SITES: [&str; 5] = ["make_node", "make_buffer", "make_vector", "make_string", "grow_block"];
@@ -3214,6 +3214,93 @@ fn a_thread_inside_a_malloc_library_is_not_chosen_for_the_calls() {
     drop(reader);
     wait_for(&lines, "allocated");
     assert!(runs(pid), "the program ended");
+}
+
+/// Says "ready" and waits in the system call that its argument names, for
+/// ever. Says "unsupported" if the kernel does not have it.
+const WAITER: &str = r#"
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <linux/io_uring.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/file.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/un.h>
+#include <unistd.h>
+static char block[1 << 20];
+int main(int argc, char **argv) {
+    const char *how = argc > 1 ? argv[1] : "";
+    int two[2], of_a_file[2];
+    char file[32];
+    printf("ready\n");
+    fflush(stdout);
+    int memory = memfd_create("waiter", 0);
+    snprintf(file, sizeof file, "/proc/self/fd/%d", memory);
+    for (int i = 0; i < 2; i++) of_a_file[i] = open(file, O_RDWR);
+    if (!strcmp(how, "epoll_pwait2")) {
+        struct epoll_event event;
+        syscall(SYS_epoll_pwait2, epoll_create1(0), &event, 1, NULL, NULL, 8);
+    } else if (!strcmp(how, "io_uring_enter")) {
+        struct io_uring_params params = {0};
+        int ring = syscall(SYS_io_uring_setup, 4, &params);
+        syscall(SYS_io_uring_enter, ring, 0, 1, IORING_ENTER_GETEVENTS, NULL, 0);
+    } else if (!strcmp(how, "write")) {
+        if (pipe(two) == 0) while (write(two[1], block, sizeof block) > 0) {}
+    } else if (!strcmp(how, "sendto")) {
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, two) == 0) while (send(two[0], block, sizeof block, 0) > 0) {}
+    } else if (!strcmp(how, "connect")) {
+        struct sockaddr_un address = {.sun_family = AF_UNIX};
+        snprintf(address.sun_path + 1, sizeof address.sun_path - 1, "memlive-waiter-%d", getpid());
+        int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (bind(listener, (struct sockaddr *)&address, sizeof address) == 0 && listen(listener, 0) == 0)
+            while (connect(socket(AF_UNIX, SOCK_STREAM, 0), (struct sockaddr *)&address, sizeof address) == 0) {}
+    } else if (!strcmp(how, "flock")) {
+        for (int i = 0; i < 2; i++) flock(of_a_file[i], LOCK_EX);
+    } else if (!strcmp(how, "fcntl")) {
+        struct flock whole = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+        for (int i = 0; i < 2; i++) fcntl(of_a_file[i], F_OFD_SETLKW, &whole);
+    }
+    perror("unsupported");
+    pause();
+    return 0;
+}
+"#;
+
+/// The agent is loaded through a thread that waits in any of these calls, not
+/// only in the ones that most programs wait in: systemd's event loop waits in
+/// `epoll_pwait2`, and a program that writes to a pager in `write`. The program
+/// is traced with uprobes otherwise.
+#[test]
+fn a_thread_that_waits_in_any_call_is_chosen() {
+    if !able() {
+        return;
+    }
+    let Some(exe) = build("waiter", WAITER) else {
+        return skip(Need::Gcc, "gcc could not build the program");
+    };
+    let mut refused = Vec::new();
+    for how in ["epoll_pwait2", "io_uring_enter", "write", "sendto", "connect", "flock", "fcntl"] {
+        let mut cmd = Command::new(&exe);
+        cmd.arg(how);
+        let (child, _stdin, lines) = spawn(cmd);
+        assert_eq!(next_line(&lines), "ready");
+        let says_more = || lines.recv_timeout(Duration::from_millis(100));
+        if let Ok(said) = says_more() {
+            skip_part(Need::Kernel, format!("waiting in {how}: {said}"));
+            continue;
+        }
+        if let Err(e) = Agent::inject(child.0.id(), &AgentConfig::default()) {
+            refused.push(format!("{how}: {e:#}"));
+        }
+        // The wait goes on afterwards.
+        let after = says_more();
+        assert!(after.is_err() && runs(child.0.id()), "waiting in {how}, the program ended or said {after:?}");
+    }
+    assert!(refused.is_empty(), "{refused:#?}");
 }
 
 /// A child of the test: killed and reaped when dropped.

@@ -73,8 +73,8 @@
 //! stopped inside malloc, or holding that lock, would wait for itself for
 //! ever. [`Thread::at_safe_point`] accepts a thread only if:
 //!
-//! - it is blocked in a system call that waits ([`WAITS`]: reads, polls,
-//!   sleeps, lock waits). malloc's internal functions make such a call only
+//! - it is blocked in a system call that waits ([`WAITS`]: reads, writes,
+//!   polls, sleeps, waits for a lock). malloc's internal functions make such a call only
 //!   to wait for an arena's lock, in a function the caller lists to avoid;
 //! - its stack can be walked frame by frame to the outermost frame, as the
 //!   code's call frame information says ([`FrameRule`], which the caller
@@ -1817,10 +1817,12 @@ const SIGSETXID: i32 = 33;
 const BLOCKED: u64 = !(FAULTS | sig_bit(SIGSETXID));
 
 /// The system calls a thread may be blocked in to be chosen for the calls
-/// (see [`Thread::at_safe_point`]): those that wait, for input, for time,
-/// for a child or for a lock of the program's (`futex`).
+/// (see [`Thread::at_safe_point`]): those that wait, for input, for room to
+/// write, for time, for a child, or for a lock of the program's (`futex`) or on
+/// a file. A program whose threads all wait in another call is traced with
+/// uprobes, which cost it many times more.
 #[cfg(target_arch = "x86_64")]
-pub const WAITS: [i64; 28] = [
+pub const WAITS: [i64; 44] = [
     libc::SYS_read,
     libc::SYS_readv,
     libc::SYS_pread64,
@@ -1834,6 +1836,7 @@ pub const WAITS: [i64; 28] = [
     libc::SYS_pselect6,
     libc::SYS_epoll_wait,
     libc::SYS_epoll_pwait,
+    libc::SYS_epoll_pwait2,
     libc::SYS_nanosleep,
     libc::SYS_clock_nanosleep,
     libc::SYS_restart_syscall,
@@ -1849,9 +1852,24 @@ pub const WAITS: [i64; 28] = [
     libc::SYS_semtimedop,
     libc::SYS_mq_timedreceive,
     libc::SYS_io_getevents,
+    libc::SYS_io_uring_enter,
+    libc::SYS_write,
+    libc::SYS_writev,
+    libc::SYS_sendto,
+    libc::SYS_sendmsg,
+    libc::SYS_sendmmsg,
+    libc::SYS_sendfile,
+    libc::SYS_splice,
+    libc::SYS_connect,
+    libc::SYS_flock,
+    libc::SYS_fcntl,
+    libc::SYS_futex_waitv,
+    libc::SYS_semop,
+    libc::SYS_msgsnd,
+    libc::SYS_mq_timedsend,
 ];
 #[cfg(target_arch = "aarch64")]
-pub const WAITS: [i64; 24] = [
+pub const WAITS: [i64; 40] = [
     libc::SYS_read,
     libc::SYS_readv,
     libc::SYS_pread64,
@@ -1862,6 +1880,7 @@ pub const WAITS: [i64; 24] = [
     libc::SYS_ppoll,
     libc::SYS_pselect6,
     libc::SYS_epoll_pwait,
+    libc::SYS_epoll_pwait2,
     libc::SYS_nanosleep,
     libc::SYS_clock_nanosleep,
     libc::SYS_restart_syscall,
@@ -1876,6 +1895,21 @@ pub const WAITS: [i64; 24] = [
     libc::SYS_semtimedop,
     libc::SYS_mq_timedreceive,
     libc::SYS_io_getevents,
+    libc::SYS_io_uring_enter,
+    libc::SYS_write,
+    libc::SYS_writev,
+    libc::SYS_sendto,
+    libc::SYS_sendmsg,
+    libc::SYS_sendmmsg,
+    libc::SYS_sendfile,
+    libc::SYS_splice,
+    libc::SYS_connect,
+    libc::SYS_flock,
+    libc::SYS_fcntl,
+    libc::SYS_futex_waitv,
+    libc::SYS_semop,
+    libc::SYS_msgsnd,
+    libc::SYS_mq_timedsend,
 ];
 
 /// Signal `sig`'s bit in the kernel's set (`sig` from 1 to 64).
