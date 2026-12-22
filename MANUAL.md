@@ -815,7 +815,11 @@ load the agent through an open file that they inherit.
 **Programs that start other programs.** memlive gives its agent only to programs that it
 records. These are the program that you start, a program that takes its place (`exec`), and with
 `-f` its child processes. If such a program couldn't use the agent, because it uses musl for
-example, or an older glibc in a container, it runs without the agent.
+example, or an older glibc in a container, it runs without the agent. AppArmor, which many
+systems use, lets some programs (`tcpdump` for example) open only certain files. These programs
+load a copy of the agent that memlive keeps in memory. If a program prints
+`object ... from LD_PRELOAD cannot be preloaded`, it could not open the agent. Then the program
+runs normally, but memlive doesn't see its allocations.
 
 **The memory of the agent.** The agent writes its records into memory that it shares with
 memlive. The program has this memory too, so its RSS is a little larger than without memlive:

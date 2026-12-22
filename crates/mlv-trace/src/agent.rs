@@ -34,9 +34,9 @@ use mlv_core::heap::FastMap;
 use mlv_core::leaks::ExitScan;
 use mlv_core::{Body, Collector, Event, Layer, Layers, Loss, Message, Source};
 use mlv_ebpf_common::agent::{
-    ASAN_OPTION, DETACHED, ENV, FLAG_DROP_WHEN_FULL, FLAG_FOLLOW_FORKS, FLAG_FREE_STACKS, FLAG_TRACE_MAPPINGS,
-    FLAG_UNWIND, HEADER_BYTES, Header, Layout, MAGIC, MAX_FRAMES, Place, RECORD_HEADER_BYTES, RING_BROKEN, RING_FREE,
-    RING_RETIRED, RecordHeader, RingHeader, SILENT, SILENT_NS, VERSION,
+    ASAN_OPTION, CONFINED_BYTES, DETACHED, ENV, FLAG_DROP_WHEN_FULL, FLAG_FOLLOW_FORKS, FLAG_FREE_STACKS,
+    FLAG_TRACE_MAPPINGS, FLAG_UNWIND, HEADER_BYTES, Header, Layout, LibraryFile, MAGIC, MAX_FRAMES, Place,
+    RECORD_HEADER_BYTES, RING_BROKEN, RING_FREE, RING_RETIRED, RecordHeader, RingHeader, SILENT, SILENT_NS, VERSION,
 };
 use mlv_ebpf_common::{Record, kind};
 use mlv_proc::inject::{Arg, Thread, copy_fd};
@@ -98,6 +98,9 @@ pub struct AgentConfig {
     /// another returns such a stop as it does the exit, unless it holds
     /// [`mlv_proc::stop::WAIT_LOCK`].
     pub exit_scan: bool,
+    /// Give a program that memlive starts a descriptor of the agent's library,
+    /// because it cannot open the one on disk (see [`library_on_disk`]).
+    pub library_inherited: bool,
 }
 
 impl Default for AgentConfig {
@@ -119,6 +122,7 @@ impl Default for AgentConfig {
             // They cost 7 to 12% of the agent.
             free_stacks: true,
             exit_scan: false,
+            library_inherited: false,
         }
     }
 }
@@ -286,6 +290,8 @@ pub struct Agent {
     /// Where the program finds them.
     place: Place,
     library: Library,
+    /// See [`Library::copied`].
+    library_copy: Option<OwnedFd>,
     shared: Arc<Shared>,
     injected: Option<Injected>,
     /// See [`AgentConfig::exit_scan`].
@@ -310,6 +316,17 @@ impl std::error::Error for StillStopping {}
 /// How long memlive waits for that, on a busy machine.
 const STOPS_WITHIN: Duration = Duration::from_secs(2);
 
+/// The agent's library on disk, or the one that MEMLIVE_AGENT_LIBRARY names, for
+/// working on the agent. A program that memlive starts loads this file. If a profile
+/// of AppArmor keeps it from that, [`AgentConfig::library_inherited`] helps.
+pub fn library_on_disk() -> Option<PathBuf> {
+    if !built_in() {
+        return None;
+    }
+    let named = std::env::var_os("MEMLIVE_AGENT_LIBRARY").filter(|p| !p.is_empty());
+    named.and_then(|p| std::path::absolute(p).ok()).or_else(|| crate::library::path(LIBRARY))
+}
+
 /// Where the program finds the agent's library, and memlive's descriptor of it.
 enum Library {
     /// On disk (module `library`).
@@ -319,11 +336,9 @@ enum Library {
 }
 
 impl Library {
-    /// The library on disk, or the one that MEMLIVE_AGENT_LIBRARY names, for
-    /// working on the agent.
+    /// See [`library_on_disk`].
     fn on_disk() -> Option<Library> {
-        let named = std::env::var_os("MEMLIVE_AGENT_LIBRARY").filter(|p| !p.is_empty());
-        let path = named.map(PathBuf::from).or_else(|| crate::library::path(LIBRARY))?;
+        let path = library_on_disk()?;
         let file = std::fs::File::open(&path).ok()?;
         Some(Library::At(path, file.into()))
     }
@@ -352,6 +367,44 @@ impl Library {
         let (Library::At(_, file) | Library::Inherited(file, _)) = self;
         file
     }
+
+    /// The library on disk once more in memory, for programs that a profile of
+    /// AppArmor keeps from the file.
+    fn copied(&self) -> Option<OwnedFd> {
+        let Library::At(path, _) = self else { return None };
+        let library = std::fs::read(path).ok()?;
+        let copy = memfd(c"libmlv_agent.so").ok()?;
+        std::fs::File::from(copy.try_clone().ok()?).write_all(&library).ok()?;
+        seal(&copy, library.len() as u64, "the copy of the agent's library").ok()?;
+        Some(copy)
+    }
+}
+
+/// The directory where the kernel lists the profiles of AppArmor.
+const APPARMOR_PROFILES: &str = "/sys/kernel/security/apparmor/policy/profiles";
+
+/// The profiles in the directory `list` that confine their programs, as the agent
+/// gets them ([`Header::confined`]). An entry there is the profile's name and a
+/// number: `lsblk.53`. Many profiles only give their programs a name, and let them do
+/// everything.
+fn confining_profiles(list: &Path) -> Vec<u8> {
+    let mut names = Vec::new();
+    for profile in std::fs::read_dir(list).into_iter().flatten().flatten() {
+        let entry = profile.file_name();
+        let Some(number) = entry.as_bytes().iter().rposition(|c| *c == b'.') else { continue };
+        if std::fs::read(profile.path().join("mode")).is_ok_and(|mode| mode.trim_ascii() == b"unconfined") {
+            continue;
+        }
+        names.extend_from_slice(&entry.as_bytes()[..number]);
+        names.push(0);
+    }
+    names
+}
+
+/// What the agent is told of the file `fd` with its library.
+fn described(fd: &OwnedFd) -> Result<LibraryFile> {
+    let st = stat(fd).context("cannot look at the file of the agent's library")?;
+    Ok(LibraryFile { dev: st.st_dev, ino: st.st_ino, fd: fd.as_raw_fd(), _pad: 0 })
 }
 
 /// The version of glibc that `library` needs: 34 for 2.34.
@@ -402,7 +455,8 @@ impl Agent {
         // The program will have memlive's own limits.
         let cfg = &cfg.within(limits::room(std::process::id()));
         let [inherited, number] = mlv_proc::launch::high_numbers();
-        let library = match Library::on_disk() {
+        let on_disk = if cfg.library_inherited { None } else { Library::on_disk() };
+        let library = match on_disk {
             Some(library) => library,
             None => Library::in_memory(memfd(c"libmlv_agent.so")?, number)?,
         };
@@ -432,7 +486,14 @@ impl Agent {
                 .context("cannot set the size of the agent's rings");
         }
         let file = seal(&rings, len as u64, "the agent's rings")?;
-        let code = stat(library.file()).context("cannot look at the file of the agent's library")?;
+        let code = described(library.file())?;
+        let confining = confining_profiles(Path::new(APPARMOR_PROFILES));
+        let library_copy = if confining.is_empty() { None } else { library.copied() };
+        let code_copy = match (&library, &library_copy) {
+            (Library::Inherited(..), _) => code,
+            (Library::At(..), Some(copy)) => described(copy)?,
+            (Library::At(..), None) => LibraryFile::default(),
+        };
         let place = Place {
             dev: file.st_dev,
             ino: file.st_ino,
@@ -478,13 +539,20 @@ impl Agent {
             // One frame more than is kept: a stack that has it went deeper.
             h.max_frames = shared.cap + 1;
             h.sample_every = cfg.sample_every.max(1);
-            (h.library_dev, h.library_ino) = (code.st_dev, code.st_ino);
-            h.library_fd = library.file().as_raw_fd();
+            (h.library, h.library_copy) = (code, code_copy);
             h.library_glibc = glibc_needed(LIBRARY).unwrap_or(u32::MAX);
+            h.confined_len = match confining.len() {
+                len @ 0..=CONFINED_BYTES => {
+                    h.confined[..len].copy_from_slice(&confining);
+                    len as u32
+                }
+                _ => u32::MAX,
+            };
         }
         const _: () = assert!(HEADER_BYTES >= size_of::<Header>());
         let exit_scan = cfg.exit_scan;
-        Ok(Agent { rings, place, library, shared: Arc::new(shared), injected: None, exit_scan, pin: None })
+        let shared = Arc::new(shared);
+        Ok(Agent { rings, place, library, library_copy, shared, injected: None, exit_scan, pin: None })
     }
 
     /// Loads the agent into running process `pid`, as root: one of its threads,
@@ -575,13 +643,9 @@ impl Agent {
     /// any the user set, where the rings are, and [`ASAN_OPTION`], after the
     /// options of the user's.
     pub fn env(&self) -> Vec<(&'static str, OsString)> {
-        let theirs = |name| std::env::var_os(name).filter(|v| !v.as_bytes().trim_ascii().is_empty());
-        let mut preload = self.library.path().into_os_string();
-        if let Some(user) = theirs("LD_PRELOAD") {
-            preload.push(":");
-            preload.push(user);
-        }
-        let mut options = theirs("ASAN_OPTIONS").unwrap_or_default();
+        let preload = mlv_proc::launch::preloading(&self.library.path());
+        let theirs = std::env::var_os("ASAN_OPTIONS").filter(|v| !v.as_bytes().trim_ascii().is_empty());
+        let mut options = theirs.unwrap_or_default();
         if !options.is_empty() {
             options.push(":");
         }
@@ -749,7 +813,7 @@ impl Agent {
             keeper,
             shared,
             rings: self.rings,
-            _library: self.library,
+            _library: (self.library, self.library_copy),
             injected: self.injected,
             _symbols: symbols,
         })
@@ -1334,7 +1398,8 @@ pub struct AgentReader {
     keeper: Option<Keeper>,
     shared: Arc<Shared>,
     rings: OwnedFd,
-    _library: Library,
+    /// Open for the programs that are executed, which find them through memlive.
+    _library: (Library, Option<OwnedFd>),
     injected: Option<Injected>,
     /// Stops after the reader, which holds its sender.
     _symbols: Symbols,

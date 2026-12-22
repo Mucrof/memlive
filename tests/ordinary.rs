@@ -223,12 +223,7 @@ fn recorded(dir: &Dir, how: How, program: &[&str]) -> (Did, String) {
         }
         How::Followed => {
             files.shell(cmd.args(["run", "-f", "--"]), CHILD, program);
-            cmd.env("TERM", "xterm-256color").env("MEMLIVE_GRAPHICS", "off");
-            let mut memlive = Terminal::start(&mut cmd, (120, 40), LIMIT);
-            memlive.until("the program's end", |_| files.status().is_some());
-            memlive.write(b"q");
-            memlive.ends();
-            memlive.screen.text()
+            in_terminal(&mut cmd, || files.status().is_some())
         }
         How::Attached | How::Probed => {
             let mut alone = Command::new("/usr/bin/env");
@@ -256,6 +251,47 @@ fn recorded(dir: &Dir, how: How, program: &[&str]) -> (Did, String) {
         How::Attached | How::Probed => status,
     };
     (files.did(status.unwrap_or(-1)), said)
+}
+
+/// Runs memlive in a terminal until `ended` says that the program has ended.
+/// Returns what the terminal shows then.
+fn in_terminal(cmd: &mut Command, ended: impl Fn() -> bool) -> String {
+    cmd.env("TERM", "xterm-256color").env("MEMLIVE_GRAPHICS", "off");
+    let mut memlive = Terminal::start(cmd, (120, 40), LIMIT);
+    memlive.until("the program's end", |_| ended());
+    memlive.write(b"q");
+    memlive.ends();
+    memlive.screen.text()
+}
+
+/// Follows a shell, the `program` that it starts and all of their children, so many
+/// `processes`. Returns the events that memlive recorded of each, first those of the
+/// one with the most allocations.
+fn events_of_each(dir: &Dir, program: &[&str], processes: usize) -> Vec<String> {
+    let files = Files::new(dir);
+    // memlive puts the recordings of the children beside the first one.
+    let recordings = files.recording.with_extension("recordings");
+    fs::create_dir(&recordings).unwrap();
+    let mut cmd = Command::new(MEMLIVE);
+    cmd.args(["run", "-f", "--record"]).arg(recordings.join("shell.mlvr"));
+    files.shell(cmd.arg("--"), CHILD, program);
+    // The recording of a child begins some time after the child has started.
+    let recorded = || fs::read_dir(&recordings).unwrap().count() == processes;
+    in_terminal(&mut cmd, || files.status().is_some() && recorded());
+    let events = |recording: PathBuf| {
+        let mut export = Command::new(MEMLIVE);
+        let done = export.args(["export", "--format", "jsonl", "-o", "-"]).arg(recording).output().unwrap();
+        assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+        String::from_utf8(done.stdout).unwrap()
+    };
+    let mut each: Vec<_> = fs::read_dir(recordings).unwrap().map(|file| events(file.unwrap().path())).collect();
+    each.sort_by_cached_key(|events| std::cmp::Reverse(allocated(events)));
+    each
+}
+
+/// How many allocations there are among `events`.
+fn allocated(events: &str) -> usize {
+    events.matches(r#""kind":"Alloc""#).count()
 }
 
 /// How memlive says that its program ended, as a [`Did::status`].
@@ -687,13 +723,15 @@ fn a_script_names_its_descriptors() {
 
 /// Python closes every descriptor in the programs that it starts. They find the
 /// agent all the same, and nothing complains on their error output, which Python
-/// reads.
+/// reads. AppArmor confines the last of them.
 const SUBPROCESS: &str = r#"
-import subprocess, sys
+import shutil, subprocess, sys
 print("ready", flush=True)
 sys.stdin.readline()
 print(subprocess.run(["sh", "-c", "ls /; echo problem >&2; exit 3"], capture_output=True))
 print(subprocess.run(["true"], close_fds=False, capture_output=True))
+if shutil.which("tcpdump"):
+    print(subprocess.run(["tcpdump", "--version"], capture_output=True))
 "#;
 
 #[test]
@@ -795,12 +833,26 @@ fn a_program_that_becomes_another_in_a_sandbox() {
         assert_eq!(did, alone, "{sandbox:?} (left) does not do what it does alone (right); memlive:\n{said}");
         assert!(allocations(&said) >= 1000, "{sandbox:?}: these are not the program's allocations:\n{said}");
     };
-    for sandbox in [&["unshare", "--user"][..], &["bwrap", "--dev-bind", "/", "/"]] {
-        if Command::new(sandbox[0]).args(&sandbox[1..]).arg("true").status().is_ok_and(|s| s.success()) {
-            records(&[sandbox, &[&program]].concat());
-        } else {
+    let works = |sandbox: &[&str]| {
+        let works = Command::new(sandbox[0]).args(&sandbox[1..]).arg("true").status().is_ok_and(|s| s.success());
+        if !works {
             skip_part(Need::System, format!("{} does not work here", sandbox[0]));
         }
+        works
+    };
+    let sandbox = ["unshare", "--user"];
+    if works(&sandbox) {
+        records(&[&sandbox[..], &[&program]].concat());
+    }
+    // bwrap starts the program in a child of its own. AppArmor has a profile for
+    // bwrap on some systems, and none for the program.
+    let sandbox = ["bwrap", "--dev-bind", "/", "/"];
+    if works(&sandbox) {
+        let inside = [&sandbox[..], &[&program]].concat();
+        same(&dir, &EVERY_WAY, &inside);
+        // The shell, bwrap and the program.
+        let most = allocated(&events_of_each(&dir, &inside, 3)[0]);
+        assert!(most >= 1000, "{inside:?}: the program's allocations are missing: {most}");
     }
     // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } != 0 {
@@ -812,6 +864,42 @@ fn a_program_that_becomes_another_in_a_sandbox() {
     // Without /proc, no library can be named to the program. It runs, untraced.
     let script = format!(r#"{hidden}; mount -t tmpfs none /proc; exec "$0""#);
     same(&dir, &[How::Recorded], &["unshare", "--mount", "/bin/sh", "-c", &script, &program]);
+}
+
+/// AppArmor confines some programs that every system has. The profile of tcpdump
+/// keeps it from the files of its user, and so from the agent's library. It gets a
+/// descriptor of a copy, from memlive and from a program that becomes tcpdump: a
+/// shell, or one in a namespace, where nobody may read the kernel's list of profiles.
+#[test]
+fn a_program_that_may_not_open_the_agents_file() {
+    let program = ["tcpdump", "--version"];
+    let Ok(alone) = Command::new(program[0]).args(&program[1..]).output() else {
+        return skip(Need::System, "there is no tcpdump here");
+    };
+    let dir = Dir::new("confined");
+    let recording = dir.path("tcpdump.mlvr");
+    let shell = ["/bin/sh", "-c", r#"exec "$@""#, "sh"];
+    let namespace = ["unshare", "--user"];
+    let mut befores = vec![&[][..], &shell];
+    if Command::new("unshare").args(["--user", "true"]).status().is_ok_and(|s| s.success()) {
+        befores.push(&namespace);
+    }
+    let mut all = Vec::new();
+    for before in befores {
+        let output = dir.path(&format!("output.{}", all.len()));
+        let mut cmd = Command::new(MEMLIVE);
+        cmd.args(["record", "-o", &recording, "--program-output", &output, "--"]).args(before).args(program);
+        let memlive = cmd.stdin(Stdio::null()).output().expect("starting memlive");
+        let said = String::from_utf8_lossy(&memlive.stderr);
+        assert!(memlive.status.success(), "{said}");
+        let wrote = fs::read(&output).unwrap();
+        assert_eq!(wrote, [&alone.stdout[..], &alone.stderr].concat(), "what tcpdump wrote; memlive:\n{said}");
+        all.push(allocations(&said));
+    }
+    // That program made some as well.
+    assert!(all[0] > 0 && all.iter().all(|n| *n >= all[0]), "the allocations of tcpdump each time: {all:?}");
+    // One that a shell starts is recorded with -f, and else it gets nothing.
+    same(&dir, &[How::Child, How::Followed], &program);
 }
 
 /// The dynamic loader of a program that does not use glibc. It says whether it is

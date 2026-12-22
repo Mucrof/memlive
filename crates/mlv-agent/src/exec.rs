@@ -13,12 +13,16 @@
 //! The loader then complains on the program's error output, or does not start the
 //! program. So the agent stands in for the functions that execute programs. A
 //! program that is not recorded gets none of memlive's variables, and neither does
-//! one whose loader could not use the library ([`takes_the_agent`]). One that is
-//! recorded gets a library that it can open where it runs. That is the program that
-//! takes the place of the recorded one, and with [`FOLLOW_FORKS`] a child too.
+//! one whose loader could not use the library ([`can_load`]). One that is recorded
+//! gets a library that it can open where it runs. That is the program that takes
+//! the place of the recorded one, and with [`FOLLOW_FORKS`] a child too.
 //!
-//! A profile of AppArmor does not show in a program's file. A recorded program
-//! that has one is not traced therefore, and its loader complains.
+//! # AppArmor
+//!
+//! A profile names the files that its programs may open. A descriptor that a
+//! program inherits does not help, unless it is of a file in memory. So memlive
+//! keeps a copy of the library there, for the programs that have a profile
+//! ([`has_a_profile`]).
 //!
 //! # What goes past
 //!
@@ -45,7 +49,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use mlv_ebpf_common::arch::native::MACHINE;
 
-use crate::environment::{self, Argv, Readable, Writer};
+use crate::environment::{self, Argv, Loads, Readable, Writer};
 use crate::{FOLLOW_FORKS, PID, STARTING, STATE, UNINIT, got, sys};
 
 unsafe extern "C" {
@@ -160,9 +164,9 @@ unsafe fn passing_on(program: Program, envp: Argv, by: By, execute: &dyn Fn(Argv
         drop(errno);
         return execute(envp);
     }
-    let recorded = !envp.is_null() && recorded(by) && takes_the_agent(program);
+    let loads = if !envp.is_null() && recorded(by) { can_load(program, Facts::told()) } else { Loads::Nothing };
     drop(errno);
-    environment::pass_on(envp, recorded, by == By::Child { actions: true }, execute)
+    environment::pass_on(envp, loads, by == By::Child { actions: true }, execute)
 }
 
 #[unsafe(no_mangle)]
@@ -227,20 +231,55 @@ pub unsafe extern "C" fn posix_spawnp(
 
 // ----- the file of a program --------------------------------------------------------
 
-/// Whether the loader that starts `program` can load the agent: glibc's for this
-/// machine. A program without a loader ignores the variables, and may pass them on
-/// to others. So they are kept from no program of which this is not known. That of a
-/// setuid program ignores the library, and takes LD_PRELOAD out.
-#[inline(never)]
-unsafe fn takes_the_agent(program: Program) -> bool {
-    match program {
-        Program::At(path) => loader_fits(path, SCRIPTS),
-        Program::Named(file) if CStr::from_ptr(file).to_bytes().contains(&b'/') => loader_fits(file, SCRIPTS),
-        Program::Named(file) => {
-            let mut path = Path::new();
-            !path.look_up(CStr::from_ptr(file).to_bytes()) || loader_fits(path.0.as_ptr().cast(), SCRIPTS)
-        }
+/// What memlive says in the header, for [`can_load`].
+#[derive(Clone, Copy)]
+struct Facts<'a> {
+    /// See [`mlv_ebpf_common::agent::Header::library_glibc`].
+    glibc: u32,
+    /// The profiles of AppArmor that confine their programs (see
+    /// [`mlv_ebpf_common::agent::Header::confined`]). None if there was no room for
+    /// all of them.
+    profiles: Option<&'a [u8]>,
+}
+
+impl Facts<'_> {
+    unsafe fn told() -> Facts<'static> {
+        let h = crate::header();
+        Facts { glibc: h.library_glibc, profiles: h.confined.get(..h.confined_len as usize) }
     }
+}
+
+/// How the loader that starts `program` can load the agent. Only glibc's for this
+/// machine can. A program without a loader ignores the variables, and may pass them
+/// on to others. So they are kept from no program of which this is not known. That of
+/// a setuid program ignores the library, and takes LD_PRELOAD out.
+#[inline(never)]
+unsafe fn can_load(program: Program, facts: Facts) -> Loads {
+    let mut found = Path::new();
+    let (Program::At(path) | Program::Named(path)) = program;
+    let name = CStr::from_ptr(path).to_bytes();
+    let fits = match program {
+        Program::Named(_) if !name.contains(&b'/') => {
+            !found.look_up(name) || loader_fits(found.0.as_ptr().cast(), facts.glibc, SCRIPTS)
+        }
+        _ => loader_fits(path, facts.glibc, SCRIPTS),
+    };
+    let file = name.rsplit(|c| *c == b'/').next().unwrap_or(name);
+    if !fits {
+        Loads::Nothing
+    } else if facts.profiles.is_none_or(|profiles| has_a_profile(profiles, file)) {
+        Loads::Copy
+    } else {
+        Loads::Library
+    }
+}
+
+/// Whether one of `profiles`, each with a zero after it, is for programs with the name
+/// `file`. The kernel does not say for which paths a profile is, but it nearly always
+/// has the name of its program: `lsblk`, or `usr.bin.man` for `/usr/bin/man`.
+fn has_a_profile(profiles: &[u8], file: &[u8]) -> bool {
+    let is_for = |profile: &[u8]| profile.strip_suffix(file).is_some_and(|p| p.is_empty() || p.ends_with(b"."));
+    !file.is_empty() && profiles.split(|c| *c == 0).any(is_for)
 }
 
 /// How many interpreters the kernel follows from script to script.
@@ -284,8 +323,8 @@ unsafe fn read_at(fd: c_int, into: &mut [u8], offset: u64) -> usize {
     usize::try_from(n).unwrap_or(0)
 }
 
-/// See [`takes_the_agent`]. `scripts` is how many more scripts may lead to it.
-unsafe fn loader_fits(path: *const c_char, scripts: u32) -> bool {
+/// See [`can_load`]. `scripts` is how many more scripts may lead to the program.
+unsafe fn loader_fits(path: *const c_char, glibc: u32, scripts: u32) -> bool {
     let mut st: libc::stat = core::mem::zeroed();
     let there = [libc::AT_FDCWD as i64 as u64, path as u64, &raw mut st as u64, 0, 0, 0];
     if sys(libc::SYS_newfstatat, there) != 0 || st.st_mode & libc::S_IFMT != libc::S_IFREG {
@@ -305,7 +344,7 @@ unsafe fn loader_fits(path: *const c_char, scripts: u32) -> bool {
     } else if read < start.len() || !start.starts_with(b"\x7fELF") {
         Some(true)
     } else {
-        Some(program_fits(fd, &start, &mut interpreter))
+        Some(program_fits(fd, &start, &mut interpreter, glibc))
     };
     sys(libc::SYS_close, [fd as u64, 0, 0, 0, 0, 0]);
     fits.unwrap_or_else(|| {
@@ -313,13 +352,15 @@ unsafe fn loader_fits(path: *const c_char, scripts: u32) -> bool {
         let line = interpreter.0;
         let line = line.split(|c| matches!(c, b'\n' | 0)).next().unwrap_or(b"").trim_ascii_start();
         let name = line.split(|c| matches!(c, b' ' | b'\t')).next().unwrap_or(b"");
-        scripts == 0 || !interpreter.set([name, b"", b""]) || loader_fits(interpreter.0.as_ptr().cast(), scripts - 1)
+        scripts == 0
+            || !interpreter.set([name, b"", b""])
+            || loader_fits(interpreter.0.as_ptr().cast(), glibc, scripts - 1)
     })
 }
 
 /// The same for the program in the file `fd` that starts with `header`. `loader` is
 /// room for the path of its loader.
-unsafe fn program_fits(fd: c_int, header: &[u8], loader: &mut Path) -> bool {
+unsafe fn program_fits(fd: c_int, header: &[u8], loader: &mut Path, glibc: u32) -> bool {
     // SAFETY: the caller has read a whole header.
     let header: libc::Elf64_Ehdr = core::ptr::read_unaligned(header.as_ptr().cast());
     if header.e_ident[libc::EI_CLASS] != libc::ELFCLASS64 || header.e_machine != MACHINE {
@@ -335,8 +376,7 @@ unsafe fn program_fits(fd: c_int, header: &[u8], loader: &mut Path) -> bool {
         if segment.p_type == libc::PT_INTERP {
             read_at(fd, &mut loader.0[..255], segment.p_offset);
             let loader = loader.0.as_ptr().cast();
-            return got::is_loader(loader)
-                && (in_the_same_root() || needs_are_met(loader, crate::header().library_glibc));
+            return got::is_loader(loader) && (in_the_same_root() || needs_are_met(loader, glibc));
         }
     }
     true
@@ -424,7 +464,7 @@ mod tests {
     /// A program keeps memlive's variables if glibc's loader of this machine starts
     /// it, itself or for its script, or if nothing is known about it.
     #[test]
-    fn who_takes_the_agent() {
+    fn which_loader_can_load_the_agent() {
         let dir = std::env::temp_dir().join(format!("memlive-test-exec-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let write = |name: &str, contents: &[u8]| {
@@ -468,10 +508,16 @@ mod tests {
             (format!("{}\0", dir.display()), true),
             (format!("{}\0", dir.join("missing").display()), true),
         ];
-        for (path, takes) in &cases {
+        let loads = |path: &str, profiles| {
             // SAFETY: a path with its zero.
-            assert_eq!(unsafe { takes_the_agent(Program::At(path.as_ptr().cast())) }, *takes, "{path}");
+            unsafe { can_load(Program::At(path.as_ptr().cast()), Facts { glibc: 34, profiles }) }
+        };
+        for (path, takes) in &cases {
+            assert_eq!(loads(path, Some(b"")), if *takes { Loads::Library } else { Loads::Nothing }, "{path}");
         }
+        assert_eq!(loads(&mine, Some(b"other\0a.path.glibc\0")), Loads::Copy);
+        assert_eq!(loads(&mine, None), Loads::Copy, "memlive had no room for all profiles");
+        assert_eq!(loads(&musl, None), Loads::Nothing);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -499,6 +545,16 @@ mod tests {
         libc("3");
         assert!(!met(), "with an old glibc");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The profiles of AppArmor are found by the name of the program, also behind a
+    /// path.
+    #[test]
+    fn programs_with_a_profile() {
+        let has = |file: &str| has_a_profile(b"lsblk\0usr.bin.man\0python3.14\0", file.as_bytes());
+        assert!(has("lsblk") && has("man") && has("python3.14"));
+        assert!(!has("blk") && !has("bin") && !has("an") && !has("") && !has("ls") && !has("14.usr"));
+        assert!(!has_a_profile(b"", b"lsblk"), "without AppArmor");
     }
 
     /// A program without a slash in its name is found as the C library finds it.

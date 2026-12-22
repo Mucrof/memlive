@@ -482,10 +482,16 @@ pub(super) fn prepare_launch(
     // The libraries its loader will map: asked only of glibc's loader, and
     // not for a setuid program or one with file capabilities, since another
     // loader, or glibc's in secure mode, would run the program.
-    let objects = match &file {
-        Some(f) if f.dynamic && !f.privileged && f.glibc_loader() => launch::loaded_objects(&path),
+    let library = mlv_trace::agent::library_on_disk();
+    let mut objects = match &file {
+        Some(f) if f.dynamic && !f.privileged && f.glibc_loader() => launch::loaded_with(&path, library.as_deref()),
         _ => Vec::new(),
     };
+    // The agent's library is one of them, or the program may not open it: a
+    // profile of AppArmor forbids that. It gets a descriptor then.
+    let all = objects.len();
+    objects.retain(|(_, object)| Some(object) != library.as_ref());
+    let library_inherited = all > 0 && objects.len() == all;
     // A dynamic loader other than glibc's (musl's, say) takes no agent,
     // built for glibc: preloaded, it would keep the program from starting.
     let loader_blocker: Option<String> = match &file {
@@ -592,6 +598,7 @@ pub(super) fn prepare_launch(
             free_stacks: !args.no_free_stacks,
             max_frames: poll.frames,
             exit_scan: !poll.no_leak_scan,
+            library_inherited,
             ..Default::default()
         };
         Some(mlv_trace::agent::Agent::create(&cfg)?)

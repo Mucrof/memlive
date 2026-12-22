@@ -263,6 +263,17 @@ pub fn resolve(program: &OsString) -> Option<PathBuf> {
         .find(|c| c.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
 }
 
+/// The value of LD_PRELOAD for a program that is to load `library` before any that
+/// the user has there.
+pub fn preloading(library: &Path) -> OsString {
+    let mut all = library.as_os_str().to_owned();
+    if let Some(theirs) = std::env::var_os("LD_PRELOAD").filter(|v| !v.as_encoded_bytes().trim_ascii().is_empty()) {
+        all.push(":");
+        all.push(theirs);
+    }
+    all
+}
+
 /// The C library the dynamic loader will map for `program`, asked of the
 /// loader itself: with `LD_TRACE_LOADED_OBJECTS` set, glibc's ld.so lists
 /// the libraries it would load and exits before the program runs, which is
@@ -286,11 +297,22 @@ pub fn c_library(program: &Path) -> Option<PathBuf> {
 /// capabilities, nor for one whose dynamic loader is not glibc's (see
 /// [`is_glibc_loader`]): asking would run it.
 pub fn loaded_objects(program: &Path) -> Vec<(String, PathBuf)> {
+    loaded_with(program, None)
+}
+
+/// The same for `program` started with `library` in LD_PRELOAD, which is among
+/// them if the program can load it. A program under a profile of AppArmor may open
+/// only some files.
+pub fn loaded_with(program: &Path, library: Option<&Path>) -> Vec<(String, PathBuf)> {
     match inspect_program(program) {
         Ok(f) if f.dynamic && !f.privileged && f.glibc_loader() => {}
         _ => return Vec::new(),
     }
-    let Ok(mut child) = Command::new(program)
+    let mut cmd = Command::new(program);
+    if let Some(library) = library {
+        cmd.env("LD_PRELOAD", preloading(library));
+    }
+    let Ok(mut child) = cmd
         .env("LD_TRACE_LOADED_OBJECTS", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

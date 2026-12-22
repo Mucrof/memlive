@@ -611,7 +611,8 @@ pub mod agent {
     /// - 18: the rings' headers side by side, and their data after all of them,
     ///   so that a program maps only the data that it uses ([`Layout`]); how
     ///   many records the reader has read ([`RingHeader::read`]); and the
-    ///   file of the agent's library ([`Header::library_ino`]).
+    ///   file of the agent's library ([`Header::library`]), with the profiles that
+    ///   keep programs from opening it ([`Header::confined`]).
     pub const VERSION: u32 = 18;
 
     /// Environment variable that tells the agent where the memory file is: a
@@ -887,16 +888,38 @@ pub mod agent {
         pub exits: [ExitPlace; EXIT_PLACES],
 
         // Written by memlive before the program starts.
-        /// The file of the agent's library: its device, its inode, and the
-        /// number of memlive's own descriptor of it. A program that executes
-        /// another tells from them whether that one finds the library by its
-        /// path, and gives it a descriptor if not.
-        pub library_dev: u64,
-        pub library_ino: u64,
-        pub library_fd: i32,
+        /// The file of the agent's library. A program that executes another
+        /// tells from it whether that one finds the library by its path, and
+        /// gives it a descriptor if not.
+        pub library: LibraryFile,
+        /// The same library in memory, for programs that may not open the file.
+        /// All zeros without one.
+        pub library_copy: LibraryFile,
         /// The version of glibc that the library needs: 34 for 2.34. A program
         /// in another root can have an older one, and would not start with it.
         pub library_glibc: u32,
+        /// How many bytes of `confined` are in use; `u32::MAX` if there is no room
+        /// for all of them, and any program can be confined.
+        pub confined_len: u32,
+        /// The profiles of AppArmor that confine their programs, each with a zero
+        /// after its name. Those programs may not open the library, and get the copy.
+        /// A program in a sandbox cannot always read the kernel's list itself.
+        pub confined: [u8; CONFINED_BYTES],
+    }
+
+    /// Room for some 150 profiles. Ubuntu has 94 that confine programs. The header is
+    /// not to be larger than a page.
+    pub const CONFINED_BYTES: usize = 1792;
+
+    /// A file with the agent's library: its device, its inode, and the number of
+    /// memlive's own descriptor of it.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct LibraryFile {
+        pub dev: u64,
+        pub ino: u64,
+        pub fd: i32,
+        pub _pad: u32,
     }
 
     /// Where a process asks, at its exit, for its memory to be copied, from

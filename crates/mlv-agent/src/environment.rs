@@ -44,7 +44,7 @@ use core::cell::UnsafeCell;
 use core::ffi::{CStr, c_char, c_int};
 use core::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
 
-use mlv_ebpf_common::agent::{ASAN_OPTION, ENV, Place};
+use mlv_ebpf_common::agent::{ASAN_OPTION, ENV, LibraryFile, Place};
 
 use crate::sys;
 
@@ -577,16 +577,26 @@ impl List<'_> {
     }
 }
 
+/// How a program that is executed is to load the agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Loads {
+    Nothing,
+    Library,
+    /// The copy in memory, by a descriptor.
+    Copy,
+}
+
 /// Executes a program through `execute`, which gets the environment for it: `envp`,
-/// with memlive's variables if the program is `recorded`, or else without them. The
-/// same goes for the descriptors that the variables name. If the program may not
+/// with memlive's variables if the program `loads` the agent, or else without them.
+/// The same goes for the descriptors that the variables name. If the program may not
 /// inherit those (`may_close`), it gets nothing that it needs them for.
 ///
 /// The descriptor of the rings is open for a program that is executed only while the
 /// agent passes it on. Another thread can execute a program meanwhile, and that one
 /// inherits it too. Without children followed this does no harm: a program is then
 /// passed the descriptor only in the place of this one.
-pub(crate) unsafe fn pass_on(envp: Argv, recorded: bool, may_close: bool, execute: &dyn Fn(Argv) -> c_int) -> c_int {
+pub(crate) unsafe fn pass_on(envp: Argv, loads: Loads, may_close: bool, execute: &dyn Fn(Argv) -> c_int) -> c_int {
+    let recorded = loads != Loads::Nothing;
     let errno = crate::KeepErrno::new();
     let told = TOLD.get();
     let mut opened = None;
@@ -595,7 +605,7 @@ pub(crate) unsafe fn pass_on(envp: Argv, recorded: bool, may_close: bool, execut
         Some((place, library)) if recorded => {
             let before = &told[..told.len() - library.len() - 1];
             // The zero after it is in the buffer.
-            match find_library(&place, library.as_ptr().cast(), may_close) {
+            match find_library(&place, library.as_ptr().cast(), loads, may_close) {
                 Found::ByName => Gets::Agent { place: before, library },
                 Found::Open(fd) => {
                     opened = Some(fd);
@@ -659,19 +669,24 @@ enum Found {
     Nowhere,
 }
 
-/// Looks for the agent's library, which memlive called `name`, as a program finds it
-/// that is executed now. `may_close` as for [`pass_on`].
-unsafe fn find_library(place: &Place, name: *const c_char, may_close: bool) -> Found {
+/// Looks for the agent's library, called `name` here, as a program finds it that is
+/// executed now and `loads` it. `may_close` as for [`pass_on`].
+unsafe fn find_library(place: &Place, name: *const c_char, loads: Loads, may_close: bool) -> Found {
     let h = crate::header();
-    let library = Some((h.library_dev, h.library_ino));
-    let by_name = identity(libc::AT_FDCWD, name) == library;
+    let named = identity(libc::AT_FDCWD, name);
+    let is = |file: LibraryFile| named == Some((file.dev, file.ino));
+    // Every program can load the copy. One that is started in a sandbox by a program
+    // with a profile, as bwrap is, may have no other way.
+    let by_name = is(h.library_copy) || loads == Loads::Library && is(h.library);
     if may_close && !(by_name && descriptor(CStr::from_ptr(name).to_bytes()).is_none()) {
         return Found::Nowhere;
     }
     if by_name {
         return Found::ByName;
     }
-    let path = Path::of(place.pid, h.library_fd);
+    let file = if loads == Loads::Copy { h.library_copy } else { h.library };
+    let library = Some((file.dev, file.ino));
+    let path = Path::of(place.pid, file.fd);
     if identity(libc::AT_FDCWD, path.as_ptr()) != library {
         return Found::Nowhere;
     }

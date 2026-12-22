@@ -52,7 +52,7 @@ const MARKER: u64 = 12345;
 
 /// The programs that look into the agent's memory have a copy of its layout, in
 /// `rings.h`.
-const _: () = assert!(HEADER_BYTES == 2240 && RING_HEADER_BYTES == 128, "the layout changed: so must the copies");
+const _: () = assert!(HEADER_BYTES == 4032 && RING_HEADER_BYTES == 128, "the layout changed: so must the copies");
 
 /// Held by the tests that measure the memory of this process, and by one that takes
 /// much of it: the tests of this file run in one process, at the same time.

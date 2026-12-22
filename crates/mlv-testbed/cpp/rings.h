@@ -26,10 +26,13 @@ struct header {
     uint32_t large_rings, small_ring_bytes, free_hint;
     uint32_t keeper, exit_wake, exit_pad;
     struct exit_place exits[16];
+    uint64_t library[3], library_copy[3];
+    uint32_t library_glibc, confined_len;
+    char confined[1792];
 };
 _Static_assert(offsetof(struct header, skipped_slots) == 104, "the agent's header");
 /* The header takes whole cache lines. */
-#define HEADER_BYTES 2240
+#define HEADER_BYTES 4032
 _Static_assert((sizeof(struct header) + 63) / 64 * 64 == HEADER_BYTES, "the agent's header");
 /* In `detached`: the agent stopped by itself. */
 #define SILENT 2
