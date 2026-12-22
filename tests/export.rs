@@ -207,6 +207,55 @@ fn a_moment_after_the_end_is_the_end() {
     }
 }
 
+/// A profile of a moment at which no block is live is empty, as at the end of every
+/// program that frees all it allocated. So is a table of a moment with no mappings
+/// either. The export says why, and the profile of the whole recording has what the
+/// program allocated.
+#[test]
+fn an_empty_export_says_why() {
+    let dir = Dir::new("empty");
+    let session = dir.0.join("s.mlvr");
+    let header = Header { version: mlv_format::file::VERSION, target_pid: 7, ..Header::default() };
+    for snapshots in [false, true] {
+        let every = snapshots.then_some(std::time::Duration::from_secs(1));
+        let cfg = WriterConfig { snapshots_every: every, ..WriterConfig::default() };
+        let mut writer = Writer::create(&session, &header, cfg).unwrap();
+        let bodies = [
+            (0, Body::HeapTraced { from_start: true }),
+            (0, Body::Stack { id: 1, frames: vec![0x40_1000], cut: false }),
+            (2, Body::Alloc { addr: 0x1000, size: 100, stack: 1 }),
+            (4, Body::Free { addr: 0x1000, size: None, stack: 0 }),
+            (6, Body::Mark { label: "end".into() }),
+        ];
+        for (s, body) in bodies {
+            writer.push(Event::new((s + 1) * 1_000_000_000, Source::Agent, body)).unwrap();
+        }
+        writer.finish().unwrap();
+        let said = |args: &[&str]| {
+            let (wrote, said) = exported(&session, args);
+            assert!(wrote.is_some_and(|bytes| !bytes.is_empty()), "{said}");
+            said.lines().skip(1).map(String::from).collect::<Vec<_>>()
+        };
+        let none_live = "the profile is empty, because no block was live at this moment. ";
+        let instead = match snapshots {
+            true => "To choose another one, use --at",
+            false => "To export what the program allocated during the whole recording, use --range 0..",
+        };
+        assert_eq!(said(&["--format", "pprof"]), [format!("{none_live}{instead}")]);
+        assert_eq!(said(&["--format", "pprof", "--at", "3"]), Vec::<String>::new(), "a block is live");
+        let before = "the profile is empty, because memlive had not seen any allocation by then";
+        assert_eq!(said(&["--format", "pprof", "--at", "1"]), [before]);
+        let no_table = "the table is empty, because memlive knows no mappings and no blocks at this moment";
+        assert_eq!(said(&["--format", "csv"]), [no_table]);
+        assert_eq!(said(&["--format", "csv", "--at", "3"]), Vec::<String>::new());
+        if !snapshots {
+            assert_eq!(said(&["--format", "pprof", "--range", "0.."]), Vec::<String>::new());
+            let nothing = "the profile is empty, because the program allocated nothing in this time";
+            assert_eq!(said(&["--format", "pprof", "--range", "4.5..6"]), [nothing]);
+        }
+    }
+}
+
 /// A recording of snapshots has no events. What needs them is refused, and says
 /// what works instead; the others tell which snapshot they are of.
 #[test]

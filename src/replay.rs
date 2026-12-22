@@ -6,6 +6,7 @@ use std::sync::{Arc, mpsc};
 
 use anyhow::{Context, Result, bail};
 use mlv_core::Message;
+use mlv_core::heap::Tally;
 use mlv_format::output::{self, Existing};
 use mlv_format::{Header, Player, Reader, WriterConfig};
 use mlv_tui::messages::DOUBTFUL;
@@ -127,12 +128,15 @@ pub(super) fn export(
     // A profile and a report are small and made first; the other formats grow
     // with the recording or the heap, and are written as they are made, once
     // nothing can refuse them any more.
+    let mut empty = None;
     let made = match (format, window) {
         (ExportFormat::Pprof, None) => {
             player.seek_time(t)?;
-            if player.model().heap().since_ns.is_none() {
+            let heap = player.model().heap();
+            if heap.since_ns.is_none() {
                 bail!(no_heap);
             }
+            empty = nothing_live(heap.total(), snapshots);
             Some(mlv_format::export::pprof(player.model(), unix_ns(t))?)
         }
         (ExportFormat::Pprof, Some((from, to))) => {
@@ -140,6 +144,10 @@ pub(super) fn export(
             if player.model().heap().since_ns.is_none() {
                 bail!(no_heap);
             }
+            empty = w
+                .stacks
+                .is_empty()
+                .then_some("the profile is empty, because the program allocated nothing in this time");
             Some(mlv_format::export::pprof_window(player.model(), &w, unix_ns(w.from_ns))?)
         }
         (ExportFormat::Html, _) => {
@@ -150,6 +158,10 @@ pub(super) fn export(
         }
         (ExportFormat::Csv, _) => {
             player.seek_time(t)?;
+            let model = player.model();
+            if model.vmas().next().is_none() && model.heap().total().live_count == 0 {
+                empty = Some("the table is empty, because memlive knows no mappings and no blocks at this moment");
+            }
             None
         }
         _ => None,
@@ -233,8 +245,25 @@ pub(super) fn export(
         Some(n) => eprintln!("wrote {name} ({size}, {n} events){when}"),
         None => eprintln!("wrote {name} ({size}){when}"),
     }
+    empty.iter().for_each(|why| eprintln!("{why}"));
     kept_older(&wanted, &out).iter().chain(&damage).for_each(|said| eprintln!("{said}"));
     Ok(())
+}
+
+/// Why a profile of the live blocks is empty, and what to ask for instead. Without a
+/// word it would look like a fault: at the end of many programs no block is live.
+fn nothing_live(heap: &Tally, snapshots: bool) -> Option<&'static str> {
+    match (heap.live_count, heap.allocs) {
+        (1.., _) => None,
+        (0, 0) => Some("the profile is empty, because memlive had not seen any allocation by then"),
+        _ if snapshots => {
+            Some("the profile is empty, because no block was live at this moment. To choose another one, use --at")
+        }
+        _ => Some(
+            "the profile is empty, because no block was live at this moment. To export what the program allocated \
+             during the whole recording, use --range 0..",
+        ),
+    }
 }
 
 /// Why a file was written to `out` and not to `wanted`, the name memlive made
