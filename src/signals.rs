@@ -70,6 +70,9 @@ extern "C" fn on_signal(signal: libc::c_int) {
         if signal == libc::SIGHUP {
             mlv_tui::quiet_if_hung_up();
         }
+        if PRINTS.load(Ordering::SeqCst) {
+            stop_waiting_to_print();
+        }
         if let Some(flag) = FLAG.load(Ordering::SeqCst).as_ref() {
             flag.store(true, Ordering::Relaxed);
         }
@@ -113,6 +116,46 @@ pub fn end_at_once(signals: &[libc::c_int]) {
             }
         }
     }
+}
+
+/// Whether memlive prints as it goes (see [`printing`]).
+static PRINTS: AtomicBool = AtomicBool::new(false);
+
+/// Says that memlive prints as it goes, without an interface. The terminal can
+/// have stopped reading, and memlive wait in the middle of a line. A signal that
+/// asks it to leave then ends that ([`stop_waiting_to_print`]).
+pub fn printing() {
+    PRINTS.store(true, Ordering::SeqCst);
+}
+
+/// Has nothing that memlive prints from here on wait for a terminal without room
+/// for it: what does not fit is lost. A write that a signal interrupted goes on
+/// with the new descriptor, and ends too. For a signal's handler: it only makes
+/// calls that are allowed there, and leaves errno as it was.
+pub fn stop_waiting_to_print() {
+    // SAFETY: errno is this thread's.
+    let errno = unsafe { *libc::__errno_location() };
+    for (fd, path) in [(libc::STDOUT_FILENO, c"/proc/self/fd/1"), (libc::STDERR_FILENO, c"/proc/self/fd/2")] {
+        // SAFETY: plain system calls on a descriptor number, valid buffers and
+        // a valid path.
+        unsafe {
+            let mut settings: libc::termios = std::mem::zeroed();
+            let mut room = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+            if libc::tcgetattr(fd, &mut settings) != 0 || libc::poll(&mut room, 1, 0) != 0 {
+                continue;
+            }
+            // Opened anew: whoever else has the terminal, as the shell does,
+            // shares the settings of the descriptor that memlive was given.
+            let flags = libc::O_WRONLY | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
+            let terminal = libc::open(path.as_ptr(), flags);
+            if terminal >= 0 {
+                libc::dup2(terminal, fd);
+                libc::close(terminal);
+            }
+        }
+    }
+    // SAFETY: errno is this thread's.
+    unsafe { *libc::__errno_location() = errno };
 }
 
 /// Why memlive stopped, when it was not its user's choice: a terminal that

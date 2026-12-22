@@ -3,7 +3,7 @@
 //! launched it, attached to it (as root) or shows it through `memlive view`. A
 //! signal ends memlive as it does elsewhere. Quitting waits for the terminal,
 //! which would be left as the interface had it, but no longer for anything
-//! else.
+//! else. `memlive record`, which prints as it goes, ends on a signal too.
 #![cfg(feature = "collect")]
 
 use std::fs::File;
@@ -203,4 +203,30 @@ fn quitting_waits_for_the_terminal() {
     terminal.ends();
     let report = after_the_interface(&mut terminal);
     assert!(report.contains("allocations"), "{report:?}");
+}
+
+/// A flight recorder says when it has saved something, and waits for a terminal
+/// that does not read. Told to end, it waits no more.
+#[test]
+fn a_recording_ends_on_a_signal() {
+    let Some(program) = programs::allocates() else { return };
+    let dir = Dir::new("record");
+    let recording = dir.0.join("saved.mlvr");
+    let mut cmd = Command::new(MEMLIVE);
+    cmd.args(["record", "--keep-last", "5s", "--after", "100ms", "-o"]).arg(&recording).args(["--", program]);
+    let mut terminal = Terminal::start(&mut cmd, (120, 40), PATIENCE);
+    terminal.until_text("to save now: kill -USR1");
+    terminal.stop_reading();
+    let pid = terminal.program.id();
+    // SAFETY: plain signal delivery to our own child, not waited for yet.
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGUSR1) }, 0);
+    // In a write to its terminal: the first number is the call's.
+    let write = format!("{} 0x2 ", libc::SYS_write);
+    let deadline = Instant::now() + PATIENCE;
+    while !std::fs::read_to_string(format!("/proc/{pid}/syscall")).is_ok_and(|call| call.starts_with(&write)) {
+        assert!(Instant::now() < deadline, "memlive does not wait for its terminal");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    tell_to_end(&terminal);
+    ends_unread(&mut terminal);
 }

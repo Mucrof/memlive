@@ -29,6 +29,8 @@ static STOP_RECORDING: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 static ENOUGH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 extern "C" fn stop_recording(_: libc::c_int) {
+    #[cfg(feature = "collect")]
+    signals::stop_waiting_to_print();
     if STOP_RECORDING.swap(true, std::sync::atomic::Ordering::Relaxed) {
         ENOUGH.store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -166,6 +168,7 @@ pub(super) fn record(
         }
     }
     // A closed terminal stops the recording too.
+    signals::printing();
     signals::leave_on(&STOP_RECORDING, &[libc::SIGTERM, libc::SIGHUP]);
     let mut c = Collectors::start(pid, poll, &mut target, launch, false, None, None)?;
     let collected = c.collected.take().expect("not taken yet");
