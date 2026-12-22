@@ -530,16 +530,22 @@ impl Translator {
         self.forget_free(tid);
         self.given(ret);
         let stack = self.intern(frames, ts_ns, out);
+        // A product that does not fit asks for more than there is: the
+        // call fails.
         let size = match func {
-            func::CALLOC => a[0].wrapping_mul(a[1]),
+            func::CALLOC => a[0].saturating_mul(a[1]),
             func::REALLOC => a[1],
-            func::REALLOCARRAY => a[1].wrapping_mul(a[2]),
+            func::REALLOCARRAY => a[1].saturating_mul(a[2]),
             func::ALIGNED_ALLOC | func::MEMALIGN => a[1],
             func::POSIX_MEMALIGN => a[2],
             _ => a[0],
         };
+        // Null from realloc means that the block was freed if the size asked
+        // for is 0. For any other size the call failed, and the block is as
+        // it was.
+        let released = ret != 0 || size == 0;
         let body = match func {
-            func::REALLOC | func::REALLOCARRAY if a[0] != 0 => {
+            func::REALLOC | func::REALLOCARRAY if a[0] != 0 && released => {
                 Body::Realloc { old: a[0], new: ret, size, begin_ns: entry_ns, stack }
             }
             _ => Body::Alloc { addr: ret, size, stack },
@@ -1156,6 +1162,19 @@ mod tests {
                 body: Body::Realloc { old: 0x5000, new: 0x6000, size: 128, begin_ns: 5, stack: 1 }
             }]
         );
+        // realloc(p, 0) frees the block. One that fails leaves it, also
+        // when the product of its sizes, 2 to the 64th, would be 0.
+        let mut body = |f, args| {
+            out.clear();
+            t.translate_alloc(&rec(f, args, 0), &mut out);
+            out.pop().expect("an event").body
+        };
+        let freed = Body::Realloc { old: 0x6000, new: 0, size: 0, begin_ns: 5, stack: 1 };
+        assert_eq!(body(func::REALLOC, [0x6000, 0, 0]), freed);
+        assert_eq!(body(func::REALLOCARRAY, [0x6000, 8, 0]), freed);
+        let failed = |size| Body::Alloc { addr: 0, size, stack: 1 };
+        assert_eq!(body(func::REALLOC, [0x6000, 1 << 60, 0]), failed(1 << 60));
+        assert_eq!(body(func::REALLOCARRAY, [0x6000, 1 << 32, 1 << 32]), failed(u64::MAX));
         // A free of a block from before tracing: glibc's header gives 0x40 - 8.
         let f = run(&mut t, rec_free(0x7000, 0x41));
         assert_eq!(f[0].body, Body::Free { addr: 0x7000, size: Some(0x38), stack: mlv_core::heap::NO_STACK });

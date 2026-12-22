@@ -6,9 +6,11 @@
  *   again   a block freed twice in a row, with nothing in between
  *           (eBPF's translator drops the second as
  *           a repeated report of the first, and counts it),
+ *   failed  a block given to reallocs that fail, then freed once,
  *   ok      every block freed once.
  * It pauses before the wrong free so that memlive reads its memory map
  * while it runs: glibc ends it at once afterwards. */
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,6 +38,9 @@ int main(int argc, char **argv) {
         second_free(keep);
         puts("done");
         return 0;
+    } else if (strcmp(mode, "failed") == 0) {
+        volatile size_t huge = (size_t)1 << 60, half = (size_t)1 << 32;
+        if (realloc(keep, huge) || reallocarray(keep, half, half)) return 1;
     } else if (strcmp(mode, "none") == 0) {
         long on_stack[4] = {0};
         second_free(&on_stack[2]);

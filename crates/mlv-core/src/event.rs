@@ -408,7 +408,8 @@ pub enum Body {
         from_start: bool,
     },
     /// malloc and its relatives returned a block (stamped at the return).
-    /// The event's thread made the call.
+    /// The event's thread made the call. An `addr` of 0 is a call that
+    /// failed, also a realloc, which then leaves its block as it was.
     Alloc {
         addr: u64,
         size: u64,

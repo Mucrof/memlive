@@ -2828,4 +2828,19 @@ mod tests {
         // the kernel never runs twice at once on a CPU, have them.
         assert!(programs.iter().any(|p| !p.preemptible() && p.private_stack()));
     }
+
+    /// The compiler makes a call of what a processor has no instruction for,
+    /// such as `__multi3` of a multiplication of 128 bits. No kernel has these
+    /// functions, so an object that calls one does not load.
+    #[test]
+    fn the_ebpf_programs_call_no_function_of_the_compilers() {
+        use object::{Object, ObjectSymbol};
+        if !built_in() {
+            return mlv_testkit::skip(mlv_testkit::Need::Ebpf, "memlive was built without eBPF");
+        }
+        let file = object::File::parse(OBJECT).expect("the eBPF object parses");
+        let undefined = file.symbols().filter(|s| s.is_undefined());
+        let missing: Vec<&str> = undefined.filter_map(|s| s.name().ok()).filter(|name| !name.is_empty()).collect();
+        assert!(missing.is_empty(), "the eBPF programs call a function that the kernel does not have: {missing:?}");
+    }
 }

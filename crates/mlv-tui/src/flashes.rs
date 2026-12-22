@@ -213,6 +213,8 @@ impl Flashes {
             _ => addr.saturating_add(1),
         };
         match &e.body {
+            // A call that failed: it changes no memory.
+            Body::Alloc { addr: 0, .. } => {}
             Body::Alloc { addr, size, .. } | Body::PoolAlloc { addr, size, .. } => {
                 self.note(*addr, addr.saturating_add((*size).max(1)), ts, Change::Made)
             }
@@ -356,6 +358,16 @@ mod tests {
         assert_eq!(kinds, [Some(Change::Made), Some(Change::Made), Some(Change::Freed), None, None, None, None, None]);
         // A second later, all of it has faded.
         f.row(base, geom, 2 * S + 10, &mut out);
+        assert!(out.iter().all(Option::is_none));
+    }
+
+    /// An allocation that failed has the address 0, and often a huge size.
+    #[test]
+    fn an_allocation_that_failed_marks_nothing() {
+        let mut f = Flashes::default();
+        f.observe(&Model::default(), &ev(S, Body::Alloc { addr: 0, size: 1 << 47, stack: 0 }));
+        let mut out = Vec::new();
+        f.row(0x40_0000, Geometry::new(4096, 4), S + 10, &mut out);
         assert!(out.iter().all(Option::is_none));
     }
 

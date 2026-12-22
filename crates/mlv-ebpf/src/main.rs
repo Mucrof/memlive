@@ -1539,7 +1539,17 @@ fn size_and_addr(st: *const AllocState, ret: u64) -> (u64, u64) {
     match unsafe { (*st).func } {
         func::CALLOC => (a(0).wrapping_mul(a(1)), ret),
         func::REALLOC => (a(1), ret),
-        func::REALLOCARRAY => (a(1).wrapping_mul(a(2)), ret),
+        func::REALLOCARRAY => {
+            // Of a product that does not fit, nothing is allocated, also
+            // where what is left of it is 0 (which frees the block). It
+            // fits if the two numbers have 64 leading zeros together. With
+            // fewer it is 2 to the 63rd at least, which no allocator gives.
+            // The compiler makes other checks, by a division too, a
+            // multiplication of 128 bits, which eBPF does not have.
+            let (n, size) = (a(1), a(2));
+            let fits = n.leading_zeros() + size.leading_zeros() >= 64;
+            (if fits { n.wrapping_mul(size) } else { u64::MAX }, ret)
+        }
         func::ALIGNED_ALLOC | func::MEMALIGN => (a(1), ret),
         func::POSIX_MEMALIGN => {
             // Returns 0 on success and stores the block through `a[0]`.

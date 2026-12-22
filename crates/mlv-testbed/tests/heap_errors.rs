@@ -1,8 +1,9 @@
 //! Launched with the preload agent, which records the call stack of every free,
 //! a program that frees wrongly is caught: a double free with the stacks of
 //! both frees, a free of the inside of a block, a free of no block; and a
-//! program that frees rightly is not. glibc ends the program after most wrong
-//! frees, which must not matter. No root needed.
+//! program that frees rightly is not, also when a realloc of its block failed.
+//! glibc ends the program after most wrong frees, which must not matter. No
+//! root needed.
 
 mod common;
 
@@ -99,6 +100,14 @@ fn a_free_of_no_block_is_told() {
     let e = only_error(&m);
     assert_eq!(e.kind, HeapErrorKind::NotABlock);
     assert!(calls(&m, e.stack, "second_free"), "{:?}", names(&m, e.stack));
+}
+
+/// A realloc that fails leaves its block, which the program then frees.
+#[test]
+fn a_failed_realloc_frees_nothing() {
+    let Some((m, _, _)) = run("failed") else { return };
+    assert!(m.heap().checks_frees());
+    assert_eq!(m.heap().error_count(), 0, "{:?}", m.heap().errors());
 }
 
 #[test]
