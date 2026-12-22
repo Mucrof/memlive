@@ -698,13 +698,13 @@ impl App {
         self
     }
 
-    /// The clock the collectors stamp events with (CLOCK_MONOTONIC).
     /// Each message goes to `log` too, as it comes (`--log FILE`).
     pub fn with_log(mut self, log: crate::messages::MessageLog) -> App {
         self.log = Some(log);
         self
     }
 
+    /// The clock the collectors stamp events with (CLOCK_MONOTONIC).
     pub fn with_clock(mut self, clock: impl Fn() -> u64 + 'static) -> App {
         self.clock = Some(Box::new(clock));
         self

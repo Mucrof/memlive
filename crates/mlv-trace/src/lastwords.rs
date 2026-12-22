@@ -1,5 +1,5 @@
 //! What glibc said before it ended a program: "free(): double free detected in
-//! tcache 2", "Assertion `n > 0' failed.".
+//! tcache 2", "Assertion \`n > 0' failed.".
 //!
 //! glibc writes such a message to the program's standard error, which no core
 //! file holds, and keeps a copy for whoever looks at one: its variable
