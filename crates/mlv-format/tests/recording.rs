@@ -1401,9 +1401,12 @@ struct Marked {
 
 impl Marked {
     fn start(name: &str) -> Marked {
+        Marked::start_in(name, temp_path(name))
+    }
+
+    fn start_in(name: &str, saved: PathBuf) -> Marked {
         static SIGNAL: AtomicBool = AtomicBool::new(false);
         let rolling = temp_path(&format!("{name}-rolling"));
-        let saved = temp_path(name);
         let flight = FlightConfig {
             keep: Duration::from_secs(3600),
             after: Duration::ZERO,
@@ -1469,7 +1472,7 @@ fn the_stream_goes_on_while_the_flight_recorder_saves() {
         flight.wait_for(|b| matches!(b, Body::ThreadStart { tid, .. } if *tid == n));
         let overtaken = stats.saves.load(Ordering::Relaxed) < u64::from(n);
         let deadline = Instant::now() + Duration::from_secs(60);
-        while stats.saves.load(Ordering::Relaxed) < u64::from(n) {
+        while stats.saves.load(Ordering::Acquire) < u64::from(n) {
             assert!(Instant::now() < deadline, "save {n} was never written: {:?}", stats.take_notes());
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -1595,7 +1598,7 @@ fn the_flight_recorder_replaces_no_file() {
     for n in 1..=2 {
         flight.mark(&format!("mark {n}"));
         let deadline = Instant::now() + Duration::from_secs(60);
-        while stats.saves.load(Ordering::Relaxed) < n {
+        while stats.saves.load(Ordering::Acquire) < n {
             assert!(Instant::now() < deadline, "save {n} was never written: {:?}", stats.take_notes());
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -1610,6 +1613,51 @@ fn the_flight_recorder_replaces_no_file() {
     for taken in [first, third] {
         assert_eq!(std::fs::read(&taken).unwrap(), b"an earlier crash");
         std::fs::remove_file(taken).unwrap();
+    }
+}
+
+/// A save that fails is told and counted, and the rolling file is whole at
+/// the end, for whoever keeps it then: it is the only copy, until a later save
+/// succeeds.
+#[test]
+fn a_save_that_fails_leaves_the_rolling_file_whole() {
+    for later_save in [false, true] {
+        let dir = temp_path(&format!("flight-fails-{later_save}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut flight = Marked::start_in("flight-fails", dir.join("crash.mlvr"));
+        let (stats, rolling) = (flight.recorder.stats(), flight.rolling.clone());
+        flight.mark("lost");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while stats.saves_failed.load(Ordering::Acquire) == 0 {
+            assert!(Instant::now() < deadline, "it never failed: {:?}", stats.take_notes());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(stats.unsaved.load(Ordering::Relaxed));
+        let said = stats.take_notes().join("\n");
+        assert!(said.contains("crash.mlvr failed: cannot open"), "{said}");
+        if later_save {
+            std::fs::create_dir(&dir).unwrap();
+            flight.mark("saved");
+        }
+        drop(flight.input);
+        flight.recorder.finish().unwrap();
+        assert_eq!(stats.saves_failed.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.unsaved.load(Ordering::Relaxed), !later_save);
+        assert!(mlv_format::file::is_closed(&rolling));
+        let mut player = Player::new(Reader::open(&rolling).unwrap());
+        assert!(!player.reader().was_recovered());
+        assert_eq!(player.contents_held().0, 8, "all that was recorded");
+        let mut marks = Vec::new();
+        player
+            .for_each_event(|e| {
+                if let Body::Mark { label } = &e.body {
+                    marks.push(label.to_string());
+                }
+            })
+            .unwrap();
+        assert_eq!(marks.first().map(String::as_str), Some("lost"));
+        std::fs::remove_file(&rolling).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

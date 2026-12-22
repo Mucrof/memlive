@@ -1,5 +1,6 @@
 //! What `memlive record` leaves behind, and what it says of it: every crash that
-//! a flight recorder saves is kept, and two memlives never write one file.
+//! a flight recorder saves is kept, a save that fails is no success, and two
+//! memlives never write one file.
 #![cfg(feature = "collect")]
 
 use std::os::unix::fs::PermissionsExt;
@@ -128,6 +129,43 @@ fn the_flight_recorder_keeps_every_crash() {
         }
     }
     assert_eq!(dir.files(), ["crash-2.mlvr", "crash-3.mlvr", "crash.mlvr", "victim"]);
+}
+
+/// A crash that could not be saved is told, by the exit status too, and what
+/// was recorded of it stays: here in the hidden file, in a directory where
+/// nothing can be made or renamed any more.
+#[test]
+fn a_crash_that_cannot_be_saved_is_no_success() {
+    let (dir, other) = (Dir::new("unsaved"), Dir::new("unsaved-go"));
+    let victim = other.0.join("victim");
+    std::fs::copy("/bin/sh", &victim).unwrap();
+    let (output, go) = (dir.0.join("crash.mlvr"), other.0.join("go"));
+    let script = format!("until [ -e {} ]; do sleep 0.05; done; kill -SEGV $$", go.display());
+    let memlive = record(&["--keep-last", "30s"], &output, &[victim.to_str().unwrap(), "-c", &script]);
+    let hidden = format!(".crash.mlvr.rolling-{}", memlive.0.as_ref().unwrap().id());
+    wait_until("it records", || dir.files().contains(&hidden));
+    std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o555)).unwrap();
+    // SAFETY: geteuid has no preconditions.
+    let anywhere = unsafe { libc::geteuid() } == 0 && std::env::var_os("SUDO_UID").is_none();
+    std::fs::write(&go, b"").unwrap();
+    let (done, said) = ended(memlive);
+    if anywhere {
+        return assert!(done, "root writes where it likes: {said}");
+    }
+    assert!(!done && said.contains("Error: the flight recorder could not save everything"), "{said}");
+    assert!(said.contains("crash.mlvr failed: cannot open"), "{said}");
+    let hidden = dir.0.join(hidden);
+    assert!(said.contains(&format!("To replay it: memlive replay {}\n", hidden.display())), "{said}");
+    assert!(holds_a_crash(&hidden), "{said}");
+
+    // The next flight recorder clears away what others left unfinished, but
+    // this was kept on purpose.
+    std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o1777)).unwrap();
+    let left = dir.0.join(".crash.mlvr.rolling-4194304");
+    std::fs::write(&left, b"cut short").unwrap();
+    let (done, said) = ended(record(&["--keep-last", "30s"], &output, &["true"]));
+    assert!(done && said.contains("nothing was saved, because no trigger fired"), "{said}");
+    assert!(hidden.exists() && !left.exists(), "{:?}", dir.files());
 }
 
 /// While one memlive records to a file, another does not: it says so, and its

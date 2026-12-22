@@ -77,7 +77,8 @@ fn rolling_path(output: &Path) -> PathBuf {
 }
 
 /// Deletes the rolling files that flight recorders killed before they could
-/// clean up left next to `output`: those whose memlive is gone.
+/// clean up left next to `output`: those whose memlive is gone. One that is
+/// closed properly was kept on purpose (see [`keep_rolling_file`]).
 fn remove_stale_rolling_files(output: &Path) {
     let name = output.file_name().map_or_else(|| "recording".into(), |n| n.to_string_lossy().into_owned());
     let prefix = format!(".{name}.rolling-");
@@ -86,9 +87,40 @@ fn remove_stale_rolling_files(output: &Path) {
     for entry in entries.flatten() {
         let file = entry.file_name().to_string_lossy().into_owned();
         let Some(Ok(owner)) = file.strip_prefix(&prefix).map(str::parse::<u32>) else { continue };
-        if is_stale(&entry.path(), owner) {
+        if is_stale(&entry.path(), owner) && !mlv_format::file::is_closed(&entry.path()) {
             let _ = std::fs::remove_file(entry.path());
         }
+    }
+}
+
+/// Gives the flight recorder's rolling file the name of a save, the first
+/// that is free, and says where it is: it holds the end of the session, which
+/// is saved nowhere else once a save failed, or once recording `stopped`. A
+/// second name for the file takes no room, which a copy may not have had.
+#[cfg(feature = "collect")]
+fn keep_rolling_file(rolling: &Path, output: &Path, stopped: Option<&anyhow::Error>) -> String {
+    let renamed = output::as_owner(invoking_user(), || {
+        let mut n = 1;
+        loop {
+            let to = output::numbered(output, n);
+            match std::fs::hard_link(rolling, &to) {
+                Ok(()) => return std::fs::remove_file(rolling).map(|()| to),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+                Err(e) => return Err(e),
+            }
+        }
+    });
+    let (path, whole) = match &renamed {
+        Ok(to) => (to.as_path(), format!("the last part that it recorded is in {}", to.display())),
+        Err(e) => {
+            let hidden = rolling.display();
+            (rolling, format!("the last part that it recorded is still in {hidden}, which could not be renamed: {e}"))
+        }
+    };
+    let path = path.display();
+    match stopped.and_then(|e| e.chain().find_map(|c| c.downcast_ref::<mlv_format::Stopped>())) {
+        Some(s) if !s.ended => format!("{whole}. Its index is missing. To repair it: memlive repair {path}"),
+        _ => format!("{whole}. To replay it: memlive replay {path}"),
     }
 }
 
@@ -302,16 +334,23 @@ pub(super) fn record(
         drop(rx);
         c.stop();
     }
+    let mut all_saved = true;
     let (kept, at_end) = match &rolling {
-        // The flight recorder's saves are made; its rolling file goes.
+        // The flight recorder's saves are made, and its rolling file goes,
+        // unless it holds what could not be saved.
         Some(rolling) => {
             let (finished, at_end) = recorder.finish_and_model();
-            let _ = std::fs::remove_file(rolling);
             for note in stats.take_notes() {
                 say!("{}", mlv_core::text::printable_lines(&note));
             }
-            if let Err(e) = finished {
+            if let Err(e) = &finished {
                 say!("the flight recorder stopped: {e:#}");
+            }
+            all_saved = finished.is_ok() && load(&stats.saves_failed) == 0;
+            if finished.is_err() || stats.unsaved.load(std::sync::atomic::Ordering::Relaxed) {
+                say!("flight recorder: {}", keep_rolling_file(rolling, path, finished.as_ref().err()));
+            } else {
+                let _ = output::as_owner(invoking_user(), || std::fs::remove_file(rolling));
             }
             (None, at_end)
         }
@@ -379,6 +418,9 @@ pub(super) fn record(
     // stopped, nothing after it was recorded.
     if !complete {
         bail!("the recording is incomplete");
+    }
+    if !all_saved {
+        bail!("the flight recorder could not save everything");
     }
     if mlv_core::Layer::ALL.into_iter().all(|l| said.layer(l).is_some_and(|st| st.stopped.is_some())) {
         bail!("every collector failed, so memlive could not collect any data");
@@ -688,4 +730,35 @@ fn finish_recording_and_model(
         report.push_str(&format!("\n{}: {note}", path.display()));
     }
     (Some(Kept { path, report, complete: finished.is_ok() }), model)
+}
+
+#[cfg(all(test, feature = "collect"))]
+mod tests {
+    use super::*;
+
+    /// What no copy could be made of, as on a full disk, gets the name of a
+    /// save itself: the first that is free, which takes no room.
+    #[test]
+    fn what_could_not_be_saved_is_kept_under_the_name_of_a_save() {
+        let dir = std::env::temp_dir().join(format!("memlive-keep-rolling-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (rolling, output) = (dir.join(".c.mlvr.rolling-7"), dir.join("c.mlvr"));
+        std::fs::write(&output, b"an earlier crash").unwrap();
+        std::fs::write(&rolling, b"the window").unwrap();
+        let said = keep_rolling_file(&rolling, &output, None);
+        let kept = dir.join("c-2.mlvr");
+        let expected =
+            format!("the last part that it recorded is in {0}. To replay it: memlive replay {0}", kept.display());
+        assert_eq!(said, expected);
+        assert_eq!(std::fs::read(&kept).unwrap(), b"the window");
+        assert_eq!(std::fs::read(&output).unwrap(), b"an earlier crash");
+        assert!(!rolling.exists());
+        // Recording stopped, and its end could not be written either.
+        std::fs::write(&rolling, b"the window").unwrap();
+        let stopped = anyhow::Error::new(mlv_format::Stopped::default()).context("recording stopped");
+        let said = keep_rolling_file(&rolling, &output, Some(&stopped));
+        let kept = dir.join("c-3.mlvr").display().to_string();
+        assert!(said.ends_with(&format!(". Its index is missing. To repair it: memlive repair {kept}")), "{said}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

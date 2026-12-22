@@ -11,7 +11,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -72,6 +72,11 @@ pub struct RecordingStats {
     pub notes: Mutex<Vec<String>>,
     /// Recordings the flight recorder saved.
     pub saves: AtomicU64,
+    /// Saves of the flight recorder that failed.
+    pub saves_failed: AtomicU64,
+    /// Whether the last save failed: what the rolling file still holds is then
+    /// saved nowhere else.
+    pub unsaved: AtomicBool,
 }
 
 impl RecordingStats {
@@ -660,10 +665,10 @@ impl Saving {
                 Err(TryRecvError::Empty) => return true,
                 Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("the thread that copies the recording stopped")),
             };
+            stats.unsaved.store(outcome.is_err(), Ordering::Relaxed);
             match outcome {
                 Ok(copy) => {
                     let path = copy.path.display();
-                    stats.saves.fetch_add(1, Ordering::Relaxed);
                     stats.note(format!(
                         "flight recorder: saved {:.1} s ({} events, {}) to {path}. To replay them: memlive replay \
                          {path} ({})",
@@ -672,8 +677,13 @@ impl Saving {
                         mlv_core::units::format_size(copy.bytes),
                         save.why.join("; ")
                     ));
+                    // Whoever sees the count finds the message.
+                    stats.saves.fetch_add(1, Ordering::Release);
                 }
-                Err(e) => stats.note(format!("flight recorder: saving to {} failed: {e:#}", path.display())),
+                Err(e) => {
+                    stats.note(format!("flight recorder: saving to {} failed: {e:#}", path.display()));
+                    stats.saves_failed.fetch_add(1, Ordering::Release);
+                }
             }
             false
         });

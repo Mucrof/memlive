@@ -1074,7 +1074,9 @@ goes on while memlive saves. If another trigger fires in that time, its events g
 file.
 
 The last minutes are kept in a hidden file next to the output (`.leak.mlvr.rolling-PID`, with the
-ID of memlive). memlive deletes it at the end.
+ID of memlive). memlive deletes it at the end. If it could not save, for example because the disk
+is full, it keeps this file under the name of the next save, tells you where it is, and its exit
+status is not 0.
 
 ### Replay
 

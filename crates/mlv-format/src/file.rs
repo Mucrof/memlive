@@ -2249,6 +2249,19 @@ pub fn can_punch_holes(dir: &Path) -> Result<()> {
     result.with_context(|| format!("cannot give back part of a file in {}", dir.display()))
 }
 
+/// Whether the file at `path` ends as a recording does that was closed
+/// properly, with its footer. Reads only that.
+pub fn is_closed(path: &Path) -> bool {
+    use std::os::unix::fs::{FileExt, OpenOptionsExt};
+    let ending = || -> std::io::Result<[u8; FOOTER_MAGIC.len()]> {
+        let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+        let mut ending = [0; FOOTER_MAGIC.len()];
+        file.read_exact_at(&mut ending, file.metadata()?.len().saturating_sub(FOOTER_MAGIC.len() as u64))?;
+        Ok(ending)
+    };
+    ending().is_ok_and(|e| &e == FOOTER_MAGIC)
+}
+
 /// What a recording keeps at one moment, to copy into a recording of its
 /// own (see [`Writer::start_save_copy`]): its header, its chunks from a
 /// keyframe on, and what those touched.
