@@ -85,7 +85,8 @@ impl App {
         }
         self.end_ledger = Some(player.model().ledger().clone());
         let scan = player.model().exit_scan().map(Arc::as_ref);
-        self.exit_heap = HeapEnd::once_ended(player.model(), scan, timeline.start.unwrap_or(0));
+        let kept = player.reader().header().filter.as_deref();
+        self.exit_heap = HeapEnd::once_ended(player.model(), scan, timeline.start.unwrap_or(0), kept);
         self.timeline = timeline;
         self.player = Some(player);
         self.replay = true;

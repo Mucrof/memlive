@@ -200,7 +200,8 @@ fn records_full_rings_dropped_are_counted_live_and_in_replay() {
     let pid = held.pid();
     agent.set_target(pid);
     let (tx, rx) = mlv_core::pipeline();
-    let walker = mlv_proc::heapwalk::HeapWalker::spawn(pid, false, tx.clone(), mlv_proc::clock::monotonic_ns);
+    let walker =
+        mlv_proc::heapwalk::HeapWalker::spawn(pid, false, |_| Vec::new(), tx.clone(), mlv_proc::clock::monotonic_ns);
     let reader = agent.start(pid, tx, mlv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
     let mut child = Reap(held.release().expect("starting heap-workers"));
     let mut stdin = child.0.stdin.take().unwrap();

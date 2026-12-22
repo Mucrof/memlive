@@ -207,9 +207,9 @@ fn a_recorder_without_an_interface_hands_back_the_programs_end() {
     finished.unwrap();
     let model = model.expect("the recording has the program's end");
     assert_eq!(found(&model), Some(leaks()));
-    let report = mlv_tui::heap_end::HeapEnd::of(&model, 0).expect("the heap was traced");
+    let report = mlv_tui::heap_end::HeapEnd::of(&model, 0, None).expect("the heap was traced");
     assert_eq!((report.ended.as_str(), report.lines[0].as_str()), ("exited with code 0", SAID));
     let replay = replayed(&path);
     assert_eq!(found(&replay), Some(leaks()));
-    assert_eq!(mlv_tui::heap_end::HeapEnd::of(&replay, 0), Some(report), "a replay says the same");
+    assert_eq!(mlv_tui::heap_end::HeapEnd::of(&replay, 0, None), Some(report), "a replay says the same");
 }

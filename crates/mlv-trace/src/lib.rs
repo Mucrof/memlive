@@ -622,6 +622,22 @@ pub fn other_allocator(path: &str, objects: &[(String, std::path::PathBuf)]) -> 
     }
 }
 
+/// The allocators of running program `pid` that are not glibc's malloc, whose
+/// blocks a heap walk cannot find: the malloc libraries it maps, a malloc that
+/// its file defines beside a shared C library's, and those linked into it (see
+/// [`Linked`]). The program need not use them all.
+pub fn allocators_beside_glibc(pid: u32) -> Vec<String> {
+    let name = |m: &mapped::Mapping| m.name().rsplit('/').next().unwrap_or_default().to_string();
+    let mut found: Vec<String> = mapped_files(pid, |m| is_malloc_library(&m.name())).iter().map(name).collect();
+    // A static program's malloc is its C library's.
+    if mapped_libc(pid).is_some() && agent::defines_malloc(pid) {
+        found.push("the program's own malloc".into());
+    }
+    let linked = linked_allocators(&program_path(pid));
+    found.extend(linked.probed.into_iter().chain(linked.unnamed).map(String::from));
+    found
+}
+
 /// The allocators linked into a program file that its code calls
 /// directly, never through malloc: mimalloc and jemalloc as Rust's allocator
 /// crates build them into a program. The preload agent, which stands in for

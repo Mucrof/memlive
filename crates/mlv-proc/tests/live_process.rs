@@ -793,6 +793,43 @@ fn poller_reports_the_program_a_process_executes() {
     assert_eq!(execs, vec!["sleep".to_string()]);
 }
 
+/// Between two ticks, a shell runs a command and then executes a program,
+/// which ends: /proc still tells both as the poller collects the exit status.
+/// Where children are followed, the agent tells them; and a program that did
+/// neither is said to have done neither.
+#[test]
+fn what_no_tick_saw_is_told_at_a_launched_program_s_end() {
+    use mlv_core::ledger::{UNSEEN_CHILDREN, UNSEEN_EXEC};
+    let dir = std::env::temp_dir().join(format!("mlv-unseen-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let said = |go: &str, script: &str, children: bool| {
+        let go = dir.join(go);
+        let script = format!("until [ -e {} ]; do :; done; {script}", go.display());
+        let child = launch::launch(&OsString::from("sh"), &["-c".into(), script.into()], None).expect("starting sh");
+        let pid = child.id();
+        // One tick at the start, and the next at the end.
+        let unseen = Some(mlv_proc::poller::Unseen { name: "sh".into(), children });
+        let cfg = PollConfig { interval: Duration::from_secs(60), smaps_interval: None, unseen, ..Default::default() };
+        let (tx, rx) = mpsc::sync_channel(1 << 16);
+        let poller = Poller::spawn(pid, cfg, Some(child), tx);
+        let mut seen = Vec::new();
+        let named = |b: &Body| matches!(b, Body::ThreadStart { tid, name } if *tid == pid && &**name == "sh");
+        assert!(told(&rx, &mut seen, Duration::from_secs(20), named), "no tick saw the shell: {seen:?}");
+        std::fs::write(&go, b"").unwrap();
+        assert!(told(&rx, &mut seen, Duration::from_secs(20), |b| matches!(b, Body::Exit(_))), "{seen:?}");
+        drop(poller);
+        seen.into_iter()
+            .filter_map(|b| if let Body::Warning { text, .. } = b { Some(text.to_string()) } else { None })
+            .collect::<Vec<String>>()
+    };
+    let exec = format!("when the program ended, its name was sleep, not sh, so {UNSEEN_EXEC}");
+    let both = "sleep 0; exec sleep 0";
+    assert_eq!(said("both", both, true), [exec.as_str(), UNSEEN_CHILDREN]);
+    assert_eq!(said("followed", both, false), [exec]);
+    assert_eq!(said("neither", "exit 0", true), Vec::<String>::new());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn rejects_missing_and_kernel_processes() {
     assert!(target::inspect(u32::MAX - 1).is_err());

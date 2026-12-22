@@ -41,6 +41,22 @@ int main(void) {
 }
 "#;
 
+/// Keeps 300 blocks from its start on, then allocates and frees one more
+/// every 2 ms, for ever.
+const KEEPING: &str = r#"
+#include <stdlib.h>
+#include <unistd.h>
+char *volatile kept[300];
+int main(void) {
+    for (int i = 0; i < 300; i++) kept[i] = malloc(7000);
+    for (;;) {
+        char *volatile p = malloc(100);
+        free(p);
+        usleep(2000);
+    }
+}
+"#;
+
 /// A directory of the test's own, removed when dropped.
 struct Dir(PathBuf);
 
@@ -427,6 +443,32 @@ fn a_root_attach_loads_the_agent_by_default() {
     assert!(heap.total().allocs > 100, "{} allocations recorded:\n{printed}", heap.total().allocs);
     let method = method(&model);
     assert!(method.contains("agent (malloc), loaded into the program"), "{method}");
+}
+
+/// The blocks that another allocator than glibc's gave out before memlive
+/// attached are not known, and no heap walk finds them: memlive says so, in its
+/// messages and in the report on the heap, and never that every block was freed.
+#[test]
+fn blocks_of_another_allocator_from_before_an_attach_are_said_to_be_unknown() {
+    if !able_as_root() || !able_to_load_the_agent() {
+        return;
+    }
+    let dir = Dir::new("jemalloc");
+    let (src, exe) = (dir.0.join("keeping.c"), dir.0.join("keeping"));
+    std::fs::write(&src, KEEPING).unwrap();
+    let built = Command::new("gcc").args(["-O2", "-o"]).arg(&exe).arg(&src).arg("-ljemalloc").output();
+    if !built.is_ok_and(|b| b.status.success()) {
+        return skip(Need::Jemalloc, "gcc could not build a program with -ljemalloc");
+    }
+    let program = Reap(Command::new(&exe).stdout(Stdio::null()).spawn().expect("starting the program"));
+    let (ok, printed) = record(program.0.id(), &dir.0.join("r.mlvr"), 2, &[]);
+    assert!(ok, "{printed}");
+    let left_out = "the heap walk left out what libjemalloc.so.2 allocated: memlive can only walk the heap of \
+                    glibc's malloc\n";
+    assert!(printed.contains(&format!("warning: the heap walker: {left_out}")), "{printed}");
+    let unknown = format!("\n  memlive does not know all blocks from before tracing started: {left_out}");
+    assert!(printed.contains(&unknown), "{printed}");
+    assert!(!printed.contains("every block was freed"), "{printed}");
 }
 
 /// With `--alloc-via uprobes`, attaching as root traces the program's

@@ -359,10 +359,22 @@ pub(super) fn record(
     if !said.losses().is_empty() {
         say!("lost: {}", said.summary());
     }
-    if let Some(heap) = at_end.as_ref().and_then(|m| mlv_tui::heap_end::HeapEnd::of(m, header.monotonic_at_creation_ns))
+    let only = header.filter.as_deref();
+    if let Some(heap) =
+        at_end.as_ref().and_then(|m| mlv_tui::heap_end::HeapEnd::of(m, header.monotonic_at_creation_ns, only))
     {
         let report = mlv_tui::messages::heap_report([(pid, &*what, &heap)]);
         say!("{}", report.trim_end());
+        if heap.started_others {
+            let command = match target.launched {
+                true => "memlive run -f --record FILE -- PROGRAM".to_string(),
+                false => format!("memlive attach -f --record FILE {pid}"),
+            };
+            say!(
+                "memlive record only records one process. To record the processes that it starts as well, use: \
+                 {command}"
+            );
+        }
     }
     match exit {
         Some(info) => say!("the program {}", info.sentence()),

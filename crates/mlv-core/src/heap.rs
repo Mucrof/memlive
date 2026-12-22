@@ -2009,12 +2009,18 @@ impl Heap {
     /// What the process itself did: [`Heap::total`], less the calls its
     /// parent had made when it was forked.
     pub fn own_total(&self) -> Tally {
+        self.own(self.total)
+    }
+
+    /// `total`, figures of the whole heap, less the calls the process's parent
+    /// had made when it was forked.
+    pub fn own(&self, total: Tally) -> Tally {
         let before = self.at_fork.unwrap_or_default().total;
         Tally {
-            allocs: self.total.allocs.saturating_sub(before.allocs),
-            frees: self.total.frees.saturating_sub(before.frees),
-            allocated_bytes: self.total.allocated_bytes.saturating_sub(before.allocated_bytes),
-            ..self.total
+            allocs: total.allocs.saturating_sub(before.allocs),
+            frees: total.frees.saturating_sub(before.frees),
+            allocated_bytes: total.allocated_bytes.saturating_sub(before.allocated_bytes),
+            ..total
         }
     }
 

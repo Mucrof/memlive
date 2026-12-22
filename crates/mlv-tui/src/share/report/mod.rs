@@ -82,7 +82,7 @@ pub fn html(app: &mut App, about: &About, at: Option<u64>) -> Result<String> {
     let mut page = Page::default();
     page.raw("<main>\n");
     // A replay starts at the recording's end, which says how it all went.
-    let end = HeapEnd::of(app.view(), start);
+    let end = HeapEnd::of(app.view(), start, about.header.filter.as_deref());
     heading(&mut page, app, about, end.as_ref());
     missing(&mut page, app, about);
     if let Some(end) = &end {
@@ -91,9 +91,9 @@ pub fn html(app: &mut App, about: &About, at: Option<u64>) -> Result<String> {
     }
     over_the_recording(&mut page, app);
     let traced_from = app.view().heap().since_ns;
-    if end.is_some() {
+    if let Some(end) = &end {
         // Goes to other moments, so it comes after all that tells of the end.
-        sites(&mut page, app, at);
+        sites(&mut page, app, at, end.all_known);
     } else {
         page.raw(UNTRACED);
     }
@@ -154,7 +154,10 @@ fn heading(page: &mut Page, app: &App, about: &About, end: Option<&HeapEnd>) {
                 format_size(leaked.bytes),
                 format!("in {}", counted(leaked.blocks, "block")),
             ),
-            Some(_) => tile(page, "Leaked", Mark::Good, "Nothing".into(), "in the scan at its exit".into()),
+            Some(_) if end.all_known => {
+                tile(page, "Leaked", Mark::Good, "Nothing".into(), "in the scan at its exit".into())
+            }
+            Some(_) => tile(page, "Leaked", Mark::None, "Not known".into(), "memlive did not see every block".into()),
             None => tile(page, "Leaked", Mark::None, "Not known".into(), "there was no leak scan".into()),
         }
         let heap = model.heap();
@@ -369,8 +372,9 @@ fn over_the_recording(page: &mut Page, app: &App) {
 }
 
 /// The allocation sites: those live at the moment asked for, those that
-/// only grew up to it, and those live at the peak.
-fn sites(page: &mut Page, app: &mut App, moment: Option<u64>) {
+/// only grew up to it, and those live at the peak. `all_known` tells whether
+/// memlive knew every block of the program.
+fn sites(page: &mut Page, app: &mut App, moment: Option<u64>, all_known: bool) {
     if let Some(t) = moment {
         app.follow_moment(Moment::At(t));
     }
@@ -391,7 +395,10 @@ fn sites(page: &mut Page, app: &mut App, moment: Option<u64>) {
     );
     page.around("<h3>Sites with the most memory ", &when, "</h3>\n");
     if rows.iter().all(|r| r.live_count == 0) {
-        page.raw("<p>None: every block had been freed.</p>\n");
+        page.raw(match all_known {
+            true => "<p>None: every block had been freed.</p>\n",
+            false => "<p>None: memlive knew of no live block.</p>\n",
+        });
     } else {
         site_table(page, app, rows.iter().filter(|r| r.live_count > 0), total.live_bytes);
     }

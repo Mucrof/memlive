@@ -306,8 +306,17 @@ pub struct HeapWalker {
 impl HeapWalker {
     /// Starts the walker of `pid`'s heap. With `at_start` it walks at once,
     /// within [`ATTACH_BUDGET`]: attaching, the blocks from before tracing
-    /// are found so.
-    pub fn spawn(pid: u32, at_start: bool, out: SyncSender<Message>, clock: fn() -> u64) -> HeapWalker {
+    /// are found so. `others` names the program's allocators that are not
+    /// glibc's malloc, whose blocks no walk finds: each walk says that it left
+    /// them out. It is asked once the program goes on, since that may take
+    /// longer than the walk.
+    pub fn spawn(
+        pid: u32,
+        at_start: bool,
+        others: fn(u32) -> Vec<String>,
+        out: SyncSender<Message>,
+        clock: fn() -> u64,
+    ) -> HeapWalker {
         // One request waiting at most: asking again during a walk asks for
         // one more, not for many.
         let (tx, rx) = sync_channel::<WalkBound>(1);
@@ -335,11 +344,15 @@ impl HeapWalker {
                                 return;
                             }
                             let message = match walk_process(pid, bound, clock) {
-                                Ok((ts, walk)) => Message::Events(vec![Event::new(
-                                    ts,
-                                    Source::Walker,
-                                    Body::HeapWalk(Arc::new(walk)),
-                                )]),
+                                Ok((ts, mut walk)) => {
+                                    walk.skipped.extend(others(pid).iter().map(|name| {
+                                        format!(
+                                            "what {name} allocated: memlive can only walk the heap of glibc's malloc"
+                                        )
+                                    }));
+                                    let found = Body::HeapWalk(Arc::new(walk));
+                                    Message::Events(vec![Event::new(ts, Source::Walker, found)])
+                                }
                                 Err(e) => Message::warning(
                                     clock(),
                                     mlv_core::Collector::Walker,

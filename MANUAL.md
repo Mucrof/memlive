@@ -711,6 +711,20 @@ Here the program lost a table of 16 bytes, and everything in the table leaked wi
 Start with the first line of this list: it is the mistake that costs the most memory. If
 blocks point to each other in a circle, the oldest one is in the list.
 
+The report says "every block was freed" only if memlive knows every block of the
+program. Otherwise it says what it does not know, and why:
+
+- **memlive attached to the program.** It finds the blocks from before that with a heap
+  walk, which only works for glibc's malloc. It does not know the older blocks of another
+  allocator, such as jemalloc.
+- **No allocations were traced.** The program made none, or it uses an allocator that
+  memlive does not see (see [Languages and allocators](#languages-and-allocators)).
+- **The program started other processes.** The report is about one process.
+  `memlive record -- make test` shows the heap of `make`, not the heaps of the tests. To
+  see those too, use `memlive run -f --record FILE -- make test`.
+
+About the leak scan:
+
 - **How it works.** When the program calls `exit` or returns from `main`, memlive
   stops its threads, copies the memory that the program wrote, and lets it continue.
   Then it searches the copy for leaks. memlive does not save the copy and does not
@@ -1039,6 +1053,10 @@ press Ctrl-C. If it started the program (after `--`), the program ends with the 
 memlive prints its progress every ten seconds, and at the end it prints what the program left in
 its heap (see [Leaks at the end of a run](#leaks-at-the-end-of-a-run)). If it could not finish
 the recording, its exit status is not 0.
+
+`memlive record` records one process. If this process starts others, as a shell script or `make`
+does, memlive tells you at the end. To record all of them, each in a file of its own, use
+`memlive run -f --record FILE -- PROGRAM`.
 
 If the file from `-o` exists already, memlive replaces it, and says so. If another memlive is
 still writing to it, or if memlive cannot write there, it stops before it starts the program.

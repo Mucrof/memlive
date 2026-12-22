@@ -22,7 +22,7 @@ fn a_walk_still_asked_for_when_the_walker_is_dropped_is_not_made() {
     // The walker reads the clock for each walk that failed.
     static FAILED: AtomicU64 = AtomicU64::new(0);
     let (out, results) = sync_channel(0);
-    let walker = HeapWalker::spawn(u32::MAX, true, out, || FAILED.fetch_add(1, Ordering::Relaxed));
+    let walker = HeapWalker::spawn(u32::MAX, true, |_| Vec::new(), out, || FAILED.fetch_add(1, Ordering::Relaxed));
     results.recv().expect("the walk at the start");
     let requests = walker.requester();
     requests.send(WalkBound::Budget).expect("asking for a walk");

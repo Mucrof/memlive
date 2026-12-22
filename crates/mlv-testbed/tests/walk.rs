@@ -498,7 +498,7 @@ fn a_heap_too_large_for_the_walk_at_attach_is_left_out_and_walked_whole_on_deman
     };
     let (tx, rx) = mpsc::sync_channel(4);
     stood_still();
-    let walker = HeapWalker::spawn(pid, true, tx, mlv_proc::clock::monotonic_ns);
+    let walker = HeapWalker::spawn(pid, true, |_| Vec::new(), tx, mlv_proc::clock::monotonic_ns);
     let walk = |what: &str| -> Arc<HeapWalk> {
         match rx.recv_timeout(Duration::from_secs(300)).unwrap_or_else(|_| panic!("{what}: nothing came")) {
             Message::Events(events) => match &events[0].body {

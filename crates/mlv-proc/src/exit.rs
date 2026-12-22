@@ -372,6 +372,16 @@ fn start_time(pid: u32) -> Option<u64> {
     stat_fields(&String::from_utf8_lossy(&stat))?.get(22 - 3)?.parse().ok()
 }
 
+/// Whether process `pid` had child processes whose end it waited for, its own
+/// status not collected yet: the kernel adds their page faults to fields 11
+/// and 13 of its stat file, and no process runs without one.
+pub(crate) fn waited_for_children(pid: u32) -> bool {
+    let Ok(stat) = std::fs::read(format!("/proc/{pid}/stat")) else { return false };
+    let stat = String::from_utf8_lossy(&stat);
+    let faults = |n: usize| stat_fields(&stat).and_then(|f| f.get(n - 3)?.parse::<u64>().ok()).unwrap_or(0);
+    faults(11) + faults(13) > 0
+}
+
 /// The fields of a stat file from the third on: the name, second, is in
 /// parentheses and may hold anything, so they start after the last ')'.
 fn stat_fields(stat: &str) -> Option<Vec<&str>> {

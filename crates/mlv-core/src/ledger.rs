@@ -570,6 +570,14 @@ impl NoteKind {
     }
 }
 
+/// The poller's message that a program had child processes which it never
+/// saw: they came and went between two of its looks at /proc.
+pub const UNSEEN_CHILDREN: &str = "the program started other processes, which ended before memlive saw them";
+
+/// Part of the poller's message that a program ended with another name than
+/// the poller last saw: executing a program gives the process its name.
+pub const UNSEEN_EXEC: &str = "it had probably executed another program";
+
 /// A message, kept once however often it came.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Note {
@@ -884,6 +892,12 @@ impl Ledger {
     /// Distinct messages, oldest first.
     pub fn notes(&self) -> &[Note] {
         &self.notes
+    }
+
+    /// The latest warning of `from` that holds `part`.
+    pub fn warned(&self, from: Collector, part: &str) -> Option<&Note> {
+        let of = |n: &&Note| n.kind == NoteKind::Warning(from) && n.text.contains(part);
+        self.notes.iter().filter(of).max_by_key(|n| n.last_ns)
     }
 
     /// The collectors that failed, in the order they failed.

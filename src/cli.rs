@@ -951,8 +951,8 @@ fn belongs(command: &str, option: &str) -> Option<&'static str> {
              with attach, top and run"
         }
         ("record", "-f" | "--follow-forks") => {
-            "`memlive record` only records one process. To record child processes too, use `memlive attach -f \
-             --record FILE`"
+            "`memlive record` only records one process. To record child processes too, use `memlive run -f --record \
+             FILE -- PROGRAM`, or `memlive attach -f --record FILE PID` for a program that is already running"
         }
         ("serve", "--record" | "--no-dvr" | "--rewind-limit") => {
             "use this option with `memlive view`, which has the rewind buffer and makes the recording"
@@ -1059,6 +1059,7 @@ impl PollArgs {
             fallback: None,
             exit: None,
             pin: None,
+            unseen: None,
         })
     }
 }

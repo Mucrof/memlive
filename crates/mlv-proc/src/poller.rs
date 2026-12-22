@@ -21,6 +21,7 @@ use std::sync::mpsc::SyncSender;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use mlv_core::ledger::{UNSEEN_CHILDREN, UNSEEN_EXEC};
 use mlv_core::{
     Body, Collector, Counters, Event, ExitInfo, Layer, Layers, Message, PendingCall, Source, Vma, VmaSnapshot, VmaUsage,
 };
@@ -106,6 +107,21 @@ pub struct PollConfig {
     /// starts otherwise. Unused for a program memlive launched, whose pid
     /// no other process gets before the poller has collected its status.
     pub pin: Option<Arc<Pin>>,
+    /// For a program memlive launched whose execs and child processes no
+    /// tracing tells: what to say of them at its end.
+    pub unseen: Option<Unseen>,
+}
+
+/// What came and went between two ticks, the poller alone telling it: as a
+/// program that memlive launched ends, /proc still shows signs of it, until
+/// the poller collects its status.
+#[derive(Clone, Debug)]
+pub struct Unseen {
+    /// The name of the program's file.
+    pub name: Arc<str>,
+    /// Whether to tell that it had child processes: not where the agent
+    /// follows them.
+    pub children: bool,
 }
 
 /// When the collector that traces the address space fails, the poller takes
@@ -132,6 +148,7 @@ impl Default for PollConfig {
             fallback: None,
             exit: None,
             pin: None,
+            unseen: None,
         }
     }
 }
@@ -189,6 +206,8 @@ struct State {
     /// it comes back.
     children: BTreeMap<u32, Vec<u32>>,
     reported: BTreeSet<u32>,
+    /// Whether any child was reported at all.
+    any_child: bool,
     /// The program's processor time (see [`target::cpu_time`]) when it was
     /// last seen to have moved, taken before that tick read the threads.
     cpu: Option<u64>,
@@ -274,6 +293,40 @@ fn launched_end(c: &mut Child, exit: Option<&ExitWatch>, ts: u64) -> Option<(Eve
     Some((Event::new(ts, Source::Launcher, Body::Exit(info)), warning))
 }
 
+/// Whether the launched program `pid` has ended and its status waits for
+/// [`launched_end`] to collect it, while /proc still shows the process.
+fn status_waits(pid: u32) -> bool {
+    let _lock = crate::stop::wait_lock();
+    // SAFETY: a siginfo_t is plain data, and all zeroes is a valid one.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    // SAFETY: writes to `info` alone; WNOWAIT leaves the status there.
+    let asked = unsafe { libc::waitid(libc::P_PID, pid, &mut info, options) };
+    asked == 0 && matches!(info.si_code, libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED)
+}
+
+/// What came and went between two ticks, as /proc still tells it of the
+/// launched program `pid`, which has ended (see [`Unseen`]).
+fn unseen_until_the_end(pid: u32, unseen: &Unseen, st: &State) -> Vec<String> {
+    let mut said = Vec::new();
+    // Until it executes the program, a launched process runs memlive's own
+    // file. The names of many threads are read in turns: the last one read may
+    // be from before an earlier tick.
+    let ours = st.image.as_ref().is_some_and(|image| Some(&image.exe) == own_exe());
+    let last = st.threads.get(&pid).filter(|_| !ours).unwrap_or(&unseen.name);
+    // The kernel keeps the first 15 bytes.
+    let last = String::from_utf8_lossy(&last.as_bytes()[..last.len().min(15)]);
+    let name = target::read_name(pid);
+    let unsure = name.is_empty() || name.contains('\u{fffd}') || last.contains('\u{fffd}');
+    if name[..] != last && !unsure && st.threads.len() <= THREADS_A_TICK {
+        said.push(format!("when the program ended, its name was {name}, not {last}, so {UNSEEN_EXEC}"));
+    }
+    if unseen.children && !st.any_child && crate::exit::waited_for_children(pid) {
+        said.push(UNSEEN_CHILDREN.into());
+    }
+    said
+}
+
 /// How a process ended whose status `wait` does not give memlive (one it
 /// attached to, or one it launched that another reaped), and a warning
 /// that says why it is unknown if it is.
@@ -288,14 +341,14 @@ fn attached_end(pid: u32, exit: Option<&ExitWatch>) -> (ExitInfo, Option<String>
 /// The end of a process memlive attached to, as a tick.
 fn attached_exit(pid: u32, ts: u64, cfg: &PollConfig) -> Tick {
     let (info, warning) = attached_end(pid, cfg.exit.as_deref());
-    Tick::Exited(Event::new(ts, Source::ProcPoll, Body::Exit(info)), warning)
+    Tick::Exited(Event::new(ts, Source::ProcPoll, Body::Exit(info)), warning.into_iter().collect())
 }
 
-/// The events that tell the end: the warning that says why how it ended is
-/// unknown, kept as the poller's, then the end itself.
-fn end_events(exit: Event, warning: Option<String>) -> Vec<Event> {
+/// The events that tell the end: the warnings that say why how it ended is
+/// unknown, and what the poller missed, kept as its own; then the end itself.
+fn end_events(exit: Event, warnings: impl IntoIterator<Item = String>) -> Vec<Event> {
     let mut events: Vec<Event> =
-        warning.map(|w| Event::warning(exit.ts_ns, Collector::Poller, w)).into_iter().collect();
+        warnings.into_iter().map(|w| Event::warning(exit.ts_ns, Collector::Poller, w)).collect();
     events.push(exit);
     events
 }
@@ -430,8 +483,8 @@ fn poll(
                     break false;
                 }
             }
-            Tick::Exited(event, warning) => {
-                let _ = tx.send(Message::Events(end_events(event, warning)));
+            Tick::Exited(event, warnings) => {
+                let _ = tx.send(Message::Events(end_events(event, warnings)));
                 break true;
             }
         }
@@ -592,6 +645,7 @@ fn read_children(pid: u32, tids: &[u32], st: &mut State, events: &mut Vec<Event>
         }
         for &child in &now {
             if st.reported.insert(child) {
+                st.any_child = true;
                 events.push(ev(Body::Fork { child, name: target::read_name(child) }));
             }
         }
@@ -603,8 +657,8 @@ fn read_children(pid: u32, tids: &[u32], st: &mut State, events: &mut Vec<Event>
 
 enum Tick {
     Continue(Vec<Event>, Option<String>),
-    /// The process ended: its exit, and a warning to give first.
-    Exited(Event, Option<String>),
+    /// The process ended: its exit, and the warnings to give first.
+    Exited(Event, Vec<String>),
 }
 
 fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -> Tick {
@@ -613,10 +667,13 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
 
     // In launch mode the child is ours: `wait` tells how it ended, or its
     // pin once another reaped it.
-    if let Some(c) = child.as_mut()
-        && let Some((exit, warning)) = launched_end(c, cfg.exit.as_deref(), ts)
-    {
-        return Tick::Exited(exit, warning);
+    if let Some(c) = child.as_mut() {
+        let unseen = cfg.unseen.as_ref().filter(|_| status_waits(pid));
+        let mut said = unseen.map(|u| unseen_until_the_end(pid, u, st)).unwrap_or_default();
+        if let Some((exit, warning)) = launched_end(c, cfg.exit.as_deref(), ts) {
+            said.extend(warning);
+            return Tick::Exited(exit, said);
+        }
     }
     // A process memlive did not start that has ended: its pid may name
     // another process already, whose /proc files are not to be read as its.

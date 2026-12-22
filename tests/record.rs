@@ -1,6 +1,7 @@
 //! What `memlive record` leaves behind, and what it says of it: every crash that
-//! a flight recorder saves is kept, a save that fails is no success, and two
-//! memlives never write one file.
+//! a flight recorder saves is kept, a save that fails is no success, two
+//! memlives never write one file, and the processes that the program starts are
+//! said not to be recorded.
 #![cfg(feature = "collect")]
 
 use std::os::unix::fs::PermissionsExt;
@@ -10,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use mlv_core::Body;
 use mlv_format::{Player, Reader};
+use mlv_testkit::{Need, skip};
 
 const MEMLIVE: &str = env!("CARGO_BIN_EXE_memlive");
 
@@ -196,4 +198,22 @@ fn a_file_being_recorded_is_not_given_to_a_second_memlive() {
     let (done, said) = ended(record(&[], &nowhere, &["touch", ran.to_str().unwrap()]));
     assert!(!done && said.contains("No such file or directory"), "{said}");
     assert!(!ran.exists(), "its program ran");
+}
+
+/// `record` traces one process. Of a script that runs the program meant, it
+/// says that the program is not in the recording, however short it ran, and
+/// how to record it as well.
+#[test]
+fn the_processes_that_a_program_starts_are_said_to_be_left_out() {
+    if !mlv_trace::agent::built_in() {
+        return skip(Need::Agent, "memlive was built without the preload agent");
+    }
+    let dir = Dir::new("wrapper");
+    let output = dir.0.join("wrapper.mlvr");
+    let (done, said) = ended(record(&[], &output, &["sh", "-c", "/bin/true; exit 0"]));
+    assert!(done && said.contains("\n  not counted: the heap"), "{said}");
+    assert!(said.contains("as well, use: memlive run -f --record FILE -- PROGRAM\n"), "{said}");
+    let (done, said) = ended(record(&[], &output, &["true"]));
+    assert!(done && said.contains("memlive: the heap of pid "), "{said}");
+    assert!(!said.contains("not counted") && !said.contains("only records one process"), "{said}");
 }
