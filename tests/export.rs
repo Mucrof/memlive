@@ -65,6 +65,49 @@ fn export(recording: &Path, args: &[&str]) -> Output {
     Command::new(MEMLIVE).arg("export").arg(recording).args(args).stdin(Stdio::null()).output().unwrap()
 }
 
+/// An export without `-o` goes beside the recording and beside what is there:
+/// a table of the user's own that has the recording's name stays. A file
+/// they name is replaced.
+#[test]
+fn an_export_replaces_only_a_file_that_is_named() {
+    let dir = Dir::new("names");
+    let session = dir.0.join("server.mlvr");
+    write_session(&session);
+    let kinds = [
+        ("html", "server.html", "server-2.html"),
+        ("cast", "server.cast", "server-2.cast"),
+        ("pprof", "server.pb.gz", "server-2.pb.gz"),
+        ("chrome", "server.json", "server-2.json"),
+        ("csv", "server.csv", "server-2.csv"),
+        ("jsonl", "server.jsonl", "server-2.jsonl"),
+        ("recording", "server-redacted.mlvr", "server-redacted-2.mlvr"),
+    ];
+    // Two exports begin alike. The rest of a recording can differ: how many snapshots
+    // it has depends on how fast it is written.
+    let begins = |path: &Path| std::fs::read(path).unwrap()[..8].to_vec();
+    for (format, name, second) in kinds {
+        let (first, second) = (dir.0.join(name), dir.0.join(second));
+        let out = export(&session, &["--format", format, "--redact"]);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && said.starts_with(&format!("wrote {} (", first.display())), "{said}");
+        assert!(!said.contains("exists already"), "{said}");
+        let made = begins(&first);
+
+        std::fs::write(&first, b"the user's own").unwrap();
+        let out = export(&session, &["--format", format, "--redact"]);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && said.starts_with(&format!("wrote {} (", second.display())), "{said}");
+        let kept = format!("{0} exists already, and memlive kept it. To replace it: -o {0}\n", first.display());
+        assert!(said.ends_with(&kept), "{said}");
+        assert_eq!(std::fs::read(&first).unwrap(), b"the user's own", "{format}");
+        assert_eq!(begins(&second), made, "{format}");
+
+        let out = export(&session, &["--format", format, "--redact", "-o", first.to_str().unwrap()]);
+        assert!(out.status.success() && !String::from_utf8_lossy(&out.stderr).contains("kept"), "{format}");
+        assert_eq!(begins(&first), made, "{format}: replaced");
+    }
+}
+
 /// A session of a program started as `~/bin/server --token=secret`, which
 /// maps a file of its user's and has a function and a mark named after them.
 fn write_session(path: &Path) {

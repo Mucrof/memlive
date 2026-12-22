@@ -5,7 +5,7 @@
 //! window saved when a save is due (`Writer::start_save_since`), while it goes
 //! on recording.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -107,24 +107,11 @@ pub struct FlightConfig {
     pub after: Duration,
     pub triggers: Vec<Trigger>,
     /// Where the first save goes; later ones get -2, -3 and so on before
-    /// the extension (see [`save_path`]).
+    /// the extension, and all of them skip the names that are taken, as by the
+    /// saves of an earlier run (see [`crate::output::create_free`]).
     pub output: PathBuf,
     /// Set when memlive received SIGUSR1 (by its signal handler: a static).
     pub signal: &'static AtomicBool,
-}
-
-/// The path of the `n`th save (from 1): `output` itself, then `NAME-2.EXT`,
-/// `NAME-3.EXT`...
-pub fn save_path(output: &Path, n: u32) -> PathBuf {
-    if n <= 1 {
-        return output.to_path_buf();
-    }
-    let stem = output.file_stem().map_or_else(|| "recording".into(), |s| s.to_string_lossy().into_owned());
-    let name = match output.extension() {
-        Some(ext) => format!("{stem}-{n}.{}", ext.to_string_lossy()),
-        None => format!("{stem}-{n}"),
-    };
-    output.with_file_name(name)
 }
 
 /// The sites' bytes are compared with their limits this often (event time),
@@ -276,8 +263,8 @@ impl Flight {
 
     /// If a save is due at `now` (or `now` is `None`: the recording ends),
     /// what to save: from the keyframe at or before the first time it must
-    /// hold (the window before the trigger), to `path`, and why. The save
-    /// is then counted as made.
+    /// hold (the window before the trigger), and why. The save is then
+    /// counted as made.
     pub fn due(&mut self, now: Option<Instant>) -> Option<Save> {
         let ready = self.pending.as_ref().is_some_and(|p| now.is_none_or(|now| now >= p.0));
         if !ready {
@@ -285,18 +272,16 @@ impl Flight {
         }
         let (_, trigger_ns, why) = self.pending.take()?;
         self.saves += 1;
-        Some(Save {
-            path: save_path(&self.cfg.output, self.saves),
-            from_ns: trigger_ns.saturating_sub(self.cfg.keep.as_nanos() as u64),
-            why,
-        })
+        Some(Save { number: self.saves, from_ns: trigger_ns.saturating_sub(self.cfg.keep.as_nanos() as u64), why })
     }
 }
 
 /// A save the flight recorder is to make.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Save {
-    pub path: PathBuf,
+    /// Which save of this run it is, from 1: the first number its name may
+    /// have.
+    pub number: u32,
     /// The first time it holds (it starts at the keyframe at or before).
     pub from_ns: u64,
     pub why: Vec<String>,
@@ -349,13 +334,6 @@ mod tests {
         assert!(Trigger::parse("cpu>90").is_err());
         assert_eq!(parse_size("64KiB").unwrap(), 64 << 10);
         assert_eq!(parse_size("100").unwrap(), 100);
-    }
-
-    #[test]
-    fn saves_are_numbered_before_the_extension() {
-        assert_eq!(save_path(Path::new("/x/leak.mlvr"), 1), PathBuf::from("/x/leak.mlvr"));
-        assert_eq!(save_path(Path::new("/x/leak.mlvr"), 3), PathBuf::from("/x/leak-3.mlvr"));
-        assert_eq!(save_path(Path::new("leak"), 2), PathBuf::from("leak-2"));
     }
 
     /// The program's crash: a signal, the out-of-memory killer's named, or
@@ -416,12 +394,12 @@ mod tests {
         let joined = f.signalled().expect("SIGUSR1");
         assert!(f.fire(vec![joined], t0).is_none(), "joins the save that waits");
         let save = f.due(Some(t0 + Duration::from_secs(2))).expect("due");
-        assert_eq!((save.path, save.why.len()), (PathBuf::from("/x/f.mlvr"), 2));
+        assert_eq!((save.number, save.why.len()), (1, 2));
         assert_eq!(save.from_ns, 6 * s, "from the window before the trigger, not before the newest event");
         // Falls back, crosses again: a second save, numbered.
         assert!(feed(&mut f, counters(20 * s, 90)).is_empty());
         let fired = feed(&mut f, counters(21 * s, 200));
         f.fire(fired, t0);
-        assert_eq!(f.due(None).map(|save| save.path), Some(PathBuf::from("/x/f-2.mlvr")), "at the end, at once");
+        assert_eq!(f.due(None).map(|save| save.number), Some(2), "at the end, at once");
     }
 }

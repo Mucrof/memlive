@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use mlv_core::Message;
-use mlv_format::{Header, Player, Reader, Recorder, WriterConfig};
+use mlv_format::{Header, Player, Reader, Recorder, WriterConfig, output};
 use mlv_tui::history::RecordingInfo;
 use mlv_tui::{App, TargetSummary};
 
@@ -169,6 +169,7 @@ pub(super) fn record(
         summarizer: flight.is_none().then_some(mlv_tui::history::summarizer as mlv_format::SummarizerFactory),
         ..WriterConfig::default()
     };
+    let replaces = path.exists();
     let recorder = match (&flight, &rolling) {
         (Some(f), Some(rolling)) => {
             let config = mlv_format::flight::FlightConfig {
@@ -189,18 +190,25 @@ pub(super) fn record(
     match &flight {
         Some(f) => {
             let triggers: Vec<String> = f.triggers.iter().map(|t| t.describe()).collect();
+            let next = match replaces {
+                false => "the next time to a file with -2 in its name, and so on".to_string(),
+                true => format!("{} exists already; the next time to a file with the next number", path.display()),
+            };
             say!(
-                "flight recorder for pid {pid} ({what}): memlive keeps the last {:.0?} and saves them to {} (the next \
-                 time to a file with -2 in its name, and so on) when one of these happens: {}",
+                "flight recorder for pid {pid} ({what}): memlive keeps the last {:.0?} and saves them to {} ({next}) \
+                 when one of these happens: {}",
                 f.keep,
-                path.display(),
+                output::free_path(path, 1).display(),
                 triggers.join(", ")
             );
             if f.triggers.contains(&mlv_format::flight::Trigger::Signal) {
                 say!("to save now: kill -USR1 {}", std::process::id());
             }
         }
-        None => say!("recording pid {pid} ({what}) to {}", path.display()),
+        None => {
+            let older = if replaces { ". This replaces the older file" } else { "" };
+            say!("recording pid {pid} ({what}) to {}{older}", path.display())
+        }
     }
     say!("data from: {}", target.events);
     if let Some(kept) = &header.filter {
@@ -496,7 +504,8 @@ fn recording_header(target: &TargetSummary) -> Header {
 
 /// Where the session of `pid` is recorded, and whether the file is kept:
 /// the file given with --record (for a child, `parent`, named after it with
-/// the child's pid), else a temporary rewind buffer, unless --no-dvr.
+/// the child's pid, and numbered if there is one of that name already), else a
+/// temporary rewind buffer, unless --no-dvr.
 pub(super) fn record_path(session: &SessionArgs, pid: u32, parent: Option<u32>) -> Option<(PathBuf, bool)> {
     record_path_for(session.record.as_ref(), session.no_dvr, pid, parent)
 }
@@ -516,7 +525,7 @@ pub(super) fn record_path_for(
                 Some(ext) => format!("{stem}-{pid}.{}", ext.to_string_lossy()),
                 None => format!("{stem}-{pid}"),
             };
-            Some((path.with_file_name(name), true))
+            Some((output::free_path(&path.with_file_name(name), 1), true))
         }
         (None, false) => Some((rewind_path(pid), false)),
         (None, true) => None,
@@ -547,7 +556,8 @@ pub(super) fn start_recording(
     // The recording belongs to the user memlive works for. The temporary
     // rewind buffer, whose name memlive chose, may be in a directory that
     // user can write while memlive runs as root: nothing that already
-    // exists there is opened. It is capped; a recording asked for with
+    // exists there is opened. Nor is it for a child's recording, whose name
+    // memlive chose too. The buffer is capped; a recording asked for with
     // --record is not.
     let owner = invoking_user();
     // The recording of a live session takes its keyframes from the
@@ -561,7 +571,8 @@ pub(super) fn start_recording(
     // that replaying it later need not read all of it: the interface's
     // timeline, handed over with its model, or the writer's.
     let summarizer = (*kept && !outside).then_some(mlv_tui::history::summarizer as mlv_format::SummarizerFactory);
-    let cfg = WriterConfig { exclusive: !*kept, owner, summarizer, ..WriterConfig::default() };
+    let exclusive = !*kept || target.parent.is_some();
+    let cfg = WriterConfig { exclusive, owner, summarizer, ..WriterConfig::default() };
     // SAFETY: geteuid has no preconditions.
     let uid = owner.map_or_else(|| unsafe { libc::geteuid() }, |(uid, _)| uid);
     let limit = (!*kept).then(|| rewind_limit(path, uid, size));

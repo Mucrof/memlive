@@ -173,7 +173,7 @@ fn recordings_that_begin_with_a_snapshot_are_written_anew_too() {
             .unwrap();
     session().into_iter().try_for_each(|e| writer.push(e)).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
-    writer.start_save_since(&part, S + 2 * S, tx).unwrap();
+    writer.start_save_since(&part, 1, S + 2 * S, tx).unwrap();
     rx.recv().unwrap().unwrap();
     writer.finish().unwrap();
     let snapshots = temp_path("snapshots");

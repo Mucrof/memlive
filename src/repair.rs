@@ -11,7 +11,7 @@ use mlv_format::output;
 use mlv_format::{ChunkKind, Player, Reader, WriterConfig};
 
 use crate::record::written_anew;
-use crate::replay::same_file;
+use crate::replay::{kept_older, same_file};
 use crate::rewind::invoking_user;
 
 /// The places named one by one in what `repair` prints.
@@ -35,7 +35,9 @@ pub(super) fn repair(file: &Path, output: Option<PathBuf>, in_place: bool) -> Re
     }
     // The file behind a link, so that the link goes on leading to it.
     let target = if in_place { std::fs::canonicalize(file)? } else { PathBuf::new() };
-    let out = match output {
+    // Only a file that the user named is replaced.
+    let exclusive = output.is_none();
+    let wanted = match output {
         Some(out) => out,
         None if in_place => {
             let name = target.file_name().unwrap_or_default().to_string_lossy();
@@ -46,6 +48,7 @@ pub(super) fn repair(file: &Path, output: Option<PathBuf>, in_place: bool) -> Re
             file.with_file_name(format!("{stem}-repaired.mlvr"))
         }
     };
+    let out = if exclusive && !in_place { output::free_path(&wanted, 1) } else { wanted.clone() };
     if same_file(file, &out) {
         bail!(
             "{} is the recording that you want to repair. Give another file with -o, or use --in-place",
@@ -59,7 +62,7 @@ pub(super) fn repair(file: &Path, output: Option<PathBuf>, in_place: bool) -> Re
     let root = unsafe { libc::geteuid() } == 0;
     let owner = invoking_user().or((in_place && root).then(|| (damaged.uid(), damaged.gid())));
     let summarizer = Some(mlv_tui::history::summarizer as mlv_format::SummarizerFactory);
-    let cfg = WriterConfig { owner, summarizer, exclusive: in_place, ..WriterConfig::default() };
+    let cfg = WriterConfig { owner, summarizer, exclusive, ..WriterConfig::default() };
     let header = written_anew(reader.header());
     let kept = mlv_format::repair::repair(&mut reader, &header, &out, cfg)
         .with_context(|| format!("cannot write {}", out.display()))?;
@@ -80,6 +83,7 @@ pub(super) fn repair(file: &Path, output: Option<PathBuf>, in_place: bool) -> Re
         &out
     };
     eprintln!("wrote {} ({size}, {kept} {what}). To replay it: memlive replay {}", path.display(), path.display());
+    kept_older(&wanted, &out).iter().for_each(|said| eprintln!("{said}"));
     Ok(())
 }
 

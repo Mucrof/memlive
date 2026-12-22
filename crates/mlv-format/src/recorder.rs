@@ -492,7 +492,7 @@ fn run(
             if !writer.copying()
                 && let Some(s) = f.due(Some(Instant::now()))
             {
-                saving.start(&mut writer, s);
+                saving.start(&mut writer, f, s);
             }
         }
         saving.tell(stats, false);
@@ -530,7 +530,7 @@ fn run(
         && failed.is_none()
     {
         if let Some(s) = f.due(None) {
-            saving.start(&mut writer, s);
+            saving.start(&mut writer, f, s);
         }
         if f.saves() == 0 {
             stats.note("flight recorder: nothing was saved, because no trigger fired".into());
@@ -629,31 +629,40 @@ fn take_over(writer: &mut Writer, from: &Receiver<FromViewer>, recording: bool) 
 /// of its window, which a thread of its own writes while recording goes on
 /// (see [`Writer::start_save_since`]).
 #[derive(Default)]
-struct Saving(Vec<(Save, Receiver<Result<SavedCopy>>)>);
+struct Saving(Vec<BeingSaved>);
+
+/// A save being written.
+struct BeingSaved {
+    save: Save,
+    /// The path it was asked for, for when it fails.
+    path: PathBuf,
+    outcome: Receiver<Result<SavedCopy>>,
+}
 
 impl Saving {
-    fn start(&mut self, writer: &mut Writer, s: Save) {
+    fn start(&mut self, writer: &mut Writer, flight: &Flight, save: Save) {
         let (reply, outcome) = channel();
-        if let Err(e) = writer.start_save_since(&s.path, s.from_ns, reply.clone()) {
+        let path = flight.config().output.clone();
+        if let Err(e) = writer.start_save_since(&path, save.number, save.from_ns, reply.clone()) {
             let _ = reply.send(Err(e));
         }
-        self.0.push((s, outcome));
+        self.0.push(BeingSaved { save, path, outcome });
     }
 
     /// Tells the user of each save that is written what it holds and why it
     /// was made, or why there is none; with `wait`, of every save, once it
     /// is written.
     fn tell(&mut self, stats: &RecordingStats, wait: bool) {
-        self.0.retain(|(s, outcome)| {
+        self.0.retain(|BeingSaved { save, path, outcome }| {
             let written = if wait { outcome.recv().map_err(TryRecvError::from) } else { outcome.try_recv() };
             let outcome = match written {
                 Ok(outcome) => outcome,
                 Err(TryRecvError::Empty) => return true,
                 Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("the thread that copies the recording stopped")),
             };
-            let path = s.path.display();
             match outcome {
                 Ok(copy) => {
+                    let path = copy.path.display();
                     stats.saves.fetch_add(1, Ordering::Relaxed);
                     stats.note(format!(
                         "flight recorder: saved {:.1} s ({} events, {}) to {path}. To replay them: memlive replay \
@@ -661,10 +670,10 @@ impl Saving {
                         copy.to_ns.saturating_sub(copy.from_ns) as f64 / 1e9,
                         copy.events,
                         mlv_core::units::format_size(copy.bytes),
-                        s.why.join("; ")
+                        save.why.join("; ")
                     ));
                 }
-                Err(e) => stats.note(format!("flight recorder: saving to {path} failed: {e:#}")),
+                Err(e) => stats.note(format!("flight recorder: saving to {} failed: {e:#}", path.display())),
             }
             false
         });

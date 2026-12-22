@@ -1040,6 +1040,8 @@ memlive prints its progress every ten seconds, and at the end it prints what the
 its heap (see [Leaks at the end of a run](#leaks-at-the-end-of-a-run)). If it could not finish
 the recording, its exit status is not 0.
 
+If the file from `-o` exists already, memlive replaces it, and says so.
+
 You can write durations as a number of seconds, or with `ms`, `s`, `m` or `h` (`500ms`, `90s`,
 `10m`). Sizes are in bytes, or with `K`, `M`, `G` or `T` (powers of 1024).
 
@@ -1065,15 +1067,20 @@ saves them when something happens. `--save-on` says what, and you can use it sev
 
 Without `--save-on`, memlive saves on a crash or on the signal. Each time, it saves the last
 minutes and the five seconds after (`--after`) to the file from `-o`, for example `leak.mlvr`,
-then to `leak-2.mlvr` and so on. Recording goes on while memlive saves. If another trigger fires
-in that time, its events go into the next file. The last minutes are kept in a hidden file next
-to the output (`.leak.mlvr.rolling-PID`, with the ID of memlive). memlive deletes it at the end.
+then to `leak-2.mlvr` and so on. It never replaces a file: if `leak.mlvr` exists already, from an
+earlier crash for example, memlive uses the next free number and tells you the name. Recording
+goes on while memlive saves. If another trigger fires in that time, its events go into the next
+file.
+
+The last minutes are kept in a hidden file next to the output (`.leak.mlvr.rolling-PID`, with the
+ID of memlive). memlive deletes it at the end.
 
 ### Replay
 
 With `-f`, every child process gets its own recording, named after the recording of the program
-and the ID of the child (`out-1234.mlvr`). `memlive replay` can show the recordings of a program
-and its children together, at the same moment. Press `P` to switch between them.
+and the ID of the child (`out-1234.mlvr`, or `out-1234-2.mlvr` if there is such a file already).
+`memlive replay` can show the recordings of a program and its children together, at the same
+moment. Press `P` to switch between them.
 
 - A recording contains a summary at its end, so that it opens at once, and `B` finds the history
   of an address quickly.
@@ -1107,9 +1114,10 @@ memlive repair out.mlvr --in-place      # replaces out.mlvr
 ```
 
 It prints what is damaged and which events are missing, and the new recording says so too. The
-damaged file stays as it is, unless you use `--in-place`. If the recording is not damaged,
-memlive writes nothing. You can also repair a recording that memlive is still writing: you get a
-copy of the part so far, but you cannot replace the file itself.
+damaged file stays as it is, unless you use `--in-place`. If `out-repaired.mlvr` exists already,
+memlive writes `out-repaired-2.mlvr`. If the recording is not damaged, memlive writes nothing.
+You can also repair a recording that memlive is still writing: you get a copy of the part so far,
+but you cannot replace the file itself.
 
 ### What a recording holds
 
@@ -1149,11 +1157,13 @@ It can also export the data for other tools:
 
 Use `--at` to choose the moment for `pprof` and `csv`, and the moment whose allocation sites a
 report shows (by default, the end). Use `--range` to choose a part of the recording for `pprof`,
-`jsonl` and `cast`. Both are in seconds from the start: `T1..T2`, `..T2` or `T1..`. memlive
-writes the file next to the recording, with the same name and the ending of the format
-(`.html`, `.cast`, `.pb.gz`, `.json`, `.csv` or `.jsonl`), unless you choose a name with `-o`.
-`-o -` writes to standard output, for another program to read. For `pprof`, this must be a pipe
-or a file, because the format is binary.
+`jsonl` and `cast`. Both are in seconds from the start: `T1..T2`, `..T2` or `T1..`.
+
+memlive writes the file next to the recording, with the same name and the ending of the format
+(`.html`, `.cast`, `.pb.gz`, `.json`, `.csv` or `.jsonl`). If there is such a file already,
+memlive keeps it and adds a number to the new name (`out-2.html`). With `-o`, you choose the name,
+and memlive replaces a file of that name. `-o -` writes to standard output, for another program
+to read. For `pprof`, this must be a pipe or a file, because the format is binary.
 
 **A report** is a single file that loads nothing from the internet and runs no scripts. You can
 open it from your disk, an email or a bug tracker. It shows the same numbers as a replay. If

@@ -29,11 +29,13 @@
 //! Without root none of this changes what the kernel allows; the checks
 //! hold all the same, so that every case behaves alike.
 
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
@@ -45,12 +47,66 @@ pub enum Existing {
     /// recorder's rolling file).
     Refuse,
     /// Empty it and write it anew, if it passes the checks. For a file the
-    /// user named: a recording, a save of the flight recorder, an export.
+    /// user named: a recording, an export.
     Replace,
     /// Write after its end, if it passes the checks: the output of a
     /// program memlive starts, which [`open_program_output`] opens.
     Append,
 }
+
+/// `path` with the number `n` before its extension, from 2 on: `NAME-2.EXT`.
+/// The first is `path` itself.
+pub fn numbered(path: &Path, n: u32) -> PathBuf {
+    let name = path.file_name().unwrap_or_default();
+    if n <= 1 {
+        return path.to_path_buf();
+    }
+    // The one ending of memlive's own that has two parts.
+    let bytes = name.as_encoded_bytes();
+    let stem = match bytes.strip_suffix(b".pb.gz") {
+        Some(stem) if !stem.is_empty() => OsStr::from_bytes(stem),
+        _ => path.file_stem().unwrap_or_default(),
+    };
+    let ending = OsStr::from_bytes(&bytes[stem.len()..]);
+    let mut numbered = stem.to_os_string();
+    numbered.push(format!("-{n}"));
+    numbered.push(ending);
+    path.with_file_name(numbered)
+}
+
+/// The first of `path` and its numbers from `from` on (see [`numbered`]) at
+/// which nothing is, not even a link. For a name that memlive made up, in a
+/// place where people keep files of their own.
+pub fn free_path(path: &Path, from: u32) -> PathBuf {
+    (from.max(1)..).map(|n| numbered(path, n)).find(|p| std::fs::symlink_metadata(p).is_err()).expect("some are free")
+}
+
+/// Creates a file at `path`, or, if something is there already, at the
+/// first of its numbers from `from` on that is free ([`free_path`]), and
+/// says where it is. Of two memlives that do so at once, each gets a file
+/// of its own.
+pub fn create_free(path: &Path, from: u32, owner: Option<(u32, u32)>) -> Result<(File, PathBuf)> {
+    let mut n = from.max(1);
+    loop {
+        let to = numbered(path, n);
+        match open(&to, Existing::Refuse, owner) {
+            Err(e) if e.is::<ExistsAlready>() => n += 1,
+            opened => return opened.map(|file| (file, to)),
+        }
+    }
+}
+
+/// Why [`open`] refuses with [`Existing::Refuse`]: something is there.
+#[derive(Debug)]
+struct ExistsAlready(PathBuf);
+
+impl std::fmt::Display for ExistsAlready {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{} exists already", self.0.display())
+    }
+}
+
+impl std::error::Error for ExistsAlready {}
 
 /// Opens `path` to write a file memlive makes, created with mode 0600 if
 /// it is new; for `owner` (user and group IDs) when memlive works for that
@@ -79,7 +135,7 @@ pub fn open_program_output(path: &Path, owner: Option<(u32, u32)>) -> Result<Fil
 fn open_as(path: &Path, existing: Existing, owner: Option<(u32, u32)>, program_output: bool) -> Result<File> {
     let (file, created) = match as_owner(owner, || open_unchecked(path, existing)) {
         Ok(opened) => opened,
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => bail!("{} exists already", path.display()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(ExistsAlready(path.to_path_buf()).into()),
         Err(e) if is_a_link(&e) => bail!(
             "{} is a symbolic link, and memlive does not write through links. Give the file that it points to, or \
              remove the link",
@@ -461,6 +517,51 @@ mod tests {
         std::fs::write(&path, b"one ").unwrap();
         open(&path, Existing::Append, None).unwrap().write_all(b"two").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"one two");
+    }
+
+    #[test]
+    fn a_number_goes_before_the_extension() {
+        for (path, n, expected) in [
+            ("/x/leak.mlvr", 1, "/x/leak.mlvr"),
+            ("/x/leak.mlvr", 3, "/x/leak-3.mlvr"),
+            ("/x/a.b/c.d.csv", 2, "/x/a.b/c.d-2.csv"),
+            ("heap.pb.gz", 2, "heap-2.pb.gz"),
+            (".pb.gz", 2, ".pb-2.gz"),
+            ("leak", 2, "leak-2"),
+            (".leak", 12, ".leak-12"),
+        ] {
+            assert_eq!(numbered(Path::new(path), n), PathBuf::from(expected), "{path}");
+        }
+        let odd = Path::new(OsStr::from_bytes(b"/x/\xff.mlvr"));
+        assert_eq!(
+            numbered(odd, 2).as_os_str().as_bytes(),
+            b"/x/\xff-2.mlvr",
+            "a name that is no UTF-8 stays as it is"
+        );
+    }
+
+    /// A file for which memlive made up the name goes beside what is there:
+    /// a file, a directory or a link, even one that leads nowhere.
+    #[test]
+    fn a_file_without_a_name_of_its_own_goes_beside_what_is_there() {
+        let dir = Dir::new("free");
+        let path = dir.0.join("s.csv");
+        let (_, first) = create_free(&path, 1, None).unwrap();
+        assert_eq!(first, path);
+        std::fs::write(&path, b"precious").unwrap();
+        std::fs::create_dir(dir.0.join("s-2.csv")).unwrap();
+        std::os::unix::fs::symlink(dir.0.join("nothing"), dir.0.join("s-3.csv")).unwrap();
+        assert_eq!(free_path(&path, 1), dir.0.join("s-4.csv"));
+        let (mut file, beside) = create_free(&path, 1, None).unwrap();
+        assert_eq!(beside, dir.0.join("s-4.csv"));
+        file.write_all(b"new").unwrap();
+        assert_eq!(create_free(&path, 7, None).unwrap().1, dir.0.join("s-7.csv"), "from the number asked for");
+        assert_eq!(
+            (std::fs::read(&path).unwrap(), std::fs::read(beside).unwrap()),
+            (b"precious".into(), b"new".into())
+        );
+        assert!(!dir.0.join("nothing").exists());
+        assert!(create_free(&dir.0.join("none/s.csv"), 1, None).is_err(), "in no directory");
     }
 
     /// A link at the path, to a file or to nothing, is refused whatever is

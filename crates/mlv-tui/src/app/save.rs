@@ -151,7 +151,7 @@ pub(super) fn free_name(dir: &Path, program: &str, pid: u32, extension: &str) ->
         program.chars().map(|c| if c.is_ascii_alphanumeric() || "._+-".contains(c) { c } else { '_' }).collect();
     let safe = safe.trim_start_matches(['-', '.']);
     let first = dir.join(format!("{}-{pid}.{extension}", if safe.is_empty() { "memlive" } else { safe }));
-    (1..1000).map(|n| mlv_format::flight::save_path(&first, n)).find(|p| !p.exists()).unwrap_or(first)
+    mlv_format::output::free_path(&first, 1)
 }
 
 /// `name`, with `~/` at its start standing for the home directory.

@@ -102,6 +102,19 @@ fn a_damaged_recording_is_made_whole_beside_it() {
     assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 2, "no other file is left");
     let (done, said) = repair(&dir.0.join("none.mlvr"), &[]);
     assert!(!done && said.contains("No such file"), "{said}");
+
+    // Repaired once more, it goes beside the first one, unless that is named.
+    std::fs::write(&file, &bytes).unwrap();
+    std::fs::write(&repaired, b"another").unwrap();
+    let (done, said) = repair(&file, &[]);
+    let second = dir.0.join("s-repaired-2.mlvr");
+    assert!(done && said.contains(&format!("\nwrote {} (", second.display())), "{said}");
+    assert!(said.ends_with(&format!("To replace it: -o {}\n", repaired.display())), "{said}");
+    assert_eq!(std::fs::read(&repaired).unwrap(), b"another");
+    assert!(!Reader::open(&second).unwrap().was_recovered());
+    let (done, said) = repair(&file, &["-o", repaired.to_str().unwrap()]);
+    assert!(done && !said.contains("exists already"), "{said}");
+    assert_eq!(Player::new(Reader::open(&repaired).unwrap()).total_events(), 851);
 }
 
 /// A recording goes on being written by the memlive that records it: until

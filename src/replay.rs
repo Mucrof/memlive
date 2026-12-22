@@ -6,6 +6,7 @@ use std::sync::{Arc, mpsc};
 
 use anyhow::{Context, Result, bail};
 use mlv_core::Message;
+use mlv_format::output::{self, Existing};
 use mlv_format::{Header, Player, Reader, WriterConfig};
 use mlv_tui::share::cast::{self, CastOptions, CastSummary};
 use mlv_tui::share::report::{self, About};
@@ -23,7 +24,7 @@ pub(super) fn export(
     range: Option<(Option<f64>, Option<f64>)>,
     redact: bool,
     drawn: &CastArgs,
-    output: Option<PathBuf>,
+    named: Option<PathBuf>,
 ) -> Result<()> {
     use std::io::Write as _;
     let reader = Reader::open(file)?;
@@ -61,9 +62,9 @@ pub(super) fn export(
         ExportFormat::Recording => "mlvr",
     };
     // `-o -`: standard output, for another program to read.
-    let to_stdout = output.as_deref() == Some(Path::new("-"));
-    let out = output.unwrap_or_else(|| match format {
-        // Beside the one it is made from.
+    let to_stdout = named.as_deref() == Some(Path::new("-"));
+    // Without a name for it, beside the recording.
+    let wanted = named.clone().unwrap_or_else(|| match format {
         ExportFormat::Recording => {
             let stem = file.file_stem().unwrap_or_default().to_string_lossy();
             file.with_file_name(format!("{stem}-redacted.{ext}"))
@@ -84,8 +85,8 @@ pub(super) fn export(
         if same_file(file, Path::new("/dev/stdout")) {
             bail!("standard output is the recording that you are exporting. Give another file with -o");
         }
-    } else if same_file(file, &out) {
-        bail!("{} is the recording that you are exporting. Give another file with -o", out.display());
+    } else if named.is_some() && same_file(file, &wanted) {
+        bail!("{} is the recording that you are exporting. Give another file with -o", wanted.display());
     }
     // The recording's times count from the machine's boot; pprof wants
     // the Unix time.
@@ -123,17 +124,26 @@ pub(super) fn export(
         }
         _ => None,
     };
-    // Replaced if it is a file of the user's; under sudo, written as them.
+    // A file of the user's is replaced only if they named it; under sudo, the
+    // export is written as them.
     let owner = invoking_user();
     if format == ExportFormat::Recording {
-        write_recording(player.reader(), &out, owner)?;
-        damage.iter().for_each(|said| eprintln!("{said}"));
+        let out = if named.is_some() { wanted.clone() } else { output::free_path(&wanted, 1) };
+        write_recording(
+            player.reader(),
+            &out,
+            WriterConfig { exclusive: named.is_none(), owner, ..Default::default() },
+        )?;
+        kept_older(&wanted, &out).iter().chain(&damage).for_each(|said| eprintln!("{said}"));
         return Ok(());
     }
-    let sink: Box<dyn std::io::Write> = if to_stdout {
-        Box::new(std::io::stdout().lock())
+    let (sink, out): (Box<dyn std::io::Write>, PathBuf) = if to_stdout {
+        (Box::new(std::io::stdout().lock()), wanted.clone())
+    } else if named.is_some() {
+        (Box::new(output::open(&wanted, Existing::Replace, owner)?), wanted.clone())
     } else {
-        Box::new(mlv_format::output::open(&out, mlv_format::output::Existing::Replace, owner)?)
+        let (file, out) = output::create_free(&wanted, 1, owner)?;
+        (Box::new(file), out)
     };
     let mut writer = std::io::BufWriter::with_capacity(1 << 20, Counted { inner: sink, bytes: 0 });
     let mut events = None;
@@ -172,7 +182,7 @@ pub(super) fn export(
         Err(e) if to_stdout => return Err(e).with_context(|| format!("cannot write {name}")),
         Err(e) => {
             // Part of an export would pass for all of it.
-            let _ = mlv_format::output::as_owner(owner, || std::fs::remove_file(&out));
+            let _ = output::as_owner(owner, || std::fs::remove_file(&out));
             return Err(e).with_context(|| format!("cannot write {name} (memlive removed it)"));
         }
     }
@@ -193,14 +203,21 @@ pub(super) fn export(
         Some(n) => eprintln!("wrote {name} ({size}, {n} events){when}"),
         None => eprintln!("wrote {name} ({size}){when}"),
     }
-    damage.iter().for_each(|said| eprintln!("{said}"));
+    kept_older(&wanted, &out).iter().chain(&damage).for_each(|said| eprintln!("{said}"));
     Ok(())
 }
 
+/// Why a file was written to `out` and not to `wanted`, the name memlive made
+/// up for it: the user did not name the file that is there.
+pub(super) fn kept_older(wanted: &Path, out: &Path) -> Option<String> {
+    let name = wanted.display();
+    (wanted != out).then(|| format!("{name} exists already, and memlive kept it. To replace it: -o {name}"))
+}
+
 /// Writes a recording to `out` from what `reader` reads of another.
-fn write_recording(reader: &Reader, out: &Path, owner: Option<(u32, u32)>) -> Result<()> {
+fn write_recording(reader: &Reader, out: &Path, cfg: WriterConfig) -> Result<()> {
     let summarizer = Some(mlv_tui::history::summarizer as mlv_format::SummarizerFactory);
-    let cfg = WriterConfig { owner, summarizer, ..WriterConfig::default() };
+    let cfg = WriterConfig { summarizer, ..cfg };
     let kept = mlv_format::export::recording(&mut reader.reopen()?, &written_anew(reader.header()), out, cfg)
         .with_context(|| format!("cannot write {}", out.display()))?;
     let size = mlv_core::units::format_size(std::fs::metadata(out)?.len());

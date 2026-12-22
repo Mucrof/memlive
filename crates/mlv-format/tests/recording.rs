@@ -1449,7 +1449,7 @@ impl Marked {
         self.recorder.finish().unwrap();
         std::fs::remove_file(&self.rolling).unwrap();
         let said = stats.take_notes().into_iter().filter(|n| n.starts_with("flight recorder: saved ")).collect();
-        let files = (1..).map(|n| mlv_format::flight::save_path(&self.saved, n)).take_while(|p| p.exists()).collect();
+        let files = (1..).map(|n| mlv_format::output::numbered(&self.saved, n)).take_while(|p| p.exists()).collect();
         (said, files)
     }
 }
@@ -1579,6 +1579,40 @@ fn triggers_that_fire_during_a_save_go_into_the_next_one() {
     }
 }
 
+/// The saves of an earlier run, or whatever else is at the name given, stay:
+/// a flight recorder that a supervisor starts again after each crash keeps
+/// every crash. Its saves go to the next numbers that are free.
+#[test]
+fn the_flight_recorder_replaces_no_file() {
+    let mut flight = Marked::start("flight-again");
+    let named = |n| mlv_format::output::numbered(&flight.saved, n);
+    let (first, third) = (named(1), named(3));
+    let expected = [named(2), named(4)];
+    for taken in [&first, &third] {
+        std::fs::write(taken, b"an earlier crash").unwrap();
+    }
+    let stats = flight.recorder.stats();
+    for n in 1..=2 {
+        flight.mark(&format!("mark {n}"));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while stats.saves.load(Ordering::Relaxed) < n {
+            assert!(Instant::now() < deadline, "save {n} was never written: {:?}", stats.take_notes());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let (said, _) = flight.finish();
+    for (n, (said, path)) in said.iter().zip(&expected).enumerate() {
+        assert!(said.contains(&format!("memlive replay {} (mark \"mark {}\"", path.display(), n + 1)), "{said}");
+        assert_eq!(Player::new(Reader::open(path).unwrap()).contents_held().0, 8, "{}", path.display());
+        std::fs::remove_file(path).unwrap();
+    }
+    assert_eq!(said.len(), 2, "{said:#?}");
+    for taken in [first, third] {
+        assert_eq!(std::fs::read(&taken).unwrap(), b"an earlier crash");
+        std::fs::remove_file(taken).unwrap();
+    }
+}
+
 /// What the flight recorder gives back each second waits for no copy: while
 /// one is written, nothing is given back, and what it copies stays whole.
 #[test]
@@ -1597,15 +1631,17 @@ fn a_window_is_given_back_once_its_copy_is_written() {
     let (first, last) = (events[0].ts_ns, events[11_999].ts_ns);
     let (tx, rx) = mpsc::channel();
     let under_way = (0..5).any(|_| {
-        w.start_save_since(&copy, 0, tx.clone()).unwrap();
+        w.start_save_since(&copy, 1, 0, tx.clone()).unwrap();
         assert!(w.copying());
         let given_back = w.forget_before(last).unwrap();
-        let under_way = rx.try_recv().is_err();
+        let done = rx.try_recv().ok();
+        let under_way = done.is_none();
+        let saved = done.unwrap_or_else(|| rx.recv().unwrap()).unwrap();
         if under_way {
             assert_eq!(given_back, None, "given back under a copy");
-            let saved = rx.recv().unwrap().unwrap();
             assert_eq!((saved.events, saved.from_ns), (12_008, first), "no keyframe is that old: all of it");
         }
+        std::fs::remove_file(saved.path).unwrap();
         under_way
     });
     assert!(under_way, "giving back waited for each copy");
@@ -1626,7 +1662,7 @@ fn a_window_is_given_back_once_its_copy_is_written() {
     let chunks: Vec<_> = w.index().lock().unwrap().chunks.clone();
     let keyframes: Vec<u64> = chunks.iter().filter(|c| c.kind == ChunkKind::Keyframe).map(|c| c.t_last).collect();
     let (at, next) = (keyframes[1], keyframes[2]);
-    w.start_save_since(&copy, next - 1, tx).unwrap();
+    w.start_save_since(&copy, 1, next - 1, tx).unwrap();
     let saved = rx.recv().unwrap().unwrap();
     assert_eq!(saved.from_ns, at, "from the keyframe at or before {}: {keyframes:?}", next - 1);
     w.finish().unwrap();

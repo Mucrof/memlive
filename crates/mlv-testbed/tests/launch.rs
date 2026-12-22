@@ -264,8 +264,9 @@ fn records_full_rings_dropped_are_counted_live_and_in_replay() {
 
 /// As root, working for the user who ran sudo, every file memlive writes (a
 /// recording, the rewind buffer or the flight recorder's rolling file, a save
-/// of the flight recorder, an export, a started program's output) refuses what
-/// a program of that user can plant at its path: a link to one of root's files,
+/// of the flight recorder, an export, a started program's output) refuses, or
+/// for the flight recorder goes beside, what a program of that user can plant
+/// at its path: a link to one of root's files,
 /// a link to nothing in root's directory, a hard link to root's file (one only
 /// root may write, and one anyone may: the checks of the open file refuse that
 /// one), and a directory of the user's replaced by a link to root's. Root's
@@ -311,7 +312,7 @@ fn output_files_refuse_what_is_planted_at_their_paths() {
             assert_eq!(std::fs::read(file).unwrap(), bytes);
             assert_eq!((m.mode() & 0o7777, m.uid(), m.gid()), (mode, 0, 0), "root's file keeps its mode and owner");
         }
-        assert!(!unmade.exists(), "nothing is made in root's directory");
+        assert_eq!(std::fs::read_dir(&root_dir).unwrap().count(), 2, "nothing is made in root's directory");
     };
 
     let header = Header {
@@ -348,8 +349,14 @@ fn output_files_refuse_what_is_planted_at_their_paths() {
             "a save of the flight recorder",
             Box::new(move |p| {
                 let (reply, outcome) = std::sync::mpsc::channel();
-                rolling.start_save_since(p, u64::MAX, reply).map_err(|e| fail(&e))?;
-                outcome.recv().map_err(|e| fail(&e))?.map(|_| ()).map_err(|e| fail(&e))
+                rolling.start_save_since(p, 1, u64::MAX, reply).map_err(|e| fail(&e))?;
+                let saved = outcome.recv().map_err(|e| fail(&e))?.map_err(|e| fail(&e))?.path;
+                if saved == p {
+                    return Ok(());
+                }
+                assert_eq!(std::fs::metadata(&saved).unwrap().uid(), owner.0, "a save beside it is the user's");
+                std::fs::remove_file(&saved).unwrap();
+                Err(format!("saved to {} instead", saved.display()))
             }),
         ),
         (
@@ -428,15 +435,15 @@ fn output_files_refuse_what_is_planted_at_their_paths() {
         }
     }
     // At the user's own path: written, and theirs. A file of the user's
-    // that exists is replaced (refused by the exclusive kind); one of
-    // root's is refused.
+    // that exists is replaced (refused by the exclusive kind, and left by the
+    // flight recorder); one of root's is refused.
     for (i, (what, write)) in writers.iter_mut().enumerate() {
         let path = user_dir.join(format!("good-{i}"));
         write(&path).unwrap_or_else(|e| panic!("{what} at a path of the user's: {e}"));
         let m = std::fs::metadata(&path).unwrap();
         assert_eq!((m.uid(), m.mode() & 0o777), (owner.0, 0o600), "{what}: the user's, private");
         let again = write(&path);
-        assert_eq!(again.is_ok(), i != 1, "{what} at a file of the user's that exists: {again:?}");
+        assert_eq!(again.is_ok(), ![1, 2].contains(&i), "{what} at a file of the user's that exists: {again:?}");
         // Even one anyone may write: the user would gain a file of root's.
         let roots = user_dir.join(format!("roots-{i}"));
         std::fs::write(&roots, b"root's").unwrap();

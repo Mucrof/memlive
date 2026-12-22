@@ -163,7 +163,8 @@ Examples:
         /// Record this running process instead of starting a program.
         #[arg(long, short = 'p', value_name = "PID", required_unless_present = "command")]
         pid: Option<u32>,
-        /// The file for the recording.
+        /// The file for the recording, which memlive replaces if it exists already
+        /// (but not with --keep-last).
         #[arg(long, short = 'o', value_name = "FILE")]
         output: PathBuf,
         /// Stop after this time, for example 90s, 10m or 1h.
@@ -197,7 +198,8 @@ Examples:
         ///
         /// Use --save-on to say what that is. memlive then saves this much time
         /// before it, and --after after it, to the file given with -o. The next
-        /// times, it saves to NAME-2.mlvr, NAME-3.mlvr and so on.
+        /// times, or if there is such a file already, it saves to NAME-2.mlvr,
+        /// NAME-3.mlvr and so on.
         #[arg(long, value_name = "DURATION", value_parser = parse_duration_arg)]
         keep_last: Option<Duration>,
         /// With --keep-last, when to save: rss>SIZE, heap>SIZE, site:NAME>SIZE,
@@ -383,8 +385,9 @@ Examples:
     Repair {
         /// The .mlvr file.
         file: PathBuf,
-        /// The file to write (default: next to the recording, with `-repaired`
-        /// added to its name).
+        /// The file to write, which memlive replaces if it exists already
+        /// (default: a new file next to the recording, with `-repaired` added to
+        /// its name).
         #[arg(long, short, value_name = "FILE")]
         output: Option<PathBuf>,
         /// Replace the damaged recording with the repaired one.
@@ -434,8 +437,9 @@ Examples:
         redact: bool,
         #[command(flatten)]
         cast: CastArgs,
-        /// The file to write, or `-` for standard output (default: the name of the
-        /// recording with a new extension).
+        /// The file to write, which memlive replaces if it exists already, or `-`
+        /// for standard output (default: a new file with the name of the recording
+        /// and another extension).
         #[arg(long, short)]
         output: Option<PathBuf>,
         #[command(flatten)]

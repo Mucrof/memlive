@@ -521,9 +521,12 @@ enum Job {
 /// [`Writer::start_save_copy`] and [`Writer::start_save_since`]).
 struct CopyJob {
     path: PathBuf,
+    /// If something is at `path` already: refused, or, with a number, the
+    /// copy goes to the first name from this number on that is free (see
+    /// [`output::create_free`]).
+    number: Option<u32>,
     /// The first time it must hold, or `None` for all that is kept.
     since: Option<u64>,
-    existing: Existing,
     owner: Option<(u32, u32)>,
     reply: Sender<Result<SavedCopy>>,
     /// Dropped once the copy is written or given up (see
@@ -800,7 +803,7 @@ impl Out {
     /// its own, which sends its `reply` the outcome.
     fn start_copy(&mut self, copy: CopyJob) {
         self.copies.retain(|c| !c.is_finished());
-        let CopyJob { path, since, existing, owner, reply, in_flight } = copy;
+        let CopyJob { path, number, since, owner, reply, in_flight } = copy;
         let part = match self.kept_part(since) {
             Ok(part) => part,
             Err(e) => {
@@ -810,7 +813,7 @@ impl Out {
         };
         let told = reply.clone();
         let copy = std::thread::Builder::new().name("mlv-copy".into()).spawn(move || {
-            let _ = reply.send(part.write(&path, existing, owner));
+            let _ = reply.send(part.write(&path, number, owner));
             drop(in_flight);
         });
         match copy {
@@ -1271,28 +1274,34 @@ impl Writer {
     /// this copy began is removed if writing it fails. [`Writer::finish`]
     /// waits for the copy.
     pub fn start_save_copy(&mut self, path: &Path, reply: Sender<Result<SavedCopy>>) -> Result<()> {
-        self.start_copy(path, None, Existing::Refuse, reply)
+        self.start_copy(path, None, None, reply)
     }
 
     /// As [`Writer::start_save_copy`], of what the recording keeps since
     /// `since`: from the latest keyframe at or before it (from the first one
-    /// kept if none is that old). For the flight recorder, which saves to a
-    /// name the user gave, then numbered: a file of theirs at `path` is
-    /// replaced.
-    pub fn start_save_since(&mut self, path: &Path, since: u64, reply: Sender<Result<SavedCopy>>) -> Result<()> {
-        self.start_copy(path, Some(since), Existing::Replace, reply)
+    /// kept if none is that old). For the flight recorder, whose saves are
+    /// numbered: the copy goes to `path` with the number `number`, or with the
+    /// first one after it where nothing is yet, such as an earlier crash.
+    pub fn start_save_since(
+        &mut self,
+        path: &Path,
+        number: u32,
+        since: u64,
+        reply: Sender<Result<SavedCopy>>,
+    ) -> Result<()> {
+        self.start_copy(path, Some(number), Some(since), reply)
     }
 
     fn start_copy(
         &mut self,
         path: &Path,
+        number: Option<u32>,
         since: Option<u64>,
-        existing: Existing,
         reply: Sender<Result<SavedCopy>>,
     ) -> Result<()> {
         self.flush_events()?;
         let (path, owner, in_flight) = (path.to_path_buf(), self.cfg.owner, self.copies.clone());
-        self.send(Job::Copy(CopyJob { path, since, existing, owner, reply, in_flight }))
+        self.send(Job::Copy(CopyJob { path, number, since, owner, reply, in_flight }))
     }
 
     /// Whether a copy is being written.
@@ -2257,21 +2266,23 @@ struct KeptPart {
 }
 
 impl KeptPart {
-    /// Writes the part to `path` as a recording of its own: the header,
-    /// then every chunk of it (its bytes as they are: a chunk does not hold
-    /// its own offset), then what they touched and the index with their
-    /// offsets moved back by what comes before the part, and the footer. A new
-    /// file ([`Existing::Refuse`]) whose writing fails is removed again.
-    fn write(self, path: &Path, existing: Existing, owner: Option<(u32, u32)>) -> Result<SavedCopy> {
-        let file = output::open(path, existing, owner)?;
-        let written = self.write_to(file);
-        if written.is_err() && existing == Existing::Refuse {
-            let _ = std::fs::remove_file(path);
-        }
-        written
+    /// Writes the part to a new file at `path`, or at the first name from
+    /// `number` on that is free (see [`CopyJob`]), as a recording of its own:
+    /// the header, then every chunk of it (its bytes as they are: a chunk does
+    /// not hold its own offset), then what they touched and the index with
+    /// their offsets moved back by what comes before the part, and the footer.
+    /// If writing it fails, the file is removed again.
+    fn write(self, path: &Path, number: Option<u32>, owner: Option<(u32, u32)>) -> Result<SavedCopy> {
+        let (file, path) = match number {
+            Some(number) => output::create_free(path, number, owner)?,
+            None => (output::open(path, Existing::Refuse, owner)?, path.to_path_buf()),
+        };
+        self.write_to(file, &path).inspect_err(|_| {
+            let _ = output::as_owner(owner, || std::fs::remove_file(&path));
+        })
     }
 
-    fn write_to(self, file: File) -> Result<SavedCopy> {
+    fn write_to(self, file: File, path: &Path) -> Result<SavedCopy> {
         let mut dst = BufWriter::new(file);
         copy_range(&self.file, 0, self.header_len, &mut dst)?;
         copy_range(&self.file, self.start, self.end, &mut dst)?;
@@ -2282,6 +2293,7 @@ impl KeptPart {
         dst.flush()?;
         let events = self.chunks.iter().filter(|c| c.kind == ChunkKind::Events);
         Ok(SavedCopy {
+            path: path.to_path_buf(),
             bytes,
             from_ns: self.chunks.first().map_or(0, |c| c.t_first),
             to_ns: self.chunks.iter().map(|c| c.t_last).max().unwrap_or(0),
@@ -2290,10 +2302,11 @@ impl KeptPart {
     }
 }
 
-/// A recording [`Writer::start_save_copy`] wrote: its size, the time of
-/// its first chunk and of its last, and its events.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// A recording [`Writer::start_save_copy`] wrote: where, its size, the time
+/// of its first chunk and of its last, and its events.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SavedCopy {
+    pub path: PathBuf,
     pub bytes: u64,
     pub from_ns: u64,
     pub to_ns: u64,
