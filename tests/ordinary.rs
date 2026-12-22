@@ -357,6 +357,74 @@ fn a_python_program_ends_in_an_exception() {
     assert!(did.errors.ends_with("KeyError: 'b'\n"), "{}", did.errors);
 }
 
+// ----- plug-ins ------------------------------------------------------------------
+
+/// A program that opens a plug-in by its name alone, from its own code and from a
+/// library that has a plug-in of its own. Each says in its RUNPATH where its
+/// plug-ins are.
+const PLUGGED: &str = r#"
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+int open_plugin(void);
+static int own_plugin(void) {
+    void *h = dlopen("libplugin.so", RTLD_NOW);
+    if (!h) { puts(dlerror()); return -1; }
+    int (*says)(void) = (int (*)(void))dlsym(h, "says");
+    int said = says();
+    dlclose(h);
+    return said;
+}
+#ifdef LIBRARY
+int open_plugin(void) { return own_plugin(); }
+#else
+int main(void) {
+    puts("ready");
+    fflush(stdout);
+    getchar();
+    for (int i = 0; i < 3; i++) printf("%d %d\n", own_plugin(), open_plugin());
+    return 0;
+}
+#endif
+"#;
+
+/// The dynamic loader searches for a plug-in on behalf of the library that opens
+/// it. The agent, which passes the call on, is not that library.
+#[test]
+fn programs_and_libraries_find_their_plugins() {
+    let dir = Dir::new("plugins");
+    let source = dir.file("plugged.c", PLUGGED);
+    let says = |n: u32| format!("#include <stdlib.h>\nint says(void) {{ free(malloc(100)); return {n}; }}\n");
+    let (first, second) = (dir.file("first.c", &says(1)), dir.file("second.c", &says(2)));
+    for name in ["one", "two"] {
+        fs::create_dir(dir.0.join(name)).unwrap();
+    }
+    let built = dir.build("gcc", &["-shared", "-fPIC", "-o", "one/libplugin.so", &first])
+        && dir.build("gcc", &["-shared", "-fPIC", "-o", "two/libplugin.so", &second])
+        && dir.build(
+            "gcc",
+            &[
+                "-shared",
+                "-fPIC",
+                "-DLIBRARY",
+                "-o",
+                "libplugged.so",
+                &source,
+                "-Wl,--enable-new-dtags,-rpath,$ORIGIN/two",
+            ],
+        )
+        && dir.build(
+            "gcc",
+            &["-o", "plugged", &source, "-L.", "-lplugged", "-Wl,--enable-new-dtags,-rpath,$ORIGIN:$ORIGIN/one"],
+        );
+    if !built {
+        return skip(Need::Gcc, "gcc could not build the program");
+    }
+    let did = same(&dir, &EVERY_WAY, &[&dir.path("plugged")]);
+    assert_eq!(did.output, "ready\n1 2\n1 2\n1 2\n");
+    same_attached(&dir, &[&dir.path("plugged")]);
+}
+
 // ----- what a program inherits ---------------------------------------------------
 
 /// Says which descriptors a program inherits. Programs of root's keep one of

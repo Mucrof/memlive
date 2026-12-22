@@ -9,7 +9,8 @@
 //!
 //! - the malloc family;
 //! - the C++ operators new and delete (through the trampolines of `cxx`);
-//! - `dlopen`;
+//! - `dlopen` and `dlsym`, to look at the slots of a library that the program
+//!   opened;
 //! - `dlclose`, whose wrapper forgets the rules of module `unwind`;
 //! - the exec family, whose wrappers start the program executed with the
 //!   agent preloaded.
@@ -45,8 +46,8 @@
 //!
 //! Slots and symbols are written while holding the dynamic loader's lock on
 //! its list of objects, which `dl_iterate_phdr` holds while it calls back.
-//! The dlopen wrapper may patch in several threads at once. The lock is
-//! recursive, so a thread that detaches from inside a call the program made
+//! Several threads may do that at once, each after it opened a library. The lock
+//! is recursive, so a thread that detaches from inside a call the program made
 //! in such a callback does not wait for itself.
 //!
 //! Nothing called back takes the loader's other lock, the one for loading,
@@ -65,7 +66,7 @@ use crate::environment::{self, Argv, Room};
 use crate::object;
 
 /// The functions taken over besides the C++ operators, by name.
-const NAMES: [&CStr; 15] = [
+const NAMES: [&CStr; 16] = [
     c"malloc",
     c"free",
     c"calloc",
@@ -81,14 +82,16 @@ const NAMES: [&CStr; 15] = [
     c"execvp",
     c"execvpe",
     c"dlclose",
+    c"dlsym",
 ];
 const DLOPEN: usize = 9;
 const EXECVE: usize = 10;
 const EXECVPE: usize = 13;
+const DLSYM: usize = 15;
 
 /// The program's definition of each of [`NAMES`], from its own lookup
 /// when the agent was attached (0: it has none).
-static REAL: [AtomicUsize; 15] = [const { AtomicUsize::new(0) }; 15];
+static REAL: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
 
 /// The agent's function for each of [`NAMES`].
 fn ours(i: usize) -> usize {
@@ -103,7 +106,8 @@ fn ours(i: usize) -> usize {
         6 => a::posix_memalign as unsafe extern "C" fn(*mut *mut c_void, usize, usize) -> c_int as usize,
         7 => a::valloc as unsafe extern "C" fn(usize) -> *mut c_void as usize,
         8 => a::pvalloc as unsafe extern "C" fn(usize) -> *mut c_void as usize,
-        DLOPEN => dlopen_hook as unsafe extern "C" fn(*const c_char, c_int) -> *mut c_void as usize,
+        DLOPEN => dlopen_hook as unsafe extern "C" fn() as usize,
+        DLSYM => dlsym_hook as unsafe extern "C" fn() as usize,
         EXECVE => execve_hook as unsafe extern "C" fn(*const c_char, Argv, Argv) -> c_int as usize,
         11 => execv_hook as unsafe extern "C" fn(*const c_char, Argv) -> c_int as usize,
         12 => execvp_hook as unsafe extern "C" fn(*const c_char, Argv) -> c_int as usize,
@@ -301,19 +305,105 @@ struct Pass {
     foreign: u32,
 }
 
-unsafe extern "C" fn dlopen_hook(name: *const c_char, flags: c_int) -> *mut c_void {
-    // SAFETY: the program's own dlopen.
-    let real: unsafe extern "C" fn(*const c_char, c_int) -> *mut c_void =
-        core::mem::transmute(REAL[DLOPEN].load(Ordering::Relaxed));
-    let h = real(name, flags);
-    // Its slots bind to the agent through the symbols already; this also
-    // takes those it bound to the program's definition all the same (its
-    // symbol sealed, say), and counts those bound to another.
-    if !h.is_null() && ATTACHED.load(Ordering::Acquire) != 0 {
-        let _errno = crate::KeepErrno::new();
-        patch();
+// ----- opening libraries ----------------------------------------------------------
+
+/// A wrapper that calls `$before`, and then jumps to the function whose address
+/// this returns, with the arguments that it got itself.
+///
+/// dlopen and dlsym act for the library that calls them. The loader knows it by
+/// the return address, and has dlopen search the directories that this very
+/// library names (its RUNPATH). A wrapper that called them would have the loader
+/// search for the agent. So the return address stays where it is.
+macro_rules! jumps_after {
+    ($before:ident, $name:ident) => {
+        #[unsafe(naked)]
+        unsafe extern "C" fn $name() {
+            #[cfg(target_arch = "x86_64")]
+            core::arch::naked_asm!(
+                ".cfi_startproc",
+                "push rdi",
+                "push rsi",
+                // The stack is aligned to 16 bytes at the call.
+                "sub rsp, 8",
+                ".cfi_adjust_cfa_offset 24",
+                "call {before}",
+                "add rsp, 8",
+                "pop rsi",
+                "pop rdi",
+                ".cfi_adjust_cfa_offset -24",
+                "jmp rax",
+                ".cfi_endproc",
+                before = sym $before,
+            );
+            #[cfg(target_arch = "aarch64")]
+            core::arch::naked_asm!(
+                ".cfi_startproc",
+                "stp x29, x30, [sp, #-32]!",
+                ".cfi_def_cfa_offset 32",
+                ".cfi_offset x29, -32",
+                ".cfi_offset x30, -24",
+                "mov x29, sp",
+                "stp x0, x1, [sp, #16]",
+                "bl {before}",
+                "mov x16, x0",
+                "ldp x0, x1, [sp, #16]",
+                "ldp x29, x30, [sp], #32",
+                ".cfi_def_cfa_offset 0",
+                ".cfi_restore x29",
+                ".cfi_restore x30",
+                "br x16",
+                ".cfi_endproc",
+                before = sym $before,
+            );
+        }
+    };
+}
+
+jumps_after!(opening, dlopen_hook);
+jumps_after!(looking_up, dlsym_hook);
+
+/// The thread that opened a library last, until the library's slots have been
+/// looked at; then 0.
+///
+/// The slots bind to the agent through the symbols already. A pass over them
+/// takes those that bound to the program's definition all the same (its symbol
+/// sealed, say), and counts those bound to another. The wrapper of dlopen is gone
+/// by the time that the library is there. So the pass is made when the thread
+/// looks for a function in the library, or when any thread opens the next one.
+/// Both are calls of the loader, which take its locks themselves.
+static OPENED_BY: AtomicU32 = AtomicU32::new(0);
+
+/// The calling thread, by the kernel's number.
+fn this_thread() -> u32 {
+    // SAFETY: a plain system call.
+    unsafe { crate::sys(libc::SYS_gettid, [0; 6]) as u32 }
+}
+
+unsafe fn look_at_opened() {
+    let _errno = crate::KeepErrno::new();
+    OPENED_BY.store(0, Ordering::Relaxed);
+    patch();
+}
+
+/// Before the program opens a library; its dlopen.
+unsafe extern "C" fn opening() -> usize {
+    if ATTACHED.load(Ordering::Acquire) != 0 {
+        // Another thread may still be opening one: this waits for it.
+        if OPENED_BY.load(Ordering::Relaxed) != 0 {
+            look_at_opened();
+        }
+        OPENED_BY.store(this_thread(), Ordering::Relaxed);
     }
-    h
+    REAL[DLOPEN].load(Ordering::Relaxed)
+}
+
+/// Before the program looks a function up; its dlsym.
+unsafe extern "C" fn looking_up() -> usize {
+    let by = OPENED_BY.load(Ordering::Relaxed);
+    if by != 0 && by == this_thread() {
+        look_at_opened();
+    }
+    REAL[DLSYM].load(Ordering::Relaxed)
 }
 
 // ----- exec ---------------------------------------------------------------------

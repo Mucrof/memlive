@@ -73,9 +73,6 @@ pub fn look_up() -> bool {
     }
 }
 
-/// Whether the function at `f` is the C library's, by the file that
-/// defines it. Comparing it with `__libc_malloc` would not do: mimalloc
-/// defines that name too. `dladdr` does not allocate.
 /// Loaded into the running program, the next definitions are what the program
 /// called until then: its own lookup, from which the agent, opened with
 /// RTLD_LOCAL, is absent, past an executable's canonical PLT entries (see
@@ -93,6 +90,9 @@ pub fn look_up_in_program() {
     STATE.store(KNOWN, Ordering::Release);
 }
 
+/// Whether the function at `f` is the C library's, by the file that
+/// defines it. Comparing it with `__libc_malloc` would not do: mimalloc
+/// defines that name too. `dladdr` does not allocate.
 fn in_c_library(f: usize) -> bool {
     let mut info = libc::Dl_info {
         dli_fname: core::ptr::null(),
