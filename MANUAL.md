@@ -718,6 +718,10 @@ blocks point to each other in a circle, the oldest one is in the list.
   about 30 ms. The threads are stopped for 100 ms at most. If the heap is too large
   for that, memlive leaves it out, and the report says how large it was. In total,
   the program waits a quarter of a second at most, and not at all if it was killed.
+- **memlive also reads the mappings and the memory counters** while the program waits.
+  Without root it otherwise reads them only 10 times a second. A program that runs for a
+  few milliseconds would have no heap on the map, and its peak in RAM would be too low.
+  You still see this if such a program ends without a leak scan.
 - **`--no-leak-scan`** turns this off.
 - **Sometimes there is no leak scan.** The report then shows the live blocks and says
   why. The reasons are: the program ended with `_exit`, `quick_exit` or a signal; it

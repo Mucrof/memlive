@@ -26,7 +26,7 @@ use mlv_core::leaks::{Leaks, Lost, Outcome};
 use mlv_core::units::format_size;
 use mlv_core::{Body, Message, Model, Source};
 use mlv_proc::clock::monotonic_ns;
-use mlv_proc::exit_copy::{self, ExitingThread};
+use mlv_proc::exit_copy::{self, AtExit, ExitingThread};
 use mlv_testkit::{Need, built, skip};
 use mlv_trace::Streams;
 use mlv_trace::agent::{Agent, AgentConfig};
@@ -107,7 +107,8 @@ impl Run {
             let run = Run::ended(&dir, out);
             // The exit is held for a tenth of a second at most, which a
             // machine that gives memlive no processor may take up.
-            let late = run.why().is_some_and(|w| w.contains("longer") || w.contains("did not get to it"));
+            let late = ["longer", "did not get to it", "did not stop in time"];
+            let late = run.why().is_some_and(|why| late.iter().any(|late| why.contains(late)));
             tries -= 1;
             if !late || tries == 0 {
                 return run;
@@ -360,6 +361,21 @@ fn a_program_replaced_by_another_is_told_too() {
     assert!(line.contains(&format_size(replaced[0])) && line.contains("when it executed"), "{line}");
 }
 
+/// A program that ends before memlive reads /proc a second time is read at its
+/// exit: all of its blocks are in memory that is mapped, and its peak counts
+/// what it wrote.
+#[test]
+fn a_program_of_a_few_milliseconds_is_read_at_its_exit() {
+    let Some(program) = program() else { return };
+    let run = Run::of("short", program, &["--hz", "1"], &["big", "24", "12000"]);
+    let heap = run.model.heap();
+    assert!(heap.total().live_bytes >= 23 << 20, "{}", run.printed);
+    let unmapped = heap.allocations().filter(|(at, _)| run.model.vma_at(*at).is_none()).count();
+    assert_eq!(unmapped, 0, "blocks outside of every mapping");
+    let peak = run.model.counters().rss_peak;
+    assert!(peak >= 24 << 20, "a peak of {}", format_size(peak));
+}
+
 /// The program waits for the copy of its memory, and for nothing else of
 /// memlive's: not for the events on their way, nor for the scan.
 #[test]
@@ -376,7 +392,8 @@ fn the_exit_takes_as_long_as_the_copy() {
 }
 
 /// A heap that cannot be copied in the time is given up before that time is
-/// over, and the reason gives its size.
+/// over, and the reason gives its size. The mappings and counters are told
+/// all the same.
 #[test]
 fn a_heap_too_large_to_copy_is_given_up() {
     let Some(program) = program() else { return };
@@ -385,17 +402,30 @@ fn a_heap_too_large_to_copy_is_given_up() {
     let mut child = Reap(Command::new(program).arg("wait").arg(&go).stdout(Stdio::null()).spawn().unwrap());
     let pid = child.0.id();
     let budget = Duration::from_millis(100);
-    let copy = |budget: Duration| {
-        exit_copy::copy(pid, None, &ExitingThread::default(), budget, monotonic_ns, || true).map(|c| c.image.len())
+    let read = |budget: Duration, waits: &dyn Fn() -> bool| {
+        exit_copy::read(pid, None, &ExitingThread::default(), budget, monotonic_ns, waits)
+    };
+    let has_state = |read: &AtExit| {
+        let state = read.state.as_ref().expect("its mappings and counters are read first");
+        assert!(state.counters.is_some_and(|c| c.rss > 0) && state.vmas.len() > 10, "{state:?}");
     };
     std::thread::sleep(Duration::from_millis(200));
-    let whole = copy(budget).expect("a small heap fits");
+    let small = read(budget, &|| true);
+    has_state(&small);
+    let whole = small.copy.expect("a small heap fits").image.len();
     assert!(whole >= 1 << 12, "{whole}");
     // Stopping the threads is in the budget: none is left for the copy.
     let t = Instant::now();
-    let why = copy(Duration::from_micros(5200)).expect_err("there is no time for a copy");
+    let why = read(Duration::from_micros(5200), &|| true).copy.expect_err("there is no time for a copy");
     assert!(why.contains("ms"), "{why}");
     assert!(t.elapsed() < budget, "{:?}", t.elapsed());
+    // Its threads stand still in time, but then the time is over.
+    let late = read(budget, &|| {
+        std::thread::sleep(budget);
+        true
+    });
+    has_state(&late);
+    late.copy.expect_err("there is no time left for a copy");
     std::fs::write(&go, "").unwrap();
     assert!(child.0.wait().unwrap().success(), "the program goes on");
 }

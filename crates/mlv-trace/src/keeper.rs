@@ -1,6 +1,8 @@
-//! The keeper: the thread of memlive's that copies the memory of each program
-//! the agent runs in as the program exits, for the leak scan at its exit (see
-//! `mlv_core::leaks`).
+//! The keeper: the thread of memlive's that reads each program the agent runs
+//! in as the program exits. It copies the program's memory, for the leak scan
+//! at its exit (see `mlv_core::leaks`), and reads its mappings and counters:
+//! of a program that runs for milliseconds, the poller may have read /proc
+//! once, before the heap was there.
 //!
 //! # A thread of its own
 //!
@@ -9,8 +11,8 @@
 //! rings, which the reader turns into events as fast as the pipeline takes
 //! them, nor another program's. The keeper sleeps until a program asks, at
 //! the place it was given in the agent's header ([`ExitPlace`]), copies, and
-//! lets it go on. The reader then sends the copy among the program's other
-//! events, after every record older than it.
+//! lets it go on. The reader then sends what was read and the copy among the
+//! program's other events, after every record older than them.
 //!
 //! # When memlive ends
 //!
@@ -39,11 +41,11 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use mlv_core::leaks::ExitScan;
-use mlv_core::{Body, Collector, Event, Layers, Source};
+use mlv_core::{Body, Collector, Event, Layers, Source, VmaSnapshot};
 use mlv_ebpf_common::agent::{
     EXIT_ASKED, EXIT_DONE, EXIT_LEFT, EXIT_PLACES, EXIT_READY, EXIT_TAKEN, EXIT_WAIT_NS, ExitPlace, Header,
 };
-use mlv_proc::exit_copy::{self, EXIT_BUDGET, ExitingThread};
+use mlv_proc::exit_copy::{self, AtExit, EXIT_BUDGET, ExitingThread, State as Read};
 use mlv_proc::target::Pin;
 
 use crate::agent::{Share, Shared};
@@ -72,8 +74,8 @@ enum Stage {
 struct State {
     /// Who has each place.
     places: Mutex<[Option<Followed>; EXIT_PLACES]>,
-    /// What the copies came to, and of which process, until the reader takes
-    /// them.
+    /// What was read, what the copies came to, and of which process, until the
+    /// reader takes them.
     made: Mutex<Vec<(u32, Event)>>,
     stop: AtomicBool,
 }
@@ -216,11 +218,10 @@ fn run(
                 (f.pid, f.pin.clone(), f.target)
             });
             if let Some((pid, pin, target)) = who {
-                let (ts, scan) = serve(place, pid, pin.as_deref(), target, &mut share, clock);
-                let body = Body::ExitScan(Arc::new(scan));
+                let events = serve(place, pid, pin.as_deref(), target, &mut share, clock);
                 // Before the program goes on: once it has ended, the reader
-                // finds this there.
-                lock(&state.made).push((pid, Event::new(ts, Source::Agent, body)));
+                // finds these there.
+                lock(&state.made).extend(events.into_iter().map(|e| (pid, e)));
                 wake(shared);
             }
             place.state.store(EXIT_DONE, Ordering::SeqCst);
@@ -242,8 +243,9 @@ fn run(
     }
 }
 
-/// Copies the memory of process `pid`, whose exiting thread waits at `place`,
-/// unless it went on already or too many children asked before it.
+/// Reads process `pid`, whose exiting thread waits at `place`, and copies its
+/// memory, unless it went on already or too many children asked before it:
+/// the events that tell what came of it.
 fn serve(
     place: &ExitPlace,
     pid: u32,
@@ -251,7 +253,8 @@ fn serve(
     target: bool,
     share: &mut Share,
     clock: fn() -> u64,
-) -> (u64, ExitScan) {
+) -> Vec<Event> {
+    let scan = |ts, scan| Event::new(ts, Source::Agent, Body::ExitScan(Arc::new(scan)));
     let late = || {
         ExitScan::nothing(format!(
             "memlive did not get to it within the {} ms that a program waits at its exit",
@@ -260,13 +263,11 @@ fn serve(
     };
     let started = Instant::now();
     if !target && !share.allows(started) {
-        return (
-            clock(),
-            ExitScan::nothing("other child processes ended just before it, and copying them took all the time"),
-        );
+        let why = "other child processes ended just before it, and copying them took all the time";
+        return vec![scan(clock(), ExitScan::nothing(why))];
     }
     if place.state.compare_exchange(EXIT_ASKED, EXIT_TAKEN, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-        return (clock(), late());
+        return vec![scan(clock(), late())];
     }
     let exiting = ExitingThread {
         tid: place.tid.load(Ordering::Relaxed),
@@ -274,12 +275,23 @@ fn serve(
         registers: place.regs.iter().map(|r| r.load(Ordering::Relaxed)).collect(),
     };
     let waits = || place.state.load(Ordering::SeqCst) == EXIT_TAKEN;
-    let copied = exit_copy::copy(pid, pin, &exiting, EXIT_BUDGET, clock, waits);
+    let AtExit { state, copy } = exit_copy::read(pid, pin, &exiting, EXIT_BUDGET, clock, waits);
     share.spend(started.elapsed());
-    match copied {
-        Ok(c) => (c.ts_ns, ExitScan::copied(c.image, c.stopped_ns)),
-        Err(why) => (clock(), ExitScan::nothing(why)),
-    }
+    let mut events = state.map(told).unwrap_or_default();
+    events.push(match copy {
+        Ok(c) => scan(c.ts_ns, ExitScan::copied(c.image, c.stopped_ns)),
+        Err(why) => scan(clock(), ExitScan::nothing(why)),
+    });
+    events
+}
+
+/// The mappings and counters `read` at a program's exit, as the poller tells
+/// those it reads.
+fn told(read: Read) -> Vec<Event> {
+    let Read { started_ns, read_ns, vmas, counters } = read;
+    let mut bodies = vec![Body::VmaSync(Box::new(VmaSnapshot { vmas, started_ns, calls: Vec::new() }))];
+    bodies.extend(counters.map(|c| Body::Counters(Box::new(c))));
+    bodies.into_iter().map(|body| Event::new(read_ns, Source::ProcPoll, body)).collect()
 }
 
 /// Wakes every thread that waits on the futex `word`, in any process.

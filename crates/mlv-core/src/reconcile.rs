@@ -438,7 +438,7 @@ const RECENT_NS: u64 = 5_000_000_000;
 /// snapshot with the model exactly as it was when the snapshot was taken.
 pub struct Reconciler {
     shadow: Model,
-    /// Recent changes: (time, start, end).
+    /// Recent changes, the corrections among them: (time, start, end).
     recent: VecDeque<(u64, u64, u64)>,
     /// The last snapshot, if it was read while nothing changed and the
     /// shadow needed no correction, with the shadow's table as it was then
@@ -552,6 +552,11 @@ impl Reconciler {
                                 self.rescan.insert(s, e);
                             }
                         }
+                        // Two threads read /proc: the poller, and the one
+                        // that reads a program at its exit. A snapshot whose
+                        // reading began before this one's was over can show
+                        // this range as it was.
+                        self.remember(event.ts_ns, &body);
                         let e = at(body);
                         self.shadow.apply(e.clone());
                         out.push(e);
@@ -582,13 +587,7 @@ impl Reconciler {
         debug_assert!(!matches!(event.body, Body::VmaSync(_)), "a snapshot observed, not passed");
         let body = &event.body;
         if body.changes_vmas() {
-            for (s, e) in body.ranges() {
-                self.recent.push_back((event.ts_ns, s, e));
-            }
-            let horizon = event.ts_ns.saturating_sub(RECENT_NS);
-            while self.recent.front().is_some_and(|(t, _, _)| *t < horizon) {
-                self.recent.pop_front();
-            }
+            self.remember(event.ts_ns, body);
         }
         match *body {
             Body::Map { ref vma, .. } => self.rescan.insert(vma.start, vma.end),
@@ -620,6 +619,16 @@ impl Reconciler {
         }
         if body.changes_vmas() && !self.unknown.is_empty() {
             self.learn(body);
+        }
+    }
+
+    /// Keeps where `body` changed the address space at `ts_ns`, for the
+    /// snapshots whose reading began before.
+    fn remember(&mut self, ts_ns: u64, body: &Body) {
+        self.recent.extend(body.ranges().into_iter().map(|(s, e)| (ts_ns, s, e)));
+        let horizon = ts_ns.saturating_sub(RECENT_NS);
+        while self.recent.front().is_some_and(|(t, _, _)| *t < horizon) {
+            self.recent.pop_front();
         }
     }
 
@@ -773,6 +782,25 @@ mod reconcile_tests {
         rec.pass(sync(30, 29, vmas()), &mut out);
         assert!(!rec.uncompared());
         assert_eq!(ranges(&rec.shadow).len(), 2, "mapped again by a call that no event told");
+    }
+
+    /// The poller's reading of /proc can begin before the reading at the
+    /// program's exit and be over after it. It then shows memory that had gone
+    /// by the exit, and lacks what came.
+    #[test]
+    fn a_snapshot_read_around_another_undoes_nothing() {
+        let (kept, gone) = (anon(0x1000, 0x3000, "rw-p"), anon(0x8000, 0x9000, "rw-p"));
+        let came = anon(0x20000, 0x30000, "rw-p");
+        let starts = |rec: &Reconciler| ranges(&rec.shadow).iter().map(|r| r.0).collect::<Vec<_>>();
+        let mut rec = Reconciler::default();
+        let mut out = Vec::new();
+        rec.pass(sync(10, 9, vec![kept.clone(), gone.clone()]), &mut out);
+        rec.pass(sync(31, 30, vec![kept.clone(), came]), &mut out);
+        rec.pass(sync(35, 20, vec![kept.clone(), gone]), &mut out);
+        assert_eq!(starts(&rec), [0x1000, 0x20000]);
+        assert!(rec.uncompared(), "the next one is to be compared there");
+        rec.pass(sync(41, 40, vec![kept]), &mut out);
+        assert_eq!(starts(&rec), [0x1000]);
     }
 
     /// What a call in progress changes is left alone, whether the snapshot
