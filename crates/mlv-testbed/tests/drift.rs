@@ -581,6 +581,62 @@ fn calls_held_in_progress_are_no_drift() {
     assert_eq!(coverage(p.model.vmas()), coverage(truth.iter()));
 }
 
+/// What memlive's map lacks counts as drift from the start of a session: here
+/// what the kernel mapped by none of the calls that eBPF traces, for a program
+/// that had made no such call since memlive attached to it.
+#[test]
+fn drift_counts_before_a_first_change_is_traced() {
+    if !common::is_root() {
+        return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
+    }
+    let _alone = alone();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mlv-testbed"))
+        .arg("kernel-mapping")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("starting the testbed");
+    let mut input = child.stdin.take().unwrap();
+    let mut said = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert_eq!(said.next().unwrap().unwrap(), "ready");
+    let recording = std::env::temp_dir().join(format!("memlive-drift-{}.mlvr", child.id()));
+    let mut memlive = Command::new(common::memlive())
+        .args(["record", "-p", &child.id().to_string(), "-o"])
+        .arg(&recording)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("starting memlive record");
+    // It says so once it has attached. A first comparison follows at once, the
+    // next ones every two seconds.
+    let mut printed = String::new();
+    let mut errors = BufReader::new(memlive.stderr.take().unwrap());
+    while !printed.contains("recording pid") {
+        assert!(errors.read_line(&mut printed).unwrap() > 0, "{printed}");
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    writeln!(input).unwrap();
+    let mapped = said.next().unwrap().unwrap();
+    std::thread::sleep(Duration::from_secs(4));
+    drop(input);
+    let _ = child.wait();
+    assert!(memlive.wait().unwrap().success());
+    let model = mlv_format::Reader::open(&recording).map(|reader| {
+        let mut player = mlv_format::Player::new(reader);
+        player.seek_index(player.total_events()).expect("replaying to the end");
+        player.model().clone()
+    });
+    let _ = std::fs::remove_file(&recording);
+    let model = model.expect("opening the recording");
+    let ring: u64 = mapped.strip_prefix("mapped ").unwrap().parse().unwrap();
+    if ring == 0 {
+        return skip(Need::Kernel, "it has no io_setup, whose ring the kernel maps");
+    }
+    assert!(model.syncs() >= 3, "{} comparisons", model.syncs());
+    assert_eq!(model.drift_bytes(), ring);
+}
+
 /// As root, every change of the address space comes with the call stack of the
 /// code that made it, and the call site found in it is the program's own
 /// function, not the C library's wrapper of the system call (nor the frame

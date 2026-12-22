@@ -1044,6 +1044,24 @@ mod reconcile_tests {
         out.into_iter().map(|e| e.body).collect()
     }
 
+    /// What a comparison finds wrong counts as drift once eBPF traces, also
+    /// before it has told of a first change; without eBPF it does not count.
+    #[test]
+    fn drift_counts_as_soon_as_ebpf_traces() {
+        let ring = || anon(0x20000, 0x61000, "rw-s");
+        for (src, expected) in [(Source::Ebpf, 0x41000), (Source::Launcher, 0)] {
+            let (mut rec, mut model) = (Reconciler::default(), Model::default());
+            let mut out = Vec::new();
+            rec.pass(Event::new(1, src, Body::Collection { method: "as told".into() }), &mut out);
+            out.iter().for_each(|e| model.apply_ref(e));
+            let before = vec![anon(0x1000, 0x3000, "rw-p")];
+            synced(&mut rec, &mut model, 10, before.clone());
+            assert_eq!(model.drift_bytes(), 0, "the first comparison learns what was mapped before");
+            synced(&mut rec, &mut model, 20, [before, vec![ring()]].concat());
+            assert_eq!((model.drift_bytes(), model.vma_count()), (expected, 2), "{src:?}");
+        }
+    }
+
     #[test]
     fn a_snapshot_like_the_last_over_the_same_mappings_is_synced_alone() {
         let (mut rec, mut model) = (Reconciler::default(), Model::default());

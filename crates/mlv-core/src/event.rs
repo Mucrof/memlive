@@ -376,7 +376,8 @@ pub enum Body {
         text: Arc<str>,
     },
     /// How changes are collected from now on: at the start, and whenever that
-    /// changes, as when polling takes over from a failed eBPF reader.
+    /// changes, as when polling takes over from a failed eBPF reader. It is an
+    /// event of eBPF's ([`Source::Ebpf`]) where eBPF traces the address space.
     Collection {
         method: Arc<str>,
     },

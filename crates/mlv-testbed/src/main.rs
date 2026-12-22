@@ -62,6 +62,12 @@
 //! which needs root or a high enough `RLIMIT_MEMLOCK`), so that the kernel
 //! fills each segment as it attaches it; and each round ends with a segment
 //! of 32 MiB attached and detached, calls that take tens of milliseconds.
+//!
+//! `mlv-testbed kernel-mapping` has the kernel map memory for it on its own
+//! account, by none of the calls that map memory: the ring of an asynchronous
+//! I/O context (`io_setup`). It prints `ready`, waits for a line on its input,
+//! makes the context and prints `mapped N`, the bytes mapped, 0 where the kernel
+//! has no such call. Then it waits for its input to end.
 
 use std::io::{BufRead, Write};
 use std::sync::Arc;
@@ -504,6 +510,27 @@ fn shm(rounds: usize, locked: bool) {
     }
 }
 
+/// See the crate's documentation.
+fn kernel_mapping() {
+    let mut input = std::io::stdin().lock().lines();
+    println!("ready");
+    let _ = std::io::stdout().flush();
+    input.next();
+    let mut context = 0usize;
+    // SAFETY: the kernel writes the new context's id to the variable, which
+    // lives until the end of this function.
+    let made = unsafe { libc::syscall(libc::SYS_io_setup, 4096, &raw mut context) } == 0;
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+    let len = |line: &str| {
+        let (start, end) = line.split_once(' ')?.0.split_once('-')?;
+        Some(u64::from_str_radix(end, 16).ok()? - u64::from_str_radix(start, 16).ok()?)
+    };
+    let ring: u64 = maps.lines().filter(|l| made && l.contains("[aio]")).filter_map(len).sum();
+    println!("mapped {ring}");
+    let _ = std::io::stdout().flush();
+    input.for_each(drop);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -527,10 +554,11 @@ fn main() {
             let rounds = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(30);
             shm(rounds, args.get(2).is_some_and(|a| a == "locked"));
         }
+        Some("kernel-mapping") => kernel_mapping(),
         _ => {
             eprintln!(
                 "usage: mlv-testbed mmap-storm [THREADS] [SECONDS] [until-told] | alloc-threads [THREADS] [ROUNDS] \
-                 [realloc] | pauses | long-calls [MIB] [SECONDS] | shm [ROUNDS] [locked]"
+                 [realloc] | pauses | long-calls [MIB] [SECONDS] | shm [ROUNDS] [locked] | kernel-mapping"
             );
             std::process::exit(2);
         }

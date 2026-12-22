@@ -944,12 +944,12 @@ impl Collectors {
             ),
         };
         // How changes are collected, from the start: the ledger keeps it,
-        // and a change later.
+        // and a change later. Where eBPF traces the address space, the event is
+        // eBPF's: what a comparison with /proc corrects counts as drift from
+        // then on, whether or not a call has been traced yet.
+        let source = if cfg.fallback.is_some() { mlv_core::Source::Ebpf } else { mlv_core::Source::Launcher };
         let method = mlv_core::Body::Collection { method: target.events.as_str().into() };
-        send_unblocked(
-            &tx,
-            Message::Events(vec![mlv_core::Event::new(monotonic_ns(), mlv_core::Source::Launcher, method)]),
-        );
+        send_unblocked(&tx, Message::Events(vec![mlv_core::Event::new(monotonic_ns(), source, method)]));
         let focus = Arc::new(Focus::default());
         cfg.publish_maps = Some(maps.clone());
         // Residency first: it opens pagemap now, so a permission problem is
