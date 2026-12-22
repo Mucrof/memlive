@@ -90,6 +90,13 @@ pub fn look_up_in_program() {
     STATE.store(KNOWN, Ordering::Release);
 }
 
+/// Calls `f` with the name of each function and its next definition.
+pub fn each(mut f: impl FnMut(&CStr, usize)) {
+    for (name, next) in NAMES.iter().zip(&NEXT) {
+        f(name, next.load(Ordering::Relaxed));
+    }
+}
+
 /// Whether the function at `f` is the C library's, by the file that
 /// defines it. Comparing it with `__libc_malloc` would not do: mimalloc
 /// defines that name too. `dladdr` does not allocate.

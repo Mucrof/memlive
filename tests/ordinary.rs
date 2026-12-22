@@ -429,6 +429,56 @@ fn programs_and_libraries_find_their_plugins() {
     same_attached(&dir, &[&dir.path("plugged")]);
 }
 
+/// A program that opens a library in a scope of its own, as PHP opens its
+/// extensions: the library finds the functions of the C library before those of
+/// anything that was preloaded. The program frees what the library makes, and the
+/// library what the program makes.
+const SCOPES: &str = r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#ifdef LIBRARY
+void *made(void) { return realloc(malloc(100), 5000); }
+void gone(void *block) { free(block); }
+#else
+int main(int argc, char **argv) {
+    void *library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL | RTLD_DEEPBIND);
+    if (!library) { puts(dlerror()); return 1; }
+    void *(*made)(void) = (void *(*)(void))dlsym(library, "made");
+    void (*gone)(void *) = (void (*)(void *))dlsym(library, "gone");
+    puts("ready");
+    fflush(stdout);
+    getchar();
+    for (int i = 0; i < 500; i++) {
+        free(made());
+        gone(malloc(400));
+    }
+    puts("done");
+    return 0;
+}
+#endif
+"#;
+
+/// The calls of such a library must not pass the agent by: memlive would take
+/// the program's frees for errors, and its blocks for leaks.
+#[test]
+fn a_library_in_a_scope_of_its_own() {
+    let dir = Dir::new("scopes");
+    let source = dir.file("scopes.c", SCOPES);
+    let built = dir.build("gcc", &["-shared", "-fPIC", "-DLIBRARY", "-o", "extension.so", &source])
+        && dir.build("gcc", &["-o", "scopes", &source]);
+    if !built {
+        return skip(Need::Gcc, "gcc could not build the program");
+    }
+    let program = [&*dir.path("scopes"), &*dir.path("extension.so")];
+    let did = same(&dir, &EVERY_WAY, &program);
+    assert_eq!(did.output, "ready\ndone\n");
+    same_attached(&dir, &program);
+    let (_, said) = recorded(&dir, How::Recorded, &program);
+    assert!(allocations(&said) >= 1500 && !said.contains("bad frees: "), "{said}");
+}
+
 // ----- what a program inherits ---------------------------------------------------
 
 /// Says which descriptors a program inherits. Programs of root's keep one of

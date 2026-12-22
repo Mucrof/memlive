@@ -61,10 +61,10 @@
 //! ([`settled`]).
 
 use core::ffi::{CStr, c_char, c_int, c_void};
-use core::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
 use crate::environment::{self, Argv, Room};
-use crate::object;
+use crate::{next, object};
 
 /// The functions taken over besides the C++ operators, by name.
 const NAMES: [&CStr; 17] = [
@@ -277,6 +277,7 @@ pub unsafe fn detach() -> usize {
                 write(at as *mut usize, SYM_OLD[k].load(Ordering::Relaxed), Some(SYM_PROT[k].load(Ordering::Relaxed)));
         }
         SYMS.store(0, Ordering::Relaxed);
+        C_LIBRARY_BOUND.store(false, Ordering::Release);
         object::each(restore_object, &mut restored as *mut usize as *mut c_void);
     });
     restored
@@ -319,9 +320,10 @@ struct Pass {
 /// library names (its RUNPATH). A wrapper that called them would have the loader
 /// search for the agent. So the return address stays where it is.
 macro_rules! jumps_after {
-    ($before:ident, $name:ident) => {
+    ($before:ident, $(#[$attribute:meta])* $visible:vis $name:ident) => {
+        $(#[$attribute])*
         #[unsafe(naked)]
-        unsafe extern "C" fn $name() {
+        $visible unsafe extern "C" fn $name() {
             #[cfg(target_arch = "x86_64")]
             core::arch::naked_asm!(
                 ".cfi_startproc",
@@ -408,6 +410,64 @@ unsafe extern "C" fn looking_up() -> usize {
         look_at_opened();
     }
     REAL[DLSYM].load(Ordering::Relaxed)
+}
+
+// The dlopen of a program that was started with the agent. Loaded into a running
+// one, the agent is in no scope where the program would find it.
+jumps_after!(opening_after_a_start, #[unsafe(no_mangle)] pub dlopen);
+
+/// Before a program that was started with the agent opens a library; the dlopen
+/// that comes after the agent's.
+///
+/// Every library finds the agent's malloc before the C library's, except one
+/// opened with `RTLD_DEEPBIND`, as PHP opens its extensions. That one looks in
+/// itself and in the libraries that it names first, so its calls would pass the
+/// agent by, and the program would free blocks that the agent never saw. For
+/// such a library, the C library's symbols are pointed at the agent, as in a
+/// program that the agent was loaded into.
+unsafe extern "C" fn opening_after_a_start(_file: *const c_char, flags: c_int) -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let _errno = crate::KeepErrno::new();
+    if flags & libc::RTLD_DEEPBIND != 0 {
+        bind_c_library();
+    }
+    if NEXT.load(Ordering::Relaxed) == 0 {
+        let found = libc::dlsym(libc::RTLD_NEXT, c"dlopen".as_ptr()) as usize;
+        let none = no_dlopen as unsafe extern "C" fn(*const c_char, c_int) -> *mut c_void as usize;
+        NEXT.store(if found == 0 { none } else { found }, Ordering::Relaxed);
+    }
+    NEXT.load(Ordering::Relaxed)
+}
+
+/// For a program that has no dlopen, and so cannot call it.
+unsafe extern "C" fn no_dlopen(_file: *const c_char, _flags: c_int) -> *mut c_void {
+    core::ptr::null_mut()
+}
+
+/// Whether the C library's symbols of malloc and its like are the agent's.
+static C_LIBRARY_BOUND: AtomicBool = AtomicBool::new(false);
+
+/// Points the C library's symbols of malloc and its like at the agent. Only if
+/// they are the program's malloc: the agent would pass a library's calls on to
+/// another allocator otherwise, which the library does not use without it.
+unsafe fn bind_c_library() {
+    if !next::glibc() || C_LIBRARY_BOUND.load(Ordering::Acquire) {
+        return;
+    }
+    // Under the lock, so that another thread that opens a library as well goes
+    // on only once it is done. The C library is long relocated.
+    locked(&mut |_| {
+        if C_LIBRARY_BOUND.load(Ordering::Relaxed) {
+            return;
+        }
+        next::each(|name, real| {
+            let Some(i) = NAMES.iter().position(|n| *n == name) else { return };
+            let mut want = Wanted { name: name.to_bytes(), ours: ours(i), real };
+            object::each(bind_object, &mut want as *mut Wanted as *mut c_void);
+        });
+        publish_skipped();
+        C_LIBRARY_BOUND.store(true, Ordering::Release);
+    });
 }
 
 // ----- exec ---------------------------------------------------------------------
