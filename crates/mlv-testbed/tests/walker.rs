@@ -31,9 +31,12 @@ impl Drop for Running {
     }
 }
 
-fn launch(program: &str, args: &[&str]) -> Running {
+/// Starts `program` with `args`, its glibc set by `tunables`, and waits until
+/// it has its heap.
+fn launch(program: &str, args: &[&str], tunables: &str) -> Running {
     let mut child = Command::new(program)
         .args(args)
+        .env("GLIBC_TUNABLES", tunables)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -83,7 +86,12 @@ fn check(walk: &HeapWalk, blocks: &BTreeMap<u64, u64>) {
 /// Launches `program` with `args`, walks it and checks the walk; returns
 /// the walk.
 fn walk_case(program: &str, args: &[&str]) -> HeapWalk {
-    let running = launch(program, args);
+    walk_tuned(program, args, "")
+}
+
+/// [`walk_case`], the program's glibc set by `tunables`.
+fn walk_tuned(program: &str, args: &[&str], tunables: &str) -> HeapWalk {
+    let running = launch(program, args, tunables);
     let (_, walk) = mlv_proc::heapwalk::walk_process(
         running.child.id(),
         mlv_core::walk::WalkBound::Budget,
@@ -116,6 +124,13 @@ fn blocks_mapped_between_memory_of_the_program_are_found() {
     assert_eq!(found, 10);
 }
 
+/// From version 2.39, glibc names the memory it maps where it is asked to.
+#[test]
+fn a_program_whose_glibc_names_its_memory_is_walked() {
+    let Some(program) = built!("MLV_HEAP_CASES") else { return };
+    walk_tuned(program, &["mapped", "threads"], "glibc.mem.decorate_maps=1");
+}
+
 #[test]
 fn a_static_program_is_walked() {
     let Some(program) = built!("MLV_HEAP_CASES_STATIC") else { return };
@@ -135,7 +150,7 @@ fn a_static_program_whose_main_arena_is_not_contiguous_is_walked() {
 /// the main arena and two thread arenas, holding whole pages after the program
 /// freed a run of its blocks, and the tops.
 fn trim_case(program: &str) {
-    let mut running = launch(program, &["threads"]);
+    let mut running = launch(program, &["threads"], "");
     let (_, walk) = mlv_proc::heapwalk::walk_process(
         running.child.id(),
         mlv_core::walk::WalkBound::Budget,

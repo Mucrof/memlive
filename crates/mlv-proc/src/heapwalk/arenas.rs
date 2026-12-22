@@ -356,10 +356,8 @@ pub(super) fn brk_heap(maps: &[Vma]) -> Option<std::ops::Range<u64>> {
 pub(super) fn anonymous_areas(maps: &[Vma]) -> Vec<(u64, u64)> {
     maps.iter()
         .filter(|v| {
-            v.inode == 0
-                && v.perms.write
-                && !v.perms.shared
-                && (v.name.is_none() || v.name.as_deref() == Some("[heap]"))
+            let brk = v.name.as_deref() == Some("[heap]");
+            v.perms.write && !v.perms.shared && (v.is_anonymous() || brk)
         })
         .map(|v| (v.start, v.end))
         .collect()
@@ -397,7 +395,7 @@ pub(super) struct HeapRecords {
 /// boundary, and the clock is read before each.
 pub(super) fn heap_records(mem: &dyn MemoryReader, maps: &[Vma], until: Instant) -> HeapRecords {
     let mut records = Vec::new();
-    for v in maps.iter().filter(|v| v.inode == 0 && v.name.is_none() && v.perms.write) {
+    for v in maps.iter().filter(|v| v.is_anonymous() && v.perms.write) {
         let mut at = v.start.next_multiple_of(HEAP_MAX);
         while at < v.end {
             if Instant::now() >= until {
@@ -598,7 +596,7 @@ pub(super) fn writable_data(maps: &[Vma], name: &str) -> Vec<(u64, u64)> {
     for (i, v) in maps.iter().enumerate() {
         if v.name.as_deref() == Some(name) && v.perms.write {
             out.push((v.start, v.end));
-            if let Some(n) = maps.get(i + 1).filter(|n| n.start == v.end && n.inode == 0 && n.name.is_none()) {
+            if let Some(n) = maps.get(i + 1).filter(|n| n.start == v.end && n.is_anonymous()) {
                 out.push((n.start, n.end));
             }
         }

@@ -251,6 +251,24 @@ fn a_heap_image_is_walked_whole() {
     }
 }
 
+/// glibc names the memory it maps where it is asked to
+/// (`glibc.mem.decorate_maps`), and a program can name its own: the walk is the
+/// same.
+#[test]
+fn a_heap_whose_memory_has_names_is_walked_whole() {
+    for (l, scattered) in image_layouts().into_iter().flat_map(|l| [(l, false), (l, true)]) {
+        let mut img = heap_image(&l, 5, scattered);
+        let glibc = Glibc::with_layout("libc.so.6", l);
+        let walked = |img: &Image| walk(&img.mem, &img.maps, &img.threads, &glibc, false, far()).unwrap().unwrap();
+        let unnamed = walked(&img);
+        assert!(unnamed.skipped.is_empty(), "{:?}", unnamed.skipped);
+        for v in img.maps.iter_mut().filter(|v| v.name.is_none()) {
+            v.name = Some("[anon: glibc: malloc]".into());
+        }
+        assert_eq!(walked(&img), unnamed, "{l:?}, scattered {scattered}");
+    }
+}
+
 /// Blocks mapped on their own with more of the program's memory between them
 /// than a walk looks at for the next one: malloc's count says that there are
 /// more, and the walk finds them. One of them lies in two mappings, as where the

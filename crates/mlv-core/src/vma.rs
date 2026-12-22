@@ -150,6 +150,13 @@ impl Vma {
         self.inode != 0
     }
 
+    /// Whether this is memory without a file, whatever name the program gave it:
+    /// `[anon:name]`, as glibc names its own if it is asked to. The memory that
+    /// the kernel names, the brk heap and the main stack, is not counted.
+    pub fn is_anonymous(&self) -> bool {
+        self.inode == 0 && self.name.as_deref().is_none_or(|n| n.starts_with("[anon:"))
+    }
+
     /// Whether memlive's agent mapped this for itself in the program: its
     /// rings and its table of unwind rules, memory files named after it. It
     /// is memlive's, not the program's.

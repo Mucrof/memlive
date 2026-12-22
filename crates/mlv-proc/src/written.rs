@@ -167,8 +167,8 @@ fn kind_of(v: &Vma, follows: Option<&Vma>) -> AreaKind {
         Some("[stack]") => AreaKind::MainStack,
         _ if is_libcs(v) => AreaKind::CLibrary,
         // Its zero-initialized data comes right after its data.
-        None if v.inode == 0 && follows.is_some_and(|f| f.perms.write && is_libcs(f)) => AreaKind::CLibrary,
-        None if v.inode == 0 && !v.perms.shared => AreaKind::Anonymous,
+        _ if v.is_anonymous() && follows.is_some_and(|f| f.perms.write && is_libcs(f)) => AreaKind::CLibrary,
+        _ if v.is_anonymous() && !v.perms.shared => AreaKind::Anonymous,
         _ => AreaKind::Other,
     }
 }
@@ -404,6 +404,25 @@ mod tests {
             let read = |files| !of(v, &in_file(v), Also { files, swapped: false }).ranges.is_empty();
             assert_eq!((read(true), read(false)), (also_files, never), "{:?}", v.name);
         }
+    }
+
+    /// What each mapping is to a scan. The C library's data goes on in the
+    /// memory right after its file, and memory without a file is what it is under
+    /// any name the program gave it.
+    #[test]
+    fn mappings_are_told_apart() {
+        let maps = parse_maps(
+            "10000-20000 rw-p 00000000 00:00 0 [heap]\n\
+             30000-40000 rw-p 00000000 00:00 0 \n\
+             50000-60000 rw-p 00000000 00:00 0 [anon: glibc: malloc arena]\n\
+             70000-80000 rw-p 00000000 08:01 8 /usr/lib/libc.so.6\n\
+             80000-90000 rw-p 00000000 00:00 0 \n\
+             a0000-b0000 rw-s 00000000 00:01 9 /dev/zero (deleted)\n",
+        )
+        .unwrap();
+        let kinds: Vec<AreaKind> = areas(&maps).map(|(area, _)| area.kind).collect();
+        use AreaKind::*;
+        assert_eq!(kinds, [Brk, Anonymous, Anonymous, CLibrary, CLibrary, Other]);
     }
 
     /// Parts are taken in order by several threads, and none before a part

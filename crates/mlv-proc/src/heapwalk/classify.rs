@@ -274,12 +274,10 @@ pub(super) fn walk_arenas(
     // splits that of a block where the program asks for huge pages for a part of
     // it, or locks one in RAM.
     let mut areas: Vec<(u64, u64)> = Vec::new();
-    for v in maps.iter().filter(|v| {
-        v.inode == 0
-            && v.perms.write
-            && !v.perms.shared
-            && (v.name.is_none() || scattered.is_some() && v.name.as_deref() == Some("[heap]"))
-    }) {
+    let brk = |v: &Vma| v.name.as_deref() == Some("[heap]");
+    for v in
+        maps.iter().filter(|v| v.perms.write && !v.perms.shared && (v.is_anonymous() || scattered.is_some() && brk(v)))
+    {
         match areas.last_mut() {
             Some(last) if last.1 == v.start => last.1 = v.end,
             _ => areas.push((v.start, v.end)),
