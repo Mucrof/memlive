@@ -146,6 +146,9 @@ fn the_interface_reports_what_leaked_once_the_user_quits() {
     session.until_text("2.9 KiB in 3 blocks leaked");
     session.write(b"3");
     session.until_text("leaked: scan at the exit");
+    // The names of the sites can come later.
+    session.until_text("forgets");
+    session.until_text("keeps");
     let lines = expect_leaks(&quit(session));
     assert_eq!(recorded(&recording), (3000, 3));
     let mut replay = start(&["replay", recording.to_str().unwrap()]);

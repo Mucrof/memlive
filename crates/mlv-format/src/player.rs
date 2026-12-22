@@ -17,12 +17,17 @@
 //! says so (see `crate::damage`). What they did is unknown to the model the
 //! next events are applied to, until the next keyframe: it was made with them.
 //! So the player takes it as its model when it comes to it.
+//!
+//! The names of a call stack are recorded some milliseconds after its first
+//! block, because the symbolizer looks them up beside the program. A live
+//! session shows them late; a replay need not ([`Player::go_to_named_end`]).
 
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use mlv_core::contents::Capture;
-use mlv_core::{Event, Model};
+use mlv_core::stacks::StackTable;
+use mlv_core::{Body, Event, Model};
 
 use crate::file::{ChunkKind, ChunkMeta, Reader};
 
@@ -53,6 +58,9 @@ pub struct Player {
     /// The capture of memory contents read last, by the offset of its
     /// chunk: the hex view reads the same one frame after frame.
     capture: Option<(u64, Arc<Capture>)>,
+    /// The call stacks as the end of the recording names them, by which those
+    /// of every model are named (see [`Player::go_to_named_end`]).
+    names: Option<Arc<StackTable>>,
 }
 
 /// How far before the event stepped back to the model is copied, so that
@@ -98,7 +106,47 @@ impl Player {
             playhead,
             base: None,
             capture: None,
+            names: None,
         }
+    }
+
+    /// Moves to the end of the recording, and from now on gives the call stacks
+    /// of every moment the names that they have there. For a recording that is
+    /// complete: its last names are the best it has for a stack, and a stack
+    /// without one then gets none.
+    pub fn go_to_named_end(&mut self) -> Result<()> {
+        self.seek_index(self.total_events())?;
+        let names = self.model.heap().stack_table().final_names();
+        self.model.name_stacks_from(&names);
+        self.names = Some(Arc::new(names));
+        Ok(())
+    }
+
+    /// The call stacks as the end of the recording names them, if they were
+    /// asked for (see [`Player::go_to_named_end`]).
+    pub(crate) fn names(&self) -> Option<&StackTable> {
+        self.names.as_deref()
+    }
+
+    /// Names the model's call stacks as `later` does, those of the live session
+    /// that writes this recording: it may know names by now that the moment
+    /// shown lacks.
+    pub fn name_stacks_from(&mut self, later: &StackTable) {
+        self.model.name_stacks_from(later);
+    }
+
+    /// `model`, one that a replay starts from, with the names of the end.
+    fn with_names(&self, mut model: Model) -> Model {
+        if let Some(names) = &self.names {
+            model.name_stacks_from(names);
+        }
+        model
+    }
+
+    /// The model of keyframe `k`.
+    fn read_keyframe(&mut self, k: &ChunkMeta) -> Result<Model> {
+        let model = self.reader.read_keyframe(k)?;
+        Ok(self.with_names(model))
     }
 
     pub fn reader(&self) -> &Reader {
@@ -250,18 +298,18 @@ impl Player {
     fn restart_from(&mut self, keyframe: Option<ChunkMeta>, going_back: bool) -> Result<()> {
         match keyframe {
             Some(k) if going_back || k.first_index > self.position() || self.starts_at(&k) => {
-                self.model = self.reader.read_keyframe(&k)?;
+                self.model = self.read_keyframe(&k)?;
                 self.playhead = k.t_last;
                 self.base = Some(k.offset);
             }
             None if going_back => match self.earliest() {
                 Some(k) => {
-                    self.model = self.reader.read_keyframe(&k)?;
+                    self.model = self.read_keyframe(&k)?;
                     self.playhead = k.t_last;
                     self.base = Some(k.offset);
                 }
                 None => {
-                    self.model = Model::default();
+                    self.model = self.with_names(Model::default());
                     self.playhead = self.time_range().map_or(0, |(t, _)| t);
                     self.base = None;
                 }
@@ -292,7 +340,7 @@ impl Player {
         if k.first_index != at || k.t_last > until || self.base == Some(k.offset) {
             return false;
         }
-        let Ok(model) = self.reader.read_keyframe(&k) else { return false };
+        let Ok(model) = self.read_keyframe(&k) else { return false };
         self.model = model;
         self.playhead = self.playhead.max(k.t_last);
         self.base = Some(k.offset);
@@ -332,6 +380,9 @@ impl Player {
             self.playhead = self.playhead.max(ev.ts_ns);
             before(&self.model, &ev);
             self.model.apply_ref(&ev);
+            if let (Some(names), Body::Stack { id, .. } | Body::StackNames { id, .. }) = (&self.names, &ev.body) {
+                self.model.name_stack_from(*id, names);
+            }
             if on_event(&self.model, &ev) {
                 return Ok(Stop::Callback);
             }
@@ -466,7 +517,7 @@ impl Player {
                     self.model = match &stepping.keyframe {
                         Some((at, model)) if *at == k.offset => model.clone(),
                         _ => {
-                            let model = self.reader.read_keyframe(&k)?;
+                            let model = self.read_keyframe(&k)?;
                             stepping.keyframe = Some((k.offset, model.clone()));
                             model
                         }
@@ -497,7 +548,7 @@ impl Player {
         let keyframes: Vec<ChunkMeta> = self.keyframes().copied().collect();
         let step = keyframes.len().div_ceil(limit.max(1)).max(1);
         for k in keyframes.iter().step_by(step) {
-            f(k.t_last, &self.reader.read_keyframe(k)?);
+            f(k.t_last, &self.read_keyframe(k)?);
         }
         Ok(())
     }

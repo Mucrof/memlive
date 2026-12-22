@@ -88,6 +88,12 @@ pub(super) fn export(
     } else if named.is_some() && same_file(file, &wanted) {
         bail!("{} is the recording that you are exporting. Give another file with -o", wanted.display());
     }
+    // At the moment asked for, or at the end of the range, memlive may not have
+    // looked up the names of the newest call stacks yet: the recording has them
+    // a little later. If its end cannot be read, the moment still can.
+    if matches!(format, ExportFormat::Pprof | ExportFormat::Csv | ExportFormat::Jsonl) {
+        let _ = player.go_to_named_end();
+    }
     // The recording's times count from the machine's boot; pprof wants
     // the Unix time.
     let boot = boot_time_ns(player.reader().header());

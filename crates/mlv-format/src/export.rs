@@ -15,7 +15,7 @@
 //!   is redacted, or damaged (see [`mod@crate::repair`]).
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::io::Write;
 use std::path::Path;
@@ -713,7 +713,9 @@ fn skip_value(s: &[u8], mut i: usize) -> usize {
 
 /// The events of `(from, to]` as JSON lines, after the call stacks known at
 /// `from` (as `Stack` and `StackNames` lines), so that every stack the
-/// window's allocations name is in the output. Residency scans and other
+/// window's allocations name is in the output. A stack whose names came only
+/// after `to` has them in a line at the end, if the player knows them (see
+/// [`Player::go_to_named_end`]). Residency scans and other
 /// observations are events too, and come along. Each line is written as
 /// it is made, and the window's events are read without being applied to
 /// the model; returns how many events were written.
@@ -725,29 +727,45 @@ pub fn jsonl(player: &mut Player, from: u64, to: u64, out: &mut impl Write) -> R
     let mut stacks: Vec<_> =
         player.model().heap().stacks().map(|(id, st)| (id, st.frames.clone(), st.cut, st.frame_names())).collect();
     stacks.sort_by_key(|&(id, ..)| id);
+    let of_memlive = |ts_ns, body| Event { ts_ns, tid: 0, src: mlv_core::Source::Launcher, body };
+    // The stacks written so far without their names.
+    let mut unnamed = BTreeSet::new();
     for (id, frames, cut, names) in stacks {
-        let at = Event { ts_ns: from, tid: 0, src: mlv_core::Source::Launcher, body: Body::Stack { id, frames, cut } };
-        lines.write(out, &at, first)?;
-        if !names.is_empty() {
-            let names = Event { body: Body::StackNames { id, names }, ..at };
-            lines.write(out, &names, first)?;
+        lines.write(out, &of_memlive(from, Body::Stack { id, frames, cut }), first)?;
+        if names.is_empty() {
+            unnamed.insert(id);
+        } else {
+            lines.write(out, &of_memlive(from, Body::StackNames { id, names }), first)?;
         }
     }
     let mut failed = None;
-    player.read_ahead(to, |e| match lines.write(out, e, first) {
-        Ok(()) => {
-            n += 1;
-            false
+    player.read_ahead(to, |e| {
+        match &e.body {
+            Body::Stack { id, .. } => _ = unnamed.insert(*id),
+            Body::StackNames { id, .. } => _ = unnamed.remove(id),
+            _ => {}
         }
-        Err(err) => {
-            failed = Some(err);
-            true
+        match lines.write(out, e, first) {
+            Ok(()) => {
+                n += 1;
+                false
+            }
+            Err(err) => {
+                failed = Some(err);
+                true
+            }
         }
     })?;
-    match failed {
-        Some(e) => Err(e),
-        None => Ok(n),
+    if let Some(e) = failed {
+        return Err(e);
     }
+    for id in unnamed {
+        let names = player.names().and_then(|known| known.get(id)).map(|st| st.frame_names()).unwrap_or_default();
+        if !names.is_empty() {
+            lines.write(out, &of_memlive(to, Body::StackNames { id, names }), first)?;
+        }
+    }
+    Ok(n)
 }
 
 // ----- CSV ---------------------------------------------------------------------

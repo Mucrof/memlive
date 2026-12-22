@@ -657,6 +657,9 @@ impl Timeline {
 /// curve is as exact as a live one. Stops when the receiver is gone.
 pub fn sample_recording(mut player: Player, start: u64, to: Sender<Sample>) {
     let Some((first, last)) = player.time_range() else { return };
+    // A sample leaves out the stacks without names: they get them from the end,
+    // if it can be read.
+    let _ = player.go_to_named_end();
     if player.seek_index(0).is_err() {
         return;
     }

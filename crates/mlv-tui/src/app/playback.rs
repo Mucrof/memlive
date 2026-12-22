@@ -20,6 +20,7 @@ impl App {
     /// final state. The timeline is the summary the recorder kept, or else
     /// built from all of the recording's events.
     pub fn replaying(mut self, mut player: Player) -> App {
+        let at_end = player.go_to_named_end();
         let rule = player.model().site_rule();
         let summary = player
             .reader()
@@ -79,8 +80,7 @@ impl App {
                 format_size(bytes)
             ));
         }
-        let end = player.total_events();
-        if let Err(e) = player.seek_index(end) {
+        if let Err(e) = at_end {
             self.reading_failed(&e);
         }
         self.end_ledger = Some(player.model().ledger().clone());
@@ -263,7 +263,23 @@ impl App {
         }
         self.held_at = Some(self.shared_present());
         self.mode = Mode::History { playing: false, speed: 1.0 };
+        self.name_shown();
         true
+    }
+
+    /// Names the call stacks that lack names in the moment shown, as the
+    /// present names them: the symbolizer may have looked them up since. A
+    /// replay has the last names already (see [`Player::go_to_named_end`]).
+    pub(super) fn name_shown(&mut self) {
+        let known = self.live.heap().stack_table();
+        match (&mut self.mode, &mut self.player) {
+            (Mode::Frozen(shown), _) if shown.heap().unnamed_stacks() > 0 => shown.name_stacks_from(known),
+            (Mode::History { .. }, Some(p)) if !self.replay && p.model().heap().unnamed_stacks() > 0 => {
+                p.name_stacks_from(known)
+            }
+            _ => return,
+        }
+        self.changes += 1;
     }
 
     pub(super) fn go_live(&mut self) {
@@ -317,7 +333,11 @@ impl App {
         self.flashes.clear();
         p.refresh();
         let forgotten = p.position() < p.earliest_index();
-        if let Err(e) = f(p) {
+        let moved = f(p);
+        if !self.replay {
+            p.name_stacks_from(self.live.heap().stack_table());
+        }
+        if let Err(e) = moved {
             self.reading_failed(&e);
         }
         forgotten
@@ -642,6 +662,7 @@ impl App {
             }
             Ok(_) => {}
         }
+        self.name_shown();
         true
     }
 }

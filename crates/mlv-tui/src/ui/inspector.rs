@@ -584,7 +584,8 @@ fn call_stack_lines(
     if let Some(end) = stack_end(&st, rows.len(), shown) {
         lines.push(Line::styled(clip(&end, width), dim()));
     } else if !st.is_named() {
-        lines.push(Line::styled("  (looking up the names…)", dim()));
+        let why = if heap.names_to_come() { "looking up the names…" } else { "names not recorded" };
+        lines.push(Line::styled(format!("  ({why})"), dim()));
     }
     lines
 }

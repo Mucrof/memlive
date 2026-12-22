@@ -809,7 +809,9 @@ impl App {
                     self.delay.comes(now(), latest);
                 }
                 let asked = self.heap_asks.any();
+                let mut names = false;
                 for e in events {
+                    names |= matches!(e.body, Body::StackNames { .. });
                     self.timeline.observe(&e);
                     // A fork reported for the first time, of a child that
                     // starts as a copy of this process.
@@ -883,6 +885,9 @@ impl App {
                         let msg = format!("the watched cell changed: {}", describe(&e));
                         self.set_status(msg);
                     }
+                }
+                if names {
+                    self.name_shown();
                 }
                 self.announce_errors();
             }

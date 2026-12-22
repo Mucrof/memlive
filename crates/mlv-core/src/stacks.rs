@@ -180,7 +180,7 @@ impl Names {
     /// The place of the source `name`, added at the end if it is new, its
     /// strings too.
     fn place_source(&mut self, name: &FrameName) -> SourceId {
-        let spots: Vec<Spot> = name
+        let spots = name
             .lines()
             .iter()
             .map(|l| Spot {
@@ -189,6 +189,24 @@ impl Names {
                 line: l.line,
             })
             .collect();
+        self.place_spots(spots)
+    }
+
+    /// The place here of the source at `place` of the table `other`, added as
+    /// [`Names::place_source`] adds one.
+    fn place_from(&mut self, other: &Names, place: SourceId) -> SourceId {
+        let spots = other.sources[place as usize]
+            .iter()
+            .map(|s| Spot {
+                function: self.place(&other.list[s.function as usize]),
+                file: other.list.get(s.file as usize).map_or(NO_FILE, |f| self.place(f)),
+                line: s.line,
+            })
+            .collect();
+        self.place_spots(spots)
+    }
+
+    fn place_spots(&mut self, spots: Vec<Spot>) -> SourceId {
         if let Some(&place) = self.source_places.get(spots.as_slice()) {
             return place;
         }
@@ -408,14 +426,26 @@ impl<'a> StackRef<'a> {
 /// heap blocks.
 ///
 /// It is stored as the strings, the sources and the stacks (see
-/// [`StoredTable`]); the count is made again when a keyframe is read. A
+/// [`StoredTable`]); the counts are made again when a keyframe is read. A
 /// table read takes the process's rule, by which its stacks choose their
 /// sites again.
+///
+/// # Names that come later
+///
+/// The symbolizer names a stack some milliseconds after its first block, and
+/// again once it has fetched the debug information of a file. So the table of
+/// an earlier moment lacks names that a later one has: the stacks of the
+/// earlier are named by the later ([`StackTable::name_from`]). The ids are the
+/// session's, so both have the same stack by one id.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct StackTable {
+pub struct StackTable {
     by_id: FastMap<StackId, Stack>,
     names: Names,
     frames: u64,
+    /// How many stacks have frames and no names.
+    unnamed: usize,
+    /// No names will come any more (see [`StackTable::final_names`]).
+    is_final: bool,
     /// The rule that tells each stack's site.
     rule: SiteRule,
     /// What the rule says of the functions of each source of `names`. Stacks
@@ -460,15 +490,17 @@ impl<'de> Deserialize<'de> for StackTable {
         let names = Names::of_lists(stored.names, stored.sources).map_err(D::Error::custom)?;
         let mut table = StackTable { names, rule: SiteRule::default(), ..StackTable::default() };
         table.judge_new_sources();
-        let StackTable { by_id, names, frames, fits, .. } = &mut table;
+        let StackTable { by_id, names, frames, unnamed, fits, .. } = &mut table;
         by_id.reserve(stored.stacks.len());
         for (id, st) in stored.stacks {
             if st.names.iter().any(|&place| place as usize >= names.sources.len()) {
                 return Err(D::Error::custom(format!("call stack {id} names a frame outside the table of names")));
             }
             let site_line = site_among(fits_of(fits, &st.names));
-            *frames += st.frames.len() as u64;
-            by_id.insert(id, Stack { frames: st.frames, names: st.names, site_line, cut: st.cut });
+            let stack = Stack { frames: st.frames, names: st.names, site_line, cut: st.cut };
+            *frames += stack.frames.len() as u64;
+            *unnamed += usize::from(stack.lacks_names());
+            by_id.insert(id, stack);
         }
         Ok(table)
     }
@@ -480,8 +512,75 @@ fn fits_of<'a>(fits: &'a [Box<[Fit]>], names: &'a [SourceId]) -> impl Iterator<I
     names.iter().filter_map(|&place| fits.get(place as usize)).flat_map(|fits| fits.iter().copied())
 }
 
+impl Stack {
+    fn lacks_names(&self) -> bool {
+        self.names.is_empty() && !self.frames.is_empty()
+    }
+}
+
+/// The names that `later` has for stack `st`, the same stack in another table,
+/// if it is named there and otherwise than here. `place` gives the place here of
+/// a source of that table.
+fn other_names(st: &Stack, later: &Stack, place: impl FnMut(SourceId) -> SourceId) -> Option<Vec<SourceId>> {
+    if later.names.is_empty() || later.frames != st.frames {
+        return None;
+    }
+    let named: Vec<SourceId> = later.names.iter().copied().map(place).collect();
+    (named != st.names).then_some(named)
+}
+
 impl StackTable {
-    pub(crate) fn get(&self, id: StackId) -> Option<StackRef<'_>> {
+    /// How many stacks the symbolizer has not named.
+    pub(crate) fn unnamed(&self) -> usize {
+        self.unnamed
+    }
+
+    /// Whether no names will come any more.
+    pub(crate) fn is_final(&self) -> bool {
+        self.is_final
+    }
+
+    /// The table of a session that is over, whose names are the last: what has
+    /// none gets none.
+    pub fn final_names(&self) -> StackTable {
+        StackTable { is_final: true, ..self.clone() }
+    }
+
+    /// Gives each stack the names that `later` has for it, the table of a later
+    /// moment of the session.
+    pub(crate) fn name_from(&mut self, later: &StackTable) {
+        let StackTable { by_id, names, .. } = self;
+        // The place here of each source there, once looked up.
+        let mut places = vec![SourceId::MAX; later.names.sources.len()];
+        let mut place = |there: SourceId| {
+            let here = &mut places[there as usize];
+            if *here == SourceId::MAX {
+                *here = names.place_from(&later.names, there);
+            }
+            *here
+        };
+        let mut renamed = Vec::new();
+        for (&id, st) in by_id.iter() {
+            let named = later.by_id.get(&id).and_then(|later| other_names(st, later, &mut place));
+            renamed.extend(named.map(|names| (id, names)));
+        }
+        for (id, names) in renamed {
+            self.set_names(id, names);
+        }
+        self.is_final = later.is_final;
+    }
+
+    /// Gives stack `id` alone the names that `later` has for it (see
+    /// [`StackTable::name_from`]).
+    pub(crate) fn name_one_from(&mut self, id: StackId, later: &StackTable) {
+        let StackTable { by_id, names, .. } = self;
+        let (Some(st), Some(named)) = (by_id.get(&id), later.by_id.get(&id)) else { return };
+        if let Some(names) = other_names(st, named, |there| names.place_from(&later.names, there)) {
+            self.set_names(id, names);
+        }
+    }
+
+    pub fn get(&self, id: StackId) -> Option<StackRef<'_>> {
         let (table, fits) = (&self.names, &self.fits[..]);
         self.by_id.get(&id).map(|stack| StackRef { stack, table, fits })
     }
@@ -513,17 +612,27 @@ impl StackTable {
     pub(crate) fn add(&mut self, id: StackId, frames: Vec<u64>, cut: bool) {
         let st = self.by_id.entry(id).or_default();
         self.frames = self.frames - st.frames.len() as u64 + frames.len() as u64;
+        self.unnamed -= usize::from(st.lacks_names());
         st.frames = frames;
         st.cut = cut;
+        self.unnamed += usize::from(st.lacks_names());
     }
 
     /// Gives stack `id` the names of its frames, innermost first.
     pub(crate) fn name(&mut self, id: StackId, names: &[FrameName]) {
-        let names: Vec<SourceId> = names.iter().map(|name| self.names.place_source(name)).collect();
+        let names = names.iter().map(|name| self.names.place_source(name)).collect();
+        self.set_names(id, names);
+    }
+
+    /// Gives the frames of stack `id` the sources at `names`, by which its site
+    /// is chosen.
+    fn set_names(&mut self, id: StackId, names: Vec<SourceId>) {
         self.judge_new_sources();
         let st = self.by_id.entry(id).or_default();
+        self.unnamed -= usize::from(st.lacks_names());
         st.site_line = site_among(fits_of(&self.fits, &names));
         st.names = names;
+        self.unnamed += usize::from(st.lacks_names());
     }
 
     pub(crate) fn rule(&self) -> &SiteRule {
@@ -683,6 +792,51 @@ mod tests {
             ("load(int)", Some(file), 42, false)
         );
         assert_eq!(back.names().sources(), 101);
+    }
+
+    /// A stack is named by the table of a later moment: one without names, and
+    /// one whose names came again, better. Its site is told by them, and the
+    /// places are this table's own. A stack of other frames keeps what it has,
+    /// and so does one that the later table has no names for.
+    #[test]
+    fn a_later_table_names_the_stacks_of_an_earlier_one() {
+        let mut earlier = StackTable::default();
+        named(&mut earlier, 1, &["malloc", "make", "main"]);
+        named(&mut earlier, 2, &["malloc", "0x1234", "main"]);
+        named(&mut earlier, 5, &["malloc", "other", "main"]);
+        earlier.add(3, vec![1, 2], false);
+        earlier.add(4, vec![1, 2], true);
+        earlier.add(6, vec![1, 2], false);
+        assert_eq!((earlier.unnamed(), earlier.is_final()), (3, false));
+
+        let mut later = StackTable::default();
+        named(&mut later, 7, &["unrelated", "main"]);
+        named(&mut later, 1, &["malloc", "make", "main"]);
+        named(&mut later, 2, &["malloc", "fetched", "main"]);
+        named(&mut later, 3, &["malloc", "build"]);
+        later.add(3, vec![1, 2], false);
+        later.add(4, vec![1, 2], true);
+        named(&mut later, 6, &["elsewhere"]);
+        let shares = |t: &StackTable, id| t.get(id).unwrap().names().map(Arc::as_ptr).collect::<Vec<_>>();
+        let before = shares(&earlier, 1);
+
+        let mut one = earlier.clone();
+        one.name_one_from(3, &later);
+        assert_eq!((names_of(&one, 3), one.unnamed()), (vec!["malloc", "build"], 2));
+        assert_eq!(names_of(&one, 2), ["malloc", "0x1234", "main"], "only the stack asked for");
+        for id in [4, 6, 100] {
+            one.name_one_from(id, &later);
+        }
+        assert_eq!(one.unnamed(), 2);
+
+        earlier.name_from(&later.final_names());
+        assert_eq!(names_of(&earlier, 2), ["malloc", "fetched", "main"]);
+        assert_eq!(names_of(&earlier, 3), ["malloc", "build"]);
+        assert_eq!(names_of(&earlier, 5), ["malloc", "other", "main"]);
+        assert_eq!(earlier.get(3).unwrap().site(), Some("build"));
+        assert_eq!(shares(&earlier, 1), before, "a stack named alike is left as it is");
+        assert_eq!((earlier.unnamed(), earlier.is_final()), (2, true));
+        assert!(earlier.get(7).is_none(), "a stack that the moment has not seen");
     }
 
     /// A keyframe whose stacks name places it does not hold, damaged or

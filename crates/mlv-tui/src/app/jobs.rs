@@ -501,6 +501,7 @@ impl App {
         match player.seek_index(index + 1) {
             Ok(()) => {
                 self.mode = Mode::History { playing: false, speed: 1.0 };
+                self.name_shown();
                 self.show_map();
                 let t = self.timeline.rel(e.ts_ns);
                 self.set_status(format!("at +{t:.3}s, just after: {} (5: back to the history)", describe(&e)));

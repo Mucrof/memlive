@@ -13,7 +13,7 @@ use crate::leaks::ExitScan;
 use crate::ledger::{Collector, Gap, Layer, Ledger};
 use crate::pages::{PageRun, Residency};
 use crate::site::SiteRule;
-use crate::stacks::SourceRef;
+use crate::stacks::{SourceRef, StackTable};
 use crate::vma::{Perms, Vma, VmaKind, classify};
 
 /// How many structural events (maps, unmaps, thread changes) the model keeps
@@ -1237,6 +1237,19 @@ impl Model {
             let mapped = self.vma_at(pc.saturating_sub(1)).and_then(|v| v.name.as_deref());
             !mapped.is_some_and(crate::site::is_library_file) && !crate::heap::is_mapping_call(l.function)
         })
+    }
+
+    /// Names the call stacks as `later` does, the stacks of a later moment of
+    /// the same session: the symbolizer names a stack some milliseconds after
+    /// its first block, or once a file's debug information was fetched. The
+    /// model is otherwise as it was, and counts no event.
+    pub fn name_stacks_from(&mut self, later: &StackTable) {
+        self.heap.name_stacks_from(later, None);
+    }
+
+    /// [`Model::name_stacks_from`] for stack `id` alone.
+    pub fn name_stack_from(&mut self, id: StackId, later: &StackTable) {
+        self.heap.name_stacks_from(later, Some(id));
     }
 
     /// The rule that tells an allocation's site in its call stack, and the

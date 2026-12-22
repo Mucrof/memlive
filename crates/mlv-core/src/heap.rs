@@ -2076,6 +2076,23 @@ impl Heap {
         self.stacks.names()
     }
 
+    /// The call stacks with their names, by which those of an earlier moment
+    /// are named (see [`crate::Model::name_stacks_from`]).
+    pub fn stack_table(&self) -> &StackTable {
+        &self.stacks
+    }
+
+    /// How many call stacks the symbolizer has not named.
+    pub fn unnamed_stacks(&self) -> usize {
+        self.stacks.unnamed()
+    }
+
+    /// Whether the stacks not named may still be: not in a replay, whose
+    /// recording has every name it will ever have.
+    pub fn names_to_come(&self) -> bool {
+        !self.stacks.is_final()
+    }
+
     /// How many frames the call stacks hold in all.
     pub fn stack_frames(&self) -> u64 {
         self.stacks.frames()
@@ -2137,6 +2154,15 @@ impl Heap {
     /// Names the frames of stack `id`, innermost first, each by its source.
     pub fn name_stack(&mut self, id: StackId, names: &[FrameName]) {
         self.stacks.name(id, names);
+    }
+
+    /// Gives every stack the names that `later` has for it, or stack `only`
+    /// alone (see [`crate::Model::name_stacks_from`]).
+    pub(crate) fn name_stacks_from(&mut self, later: &StackTable, only: Option<StackId>) {
+        match only {
+            Some(id) => self.stacks.name_one_from(id, later),
+            None => self.stacks.name_from(later),
+        }
     }
 
     /// The rule that tells each stack's site.

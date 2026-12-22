@@ -21,8 +21,14 @@ pub enum Solo {
     Thread(u32),
 }
 
-/// The name of the site of `stack`, or a placeholder while names are not
-/// known yet. Split by line (`L` in the Sites tab), a function at each of
+/// What stands for call stack `stack` where it has no names.
+fn unnamed(heap: &Heap, stack: StackId) -> String {
+    let why = if heap.names_to_come() { "looking up names…" } else { "names not recorded" };
+    format!("(stack #{stack}, {why})")
+}
+
+/// The name of the site of `stack`, or a placeholder where names are not
+/// known. Split by line (`L` in the Sites tab), a function at each of
 /// its lines is a site of its own (see `mlv_core::site`).
 pub fn site_name(heap: &Heap, stack: StackId) -> String {
     match heap.stack(stack) {
@@ -30,7 +36,7 @@ pub fn site_name(heap: &Heap, stack: StackId) -> String {
         None if stack == mlv_core::heap::WALKED => "(allocated before tracing)".into(),
         None if stack == mlv_core::heap::TCACHE_STRUCT => "(glibc's per-thread caches)".into(),
         Some(st) if st.site().is_some() => st.site_label().map(String::from).unwrap_or_default(),
-        Some(st) if !st.frames.is_empty() && !st.is_named() => format!("(stack #{stack}, looking up names…)"),
+        Some(st) if !st.frames.is_empty() && !st.is_named() => unnamed(heap, stack),
         _ => format!("(stack #{stack})"),
     }
 }
@@ -368,7 +374,7 @@ pub fn call_site_name(model: &Model, stack: StackId) -> String {
     match model.heap().stack(stack) {
         None if stack == mlv_core::heap::NO_STACK => "(no call stack)".into(),
         None => format!("(stack #{stack})"),
-        Some(st) if !st.is_named() => format!("(stack #{stack}, looking up names…)"),
+        Some(st) if !st.is_named() => unnamed(model.heap(), stack),
         Some(_) => match (model.call_site(stack), call_site_key(model, stack)) {
             (Some(site), Some(_)) if !site.function.starts_with("0x") => line_text(site, true),
             (_, Some(name)) => short_name(&name).to_string(),

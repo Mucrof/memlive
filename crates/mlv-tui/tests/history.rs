@@ -249,6 +249,50 @@ fn live_app_named(name: &str) -> (App, Writer, std::path::PathBuf) {
     (app, writer, path)
 }
 
+/// Paused right after a new call path appeared, the view has no names for it.
+/// They come while it stays paused, and then the view has them, at that moment
+/// and at every other, with a recording and without one.
+#[test]
+fn a_paused_view_takes_the_names_that_come_later() {
+    let site = |app: &App| mlv_tui::heapview::site_name(app.view().heap(), 5);
+    let at = |ms: u64, body| Event::new(SEC + ms * 1_000_000, Source::Agent, body);
+    let names = at(50, Body::StackNames { id: 5, names: vec!["malloc".into(), "make_node".into()] });
+    let before = [
+        at(0, Body::HeapTraced { from_start: true }),
+        at(10, Body::Stack { id: 5, frames: vec![0x10, 0x20], cut: false }),
+        at(10, Body::Alloc { addr: 0x1000, size: 64, stack: 5 }),
+        at(20, Body::Alloc { addr: 0x2000, size: 64, stack: 5 }),
+    ];
+    let (mut recorded, mut writer, path) = live_app_named("late-names");
+    for e in &before {
+        writer.push(e.clone()).unwrap();
+        recorded.ingest(Message::Events(vec![e.clone()]));
+    }
+    writer.tick().unwrap();
+    writer.sync().unwrap();
+    let mut unrecorded = App::new(TargetSummary::default());
+    unrecorded.ingest(Message::Events(before.to_vec()));
+    for app in [&mut recorded, &mut unrecorded] {
+        app.handle_key(key(' '));
+        assert!(!app.following());
+        assert_eq!(site(app), "(stack #5, looking up names…)");
+        let drawn = app.shown_key();
+        app.ingest(Message::Events(vec![names.clone()]));
+        assert_eq!(site(app), "make_node");
+        assert_ne!(app.shown_key(), drawn, "a frame is due");
+    }
+    // Only the recording has other moments, and none of them has the names.
+    for back in 1..=2 {
+        recorded.handle_key(key(','));
+        assert_eq!(recorded.player.as_ref().unwrap().position(), 4 - back);
+    }
+    recorded.handle_key(key('.'));
+    assert_eq!(recorded.player.as_ref().unwrap().position(), 3);
+    assert_eq!(site(&recorded), "make_node");
+    drop(writer);
+    std::fs::remove_file(&path).unwrap();
+}
+
 /// The timeline's title says at every width that a recording the user asked
 /// for runs. Its name and its size stand there where they fit whole.
 #[test]

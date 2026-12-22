@@ -297,6 +297,35 @@ fn a_report_lists_the_sites_of_the_moment_asked_for() {
     assert!(html.contains("was not closed properly, and memlive could not read 5 B of it"), "{html}");
 }
 
+/// The most memory was in use right after a new call path made it, when
+/// memlive had not looked up its names yet: the report has them, because the
+/// recording does. Of a call path that nothing named, it says that, and not
+/// that somebody still looks.
+#[test]
+fn a_report_names_the_sites_of_a_peak_right_after_they_appeared() {
+    let dir = Dir::new("late-names");
+    let mut events = session("demo");
+    let at = S + 15 * S + 5;
+    let place = events.partition_point(|e| e.ts_ns < at);
+    let names = ["malloc", "load_everything", "main"].map(FrameName::from).to_vec();
+    let burst = [
+        (0, Body::Stack { id: 9, frames: vec![0x1010, 0x1500, 0x1030], cut: false }),
+        (0, Body::Stack { id: 11, frames: vec![0x1010, 0x1600, 0x1030], cut: false }),
+        (0, Body::Alloc { addr: ARENA + (1 << 30), size: 64 << 20, stack: 9 }),
+        (0, Body::Alloc { addr: ARENA + (1 << 30) + (64 << 20), size: 1 << 20, stack: 11 }),
+        (1_000_000, Body::Free { addr: ARENA + (1 << 30), size: None, stack: 3 }),
+        (40_000_000, Body::StackNames { id: 9, names }),
+    ];
+    let burst = burst.map(|(after, body)| Event { tid: 7, ..Event::new(at + after, Source::Agent, body) });
+    events.splice(place..place, burst);
+    let html = report(&written(&dir, "demo", WriterConfig::default(), None, events));
+    let peak = html.split("Sites with the most memory at the peak, ").nth(1).expect("the table of the peak");
+    let table = &peak[..peak.find("</table>").unwrap()];
+    assert!(table.contains("load_everything") && table.contains("<td>64 MiB</td>"), "{table}");
+    assert!(table.contains("(stack #11, names not recorded)"), "{table}");
+    assert!(!html.contains("looking up"), "{html}");
+}
+
 /// A recording of snapshots alone does not know what came between them: its
 /// report says so, where losses are, and lists sites only as a snapshot has
 /// them, with that one's moment.

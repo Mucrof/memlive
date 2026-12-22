@@ -1142,6 +1142,72 @@ fn a_window_tallies_what_was_allocated_in_it_and_what_of_that_is_still_live() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// The names of a call stack are recorded a little after its first block, and
+/// again once its debug information was fetched. A player that knows the end
+/// has the last ones at every moment, however it gets there, and is where it
+/// was asked to be. So has the export of a window that ends before they came.
+#[test]
+fn a_moment_has_the_names_that_were_recorded_later() {
+    const MS: u64 = 1_000_000;
+    let at = |ms: u64, body| Event { ts_ns: ms * MS, tid: 7, src: Source::Agent, body };
+    let stack = |id: u32| Body::Stack { id, frames: vec![0x10, 0x20 + u64::from(id)], cut: false };
+    let names = |site: &str| Body::StackNames { id: 1, names: vec!["malloc".into(), site.into()] };
+    let mut events = vec![
+        at(1, Body::HeapTraced { from_start: true }),
+        at(10, stack(1)),
+        at(10, Body::Alloc { addr: 0x1000, size: 64, stack: 1 }),
+        // Nothing names this one.
+        at(15, stack(3)),
+        at(15, Body::Alloc { addr: 0x2000, size: 64, stack: 3 }),
+        at(40, names("0x21")),
+        at(90, names("load")),
+    ];
+    events.extend((0..20).map(|i| at(100 + i, Body::Alloc { addr: 0x3000 + i * 64, size: 64, stack: 1 })));
+    let path = temp_path("late-names");
+    let mut w =
+        Writer::create(&path, &header(), WriterConfig { keyframe_every_events: 4, ..WriterConfig::default() }).unwrap();
+    for e in &events {
+        w.push(e.clone()).unwrap();
+        w.sync().unwrap();
+    }
+    w.finish().unwrap();
+    let reader = Reader::open(&path).unwrap();
+    let early = |c: &&mlv_format::ChunkMeta| c.kind == ChunkKind::Keyframe && c.t_last < 90 * MS;
+    assert!(reader.chunks().iter().filter(early).count() > 0, "a keyframe without the last names");
+
+    let site = |p: &Player, id| p.model().heap().stack(id).and_then(|s| s.site().map(String::from));
+    let mut player = Player::new(reader);
+    player.seek_time(12 * MS).unwrap();
+    assert_eq!((site(&player, 1), player.model().heap().names_to_come()), (None, true));
+    player.seek_time(50 * MS).unwrap();
+    assert_eq!(site(&player, 1).as_deref(), Some("0x21"));
+
+    player.go_to_named_end().unwrap();
+    assert_eq!(player.position(), events.len() as u64);
+    for ms in [12, 119, 50, 12, 41, 95, 10] {
+        player.seek_time(ms * MS).unwrap();
+        assert_eq!(player.position(), events.iter().filter(|e| e.ts_ns <= ms * MS).count() as u64, "at {ms} ms");
+        assert_eq!(site(&player, 1).as_deref(), Some("load"), "at {ms} ms");
+        assert_eq!((site(&player, 3), player.model().heap().names_to_come()), (None, false), "at {ms} ms");
+    }
+    player.seek_index(events.len() as u64).unwrap();
+    while player.position() > 2 {
+        assert_eq!(site(&player, 1).as_deref(), Some("load"), "stepping back to {}", player.position());
+        assert!(player.step_back().unwrap());
+    }
+    while player.step_forward().unwrap() {
+        assert_eq!(site(&player, 1).as_deref(), Some("load"), "stepping forward to {}", player.position());
+    }
+
+    let mut out = Vec::new();
+    let n = mlv_format::export::jsonl(&mut player, 5 * MS, 20 * MS, &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    let last = text.lines().last().unwrap();
+    assert_eq!((n, text.lines().count()), (4, 5), "{text}");
+    assert!(last.contains(r#""kind":"StackNames""#) && last.contains(r#""id":1"#) && last.contains("load"), "{text}");
+    let _ = std::fs::remove_file(&path);
+}
+
 /// A heap over 64 MiB with blocks allocated and freed at random, so that
 /// each chunk of events touches a scattered part of it.
 fn heap_session(n: usize, seed: u64) -> Vec<Event> {

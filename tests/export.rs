@@ -144,6 +144,38 @@ fn write_session(path: &Path) {
     writer.finish().unwrap();
 }
 
+/// memlive looks up the names of a call stack beside the program, so they are
+/// in the recording some milliseconds after its first block. An export of the
+/// moment in between has them.
+#[test]
+fn an_export_of_a_moment_has_the_names_recorded_after_it() {
+    let dir = Dir::new("late-names");
+    let session = dir.0.join("s.mlvr");
+    let at = |ms: u64, body| Event::new(1_000_000_000 + ms * 1_000_000, Source::Agent, body);
+    let events = [
+        at(0, Body::HeapTraced { from_start: true }),
+        at(100, Body::Stack { id: 1, frames: vec![0x1010, 0x1020], cut: false }),
+        at(100, Body::Alloc { addr: 0x10_0000, size: 100, stack: 1 }),
+        at(150, Body::StackNames { id: 1, names: vec!["malloc".into(), "make_node".into()] }),
+        at(200, Body::Free { addr: 0x10_0000, size: None, stack: 1 }),
+    ];
+    let header = Header { version: mlv_format::file::VERSION, target_pid: 7, ..Header::default() };
+    let mut writer = Writer::create(&session, &header, WriterConfig::default()).unwrap();
+    events.into_iter().try_for_each(|e| writer.push(e)).unwrap();
+    writer.finish().unwrap();
+    let written = |args: &[&str]| {
+        let out = export(&session, &[args, &["-o", "-"]].concat());
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let csv = written(&["--format", "csv", "--at", "0.12"]);
+    assert!(csv.ends_with("block,0x100000,0x100064,100,,,,0,make_node\n"), "{csv}");
+    let jsonl = written(&["--format", "jsonl", "--range", "0.05..0.12"]);
+    assert!(jsonl.lines().count() == 3 && jsonl.lines().last().unwrap().contains("make_node"), "{jsonl}");
+    let html = written(&["--format", "html", "--at", "0.12"]);
+    assert!(html.contains("make_node") && !html.contains("looking up"), "{html}");
+}
+
 #[test]
 fn a_redacted_export_names_nobody() {
     let dir = Dir::new("redact");
