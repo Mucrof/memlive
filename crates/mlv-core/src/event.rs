@@ -392,7 +392,8 @@ pub enum Body {
     /// traced, which should not happen (names filled in later and growth of
     /// the main stack, which the kernel does without a system call, do not
     /// count). `started_ns` is when reading the snapshot began: losses
-    /// before then are corrected (see `ledger`).
+    /// before then are corrected (see `ledger`), and the removals among the
+    /// corrections are stamped with it (see `reconcile::correction`).
     Synced {
         drift_bytes: u64,
         started_ns: u64,

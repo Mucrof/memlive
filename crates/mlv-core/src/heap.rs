@@ -1774,6 +1774,14 @@ impl Parked {
         }
     }
 
+    /// The blocks taken out of the heap last, as of `from`, may have been
+    /// freed as late as `to`.
+    fn postpone(&mut self, from: u64, to: u64) {
+        for (_, _, at) in self.queue.iter_mut().rev().take_while(|(_, _, at)| *at == from) {
+            *at = to;
+        }
+    }
+
     /// Takes out the block at `addr` that a free at `ts` frees: one
     /// allocated by then, and taken out of the heap at or after it.
     fn take(&mut self, addr: u64, ts: u64) -> Option<Allocation> {
@@ -3007,8 +3015,10 @@ impl Heap {
         true
     }
 
-    /// Forgets every allocation inside `[start, end)`, which was unmapped
-    /// at `ts`.
+    /// Forgets the blocks inside `[start, end)`, which was unmapped at `ts`,
+    /// but not those allocated since: they lie in memory mapped there again,
+    /// which an unmap that comes late, or a /proc snapshot (see
+    /// [`crate::reconcile::correction`]), knows nothing of.
     pub fn forget_range(&mut self, start: u64, end: u64, ts: u64) {
         if self.pages.is_empty() && self.large.is_empty() && self.free_pages.is_empty() && self.fresh.is_empty() {
             return;
@@ -3016,7 +3026,8 @@ impl Heap {
         if self.total != self.unmaps.1 {
             self.unmaps.0 = self.total;
         }
-        let inside: Vec<u64> = self.overlapping(start, end).map(|(a, _)| a).collect();
+        let inside: Vec<u64> =
+            self.overlapping(start, end).filter(|(_, al)| al.born_ns <= ts).map(|(a, _)| a).collect();
         for a in inside {
             if let Some(al) = self.take(a) {
                 self.unmapped.push(a, al, ts);
@@ -3026,10 +3037,19 @@ impl Heap {
         self.remove_free(start, end);
         self.fresh.remove(start, end);
         self.forget_walked_free(start, end);
-        let pooled: Vec<u64> = self.pool_blocks_in(start, end).map(|(a, _)| a).collect();
+        let pooled: Vec<u64> =
+            self.pool_blocks_in(start, end).filter(|(_, b)| b.born_ns <= ts).map(|(a, _)| a).collect();
         for a in pooled {
             self.take_pool_block(a);
         }
+    }
+
+    /// The mappings were compared with a /proc snapshot read from
+    /// `started_ns` to `ts`, and what it lacked was forgotten as of
+    /// `started_ns`: the blocks there were freed by the end of the read, and
+    /// a free from during it may still arrive.
+    pub fn compared(&mut self, started_ns: u64, ts: u64) {
+        self.unmapped.postpone(started_ns, ts);
     }
 
     /// The program allocated `[addr, addr + size)` from its pool `pool` at
@@ -3533,6 +3553,24 @@ mod tests {
         h.free(0xa000, None, 3, 60);
         h.alloc(0xb000, 64, 1, 7, 55);
         assert_eq!(h.frees_of_unknown, 1);
+    }
+
+    /// An unmap that comes after newer events takes the blocks of its time,
+    /// not those allocated since in memory mapped there again.
+    #[test]
+    fn a_late_unmap_leaves_the_blocks_made_after_it() {
+        let mut h = Heap::default();
+        h.restart(1);
+        h.alloc(0x1000, 100, 1, 7, 10);
+        h.pool_alloc("p".into(), 0x1010, 16, 1, 7, 11);
+        h.alloc(0x8000, 3 * PAGE_SIZE, 1, 7, 30);
+        h.pool_alloc("p".into(), 0x8010, 16, 1, 7, 31);
+        h.forget_range(0, 0x100000, 20);
+        assert_eq!(h.allocations().map(|(a, _)| a).collect::<Vec<_>>(), [0x8000]);
+        assert_eq!(h.pool_blocks_in(0, 0x100000).map(|(a, _)| a).collect::<Vec<_>>(), [0x8010]);
+        assert_eq!((h.total().live_count, h.pools()["p"].live_count), (1, 1));
+        h.free_with(0x8000, None, 1, 40, 9, false);
+        assert_eq!((h.total().live_count, h.error_count()), (0, 0));
     }
 
     fn walk(chunks: &[(u64, u64, ChunkState)]) -> HeapWalk {
@@ -4120,7 +4158,7 @@ mod tests {
         h.free(middle + 0x100, None, 3, 14);
         assert_eq!(h.known_free_in(middle, middle + PAGE_SIZE), PAGE_SIZE);
         // Unmapped, nothing is left.
-        h.forget_range(base, base + (2 << 20), 0);
+        h.forget_range(base, base + (2 << 20), 15);
         assert_eq!((h.pages.len(), h.large.len(), h.free_pages.is_empty()), (0, 0, true));
     }
 

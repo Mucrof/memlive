@@ -568,17 +568,18 @@ impl Model {
                 // Normally converted by the reconciler before it gets here;
                 // a model fed directly by a poller converts it itself.
                 let r = crate::reconcile::reconcile(self, &snapshot.vmas, &[], &[]);
-                for body in r.bodies {
-                    self.apply(Event { ts_ns: ts, tid: 0, src: Source::Reconcile, body });
+                let started_ns = snapshot.started_ns;
+                let synced = Body::Synced { drift_bytes: r.drift_bytes, started_ns };
+                for body in r.bodies.into_iter().chain([synced]) {
+                    self.apply(crate::reconcile::correction(body, started_ns, ts));
                 }
-                let synced = Body::Synced { drift_bytes: r.drift_bytes, started_ns: snapshot.started_ns };
-                self.apply(Event::new(ts, Source::Reconcile, synced));
                 false
             }
             Body::Synced { drift_bytes, started_ns } => {
                 self.syncs += 1;
                 self.drift_bytes += drift_bytes;
                 self.ledger.synced(ts, *started_ns);
+                self.heap.compared(*started_ns, ts);
                 false
             }
             Body::HeapTraced { from_start } => {

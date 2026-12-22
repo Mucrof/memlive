@@ -157,11 +157,22 @@ mod tests {
 /// What it takes to make a model agree with a /proc snapshot.
 #[derive(Debug, Default)]
 pub struct Reconciliation {
-    /// Removals first, then creations, all meant to be applied at the
-    /// snapshot's time.
+    /// Removals first, then creations, each to be applied as [`correction`]
+    /// stamps it.
     pub bodies: Vec<Body>,
     /// See [`Body::Synced`].
     pub drift_bytes: u64,
+}
+
+/// `body`, which a snapshot read from `started_ns` to `read_ns` calls for, as
+/// an event. What the snapshot shows was there as it was read. What it lacks
+/// was gone by then, but only what is as old as the start of the read: a
+/// block allocated during it may lie in a mapping made after the snapshot
+/// passed its place. A removal leaves alone what is newer than its stamp (see
+/// [`Model::apply`]), so it is stamped with the start.
+pub fn correction(body: Body, started_ns: u64, read_ns: u64) -> Event {
+    let ts_ns = if body.is_removal() { started_ns.min(read_ns) } else { read_ns };
+    Event::new(ts_ns, Source::Reconcile, body)
 }
 
 fn overlaps(skip: &[(u64, u64)], start: u64, end: u64) -> bool {
@@ -524,7 +535,7 @@ impl Reconciler {
                 if !calls.is_empty() {
                     skip = pending_ranges(&self.shadow, &vmas, &calls, &skip, &self.unknown);
                 }
-                let at = |body| Event { ts_ns: event.ts_ns, tid: 0, src: Source::Reconcile, body };
+                let at = |body| correction(body, started_ns, event.ts_ns);
                 let generation = self.shadow.vmas_generation();
                 let same = skip.is_empty() && self.clean.as_ref().is_some_and(|(v, g)| *g == generation && *v == vmas);
                 let drift_bytes = if same {
@@ -951,6 +962,49 @@ mod reconcile_tests {
         out.clear();
         rec.pass(sync(30, 26, vec![anon(0x1000, 0x3000, "rw-p")]), &mut out);
         assert!(out.iter().any(|e| matches!(e.body, Body::Map { .. })), "{out:?}");
+    }
+
+    /// Without root, only /proc shows the mapping that malloc makes for a
+    /// large block. A snapshot that lacks it takes no block allocated since
+    /// its read began: the block may lie there again. It takes an older one,
+    /// whose free, made during the read, may arrive after the snapshot.
+    #[test]
+    fn a_snapshot_takes_no_block_allocated_during_its_read() {
+        const LEN: u64 = 40 << 20;
+        let (at, block) = (0x7f00_0000_0000, 0x7f00_0000_0010);
+        let agent = |ts, body| Event { tid: 7, ..Event::new(ts, Source::Agent, body) };
+        let alloc = |ts| agent(ts, Body::Alloc { addr: block, size: LEN - 0x1000, stack: 1 });
+        let free = |ts| agent(ts, Body::Free { addr: block, size: None, stack: 2 });
+        let mapped = || vec![anon(at, at + LEN, "rw-p")];
+        for reconciled in [true, false] {
+            let (mut rec, mut model) = (Reconciler::default(), Model::default());
+            let mut pass = |event: Event| {
+                let mut out = Vec::new();
+                if reconciled {
+                    rec.pass(event, &mut out)
+                } else {
+                    out.push(event)
+                }
+                out.into_iter().for_each(|e| model.apply(e));
+                (model.heap().len(), model.heap().error_count(), model.vmas().count())
+            };
+            pass(agent(1, Body::HeapTraced { from_start: true }));
+            pass(alloc(5));
+            assert_eq!(pass(sync(10, 9, mapped())), (1, 0, 1));
+            // Freed, and allocated again after the snapshot read from 12
+            // to 18 passed its place.
+            pass(free(11));
+            pass(alloc(16));
+            assert_eq!(pass(sync(18, 12, vec![])), (1, 0, 0), "reconciled: {reconciled}");
+            assert_eq!(pass(free(20)), (0, 0, 0));
+            // The free of 33 comes after the snapshot read from 31 to 37.
+            pass(alloc(21));
+            assert_eq!(pass(sync(30, 29, mapped())), (1, 0, 1));
+            assert_eq!(pass(sync(37, 31, vec![])), (0, 0, 0), "reconciled: {reconciled}");
+            assert_eq!(pass(free(33)), (0, 0, 0), "paired with the block the snapshot took");
+            let total = model.heap().total();
+            assert_eq!((total.allocs, total.frees, model.heap().threads()[&7].frees_done), (3, 3, 3));
+        }
     }
 
     /// The bodies a snapshot passed at `ts` (read from `ts - 1`) turns into,
