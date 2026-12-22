@@ -830,6 +830,10 @@ them.
   you still get a session with what was traced, and a recording with `--record`. memlive
   then does not know which pages were in RAM, which mappings the kernel made itself, and how
   the child ended. The session says so. `serve -f` does not show such children.
+- The agent cannot start in every child: not in one that is statically linked, or that
+  runs with other rights than the program. memlive then follows the child in `/proc`: you
+  see its mappings, but not its blocks, and the child's session says why.
+- A child that memlive cannot follow at all is counted among the losses in the Stats tab (`6`).
 - memlive shows at most 16 processes. New children replace the ones that ended first.
 - All processes share one clock. If you pause, go back or play, all of them do, and `P`
   shows the next process at the same moment.

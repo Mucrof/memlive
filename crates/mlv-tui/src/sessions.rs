@@ -55,8 +55,8 @@ pub trait Follow {
     /// `child` is not followed (there is no room for it): whatever was
     /// made ready for it goes.
     fn decline(&mut self, child: u32);
-    /// Whether `child` can be followed at all: a child whose events are
-    /// collected from its fork only while there is room for it may not be.
+    /// Whether there is room to follow `child`: a child whose events are
+    /// collected from its fork needs some there too.
     fn followable(&self, _child: u32) -> bool {
         true
     }
@@ -355,9 +355,7 @@ impl Processes {
                 || (self.list.len() + self.pending.len() >= MAX_PROCESSES && !self.make_room(follow))
             {
                 follow.decline(p.child);
-                // Counted in the parent's stream, and so in its recording.
-                let parent = self.list.iter().position(|q| q.app.target.pid == p.parent).unwrap_or(0);
-                self.list[parent].app.report(Body::Lost { loss: mlv_core::Loss::ChildNotFollowed, count: 1 });
+                self.count_not_followed(p.parent);
                 if !self.told_limit {
                     self.told_limit = true;
                     let text = format!(
@@ -409,9 +407,19 @@ impl Processes {
                     format!("following child process {pid} ({}) {from} (P: switch processes)", p.name)
                 }
             }
-            Err(why) => format!("cannot follow child process {pid} ({}): {why}", p.name),
+            Err(why) => {
+                self.count_not_followed(p.parent);
+                format!("cannot follow child process {pid} ({}): {why}", p.name)
+            }
         };
         self.list[self.active].app.set_status(text);
+    }
+
+    /// Counts a child of `parent` that is not followed, in the stream of the
+    /// parent, and so in its recording.
+    fn count_not_followed(&mut self, parent: u32) {
+        let parent = self.list.iter().position(|q| q.app.target.pid == parent).unwrap_or(0);
+        self.list[parent].app.report(Body::Lost { loss: mlv_core::Loss::ChildNotFollowed, count: 1 });
     }
 
     /// Drops the oldest session of a child that ended at least

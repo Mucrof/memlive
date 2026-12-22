@@ -21,14 +21,27 @@
 //! stream, start a sequencer and copy the parent's model for each child. The
 //! others are reported in their parent's events only, as the interface does
 //! when it has no room.
+//!
+//! A child can also have no stream because no reader follows it. The agent is
+//! not in a program that is statically linked, say. The poller lists such a
+//! child in /proc like any other, and memlive follows it there alone. It cannot
+//! tell at once: the poller may list a child before the agent has started in it.
+//! So the follower waits a moment for the stream ([`Family::claim`]).
+//!
+//! What was decided about a child stays: a stream opened after that would have
+//! no session to take its events. It would fill up, its reader would wait for
+//! room in it for ever, and the program for the reader.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use mlv_core::{Message, Source};
+use mlv_proc::exit::start_time;
 use mlv_proc::poller::PendingCalls;
+use mlv_proc::target;
 
 /// Most streams open at once: as many children as the interface shows
 /// besides the target.
@@ -38,6 +51,22 @@ pub const MAX_STREAMS: usize = mlv_tui::sessions::MAX_PROCESSES - 1;
 /// pipeline stage, since nothing reads it until the interface has followed
 /// the child, a tenth of a second or more after the fork.
 const STREAM_DEPTH: usize = 4 * mlv_core::PIPELINE_DEPTH;
+
+/// How long a child may take to be reported by a reader, from when the poller
+/// lists it: it starts a program first, and the agent starts in that.
+const REPORT_WAIT: Duration = Duration::from_secs(1);
+
+/// How long the readers may take to report a child that has ended: they read
+/// what it wrote every few milliseconds.
+const LAST_REPORT: Duration = Duration::from_millis(50);
+
+/// Children decided about that are remembered before those that have ended are
+/// looked for and forgotten.
+const REMEMBERED: usize = 256;
+
+/// How long a child is remembered at least: a reader that is behind may report
+/// one after its end.
+const REMEMBER_FOR: Duration = Duration::from_secs(10);
 
 /// A child's stream.
 struct Stream {
@@ -68,13 +97,77 @@ pub struct Feed {
     pub agent: bool,
 }
 
+/// What there is to follow a child with.
+pub enum Claim {
+    /// What its readers see it do, from its fork or the start of its program.
+    Stream(Box<Feed>),
+    /// No reader follows it: what /proc shows of it.
+    Alone,
+    /// Nothing: its readers had no room for one more.
+    NoRoom,
+}
+
+#[derive(Default)]
+struct Children {
+    streams: HashMap<u32, Stream>,
+    /// Those that get no stream any more.
+    decided: HashMap<u32, Decision>,
+    /// How many are remembered before those that ended are forgotten.
+    remembered: usize,
+}
+
+/// Why a child gets no stream.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Why {
+    NoRoom,
+    /// Its session is over, reads /proc alone, or was never to be.
+    Decided,
+}
+
+struct Decision {
+    why: Why,
+    /// When the child started, in clock ticks since boot: a later process with
+    /// the same pid started later. None if it was gone.
+    started: Option<u64>,
+    at: Instant,
+}
+
+impl Children {
+    /// Why `child` gets no stream, if that was decided.
+    fn why_not(&mut self, child: u32) -> Option<Why> {
+        let decision = self.decided.get(&child)?;
+        // One that has ended may still be reported.
+        if start_time(child).is_none_or(|now| decision.started == Some(now)) {
+            return Some(decision.why);
+        }
+        self.decided.remove(&child);
+        None
+    }
+
+    fn decide(&mut self, child: u32, why: Why) {
+        self.decided.insert(child, Decision { why, started: start_time(child), at: Instant::now() });
+        self.forget_ended(REMEMBER_FOR);
+    }
+
+    /// Forgets those that have ended and were decided about at least `age` ago,
+    /// once there are many.
+    fn forget_ended(&mut self, age: Duration) {
+        if self.decided.len() > self.remembered.max(REMEMBERED) {
+            let runs = |child: u32, d: &Decision| d.started.is_some() && d.started == start_time(child);
+            self.decided.retain(|&child, d| d.at.elapsed() < age || runs(child, d));
+            self.remembered = 2 * self.decided.len();
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Family {
-    streams: Mutex<HashMap<u32, Stream>>,
+    children: Mutex<Children>,
+    /// Told when a stream opens, or is refused.
+    news: Condvar,
     /// Set once memlive quits: no new child is followed.
     closed: AtomicBool,
-    /// A reader follows children from their fork: a child without a
-    /// stream is then not followed at all (see [`Family::followable`]).
+    /// A reader follows children from their fork.
     streaming: AtomicBool,
     /// Set when the eBPF reader that follows them fails: polling then
     /// takes over what it traced in each child it fed.
@@ -84,21 +177,29 @@ pub struct Family {
 }
 
 impl Family {
-    fn streams(&self) -> MutexGuard<'_, HashMap<u32, Stream>> {
-        self.streams.lock().unwrap_or_else(|e| e.into_inner())
+    fn children(&self) -> MutexGuard<'_, Children> {
+        self.children.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Opens `child`'s stream for a reader of `source`, or gives the one
-    /// already open (the other reader opened it).
+    /// already open (the other reader opened it). None without room for it, and
+    /// for a child that was decided about.
     pub fn open_for(&self, child: u32, copy: bool, source: Source) -> Option<SyncSender<Message>> {
         if self.closed.load(Ordering::Acquire) {
             return None;
         }
-        let mut streams = self.streams();
-        if !streams.contains_key(&child) && streams.len() >= MAX_STREAMS {
-            return None;
+        let mut children = self.children();
+        if !children.streams.contains_key(&child) {
+            if children.why_not(child).is_some() {
+                return None;
+            }
+            if children.streams.len() >= MAX_STREAMS {
+                children.decide(child, Why::NoRoom);
+                self.news.notify_all();
+                return None;
+            }
         }
-        let s = streams.entry(child).or_insert_with(|| {
+        let s = children.streams.entry(child).or_insert_with(|| {
             let (tx, events) = std::sync::mpsc::sync_channel(STREAM_DEPTH);
             Stream { tx, events: Some(events), copy, ebpf: false, agent: false }
         });
@@ -106,22 +207,46 @@ impl Family {
             Source::Agent => s.agent = true,
             _ => s.ebpf = true,
         }
+        self.news.notify_all();
         Some(s.tx.clone())
     }
 
     /// Whether `child` has a stream and started as a copy of its parent:
     /// its session then starts from its parent's model at the fork.
     pub fn copies(&self, child: u32) -> bool {
-        self.streams().get(&child).is_some_and(|s| s.copy)
+        self.children().streams.get(&child).is_some_and(|s| s.copy)
     }
 
-    /// Takes `child`'s stream for its collectors. The family keeps a sender
-    /// until [`Family::close`], for a reader that reports the child later.
-    pub fn take(&self, child: u32) -> Option<Feed> {
-        let mut streams = self.streams();
-        let s = streams.get_mut(&child)?;
-        let events = s.events.take()?;
-        Some(Feed { tx: s.tx.clone(), events, seed: None, copy: s.copy, ebpf: s.ebpf, agent: s.agent })
+    /// What there is to follow `child` with, for its collectors. Waits for a
+    /// reader to report it, if one follows children: up to [`REPORT_WAIT`], or
+    /// until it ends. The family keeps a sender of a stream it gives until
+    /// [`Family::close`], for a reader that reports the child later.
+    pub fn claim(&self, child: u32) -> Claim {
+        let started = Instant::now();
+        let mut ended = None;
+        let mut children = self.children();
+        loop {
+            if let Some(s) = children.streams.get_mut(&child)
+                && let Some(events) = s.events.take()
+            {
+                let (copy, ebpf, agent) = (s.copy, s.ebpf, s.agent);
+                return Claim::Stream(Box::new(Feed { tx: s.tx.clone(), events, seed: None, copy, ebpf, agent }));
+            }
+            if children.why_not(child) == Some(Why::NoRoom) {
+                return Claim::NoRoom;
+            }
+            if ended.is_none() && !target::is_alive(child) {
+                ended = Some(Instant::now());
+            }
+            let waits = self.streaming.load(Ordering::Acquire) && !self.closed.load(Ordering::Acquire);
+            let over = ended.map_or(started.elapsed() >= REPORT_WAIT, |at| at.elapsed() >= LAST_REPORT);
+            if !waits || over {
+                children.decide(child, Why::Decided);
+                return Claim::Alone;
+            }
+            let news = self.news.wait_timeout(children, Duration::from_millis(10));
+            children = news.unwrap_or_else(PoisonError::into_inner).0;
+        }
     }
 
     /// A reader follows children from their fork.
@@ -152,31 +277,38 @@ impl Family {
         self.ebpf_failed.get().cloned()
     }
 
-    /// Whether the interface may follow `child`: while a reader follows
-    /// children from their fork, only one with a stream. One without was
-    /// refused for lack of room, and starting a tracer of its own instead
-    /// would bring back what following from the fork saves.
-    pub fn followable(&self, child: u32) -> bool {
-        !self.streaming.load(Ordering::Acquire) || self.streams().contains_key(&child)
+    /// Whether a reader follows children from their fork.
+    pub fn streaming(&self) -> bool {
+        self.streaming.load(Ordering::Acquire)
     }
 
-    /// Forgets `child`'s stream. If no session took it, its events go:
-    /// the readers find it closed when they next send, and stop following
-    /// the child.
+    /// Whether the interface may follow `child`: not one that the readers had no
+    /// room for. A tracer of its own instead would bring back what following
+    /// from the fork saves.
+    pub fn followable(&self, child: u32) -> bool {
+        self.children().why_not(child) != Some(Why::NoRoom)
+    }
+
+    /// Forgets `child`'s stream, and opens no other for it. If no session took
+    /// it, its events go: the readers find it closed when they next send, and
+    /// stop following the child.
     pub fn close(&self, child: u32) {
-        self.streams().remove(&child);
+        let mut children = self.children();
+        children.streams.remove(&child);
+        children.decide(child, Why::Decided);
     }
 
     /// The children whose streams no session took yet.
     pub fn untaken(&self) -> Vec<u32> {
-        self.streams().iter().filter(|(_, s)| s.events.is_some()).map(|(&c, _)| c).collect()
+        self.children().streams.iter().filter(|(_, s)| s.events.is_some()).map(|(&c, _)| c).collect()
     }
 
     /// Memlive quits: no new child is followed, and the streams no session
     /// took are closed, so that no reader waits for room in one.
     pub fn close_all(&self) {
         self.closed.store(true, Ordering::Release);
-        self.streams().retain(|_, s| s.events.is_none());
+        self.children().streams.retain(|_, s| s.events.is_none());
+        self.news.notify_all();
     }
 }
 
@@ -187,6 +319,125 @@ impl mlv_trace::Streams for Family {
 
     fn opened(&self, source: Source) -> Vec<SyncSender<Message>> {
         let reports = |s: &&Stream| if source == Source::Agent { s.agent } else { s.ebpf };
-        self.streams().values().filter(reports).map(|s| s.tx.clone()).collect()
+        self.children().streams.values().filter(reports).map(|s| s.tx.clone()).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::{Child, Command, Stdio};
+
+    use super::*;
+
+    /// A process that runs until it is dropped.
+    struct Running(Child);
+
+    impl Running {
+        fn new() -> Running {
+            let sleep = Command::new("sleep").arg("1000").stdin(Stdio::null()).spawn();
+            Running(sleep.expect("starting sleep"))
+        }
+
+        fn pid(&self) -> u32 {
+            self.0.id()
+        }
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn streaming() -> Arc<Family> {
+        let family = Arc::new(Family::default());
+        family.set_streaming();
+        family
+    }
+
+    /// The poller can list a child before the agent has started in it: its
+    /// stream is waited for.
+    #[test]
+    fn a_child_reported_late_has_its_stream() {
+        let (family, child) = (streaming(), Running::new());
+        let (reader, pid) = (family.clone(), child.pid());
+        let reports = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            reader.open_for(pid, false, Source::Agent).is_some()
+        });
+        let Claim::Stream(feed) = family.claim(pid) else { panic!("no stream") };
+        assert!(feed.agent && !feed.ebpf && !feed.copy);
+        assert!(reports.join().unwrap());
+    }
+
+    /// A child that no reader reports is followed without one. The agent that
+    /// starts in it later gets no stream: nobody would read it, and the agent's
+    /// reader would wait for room in it.
+    #[test]
+    fn a_child_followed_alone_gets_no_stream_later() {
+        let (family, child) = (streaming(), Running::new());
+        assert!(family.followable(child.pid()));
+        assert!(matches!(family.claim(child.pid()), Claim::Alone));
+        assert!(family.open_for(child.pid(), false, Source::Agent).is_none());
+        assert!(family.untaken().is_empty());
+        // Nor does one that the interface declined before the agent started,
+        // even once it has ended: a reader can be that far behind.
+        let mut other = Running::new();
+        family.close(other.pid());
+        assert!(family.open_for(other.pid(), false, Source::Agent).is_none());
+        other.0.kill().unwrap();
+        other.0.wait().unwrap();
+        assert!(family.open_for(other.pid(), false, Source::Agent).is_none());
+    }
+
+    /// Only a child refused for lack of room is said to be.
+    #[test]
+    fn a_child_is_refused_only_without_room() {
+        let family = streaming();
+        let children: Vec<Running> = (0..MAX_STREAMS + 2).map(|_| Running::new()).collect();
+        let (within, more) = children.split_at(MAX_STREAMS);
+        let open = |c: &Running| family.open_for(c.pid(), false, Source::Agent).is_some();
+        assert!(within.iter().all(open));
+        assert!(!open(&more[0]));
+        assert!(!family.followable(more[0].pid()));
+        assert!(matches!(family.claim(more[0].pid()), Claim::NoRoom));
+        assert!(family.followable(more[1].pid()), "nobody asked for a stream for it");
+    }
+
+    /// One that has ended is not waited for as long as one that runs, and a
+    /// process that gets its pid is another child.
+    #[test]
+    fn a_child_that_ended_is_not_waited_for() {
+        let family = streaming();
+        let mut child = Running::new();
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+        let started = Instant::now();
+        assert!(matches!(family.claim(child.pid()), Claim::Alone));
+        assert!(started.elapsed() < REPORT_WAIT / 2);
+        let later = Running::new();
+        let earlier = Decision { why: Why::Decided, started: Some(1), at: Instant::now() };
+        let mut children = family.children();
+        children.decided.insert(later.pid(), earlier);
+        assert!(children.why_not(later.pid()).is_none());
+    }
+
+    /// What is remembered of children that ended goes in time.
+    #[test]
+    fn children_that_ended_are_forgotten() {
+        let family = streaming();
+        let child = Running::new();
+        family.close(child.pid());
+        // No process has a pid so large.
+        for gone in 0..10 * REMEMBERED as u32 {
+            family.close(u32::MAX / 2 + gone);
+        }
+        let mut children = family.children();
+        assert_eq!(children.decided.len(), 10 * REMEMBERED + 1, "a reader may still report them");
+        children.remembered = 0;
+        children.forget_ended(Duration::ZERO);
+        assert_eq!(children.decided.len(), 1);
+        assert!(children.why_not(child.pid()).is_some(), "it still runs");
     }
 }

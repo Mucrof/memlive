@@ -7,8 +7,8 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use mlv_core::Message;
 use mlv_core::focus::Focus;
+use mlv_core::{Message, Vma};
 use mlv_proc::{Poller, ProcessMemory, ResidencyConfig, ResidencyWatcher, SharedMaps, launch, target};
 use mlv_tui::{App, TargetSummary};
 
@@ -911,6 +911,24 @@ impl Collectors {
                 _ => "agent",
             };
             sources.push(format!("{by} from the fork"));
+        }
+        // A child that the agent of its parent is not in.
+        let alone = fed.is_none() && target.parent.is_some() && family.is_some_and(|f| f.streaming());
+        if alone && tracer.is_none() && poll.alloc != Alloc::Off {
+            let there =
+                matches!(target::read_maps(pid), Ok(target::MapsRead::Live(v)) if v.iter().any(Vma::is_the_agents));
+            let why = match injection_blocker(pid) {
+                // Nobody watched the child, for one.
+                _ if there => {
+                    "memlive had stopped listening to the agent in this program before this session began".into()
+                }
+                Some(why) => format!("the agent did not start in this program, because {why}"),
+                None => "the agent did not start in this program. It may have been started without LD_PRELOAD and the \
+                         other variables that memlive put into its parent's environment"
+                    .into(),
+            };
+            let text = format!("allocations are not traced: {why}");
+            send_unblocked(&tx, Message::warning(monotonic_ns(), mlv_core::Collector::Setup, text));
         }
         // Why there will be no figure of leaks, where nothing holds the
         // program at its exit to look for them.

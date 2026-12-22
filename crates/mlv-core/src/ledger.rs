@@ -264,7 +264,7 @@ pub enum Loss {
     /// Expected, so it is no message; counted, because a double free right
     /// after a thread's first free would look the same.
     FirstFreeTwice,
-    /// Children of the target not followed, for lack of room.
+    /// Children of the target not followed.
     ChildNotFollowed,
     /// Records of a process the agent's records named as the program's
     /// child, which the kernel did not confirm as one: the reader does not
@@ -412,7 +412,11 @@ impl Loss {
                  would look the same)"
                     .into()
             }
-            Loss::ChildNotFollowed => "child processes were not followed, because there was no room for them".into(),
+            Loss::ChildNotFollowed => {
+                "child processes were not followed, for one of these reasons: there was no room, a child ended before \
+                 memlive could look at it, or memlive may not look at it"
+                    .into()
+            }
             Loss::AgentStopped => {
                 "allocator calls were never read: the agent stopped, because memlive had not read anything for 5 s, \
                  and allocations are no longer traced"

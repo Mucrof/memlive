@@ -367,7 +367,7 @@ fn zombie_status(pid: u32, start: u64) -> Zombie {
 
 /// When process `pid` started: field 22 of its stat file, in clock ticks
 /// since boot.
-fn start_time(pid: u32) -> Option<u64> {
+pub fn start_time(pid: u32) -> Option<u64> {
     let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
     stat_fields(&String::from_utf8_lossy(&stat))?.get(22 - 3)?.parse().ok()
 }

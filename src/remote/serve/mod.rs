@@ -17,7 +17,8 @@ use mlv_tui::TargetSummary;
 
 use crate::cli::{LaunchArgs, PollArgs, ServeArgs};
 use crate::collectors::{Collectors, Launch, ProgramIo, launched_summary, prepare_launch, summary};
-use crate::family::Family;
+use crate::family::{Claim, Family};
+use crate::follow::{NO_ROOM, may_follow_alone};
 use crate::monotonic_ns;
 use crate::remote::serve::first::{first_to_connect, greet};
 use crate::remote::serve::process::{ANOTHER_USER, Process, refuse};
@@ -219,11 +220,8 @@ impl Server {
                 waiting.push(viewer.clone());
                 return;
             }
-            // Without a stream from its fork, there was no room for it:
-            // starting a tracer of its own would bring back what following
-            // from the fork saves.
             if !family.followable(child) {
-                refuse("the tracer of its parent had no room for it");
+                refuse(NO_ROOM);
                 return;
             }
             // As many as the interface shows, the target with them: each has
@@ -233,24 +231,33 @@ impl Server {
             // among the processes before it leaves those pending.
             let started = lock(&self.processes).iter().filter(|p| !pending.contains_key(&p.pid)).count();
             if started + pending.len() >= MAX_PROCESSES {
+                // Nobody would read its stream.
+                family.close(child);
                 refuse(FOLLOWS_ENOUGH);
                 return;
             }
             pending.insert(child, vec![viewer.clone()]);
         }
-        // A child followed from its fork has its events collected already,
-        // and starts from its parent's model if it is a copy of it.
-        let mut feed = family.take(child);
-        let inherited =
-            self.find(parent).and_then(|p| p.take_fork(child)).filter(|_| feed.as_ref().is_some_and(|f| f.copy));
-        if let (Some(f), Some(model)) = (feed.as_mut(), &inherited) {
-            f.seed = Some(model.address_space());
-        }
-        let server = self.clone();
+        let inherited = self.find(parent).and_then(|p| p.take_fork(child));
+        let (server, of) = (self.clone(), family.clone());
         let spawned = std::thread::Builder::new().name("mlv-serve-follow".into()).spawn(move || {
             let started = (|| {
                 let pin = Arc::new(server.confirm(child, parent).map_err(anyhow::Error::msg)?);
                 pin.guard();
+                // A child followed from its fork has its events collected already,
+                // and starts from its parent's model if it is a copy of it.
+                let mut feed = match family.claim(child) {
+                    Claim::Stream(feed) => Some(*feed),
+                    Claim::Alone => None,
+                    Claim::NoRoom => bail!("{NO_ROOM}"),
+                };
+                let inherited = inherited.filter(|_| feed.as_ref().is_some_and(|f| f.copy));
+                if let (Some(f), Some(model)) = (feed.as_mut(), &inherited) {
+                    f.seed = Some(model.address_space());
+                }
+                if feed.is_none() {
+                    may_follow_alone(child)?;
+                }
                 let info = target::inspect(child)?;
                 let mut target = summary(&info, false);
                 target.parent = Some(parent);
@@ -279,6 +286,7 @@ impl Server {
         });
         if spawned.is_err() {
             lock(&self.pending).remove(&child);
+            of.close(child);
             refuse("cannot start a thread");
         }
     }

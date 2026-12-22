@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use mlv_core::Message;
 use mlv_format::Recorder;
 use mlv_proc::{ProcessMemory, target};
@@ -11,10 +11,26 @@ use mlv_tui::{App, TargetSummary};
 
 use crate::cli::{PollArgs, SessionArgs};
 use crate::collectors::{Collectors, summary};
-use crate::family::Family;
+use crate::family::{Claim, Family};
 use crate::monotonic_ns;
 use crate::record::{Kept, finish_recording, record_path, start_recording};
 use crate::rewind::Buffers;
+
+/// Why a child that its parent's tracer or agent reported is not followed.
+pub(super) const NO_ROOM: &str = "memlive already follows as many child processes as it can";
+
+/// Whether memlive can follow `child` in /proc alone, or why not.
+pub(super) fn may_follow_alone(child: u32) -> Result<()> {
+    if !target::is_alive(child) {
+        bail!("it ended before memlive could look at it");
+    }
+    match target::read_maps_text(child) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            bail!("it runs with other rights than memlive, so memlive may not look at its memory. Root may")
+        }
+        _ => Ok(()),
+    }
+}
 
 /// Starts sessions for the target's child processes when following them
 /// (`-f`), and stops them once the interface is done. Each child is collected
@@ -186,16 +202,23 @@ impl Follower {
 impl mlv_tui::Follow for Follower {
     fn follow(&mut self, child: u32, parent: u32, name: &str, inherited: Option<mlv_core::Model>) {
         let (tx, poll, descendants) = (self.started_tx.clone(), self.poll.clone(), self.descendants);
-        let family = self.family.clone();
+        let (family, of) = (self.family.clone(), self.family.clone());
         let name = name.to_string();
-        // A child followed from its fork has its events collected already,
-        // and starts from its parent's model if it is a copy of it.
-        let mut feed = family.take(child);
-        let inherited = inherited.filter(|_| feed.as_ref().is_some_and(|f| f.copy));
-        if let (Some(f), Some(model)) = (feed.as_mut(), &inherited) {
-            f.seed = Some(model.address_space());
-        }
         let start = move || {
+            // A child followed from its fork has its events collected already,
+            // and starts from its parent's model if it is a copy of it.
+            let mut feed = match family.claim(child) {
+                Claim::Stream(feed) => Some(*feed),
+                Claim::Alone => None,
+                Claim::NoRoom => bail!("{NO_ROOM}"),
+            };
+            let inherited = inherited.filter(|_| feed.as_ref().is_some_and(|f| f.copy));
+            if let (Some(f), Some(model)) = (feed.as_mut(), &inherited) {
+                f.seed = Some(model.address_space());
+            }
+            if feed.is_none() {
+                may_follow_alone(child)?;
+            }
             let info = match target::inspect(child) {
                 Ok(info) => info,
                 // Gone from /proc: it ended, and its parent reaped it. What
@@ -208,10 +231,7 @@ impl mlv_tui::Follow for Follower {
                     let c = Collectors::traced_only(child, feed, &family, &mut target);
                     return anyhow::Ok((c, target, inherited));
                 }
-                Err(e) => {
-                    family.close(child);
-                    return Err(e);
-                }
+                Err(e) => return Err(e),
             };
             let mut target = summary(&info, false);
             target.parent = Some(parent);
@@ -219,11 +239,17 @@ impl mlv_tui::Follow for Follower {
             anyhow::Ok((c, target, inherited))
         };
         // Whatever happens, one answer comes back for the child (or its
-        // thread goes away, see `finish`).
+        // thread goes away, see `finish`). Without a session, nobody reads its
+        // stream.
         let spawned = std::thread::Builder::new().name("mlv-follow".into()).spawn(move || {
-            let _ = tx.send((child, start().map_err(|e| format!("{e:#}"))));
+            let started = start();
+            if started.is_err() {
+                of.close(child);
+            }
+            let _ = tx.send((child, started.map_err(|e| format!("{e:#}"))));
         });
         if let Err(e) = spawned {
+            self.family.close(child);
             let _ = self.started_tx.send((child, Err(format!("cannot start a thread: {e}"))));
         }
     }
