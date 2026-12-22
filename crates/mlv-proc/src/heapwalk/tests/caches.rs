@@ -64,6 +64,36 @@ fn a_cache_whose_structure_lies_in_a_heap_left_out_still_tells_its_chunks() {
     }
 }
 
+/// Where the program lets glibc keep larger blocks (`glibc.malloc.tcache_max`,
+/// from 2.42), a thread's cache holds freed blocks that are mapped on their own:
+/// they are cached, not in use, and count among what the cache holds.
+#[test]
+fn a_cache_can_hold_blocks_mapped_on_their_own() {
+    let l = GLIBC_2_43;
+    let img = heap_image(&l, 3, false);
+    // Three blocks in the place of the image's one, the first two cached, of a
+    // size that no chunk of its heaps has.
+    let (m, size) = (img.parts[2].0, 0x5000);
+    let blocks = [m, m + size, m + 2 * size];
+    for (i, at) in blocks.into_iter().enumerate() {
+        img.mem.put_u64(at + 8, size | IS_MMAPPED);
+        if i < 2 {
+            let next = if i == 0 { blocks[1] + CHUNK_HDR } else { 0 };
+            img.mem.put_u64(at + 16, ((at + 16) >> 12) ^ next);
+            img.mem.put_u64(at + 24, 0x5a5a_1234_9876_a5a5);
+        }
+    }
+    let bin = tcache_bin(size, l.tcache_bins).unwrap();
+    img.mem.put_u64(image_cache(&img, &l) + l.tcache_entries as u64 + 8 * bin as u64, m + 16);
+    let walk = walk(&img.mem, &img.maps, &img.threads, &Glibc::with_layout("libc.so.6", l), false, far());
+    let walk = walk.unwrap().unwrap();
+    let state = |at: u64| walk.chunks.iter().find(|c| c.addr == at).map(|c| c.state);
+    let cached = Some(ChunkState::Tcache { tid: 42 });
+    assert_eq!(blocks.map(state), [cached, cached, Some(ChunkState::Mapped)]);
+    let tally = walk.caches[0].bins.iter().find(|b| b.index as usize == bin).expect("the list of that size");
+    assert_eq!((tally.count, tally.bytes), (2, 2 * size));
+}
+
 /// A thread's cache that cannot be read (here its first list starts at a
 /// chunk of another list's size), when no other cache gives the key that
 /// marks cached chunks, leaves every chunk that looks in use and that it

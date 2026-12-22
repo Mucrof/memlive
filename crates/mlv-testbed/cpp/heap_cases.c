@@ -21,7 +21,8 @@
  * With "mapped", it also holds blocks that glibc maps on their own, each beside
  * 1 MiB that the program mapped and wrote itself. The kernel shows the first
  * one in two parts, since the program keeps a page of it out of core files, and
- * the second is resized.
+ * the second is resized. One block more is freed: glibc gives it back, or keeps
+ * it in the thread's cache where the glibc.malloc.tcache_max tunable lets it.
  * With "reserve=GIB", GIB GiB of memory are mapped read-write without reserving
  * swap for them and never touched, as sanitizers and some runtimes reserve
  * address space, and "reserved ADDRESS BYTES" is printed before "ready": the
@@ -174,6 +175,8 @@ static int map_blocks(void) {
         memset(mapped_blocks[i], 0xa5, 300000);
     }
     mapped_blocks[1] = realloc(mapped_blocks[1], 500000);
+    void *volatile freed = malloc(300000);
+    free(freed);
     char *start = (char *)((unsigned long)mapped_blocks[0] & ~(unsigned long)(page - 1));
     return mapped_blocks[1] && madvise(start + page, page, MADV_DONTDUMP) == 0;
 }

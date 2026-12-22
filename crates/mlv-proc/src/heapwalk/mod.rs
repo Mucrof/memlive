@@ -35,7 +35,7 @@
 //!   word, which is how the walker tells it. Each thread's cache structure
 //!   lists these chunks in chains whose links are masked ("safe-linking",
 //!   from glibc 2.32: each link is XORed with its own address shifted right
-//!   by 12 bits);
+//!   by 12 bits). From 2.42 it can hold blocks mapped on their own too;
 //! - before glibc 2.43, the arena's fast bins: lists of small free chunks
 //!   that still look in use, read from the arena's state.
 //!
@@ -731,7 +731,8 @@ impl Unfinished {
                 Chunk { addr: r.addr, size: r.size(), state }
             })
             .collect();
-        merge(&mut chunks, mapped);
+        let state = |c: &Chunk| cached_by.get(&c.addr).map_or(c.state, |&tid| ChunkState::Tcache { tid });
+        merge(&mut chunks, mapped.into_iter().map(|c| Chunk { state: state(&c), ..c }).collect());
         // Heaps that overlap, which only damaged records make, a block that
         // looked mapped on its own inside a part of a scattered main arena
         // found later, or such parts, which lie anywhere.

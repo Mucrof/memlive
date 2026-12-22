@@ -574,7 +574,13 @@ pub(super) fn walk_arenas(
             l.safe_linking = masked;
         }
     }
-    let mut lists = Lists { chunks: &by_addr, safe_linking: l.safe_linking, left_out: &left_out, reads: LISTED_READS };
+    let mut lists = Lists {
+        chunks: &by_addr,
+        safe_linking: l.safe_linking,
+        mapped: &mapped,
+        left_out: &left_out,
+        reads: LISTED_READS,
+    };
     // Which cache each cached chunk is in: follow the masked chains, whose
     // links lead from block to block.
     let mut cached_by: HashMap<u64, u32> = HashMap::new();
@@ -821,18 +827,25 @@ pub(super) fn walk_arenas(
 }
 
 /// How many chunks a walk reads at most to follow glibc's lists through memory
-/// it left out (see [`Lists`]), each with a system call.
+/// outside the heaps it walked (see [`Lists`]), each with a system call.
 const LISTED_READS: u32 = 1 << 14;
 
-/// glibc's lists of free chunks, followed through the chunks the walk read and,
-/// in what it left out of a damaged heap, through others: a list that leads
-/// there and back would lose the chunks behind.
+/// glibc's lists of free chunks, followed through the chunks of the heaps walked
+/// and through others:
+///
+/// - Blocks mapped on their own. A thread's cache keeps them too where the
+///   program lets it keep blocks that large (`glibc.malloc.tcache_max`, from
+///   glibc 2.42).
+/// - Chunks in what the walk left out of a damaged heap. A list that leads there
+///   and back would lose the chunks behind.
 struct Lists<'a> {
     chunks: &'a Chunks<'a>,
     /// Whether the links of fast bins and caches are masked.
     safe_linking: bool,
+    /// The blocks mapped on their own, in address order.
+    mapped: &'a [Chunk],
     left_out: &'a [(u64, u64)],
-    /// How many chunks may still be read there.
+    /// How many of these others may still be read.
     reads: u32,
 }
 
@@ -844,7 +857,7 @@ struct Listed {
     size: Option<u64>,
     /// The first word of its block, which leads on.
     link: u64,
-    /// Its place among the chunks the walk read, if it read it.
+    /// Its place among the chunks of the heaps walked, if it is one.
     read: Option<usize>,
 }
 
@@ -858,14 +871,21 @@ impl Listed {
 }
 
 impl Lists<'_> {
-    /// The chunk at `addr`, if there is one. The walk must have read whether it
-    /// looks in use as `in_use` says, unless it left it out.
+    /// The chunk at `addr`, if there is one. In a heap walked, it must look in
+    /// use as `in_use` says.
     fn chunk(&mut self, w: &mut Window, addr: u64, in_use: bool) -> Option<Listed> {
         if let Some((i, c)) = self.chunks.at(addr) {
             let fits = c.in_use() == in_use && !c.top();
             return fits.then(|| Listed { addr, size: Some(c.size()), link: c.link, read: Some(i) });
         }
-        let &(damage, end) = self.left_out.iter().find(|&&(s, e)| (s..e).contains(&addr))?;
+        let left_out = self.left_out.iter().find(|&&(s, e)| (s..e).contains(&addr));
+        let end = match left_out {
+            Some(&(_, end)) => end,
+            None => {
+                let block = &self.mapped[self.mapped.binary_search_by_key(&addr, |c| c.addr).ok()?];
+                block.addr + block.size
+            }
+        };
         if !addr.is_multiple_of(16) || self.reads == 0 {
             return None;
         }
@@ -874,7 +894,8 @@ impl Lists<'_> {
         // An impossible size says that no chunk is here, except right where the
         // walk found the damage: there is one, and its list leads on.
         let size = chunk_end(addr, word(&b, 0), end).map(|next| next - addr);
-        (size.is_some() || addr == damage).then_some(Listed { addr, size, link: word(&b, 8), read: None })
+        let damaged = left_out.is_some_and(|&(at, _)| at == addr);
+        (size.is_some() || damaged).then_some(Listed { addr, size, link: word(&b, 8), read: None })
     }
 
     /// The address that `c` leads to in a fast bin or a cache.
@@ -885,13 +906,13 @@ impl Lists<'_> {
 
 /// The chunks met along lists.
 struct Met {
-    /// Of those the walk read.
+    /// Of those in the heaps walked.
     read: ChunkSet,
     others: HashSet<u64>,
 }
 
 impl Met {
-    /// None yet, of `n` chunks read.
+    /// None yet, of `n` chunks in the heaps walked.
     fn new(n: usize) -> Met {
         Met { read: ChunkSet::new(n), others: HashSet::new() }
     }

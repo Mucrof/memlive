@@ -35,7 +35,8 @@ const SLICE: u64 = 1 << 30;
 /// A block mapped on its own.
 pub(super) struct Mapped {
     /// Its chunk, whose size gives the usable size that malloc_usable_size
-    /// does.
+    /// does. It counts as in use: a thread's cache can hold it too, which its
+    /// lists tell.
     pub(super) chunk: Chunk,
     /// Its mapping.
     pub(super) region: (u64, u64),

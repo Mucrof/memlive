@@ -60,8 +60,9 @@ fn launch(program: &str, args: &[&str], tunables: &str) -> Running {
     Running { child, out, blocks }
 }
 
-/// Every block held is a chunk in use of its usable size, nothing was left
-/// out, malloc's parameters were found, and every cache has its thread.
+/// Every block held is a chunk in use of its usable size, and so is every block
+/// mapped on its own; nothing was left out, malloc's parameters were found, and
+/// every cache has its thread.
 fn check(walk: &HeapWalk, blocks: &BTreeMap<u64, u64>) {
     assert!(walk.skipped.is_empty(), "parts not walked: {:?}", walk.skipped);
     assert!(walk.params.is_some(), "malloc's parameters were not found");
@@ -73,6 +74,9 @@ fn check(walk: &HeapWalk, blocks: &BTreeMap<u64, u64>) {
             other => panic!("the block at {addr:#x} ({usable} bytes) is {other:?} in the walk"),
         }
     }
+    let mapped = walk.chunks.iter().filter(|c| c.state == ChunkState::Mapped);
+    let not_held: Vec<_> = mapped.filter(|c| !blocks.contains_key(&c.block())).collect();
+    assert!(not_held.is_empty(), "freed blocks mapped on their own that count as in use: {not_held:x?}");
     let unknown = walk
         .chunks
         .iter()
@@ -139,6 +143,13 @@ fn blocks_mapped_between_memory_of_the_program_are_found() {
 fn a_program_whose_glibc_names_its_memory_is_walked() {
     let Some(program) = built!("MLV_HEAP_CASES") else { return };
     walk_tuned(program, &["mapped", "threads"], "glibc.mem.decorate_maps=1");
+}
+
+/// From version 2.42, a thread's cache can keep blocks mapped on their own.
+#[test]
+fn large_blocks_in_a_cache_are_not_in_use() {
+    let Some(program) = built!("MLV_HEAP_CASES") else { return };
+    walk_tuned(program, &["mapped", "threads"], "glibc.malloc.tcache_max=4000000");
 }
 
 #[test]
