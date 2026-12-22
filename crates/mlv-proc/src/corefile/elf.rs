@@ -414,6 +414,11 @@ pub(super) fn for_each_note(
 /// What tells one build of a program or library from another: its build ID,
 /// which the linker puts into a note, and its program headers, as they are in
 /// the file, which say where each part of it goes.
+///
+/// Go's linker writes a note of its own, which ends in a hash of the whole
+/// program. Newer versions write one like other linkers' too, but behind the
+/// segment that the program headers have for notes, where nothing leads to it.
+/// So Go's is taken where there is no other.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Identity {
     pub(super) build_id: Vec<u8>,
@@ -476,12 +481,12 @@ impl Identity {
     /// file that is not ELF, or has no build ID, or not where it can be read.
     pub(super) fn read(read: &dyn Fn(u64, &mut [u8]) -> bool) -> Option<Identity> {
         let program_headers = program_headers(read)?;
-        let build_id = program_headers
-            .as_chunks::<PROGRAM_HEADER>()
-            .0
-            .iter()
-            .filter(|p| u32_at(*p, 0) == PT_NOTE)
-            .find_map(|p| build_id_in(read, u64_at(p, 8), u64_at(p, 32), u64_at(p, 48)))?;
+        let among_notes = |id: &IdNote| {
+            let headers = program_headers.as_chunks::<PROGRAM_HEADER>().0.iter();
+            let mut notes = headers.filter(|p| u32_at(*p, 0) == PT_NOTE);
+            notes.find_map(|p| id_in(read, id, u64_at(p, 8), u64_at(p, 32), u64_at(p, 48)))
+        };
+        let build_id = among_notes(&GNU_ID).or_else(|| among_notes(&GO_ID))?;
         Some(Identity { build_id, program_headers })
     }
 
@@ -516,10 +521,27 @@ impl Identity {
     }
 }
 
+/// A kind of note that holds a build ID.
+struct IdNote {
+    name: [u8; 4],
+    kind: u32,
+    /// Bytes the ID has at most.
+    longest: usize,
+}
+
+/// What linkers in general write: a SHA-1 of 20 bytes, most often.
+const GNU_ID: IdNote = IdNote { name: *b"GNU\0", kind: 3, longest: 64 };
+
+/// What Go's linker writes: four hashes in letters, 83 bytes in all.
+const GO_ID: IdNote = IdNote { name: *b"Go\0\0", kind: 4, longest: 256 };
+
 /// The build ID among the notes of `len` bytes at `at`, each aligned to
 /// `align` (4, or 8 for some).
 pub(crate) fn build_id_in(read: &dyn Fn(u64, &mut [u8]) -> bool, at: u64, len: u64, align: u64) -> Option<Vec<u8>> {
-    const NT_GNU_BUILD_ID: u32 = 3;
+    id_in(read, &GNU_ID, at, len, align)
+}
+
+fn id_in(read: &dyn Fn(u64, &mut [u8]) -> bool, note: &IdNote, at: u64, len: u64, align: u64) -> Option<Vec<u8>> {
     let align = if align == 8 { 8 } else { 4 };
     let end = at.checked_add(len.min(64 << 10))?;
     let mut pos = at;
@@ -530,9 +552,8 @@ pub(crate) fn build_id_in(read: &dyn Fn(u64, &mut [u8]) -> bool, at: u64, len: u
         }
         let (name_len, desc_len, kind) = (u64::from(u32_at(&h, 0)), u64::from(u32_at(&h, 4)), u32_at(&h, 8));
         let desc_at = (pos + 12).checked_add(name_len)?.checked_next_multiple_of(align)?;
-        if kind == NT_GNU_BUILD_ID && name_len == 4 && &h[12..] == b"GNU\0" {
-            // A SHA-1 of 20 bytes, most often: never longer than 64.
-            let mut id = vec![0u8; usize::try_from(desc_len).ok().filter(|n| (1..=64).contains(n))?];
+        if kind == note.kind && name_len == 4 && h[12..] == note.name {
+            let mut id = vec![0u8; usize::try_from(desc_len).ok().filter(|n| (1..=note.longest).contains(n))?];
             return read(desc_at, &mut id).then_some(id);
         }
         if name_len == 0 {

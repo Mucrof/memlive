@@ -130,6 +130,37 @@ fn a_mapped_file_is_read_only_if_it_is_the_very_one() {
     assert_eq!(code(b"not a program"), (OnDisk::Another, None));
 }
 
+/// A program that Go's linker made is known by the build ID in Go's own note,
+/// the only one that its program headers lead to. A note without contents, as
+/// `-buildid=` leaves it, tells nothing.
+#[test]
+fn a_go_program_is_known_by_gos_build_id() {
+    let gos = |id: &[u8]| {
+        let mut file = program(1, 0xc3);
+        let mut note: Vec<u8> = [4u32, id.len() as u32, 4].iter().flat_map(|v| v.to_le_bytes()).collect();
+        note.extend(b"Go\0\0");
+        note.extend(id);
+        note.resize(note.len().next_multiple_of(4), 0);
+        let len = note.len() as u64;
+        // GNU's follows it, behind what the program header covers.
+        note.extend(&file[0x200..0x200 + 36]);
+        put(&mut file, 0x200, &note);
+        put(&mut file, 64, &program_header(4, R, 0x200, 0x200, len, len));
+        file
+    };
+    let opened = |had: &[u8], here: &[u8]| {
+        let on_disk = Temp::new(here);
+        let mut image = kernel(on_disk.0.to_str().unwrap().as_bytes());
+        image.loads[0].bytes = had[..PAGE as usize].to_vec();
+        Temp::new(&image.bytes()).open().files[0].on_disk.clone()
+    };
+    let (one, other) = (gos(&[b'a'; 83]), gos(&[b'b'; 83]));
+    assert_eq!(opened(&one, &one), OnDisk::Same);
+    assert_eq!(opened(&one, &other), OnDisk::Another);
+    let none = gos(b"");
+    assert_eq!(opened(&none, &none), OnDisk::NoBuildId);
+}
+
 /// The very file is found in a directory named for it, right there or under the
 /// path the program had it at, and beside the core file, by the name a library
 /// is linked under too. One of its name that is another is passed over, and

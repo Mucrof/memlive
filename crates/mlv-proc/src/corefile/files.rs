@@ -8,7 +8,7 @@
 //! another machine. So a file here is taken for the one the program mapped only
 //! if its build ID, which the linker puts into each program and library it
 //! makes, is the one in the program's memory, and its program headers are too,
-//! which say where each of its parts goes.
+//! which say where each of its parts goes (see [`Identity`]).
 //!
 //! The file can also be elsewhere: in a directory the user names, or beside the
 //! core file, as someone sends both from another machine. It is looked for there
