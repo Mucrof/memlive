@@ -98,7 +98,7 @@ enum How {
     /// `memlive record` starts it.
     Recorded,
     /// A shell that `memlive record` starts, and that alone is recorded, starts
-    /// it: the program finds the agent in its environment all the same.
+    /// it: the program is not to notice memlive then.
     Child,
     /// A shell that `memlive run -f` starts, in a terminal, starts it, and
     /// memlive follows it.
@@ -481,13 +481,11 @@ fn a_library_in_a_scope_of_its_own() {
 
 // ----- what a program inherits ---------------------------------------------------
 
-/// Says which descriptors a program inherits. Programs of root's keep one of
-/// memlive's, under a high number: they can start programs of another user, who
-/// finds memlive in no other way.
+/// Says which descriptors a program inherits. One that is recorded has one of
+/// memlive's as well, under a high number: the programs that it executes may find
+/// memlive in no other way.
 const LISTS: &str = r#"
-own=cat
-[ "$(id -u)" = 0 ] && own='grep -v memlive-agent-rings'
-ls -l /proc/self/fd | $own | sed -n 's/.* \([0-9]*\) -> .*/\1/p' | tr '\n' ' '
+ls -l /proc/self/fd | grep -v memlive-agent-rings | sed -n 's/.* \([0-9]*\) -> .*/\1/p' | tr '\n' ' '
 echo
 "#;
 
@@ -501,15 +499,27 @@ echo "nice $(nice)"
 env | grep -vE '^(OUTPUT|ERRORS|STATUS|LD_PRELOAD|MEMLIVE_AGENT|ASAN_OPTIONS|TERM|MEMLIVE_GRAPHICS|_)=' | sort
 "#;
 
-/// Reads its environment, and what else the kernel tells a program, as Go's
-/// runtime does: from the end of its arguments on. Names the variables with which
-/// memlive speaks to its agent.
+/// Starts itself again, in a way that the agent does not see. The second one reads
+/// its environment, and what else the kernel tells a program, as Go's runtime does:
+/// from the end of its arguments on. It names the variables with which memlive
+/// speaks to its agent, and the descriptors that it inherited.
 const LIKE_GO: &str = r#"
+#include <fcntl.h>
 #include <link.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 int main(int argc, char **argv) {
     static const char *const memlives[] = {"LD_PRELOAD=", "MEMLIVE_AGENT=", "ASAN_OPTIONS="};
+    if (argc == 1) {
+        int status;
+        if (!vfork()) {
+            execl(argv[0], argv[0], "again", (char *)0);
+            _exit(1);
+        }
+        return wait(&status) < 0 || status;
+    }
     char **e = argv + argc + 1;
     for (; *e; e++)
         for (int i = 0; i < 3; i++)
@@ -517,27 +527,123 @@ int main(int argc, char **argv) {
     ElfW(auxv_t) *a = (ElfW(auxv_t) *)(e + 1);
     while (a->a_type != AT_NULL && a->a_type != AT_PAGESZ) a++;
     printf("a page has %lu bytes\n", a->a_type == AT_PAGESZ ? (unsigned long)a->a_un.a_val : 0);
+    for (int fd = 3; fd < 1024; fd++)
+        if (fcntl(fd, F_GETFD) != -1) printf("descriptor %d\n", fd);
 }
 "#;
 
 /// A program starts with what it starts with alone. And a program that the
-/// traced one starts, and that memlive does not follow, sees nothing of memlive
-/// in its environment.
+/// recorded one starts, and that memlive does not follow, gets nothing of
+/// memlive's, neither a variable nor a descriptor.
 #[test]
 fn a_program_inherits_what_it_does_alone() {
     let dir = Dir::new("inherits");
     let script = dir.file("inherits.sh", &[LISTS, INHERITS].concat());
     let did = same(&dir, &EVERY_WAY, &["/bin/sh", &script]);
     assert!(did.output.contains("Max open files") && did.output.contains("PATH="), "{did:?}");
-    let script = r#"env | grep -E 'LD_PRELOAD|MEMLIVE|ASAN'; echo "$?""#;
-    let did = same(&dir, &[How::Child], &["/bin/sh", "-c", script]);
-    assert_eq!(did.output, "1\n");
+    let script = r#"ls -l /proc/self/fd | sed -n 's/.* \([0-9]*\) -> .*/\1/p' | tr '\n' ' '
+        env | grep -E 'LD_PRELOAD|MEMLIVE|ASAN'; echo "$?""#;
+    let not_followed = [How::Recorded, How::Child];
+    let did = same(&dir, &not_followed, &["/bin/sh", "-c", script]);
+    assert!(did.output.ends_with(" 1\n"), "{did:?}");
     let program = dir.file("like_go.c", LIKE_GO);
     if !dir.build("gcc", &["-O2", "-o", "like_go", &program]) {
         return skip_part(Need::Gcc, "gcc could not build the test program");
     }
-    let did = same(&dir, &[How::Child], &[&dir.path("like_go")]);
+    let did = same(&dir, &not_followed, &[&dir.path("like_go")]);
     assert!(did.output.starts_with("a page has "), "{did:?}");
+}
+
+/// A program that hands bad addresses to the functions that start others, and says
+/// what came of it.
+const BAD_ADDRESSES: &str = r#"
+#include <errno.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#define TRIES(call) (errno = 0, r = (call), printf("%s: %d, %s\n", #call, r, strerror(errno)))
+int main(void) {
+    char *bad = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    char *program = "/bin/true", *argv[] = {"true", 0}, *env[] = {"A=1", 0}, *bad_env[] = {"A=1", bad, 0};
+    pid_t child;
+    int r;
+    TRIES(execv(NULL, argv));
+    TRIES(execve(bad, argv, env));
+    TRIES(execve(program, argv, bad_env));
+    TRIES(execve(program, argv, (char **)bad));
+    TRIES(posix_spawn(&child, bad, NULL, NULL, argv, env));
+    TRIES(posix_spawn(&child, program, NULL, NULL, argv, bad_env));
+    if (!(child = vfork())) _exit(execve(program, argv, bad_env) == -1 && errno == EFAULT ? 5 : 6);
+    TRIES(waitpid(child, &r, 0) == child ? WEXITSTATUS(r) : -1);
+    fflush(stdout);
+    TRIES(execve(program, argv, NULL));
+}
+"#;
+
+/// The kernel answers a bad address with an error. A program can ask for a shell that
+/// `SHELL` does not name, say, and go on with another.
+#[test]
+fn a_program_hands_bad_addresses_to_exec() {
+    let dir = Dir::new("bad");
+    let source = dir.file("bad.c", BAD_ADDRESSES);
+    if !dir.build("gcc", &["-O1", "-w", "-o", "bad", &source]) {
+        return skip(Need::Gcc, "gcc could not build the program");
+    }
+    let did = same(&dir, &EVERY_WAY, &[&dir.path("bad")]);
+    assert_eq!((did.output.matches("Bad address").count(), did.status), (6, 0), "{did:?}");
+}
+
+/// A thread with the smallest stack that there is starts a program, with each of two
+/// functions.
+const STARTS_ON_A_SMALL_STACK: &str = r#"
+#include <limits.h>
+#include <pthread.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char **environ;
+static void *starts(void *none) {
+    char *argv[] = {"true", 0};
+    pid_t child;
+    int status = posix_spawn(&child, "/bin/true", NULL, NULL, argv, environ);
+    printf("posix_spawn: %d\n", status);
+    waitpid(child, &status, 0);
+    printf("ended with %d\n", status);
+    if (!(child = vfork())) execve("/bin/true", argv, environ), _exit(1);
+    waitpid(child, &status, 0);
+    printf("ended with %d\n", status);
+    return none;
+}
+int main(void) {
+    pthread_attr_t a;
+    pthread_t t;
+    pthread_attr_init(&a);
+    pthread_attr_setstacksize(&a, PTHREAD_STACK_MIN);
+    if (pthread_create(&t, &a, starts, NULL) != 0) return 1;
+    return pthread_join(t, NULL);
+}
+"#;
+
+/// The agent makes the environment of the program on the stack of the thread that
+/// starts it. There may be little of it, and many variables.
+#[test]
+fn a_program_starts_others_on_a_small_stack() {
+    let dir = Dir::new("starts");
+    let source = dir.file("starts.c", STARTS_ON_A_SMALL_STACK);
+    if !dir.build("gcc", &["-O1", "-pthread", "-o", "starts", &source]) {
+        return skip(Need::Gcc, "gcc could not build the program");
+    }
+    let variables: Vec<String> = (0..150).map(|i| format!("VARIABLE_{i}=1")).collect();
+    let mut program = vec!["/usr/bin/env"];
+    program.extend(variables.iter().map(String::as_str));
+    let starts = dir.path("starts");
+    program.push(&starts);
+    let did = same(&dir, &EVERY_WAY, &program);
+    assert_eq!(did.output, "posix_spawn: 0\nended with 0\nended with 0\n", "{did:?}");
 }
 
 /// A user can have an LD_PRELOAD and options for AddressSanitizer of their own.
@@ -669,6 +775,105 @@ fn a_program_that_does_not_see_the_agents_file() {
         );
         same_attached(&dir, &["unshare", "--mount", "/bin/sh", "-c", &script, STARTS]);
     }
+}
+
+/// A program that goes into a sandbox, and then becomes another program, as `bwrap`
+/// does. That one may not look at memlive any more, or does not find the agent's
+/// library. memlive records it all the same: it would show the figures of the
+/// first program otherwise.
+#[test]
+fn a_program_that_becomes_another_in_a_sandbox() {
+    let dir = Dir::new("sandbox");
+    let source = dir.file("allocates.c", ALLOCATES);
+    if !dir.build("gcc", &["-O1", "-o", "allocates", &source]) {
+        return skip(Need::Gcc, "gcc could not build the program");
+    }
+    let program = dir.path("allocates");
+    let records = |sandbox: &[&str]| {
+        let alone = alone(&dir, sandbox);
+        let (did, said) = recorded(&dir, How::Recorded, sandbox);
+        assert_eq!(did, alone, "{sandbox:?} (left) does not do what it does alone (right); memlive:\n{said}");
+        assert!(allocations(&said) >= 1000, "{sandbox:?}: these are not the program's allocations:\n{said}");
+    };
+    for sandbox in [&["unshare", "--user"][..], &["bwrap", "--dev-bind", "/", "/"]] {
+        if Command::new(sandbox[0]).args(&sandbox[1..]).arg("true").status().is_ok_and(|s| s.success()) {
+            records(&[sandbox, &[&program]].concat());
+        } else {
+            skip_part(Need::System, format!("{} does not work here", sandbox[0]));
+        }
+    }
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        return skip_part(Need::Root, "only root can mount something (run the test binary with sudo)");
+    }
+    // The library is in /run for root.
+    let hidden = "mount -t tmpfs none /run";
+    records(&["unshare", "--mount", "/bin/sh", "-c", &format!(r#"{hidden}; exec "$0""#), &program]);
+    // Without /proc, no library can be named to the program. It runs, untraced.
+    let script = format!(r#"{hidden}; mount -t tmpfs none /proc; exec "$0""#);
+    same(&dir, &[How::Recorded], &["unshare", "--mount", "/bin/sh", "-c", &script, &program]);
+}
+
+/// The dynamic loader of a program that does not use glibc. It says whether it is
+/// told to load a library. musl's would do so, and fail, as the agent needs glibc.
+const OTHER_LOADER: &str = r#"
+#include <sys/syscall.h>
+static long call(long number, long a, long b, long c) {
+#ifdef __x86_64__
+    long result;
+    __asm__ volatile("syscall" : "=a"(result) : "a"(number), "D"(a), "S"(b), "d"(c) : "rcx", "r11", "memory");
+    return result;
+#else
+    register long x8 __asm__("x8") = number, x0 __asm__("x0") = a, x1 __asm__("x1") = b, x2 __asm__("x2") = c;
+    __asm__ volatile("svc 0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2) : "memory");
+    return x0;
+#endif
+}
+__attribute__((visibility("hidden"))) void look(char **stack) {
+    static const char told[] = "a library is to be loaded\n", not_told[] = "nothing is to be loaded\n";
+    char **e = stack + *(long *)stack + 2;
+    int found = 0;
+    for (; *e; e++) {
+        const char *name = "LD_PRELOAD=", *p = *e;
+        while (*name && *name == *p) name++, p++;
+        found |= !*name;
+    }
+    call(SYS_write, 1, (long)(found ? told : not_told), found ? sizeof told - 1 : sizeof not_told - 1);
+    call(SYS_exit_group, found, 0, 0);
+}
+#ifdef __x86_64__
+__asm__(".globl _start\n_start: mov %rsp, %rdi\n and $-16, %rsp\n call look\n");
+#else
+__asm__(".globl _start\n_start: mov x0, sp\n bl look\n");
+#endif
+"#;
+
+/// A program with another loader than glibc's gets nothing of memlive's, also from
+/// a recorded program that becomes it: it would not start.
+#[test]
+fn a_program_with_another_loader() {
+    let dir = Dir::new("loader");
+    let loader = dir.path("ld-other.so.1");
+    let sources = [dir.file("loader.c", OTHER_LOADER), dir.file("program.c", "int main(void) { return 0; }")];
+    let freestanding = ["-O1", "-shared", "-fPIC", "-nostdlib", "-fno-stack-protector", "-Wl,-e,_start"];
+    if !dir.build("gcc", &[&freestanding[..], &["-o", &loader, &sources[0]]].concat())
+        || !dir.build("gcc", &[&format!("-Wl,--dynamic-linker={loader}"), "-o", "program", &sources[1]])
+    {
+        return skip(Need::Gcc, "gcc could not build the program and its loader");
+    }
+    let did = same(&dir, &EVERY_WAY, &[&dir.path("program")]);
+    assert_eq!((did.output.as_str(), did.status), ("nothing is to be loaded\n", 0));
+
+    // One that could be glibc's by its name, but in another root, where no library
+    // is that the agent needs. A container with an older system is like that.
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        return skip_part(Need::Root, "only root can give a program another root (run the test binary with sudo)");
+    }
+    fs::copy(&loader, dir.path("ld-linux.so.2")).unwrap();
+    assert!(dir.build("gcc", &["-Wl,--dynamic-linker=/ld-linux.so.2", "-o", "in_root", &sources[1]]));
+    let did = same(&dir, &EVERY_WAY, &["chroot", &dir.0.display().to_string(), "/in_root"]);
+    assert_eq!((did.output.as_str(), did.status), ("nothing is to be loaded\n", 0));
 }
 
 /// A program that lets any process trace it, says its number, and ends once the

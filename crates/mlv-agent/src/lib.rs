@@ -49,6 +49,7 @@ use mlv_ebpf_common::{func, kind};
 mod cfi;
 mod cxx;
 mod environment;
+mod exec;
 mod exit;
 mod got;
 mod next;
@@ -288,6 +289,7 @@ extern "C" fn on_load() {
     unsafe {
         next::look_up();
         find_real_functions();
+        exec::look_up();
     }
     active();
 }
@@ -401,6 +403,9 @@ unsafe fn setup() -> bool {
         Some(fd) => {
             let recorded = setup_fd(fd, false);
             environment::settle(&place, fd, recorded);
+            if recorded {
+                environment::started();
+            }
             recorded
         }
         None => false,
@@ -640,7 +645,8 @@ extern "C" fn before_fork() {
 /// In a forked child, before anything else runs in it. The child has one
 /// thread, the one that called fork, with a copy of that thread's state,
 /// which points at the parent's ring. Without children followed, the child
-/// stops recording. With them, it goes on as a process of its own: the thread
+/// stops recording, and goes on without memlive's variables and descriptors.
+/// With them, it goes on as a process of its own: the thread
 /// gets a ring of its own on its next call, its id and the top of its stack are
 /// those of the child's main thread, threads that other threads of the parent
 /// were starting do not exist here, and the child's first record says that it
@@ -653,6 +659,11 @@ extern "C" fn after_fork_in_child() {
         // calls on as it does meanwhile).
         if !matches!(state, STOPPING | INERT) {
             STATE.store(OFF, Ordering::Release);
+        }
+        // SAFETY: the child has no other thread, and descriptors of its own.
+        unsafe {
+            environment::close_kept();
+            environment::leave();
         }
         return;
     }
@@ -2018,8 +2029,8 @@ unsafe fn look_up_in_program() {
 ///
 /// It may also be the one that the program was started with. Every call of the
 /// program's allocator arrives here then, and the functions that the agent stands
-/// in for are the ones it knows from the start. Only the slots of functions that a
-/// preloaded agent does not define, exec's among them, are to be written.
+/// in for are the ones it knows from the start. Only the slots of `dlopen` and
+/// `dlsym` are to be written, whose wrappers in a running program are others.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn memlive_agent_attach(told: *const c_char, now: u64) -> c_int {
     stop_if_left(now);
@@ -2039,6 +2050,7 @@ pub unsafe extern "C" fn memlive_agent_attach(told: *const c_char, now: u64) -> 
         next::look_up_in_program();
         cxx::look_up_in_program();
         look_up_in_program();
+        exec::look_up_in_program();
     }
     let ok = environment::attached(told).is_some_and(|place| setup_fd(place.inherited, true));
     STATE.store(if ok { ACTIVE } else { OFF }, Ordering::Release);
@@ -2168,10 +2180,9 @@ unsafe fn released_meanwhile() {
     }
 }
 
-/// Whether the agent records (for module `got`, whose exec wrappers pass
-/// the agent on only then).
+/// Whether the agent records, for a memlive that is there.
 fn recording() -> bool {
-    STATE.load(Ordering::Acquire) == ACTIVE
+    STATE.load(Ordering::Acquire) == ACTIVE && header().detached.load(Ordering::Relaxed) == 0 && !exit::memlive_ended()
 }
 
 /// Sets in the shared header how many slots, words of data and symbols the

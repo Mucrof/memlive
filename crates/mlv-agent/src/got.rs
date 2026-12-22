@@ -13,8 +13,8 @@
 //!   opened;
 //! - `dlclose`, whose wrapper forgets the rules of module `unwind`;
 //! - `mlockall`, whose wrapper unlocks the rings;
-//! - the exec family, whose wrappers start the program executed with the
-//!   agent preloaded.
+//! - those that execute a program, whose wrappers start it with the agent
+//!   preloaded if it is to be recorded (module `exec`).
 //!
 //! Every loaded object but the agent and the dynamic loader is looked at.
 //! Among its relocations of the types that fill GOT slots, those that name
@@ -76,11 +76,10 @@
 use core::ffi::{CStr, c_char, c_int, c_void};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
-use crate::environment::{self, Argv, Room};
-use crate::{next, object};
+use crate::{exec, next, object};
 
 /// The functions taken over besides the C++ operators, by name.
-const NAMES: [&CStr; 17] = [
+const NAMES: [&CStr; 19] = [
     c"malloc",
     c"free",
     c"calloc",
@@ -91,19 +90,21 @@ const NAMES: [&CStr; 17] = [
     c"valloc",
     c"pvalloc",
     c"dlopen",
-    c"execve",
-    c"execv",
-    c"execvp",
-    c"execvpe",
-    c"dlclose",
     c"dlsym",
+    c"dlclose",
     c"mlockall",
+    exec::NAMES[0],
+    exec::NAMES[1],
+    exec::NAMES[2],
+    exec::NAMES[3],
+    exec::NAMES[4],
+    exec::NAMES[5],
 ];
 const DLOPEN: usize = 9;
-const EXECVE: usize = 10;
-const EXECVPE: usize = 13;
-const DLCLOSE: usize = 14;
-const DLSYM: usize = 15;
+const DLSYM: usize = 10;
+const DLCLOSE: usize = 11;
+const MLOCKALL: usize = 12;
+const EXEC: usize = 13;
 
 /// The program's definition of each of [`NAMES`], from its own lookup
 /// when the agent was attached (0: it has none).
@@ -124,12 +125,9 @@ fn ours(i: usize) -> usize {
         8 => a::pvalloc as unsafe extern "C" fn(usize) -> *mut c_void as usize,
         DLOPEN => dlopen_hook as unsafe extern "C" fn() as usize,
         DLSYM => dlsym_hook as unsafe extern "C" fn() as usize,
-        EXECVE => execve_hook as unsafe extern "C" fn(*const c_char, Argv, Argv) -> c_int as usize,
-        11 => execv_hook as unsafe extern "C" fn(*const c_char, Argv) -> c_int as usize,
-        12 => execvp_hook as unsafe extern "C" fn(*const c_char, Argv) -> c_int as usize,
-        EXECVPE => execvpe_hook as unsafe extern "C" fn(*const c_char, Argv, Argv) -> c_int as usize,
         DLCLOSE => a::dlclose as unsafe extern "C" fn(*mut c_void) -> c_int as usize,
-        _ => a::mlockall as unsafe extern "C" fn(c_int) -> c_int as usize,
+        MLOCKALL => a::mlockall as unsafe extern "C" fn(c_int) -> c_int as usize,
+        _ => exec::ours(i - EXEC),
     }
 }
 
@@ -489,52 +487,6 @@ unsafe fn bind_c_library() {
         publish_skipped();
         C_LIBRARY_BOUND.store(true, Ordering::Release);
     });
-}
-
-// ----- exec ---------------------------------------------------------------------
-
-unsafe extern "C" {
-    static environ: Argv;
-}
-
-/// Whether an exec should carry the agent: attached, recording, and
-/// memlive there.
-fn carrying() -> bool {
-    ATTACHED.load(Ordering::Acquire) != 0 && crate::recording() && crate::header().detached.load(Ordering::Relaxed) == 0
-}
-
-unsafe extern "C" fn execve_hook(path: *const c_char, argv: Argv, envp: Argv) -> c_int {
-    // SAFETY: the program's own execve.
-    let real: unsafe extern "C" fn(*const c_char, Argv, Argv) -> c_int =
-        core::mem::transmute(REAL[EXECVE].load(Ordering::Relaxed));
-    if !carrying() {
-        return real(path, argv, envp);
-    }
-    let mut room = Room::new();
-    let failed = real(path, argv, environment::with_agent(envp, &mut room));
-    environment::exec_failed();
-    failed
-}
-
-unsafe extern "C" fn execv_hook(path: *const c_char, argv: Argv) -> c_int {
-    execve_hook(path, argv, environ)
-}
-
-unsafe extern "C" fn execvpe_hook(file: *const c_char, argv: Argv, envp: Argv) -> c_int {
-    // SAFETY: the program's own execvpe.
-    let real: unsafe extern "C" fn(*const c_char, Argv, Argv) -> c_int =
-        core::mem::transmute(REAL[EXECVPE].load(Ordering::Relaxed));
-    if !carrying() {
-        return real(file, argv, envp);
-    }
-    let mut room = Room::new();
-    let failed = real(file, argv, environment::with_agent(envp, &mut room));
-    environment::exec_failed();
-    failed
-}
-
-unsafe extern "C" fn execvp_hook(file: *const c_char, argv: Argv) -> c_int {
-    execvpe_hook(file, argv, environ)
 }
 
 // ----- the tables -----------------------------------------------------------------
@@ -1082,7 +1034,7 @@ const DT_GNU_HASH: i64 = 0x6fff_fef5;
 
 /// Whether `name` is the dynamic loader's, whose allocations the agent must
 /// not see (it makes thread-local storage blocks, the agent's included).
-unsafe fn is_loader(name: *const c_char) -> bool {
+pub(crate) unsafe fn is_loader(name: *const c_char) -> bool {
     if name.is_null() {
         return false;
     }

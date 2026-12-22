@@ -68,6 +68,9 @@ pub mod x86_64 {
     /// and r9.
     pub const PT_REGS_ARGUMENTS: [u32; 6] = [14 * 8, 13 * 8, 12 * 8, 7 * 8, 9 * 8, 8 * 8];
 
+    /// The machine in the header of a program's file, `EM_X86_64`.
+    pub const MACHINE: u16 = 62;
+
     /// Whether a thread's static thread-local blocks lie below its thread
     /// pointer: they do here, in the ELF standard's variant II.
     pub const TLS_BELOW_THREAD_POINTER: bool = true;
@@ -151,6 +154,9 @@ pub mod aarch64 {
     /// Where `struct pt_regs` holds the link register x30, which holds a
     /// function's return address from its entry until it saves it.
     pub const PT_REGS_LINK_REGISTER: u32 = 30 * 8;
+
+    /// The machine in the header of a program's file, `EM_AARCH64`.
+    pub const MACHINE: u16 = 183;
 
     /// Whether a thread's static thread-local blocks lie below its thread
     /// pointer: here they lie above it, after a header of 16 bytes, in the

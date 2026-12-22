@@ -255,20 +255,28 @@ fn check_empty_memfd(fd: &OwnedFd, what: &str) -> Result<()> {
 /// shrunk under memlive's mapping would kill memlive with SIGBUS at its next
 /// read there. Returns what the kernel says of the file.
 fn seal(fd: &OwnedFd, len: u64, what: &str) -> Result<libc::stat> {
-    // SAFETY: plain calls on a descriptor we own; results checked.
-    unsafe {
-        let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
-        if libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, seals) != 0 {
-            return Err(std::io::Error::last_os_error()).with_context(|| format!("cannot seal {what}"));
-        }
-        // Sized as it is now for good: check that this is `len`, which
-        // another of the program's threads could have changed before.
-        let mut st: libc::stat = std::mem::zeroed();
-        if libc::fstat(fd.as_raw_fd(), &mut st) != 0 || st.st_size as u64 != len {
-            bail!("{what} changed size while memlive prepared it");
-        }
-        Ok(st)
+    let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+    // SAFETY: a plain call on a descriptor we own; the result is checked.
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
+        return Err(std::io::Error::last_os_error()).with_context(|| format!("cannot seal {what}"));
     }
+    // Sized as it is now for good: check that this is `len`, which
+    // another of the program's threads could have changed before.
+    match stat(fd) {
+        Ok(st) if st.st_size as u64 == len => Ok(st),
+        _ => bail!("{what} changed size while memlive prepared it"),
+    }
+}
+
+/// What the kernel says of the file behind `fd`, as it says it to the agent.
+fn stat(fd: &OwnedFd) -> std::io::Result<libc::stat> {
+    // SAFETY: stat is plain data, which fstat fills.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: a descriptor that we own, and a valid out-parameter.
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(st)
 }
 
 /// The agent, prepared for a program that is about to start, or loaded
@@ -302,10 +310,10 @@ impl std::error::Error for StillStopping {}
 /// How long memlive waits for that, on a busy machine.
 const STOPS_WITHIN: Duration = Duration::from_secs(2);
 
-/// Where the program finds the agent's library.
+/// Where the program finds the agent's library, and memlive's descriptor of it.
 enum Library {
     /// On disk (module `library`).
-    At(PathBuf),
+    At(PathBuf, OwnedFd),
     /// In a memory file, of which the program has a descriptor by this number.
     Inherited(OwnedFd, RawFd),
 }
@@ -315,7 +323,9 @@ impl Library {
     /// working on the agent.
     fn on_disk() -> Option<Library> {
         let named = std::env::var_os("MEMLIVE_AGENT_LIBRARY").filter(|p| !p.is_empty());
-        named.map(PathBuf::from).or_else(|| crate::library::path(LIBRARY)).map(Library::At)
+        let path = named.map(PathBuf::from).or_else(|| crate::library::path(LIBRARY))?;
+        let file = std::fs::File::open(&path).ok()?;
+        Some(Library::At(path, file.into()))
     }
 
     /// Writes the library into the empty memory file `file`, which the program
@@ -333,10 +343,36 @@ impl Library {
     /// The path by which the program opens it.
     fn path(&self) -> PathBuf {
         match self {
-            Library::At(path) => path.clone(),
+            Library::At(path, _) => path.clone(),
             Library::Inherited(_, number) => format!("/proc/self/fd/{number}").into(),
         }
     }
+
+    fn file(&self) -> &OwnedFd {
+        let (Library::At(_, file) | Library::Inherited(file, _)) = self;
+        file
+    }
+}
+
+/// The version of glibc that `library` needs: 34 for 2.34.
+fn glibc_needed(library: &[u8]) -> Option<u32> {
+    use object::Endianness;
+    use object::elf::FileHeader64;
+    use object::read::elf::FileHeader;
+
+    let header = FileHeader64::<Endianness>::parse(library).ok()?;
+    let endian = header.endian().ok()?;
+    let sections = header.sections(endian, library).ok()?;
+    let (mut files, strings) = sections.gnu_verneed(endian, library).ok()??;
+    let strings = sections.strings(endian, library, strings).ok()?;
+    let mut newest = None;
+    while let Some((_, mut versions)) = files.next().ok()? {
+        while let Some(version) = versions.next().ok()? {
+            let version = version.name(endian, strings).ok()?.strip_prefix(b"GLIBC_2.");
+            newest = newest.max(version.and_then(|v| str::from_utf8(v).ok()?.parse().ok()));
+        }
+    }
+    newest
 }
 
 /// An agent loaded into a running program: what detaching it calls there.
@@ -396,6 +432,7 @@ impl Agent {
                 .context("cannot set the size of the agent's rings");
         }
         let file = seal(&rings, len as u64, "the agent's rings")?;
+        let code = stat(library.file()).context("cannot look at the file of the agent's library")?;
         let place = Place {
             dev: file.st_dev,
             ino: file.st_ino,
@@ -441,6 +478,9 @@ impl Agent {
             // One frame more than is kept: a stack that has it went deeper.
             h.max_frames = shared.cap + 1;
             h.sample_every = cfg.sample_every.max(1);
+            (h.library_dev, h.library_ino) = (code.st_dev, code.st_ino);
+            h.library_fd = library.file().as_raw_fd();
+            h.library_glibc = glibc_needed(LIBRARY).unwrap_or(u32::MAX);
         }
         const _: () = assert!(HEADER_BYTES >= size_of::<Header>());
         let exit_scan = cfg.exit_scan;
@@ -2894,6 +2934,19 @@ pub fn self_test() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The agent's library needs the glibc of the machine where it was built, or an
+    /// older one, as every library does.
+    #[test]
+    fn the_glibc_that_the_library_needs() {
+        if built_in() {
+            // SAFETY: a string that is there for ever.
+            let here = unsafe { CStr::from_ptr(libc::gnu_get_libc_version()) }.to_str().unwrap();
+            let here = here.strip_prefix("2.").and_then(|v| v.split(['.', '-']).next()?.parse().ok()).unwrap();
+            let needed = glibc_needed(LIBRARY).unwrap();
+            assert!((17..=here).contains(&needed), "it needs 2.{needed}, and 2.{here} is here");
+        }
+    }
 
     /// A program in a container of 256 MiB, or one that can have no more
     /// addresses than that, keeps most of them.

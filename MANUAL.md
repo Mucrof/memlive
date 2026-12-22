@@ -807,11 +807,15 @@ Some words in this table:
 
 **The file of the agent.** Programs load the agent from a file that memlive keeps in
 `~/.cache/memlive`, or in `/run/memlive` if you run memlive as root. The file stays there
-when memlive ends, because a shell that you started with memlive still names it to every
-program that it starts. Those programs then run without the agent. You can delete the file
-when no such shell runs any more. If memlive cannot write to these places, programs load the
-agent through an open file that they inherit. That fails in programs that Python starts, for
-example, because Python closes such files.
+when memlive ends, because a program that you started with memlive can still name it to
+programs that it starts. Those programs then run without the agent. You can delete the file
+when no program from memlive runs any more. If memlive cannot write to these places, programs
+load the agent through an open file that they inherit.
+
+**Programs that start other programs.** memlive gives its agent only to programs that it
+records. These are the program that you start, a program that takes its place (`exec`), and with
+`-f` its child processes. If such a program couldn't use the agent, because it uses musl for
+example, or an older glibc in a container, it runs without the agent.
 
 **The memory of the agent.** The agent writes its records into memory that it shares with
 memlive. The program has this memory too, so its RSS is a little larger than without memlive:

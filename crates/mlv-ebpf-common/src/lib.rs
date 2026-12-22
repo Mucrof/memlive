@@ -609,8 +609,9 @@ pub mod agent {
     ///   be copied ([`ExitPlace`]), and the thread of memlive's it waits for
     ///   there ([`Header::keeper`]).
     /// - 18: the rings' headers side by side, and their data after all of them,
-    ///   so that a program maps only the data that it uses ([`Layout`]); and
-    ///   how many records the reader has read ([`RingHeader::read`]).
+    ///   so that a program maps only the data that it uses ([`Layout`]); how
+    ///   many records the reader has read ([`RingHeader::read`]); and the
+    ///   file of the agent's library ([`Header::library_ino`]).
     pub const VERSION: u32 = 18;
 
     /// Environment variable that tells the agent where the memory file is: a
@@ -666,8 +667,9 @@ pub mod agent {
     /// Option for AddressSanitizer, in ASAN_OPTIONS. The runtime that it links
     /// into a program ends that program if another library was loaded first, as
     /// the agent is in every program that the target starts. With this option it
-    /// goes on.
-    pub const ASAN_OPTION: &str = "verify_asan_link_order=0";
+    /// goes on. People write 0 for `no`: so memlive's is told from the user's own when
+    /// the agent takes it out again.
+    pub const ASAN_OPTION: &str = "verify_asan_link_order=no";
 
     /// Bit in [`Header::flags`]: when a ring is full, drop the record (and
     /// count it) instead of waiting for memlive to make room.
@@ -883,6 +885,18 @@ pub mod agent {
         pub exit_wake: AtomicU32,
         pub _exit_pad: u32,
         pub exits: [ExitPlace; EXIT_PLACES],
+
+        // Written by memlive before the program starts.
+        /// The file of the agent's library: its device, its inode, and the
+        /// number of memlive's own descriptor of it. A program that executes
+        /// another tells from them whether that one finds the library by its
+        /// path, and gives it a descriptor if not.
+        pub library_dev: u64,
+        pub library_ino: u64,
+        pub library_fd: i32,
+        /// The version of glibc that the library needs: 34 for 2.34. A program
+        /// in another root can have an older one, and would not start with it.
+        pub library_glibc: u32,
     }
 
     /// Where a process asks, at its exit, for its memory to be copied, from

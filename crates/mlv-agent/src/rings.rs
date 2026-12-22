@@ -9,11 +9,12 @@
 //!
 //! # Mapping without a descriptor
 //!
-//! The program has no descriptor of the file by then, and no path to it. But the
-//! kernel makes a second mapping of a shared file from the first: `mremap` does,
-//! if it is told that the mapping to move is 0 bytes long. The new mapping begins
-//! at the same page of the file, and can be longer than the first. So it goes on
-//! to the chunk, and what lies before the chunk is unmapped again.
+//! The program may have closed its descriptor of the file by then, and may not
+//! open another. But the kernel makes a second mapping of a shared file from the
+//! first: `mremap` does, if it is told that the mapping to move is 0 bytes long.
+//! The new mapping begins at the same page of the file, and can be longer than the
+//! first. So it goes on to the chunk, and what lies before the chunk is unmapped
+//! again.
 //!
 //! # Without a lock
 //!
