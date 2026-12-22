@@ -131,8 +131,14 @@ fn next_of(i: usize) -> usize {
 /// none, where the program does not define the operator, and where the
 /// operator calls the C library's malloc, which the agent records.
 pub fn trampoline(name: &[u8]) -> Option<(usize, usize)> {
-    let i = NAMES.iter().position(|n| n.to_bytes() == name)?;
-    Some((TRAMPOLINES[i] as usize, if next::glibc() { 0 } else { NEXT[i].load(Ordering::Acquire) }))
+    trampolines().nth(NAMES.iter().position(|n| n.to_bytes() == name)?)
+}
+
+/// The same for each operator, in the order of [`NAMES`].
+pub fn trampolines() -> impl Iterator<Item = (usize, usize)> {
+    let recorded = next::glibc();
+    let definition = move |next: &AtomicUsize| if recorded { 0 } else { next.load(Ordering::Acquire) };
+    TRAMPOLINES.iter().zip(&NEXT).map(move |(ours, next)| (*ours as usize, definition(next)))
 }
 
 /// The form of new `i` that returns null instead of throwing (itself if it

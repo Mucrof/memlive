@@ -1119,7 +1119,7 @@ fn a_program_with_sealed_relro_survives_an_injection() {
             for e in &batch {
                 match &e.body {
                     Body::Lost { loss: mlv_core::Loss::AgentSealed, count } => lost += count,
-                    Body::Warning { text, .. } if text.contains("sealed") => warned = Some(text.to_string()),
+                    Body::Warning { text, .. } if text.contains("cannot be changed") => warned = Some(text.to_string()),
                     _ => {}
                 }
             }
@@ -1391,6 +1391,111 @@ fn a_library_with_its_own_allocator_keeps_it_under_the_agent() {
     drop(rx);
     drop(reader);
     round(&mut stdin, &lines, pid, "after the agent detached");
+}
+
+/// Calls malloc and free through variables, as many libraries do: two that a
+/// program can use and set itself, as libxml2 has them, a table of the library's
+/// own (libuv), one that the dynamic loader makes read-only, and one whose page
+/// the library makes read-only itself.
+const CALLS_THROUGH_DATA: &str = r#"
+#include <stdlib.h>
+#include <sys/mman.h>
+#define PAGE (1 << 16)
+typedef struct { void *(*alloc)(size_t); void (*release)(void *); } calls;
+void *(*shown_alloc)(size_t) = malloc;
+void (*shown_release)(void *) = free;
+static calls own = {malloc, free};
+static const calls fixed = {malloc, free};
+static union { calls in; char page[PAGE]; } closed __attribute__((aligned(PAGE))) = {{malloc, free}};
+static const calls *volatile all[] = {&own, &fixed, &closed.in};
+int close_page(void) { return mprotect(&closed, PAGE, PROT_READ); }
+void *take(int how, size_t n) { return all[how]->alloc(n); }
+void give(int how, void *p) { all[how]->release(p); }
+"#;
+
+/// Linked with `CALLS_THROUGH_DATA`. Says "ready", then allocates and frees
+/// through it at each line it reads, each way 50 blocks of a size of their own.
+/// Says "done" if a variable of the library still equals `malloc` for it, else
+/// "differs".
+const DATA_CALLER: &str = r#"
+#include <stdio.h>
+#include <stdlib.h>
+extern void *(*shown_alloc)(size_t);
+extern void (*shown_release)(void *);
+int close_page(void);
+void *take(int how, size_t n);
+void give(int how, void *p);
+int main(void) {
+    char line[16];
+    if (close_page() != 0) return 1;
+    printf("ready\n");
+    fflush(stdout);
+    while (fgets(line, sizeof line, stdin)) {
+        for (int i = 0; i < 50; i++) {
+            free(shown_alloc(1001));
+            shown_release(malloc(1002));
+            for (int how = 0; how < 2; how++) {
+                free(take(how, 2001 + 1000 * how));
+                give(how, malloc(2002 + 1000 * how));
+            }
+            give(2, take(2, 4001));
+        }
+        printf(shown_alloc == malloc ? "done\n" : "differs\n");
+        fflush(stdout);
+    }
+    return 0;
+}
+"#;
+
+/// Calls through variables that held malloc and free when the agent was loaded
+/// are traced, and the variables hold the program's own functions again once it
+/// has left. A page that the program made read-only is not written, which would
+/// end the program: memlive says how many calls it misses there.
+#[test]
+fn calls_through_pointers_in_data_are_traced() {
+    if !able() {
+        return;
+    }
+    let Some(lib) = build_library("calls_through_data", CALLS_THROUGH_DATA, &[]) else {
+        return skip(Need::Gcc, "gcc could not build the library");
+    };
+    let dir = lib.parent().expect("the library's directory").display().to_string();
+    let flags = [&format!("-L{dir}")[..], "-lcalls_through_data", &format!("-Wl,-rpath,{dir}")];
+    let Some(exe) = build_with("data_caller", DATA_CALLER, &flags) else {
+        return skip(Need::Gcc, "gcc could not build the program");
+    };
+    let (child, mut stdin, lines) = spawn(Command::new(&exe));
+    let pid = child.0.id();
+    assert_eq!(next_line(&lines), "ready");
+    let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent");
+    let (tx, rx) = mlv_core::pipeline();
+    let reader = agent.start(pid, tx, mlv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
+    let mut p = Pipeline::new();
+    p.feed(vec![snapshot(pid)], false);
+    round(&mut stdin, &lines, pid, "with the agent loaded");
+    // The blocks allocated, by size, and what memlive warned of.
+    let (mut taken, mut warned) = (BTreeMap::new(), Vec::new());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let Ok(Message::Events(batch)) = rx.recv_timeout(Duration::from_millis(50)) else { continue };
+        for e in &batch {
+            match &e.body {
+                Body::Alloc { size, .. } if *size > 1000 => *taken.entry(*size).or_insert(0) += 1,
+                Body::Warning { text, .. } => warned.push(text.to_string()),
+                _ => {}
+            }
+        }
+        p.feed(batch, false);
+    }
+    p.feed(Vec::new(), true);
+    let each = [1001, 1002, 2001, 2002, 3001, 3002].map(|size| (size, 50));
+    assert_eq!(taken, BTreeMap::from(each), "allocations seen, by size");
+    let live: Vec<u64> = p.model.heap().allocations().map(|(_, a)| a.size).filter(|&s| s > 1000).collect();
+    assert!(live.is_empty(), "blocks whose free was not seen, by size: {live:?}");
+    assert!(warned.iter().any(|w| w.starts_with("2 of the program's pointers")), "{warned:#?}");
+    drop(rx);
+    drop(reader);
+    round(&mut stdin, &lines, pid, "after the agent left");
 }
 
 /// Enters a new time namespace whose monotonic clock lags the machine's by

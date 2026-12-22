@@ -832,6 +832,11 @@ program alone that was stopped with SIGSTOP or Ctrl-Z. Loading the agent takes a
 uses one thread of the program. If memlive is killed in the first millisecond of that, the
 thread stays stopped forever. With `--alloc-via uprobes`, memlive stops no thread at all.
 
+The agent sees the calls that the program makes itself, and those that a library makes through
+a variable, as libxml2 and libuv do. It doesn't see calls through a pointer to `malloc` or
+`free` that the program stored before you attached, for example in an object of a parser. If
+your program does that, use `--alloc-via uprobes`.
+
 **Programs built with a sanitizer** (`-fsanitize=address`, `leak` or `thread`) have a malloc
 of their own, and AddressSanitizer refuses to run if another library was loaded first. So
 memlive starts them without the agent. As root, it traces their allocations with uprobes. If

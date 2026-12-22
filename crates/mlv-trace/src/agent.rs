@@ -1601,7 +1601,7 @@ struct Reader {
     /// was found to have executed another without it.
     injected: bool,
     warned_exec: bool,
-    /// Slots the agent reported it could not redirect (sealed), as last
+    /// Slots the agent reported it could not redirect, as last
     /// seen: the rise is reported as a loss.
     skipped_seen: u32,
     /// The header's `foreign_slots` when last warned of.
@@ -2740,7 +2740,7 @@ impl Reader {
                 p.held.push(Event::new(now, Source::Agent, Body::Lost { loss: Loss::AgentUnknown, count }));
             }
         }
-        // Slots the agent could not point at itself, sealed read-only: calls
+        // Slots the agent could not point at itself, read-only: calls
         // through them are not traced. The rise since last time is reported as
         // a loss, in time order with the target's events; the count falls when
         // the program closes a library that held some.
@@ -2755,8 +2755,8 @@ impl Reader {
             if let Some(p) = self.procs.get_mut(&self.pid) {
                 p.held.push(Event::new(now, Source::Agent, Body::Lost { loss: Loss::AgentSealed, count }));
                 let warning = format!(
-                    "{skipped} of the program's allocator functions are sealed (mseal), so the agent cannot trace \
-                     the calls through them"
+                    "{skipped} of the program's pointers to malloc, free and the like lie in memory that cannot be \
+                     changed, so memlive does not trace the calls through them"
                 );
                 send_waiting(
                     &p.tx,

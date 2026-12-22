@@ -2174,10 +2174,10 @@ fn recording() -> bool {
     STATE.load(Ordering::Acquire) == ACTIVE
 }
 
-/// Sets in the shared header how many slots and symbols the agent could not
-/// point at itself, their pages read-only and sealed: calls through them stay
-/// with the program's own functions, untraced, and memlive reports a rise as a
-/// loss. Called from `got` while the memory is mapped.
+/// Sets in the shared header how many slots, words of data and symbols the
+/// agent could not point at itself, in pages that cannot be written: calls
+/// through them stay with the program's own functions, untraced, and memlive
+/// reports a rise as a loss. Called from `got` while the memory is mapped.
 pub(crate) fn set_skipped_slots(n: u32) {
     if RINGS.mapped() {
         header().skipped_slots.store(n, Ordering::Relaxed);

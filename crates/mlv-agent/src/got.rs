@@ -24,24 +24,37 @@
 //! whose blocks the C library's `free` cannot take. Such slots are counted
 //! for memlive, which warns that calls through them are not traced.
 //!
+//! Many libraries call malloc and free through variables that a program may set:
+//! libxml2, libuv and GnuTLS do. The loader writes the functions' addresses
+//! there as it fills the slots, and the agent points these words at itself as
+//! well. Such a variable lies in the program itself if the program uses it: the
+//! loader copies it there from the library. So every word of such a copy is
+//! looked at.
+//!
+//! What the program stored itself before the attach is not looked for: the
+//! pointer to `free` in an object that it made, say. Calls through it are not
+//! traced.
+//!
 //! The C library's own calls to malloc go through its slots too, as they
 //! reach a preloaded malloc. Objects loaded later (the C library opens some
 //! itself: NSS, iconv) bind to the agent as well, because the entries of
 //! these functions in the symbol table of the object that defines them are
 //! pointed at it.
 //!
-//! A slot in a RELRO segment (read-only once relocated), and a symbol in a
+//! A word in a RELRO segment (read-only once relocated), and a symbol in a
 //! read-only segment, are written with their page made writable for the
-//! moment.
+//! moment. A page of its data that the program made read-only itself is left
+//! alone.
 //!
 //! # Detaching
 //!
-//! Detaching writes the symbols' old values back, then gives every slot that
-//! points at the agent, whoever wrote it, the program's definition. That is
-//! what each held: a slot bound through a symbol the agent wrote would have
-//! been bound to that definition. The agent stays loaded, since a thread may
-//! still be inside it. When memlive is gone, the agent detaches by itself,
-//! from inside whatever call of the program noticed it.
+//! Detaching writes the symbols' old values back, then gives every slot and
+//! every such word of data that points at the agent, whoever wrote it, the
+//! program's definition. That is what each held: a slot bound through a symbol
+//! the agent wrote would have been bound to that definition. The agent stays
+//! loaded, since a thread may still be inside it. When memlive is gone, the
+//! agent detaches by itself, from inside whatever call of the program noticed
+//! it.
 //!
 //! # Locks
 //!
@@ -129,6 +142,13 @@ fn hook(name: &[u8]) -> Option<(usize, usize)> {
     crate::cxx::trampoline(name)
 }
 
+/// The same for the function that is at `at`, be it the agent's own or the
+/// program's definition.
+fn hook_at(at: usize) -> Option<(usize, usize)> {
+    let named = (0..NAMES.len()).map(|i| (ours(i), REAL[i].load(Ordering::Relaxed)));
+    named.chain(crate::cxx::trampolines()).find(|&(ours, real)| real != 0 && (at == ours || at == real))
+}
+
 /// Every name taken over, the operators included.
 fn each_name(mut f: impl FnMut(&[u8])) {
     for n in NAMES {
@@ -150,11 +170,12 @@ static SYM_OLD: [AtomicUsize; MAX_SYMS] = [const { AtomicUsize::new(0) }; MAX_SY
 static SYM_PROT: [AtomicI32; MAX_SYMS] = [const { AtomicI32::new(0) }; MAX_SYMS];
 static SYMS: AtomicUsize = AtomicUsize::new(0);
 
-/// What the agent could not point at itself, the pages read-only and
-/// sealed against `mprotect` (`mseal`): the slots the latest pass over the
-/// loaded objects left (every pass sees all of them), and the symbols its
-/// attach left. Their sum goes to the shared header after each pass, so a slot
-/// counts once however many libraries the program opens.
+/// What the agent could not point at itself, in pages that cannot be written:
+/// read-only and sealed against `mprotect` (`mseal`), or made read-only by the
+/// program. The slots and words of data that the latest pass over the loaded
+/// objects left (every pass sees all of them), and the symbols that its attach
+/// left. Their sum goes to the shared header after each pass, so a slot counts
+/// once however many libraries the program opens.
 static SKIPPED_SLOTS: AtomicU32 = AtomicU32::new(0);
 static SKIPPED_SYMS: AtomicU32 = AtomicU32::new(0);
 
@@ -301,8 +322,8 @@ unsafe fn patch() -> usize {
 }
 
 /// What a pass of [`patch_object`] over the loaded objects counts: the
-/// slots it pointed at the agent, those it could not, sealed, and those
-/// bound to another definition than the program's, which it left.
+/// slots and words of data it pointed at the agent, those it could not write,
+/// and the slots bound to another definition than the program's, which it left.
 #[derive(Default)]
 struct Pass {
     written: usize,
@@ -564,6 +585,29 @@ struct Dynamic {
     relro: (usize, usize),
 }
 
+impl Dynamic {
+    /// Puts `new` in the place of `old` in a word of the object. False if the
+    /// word cannot be written: it is left as it is then.
+    unsafe fn write(&self, at: *mut usize, old: usize, new: usize, word: Word) -> bool {
+        if (self.relro.0..self.relro.1).contains(&(at as usize)) {
+            return write(at, new, Some(libc::PROT_READ));
+        }
+        match word {
+            Word::Slot(_) => write(at, new, None),
+            Word::Data => {
+                let can = writable(at);
+                if can {
+                    // The program may be setting the variable: its own value
+                    // stays.
+                    let word = AtomicUsize::from_ptr(at);
+                    let _ = word.compare_exchange(old, new, Ordering::AcqRel, Ordering::Relaxed);
+                }
+                can
+            }
+        }
+    }
+}
+
 /// The dynamic section of the object `info` describes, unless it is the
 /// agent or the dynamic loader, or has none.
 unsafe fn dynamic(info: &libc::dl_phdr_info) -> Option<Dynamic> {
@@ -619,22 +663,40 @@ unsafe fn read_section(base: usize, at: usize, relocated: bool, relro: (usize, u
     (d.symtab != 0 && d.strtab != 0).then_some(d)
 }
 
-/// Calls `f` with the slot and the symbol name of each relocation of `d`
-/// that fills a GOT slot.
-unsafe fn each_slot(d: &Dynamic, mut f: impl FnMut(*mut usize, &[u8])) {
+/// A word that the dynamic loader filled.
+enum Word<'a> {
+    /// A GOT slot, for the function of this name.
+    Slot(&'a [u8]),
+    /// A word of data: the address of a symbol, or a part of a variable that
+    /// was copied from a library.
+    Data,
+}
+
+/// Calls `f` with each word of `d` that the dynamic loader filled with the
+/// address of a symbol, or with a copy of a library's data.
+unsafe fn each_word(d: &Dynamic, mut f: impl FnMut(*mut usize, Word)) {
+    const WORD: usize = size_of::<usize>();
     for (table, bytes) in [(d.jmprel, d.jmpsz), (d.rela, d.relasz)] {
         if table == 0 {
             continue;
         }
         let relocs = core::slice::from_raw_parts(table as *const Rela, bytes / size_of::<Rela>());
         for r in relocs {
-            let kind = (r.r_info & 0xffff_ffff) as u32;
-            if kind != GLOB_DAT && kind != JUMP_SLOT {
-                continue;
+            let at = d.base + r.r_offset as usize;
+            let symbol = (d.symtab as *const libc::Elf64_Sym).add((r.r_info >> 32) as usize);
+            match (r.r_info & 0xffff_ffff) as u32 {
+                GLOB_DAT | JUMP_SLOT => {
+                    let name = CStr::from_ptr((d.strtab + (*symbol).st_name as usize) as *const c_char);
+                    f(at as *mut usize, Word::Slot(name.to_bytes()));
+                }
+                // A packed structure can hold an address at any place.
+                ABS64 if at.is_multiple_of(WORD) => f(at as *mut usize, Word::Data),
+                COPY => {
+                    let end = (at + (*symbol).st_size as usize) & !(WORD - 1);
+                    (at.next_multiple_of(WORD)..end).step_by(WORD).for_each(|at| f(at as *mut usize, Word::Data));
+                }
+                _ => {}
             }
-            let sym = &*(d.symtab as *const libc::Elf64_Sym).add((r.r_info >> 32) as usize);
-            let name = CStr::from_ptr((d.strtab + sym.st_name as usize) as *const c_char).to_bytes();
-            f((d.base + r.r_offset as usize) as *mut usize, name);
         }
     }
 }
@@ -642,9 +704,13 @@ unsafe fn each_slot(d: &Dynamic, mut f: impl FnMut(*mut usize, &[u8])) {
 unsafe extern "C" fn patch_object(info: *mut libc::dl_phdr_info, _: usize, data: *mut c_void) -> c_int {
     let Some(d) = dynamic(&*info) else { return 0 };
     let pass = &mut *(data as *mut Pass);
-    each_slot(&d, |at, name| {
-        let Some((target, real)) = hook(name) else { return };
+    each_word(&d, |at, word| {
         let old = *at;
+        let found = match word {
+            Word::Slot(name) => hook(name),
+            Word::Data => hook_at(old),
+        };
+        let Some((target, real)) = found else { return };
         if real == 0 || old == target || old == 0 {
             return;
         }
@@ -656,13 +722,14 @@ unsafe extern "C" fn patch_object(info: *mut libc::dl_phdr_info, _: usize, data:
         // bound yet, which holds its object's PLT code, binds to the agent
         // through the definition's symbol at its first call ([`bind`]).
         if old != real {
-            if defines(old, name) {
+            if let Word::Slot(name) = word
+                && defines(old, name)
+            {
                 pass.foreign += 1;
             }
             return;
         }
-        let in_relro = (d.relro.0..d.relro.1).contains(&(at as usize));
-        if write(at, target, in_relro.then_some(libc::PROT_READ)) {
+        if d.write(at, old, target, word) {
             pass.written += 1;
         } else {
             pass.skipped += 1;
@@ -674,13 +741,15 @@ unsafe extern "C" fn patch_object(info: *mut libc::dl_phdr_info, _: usize, data:
 unsafe extern "C" fn restore_object(info: *mut libc::dl_phdr_info, _: usize, data: *mut c_void) -> c_int {
     let Some(d) = dynamic(&*info) else { return 0 };
     let count = &mut *(data as *mut usize);
-    each_slot(&d, |at, name| {
-        let Some((ours, real)) = hook(name) else { return };
-        if real != 0 && *at == ours {
-            let in_relro = (d.relro.0..d.relro.1).contains(&(at as usize));
-            if write(at, real, in_relro.then_some(libc::PROT_READ)) {
-                *count += 1;
-            }
+    each_word(&d, |at, word| {
+        let old = *at;
+        let found = match word {
+            Word::Slot(name) => hook(name),
+            Word::Data => hook_at(old),
+        };
+        let Some((ours, real)) = found else { return };
+        if real != 0 && old == ours && d.write(at, old, real, word) {
+            *count += 1;
         }
     });
     0
@@ -996,9 +1065,11 @@ struct Rela {
     r_addend: i64,
 }
 
-// The relocations that fill GOT slots.
+// The relocations that fill GOT slots, and those that fill data.
 const GLOB_DAT: u32 = mlv_ebpf_common::arch::native::R_GLOB_DAT;
 const JUMP_SLOT: u32 = mlv_ebpf_common::arch::native::R_JUMP_SLOT;
+const ABS64: u32 = mlv_ebpf_common::arch::native::R_ABS64;
+const COPY: u32 = mlv_ebpf_common::arch::native::R_COPY;
 // ELF's dynamic tags (the libc crate's DT_ names are directory entries').
 const DT_NULL: i64 = 0;
 const DT_PLTRELSZ: i64 = 2;
@@ -1071,6 +1142,16 @@ unsafe fn write(at: *mut usize, value: usize, prot: Option<c_int>) -> bool {
     true
 }
 
+/// Whether the page of the word at `at` can be written. The kernel is asked to
+/// set no bit of the word, and says that it could not (EFAULT) where writing it
+/// would end the program.
+unsafe fn writable(at: *mut usize) -> bool {
+    // The operation, whose operand is 0, and the comparison that comes with it.
+    const SET_NONE: c_int = libc::FUTEX_OP_OR << 28 | libc::FUTEX_OP_CMP_EQ << 24;
+    const CHANGE: c_int = libc::FUTEX_WAKE_OP | libc::FUTEX_PRIVATE_FLAG;
+    libc::syscall(libc::SYS_futex, at, CHANGE, 0usize, 0usize, at, SET_NONE as libc::c_long) >= 0
+}
+
 unsafe fn sys_mprotect(start: usize, len: usize, prot: c_int) -> libc::c_long {
     libc::syscall(libc::SYS_mprotect, start, len, prot as libc::c_long)
 }
@@ -1101,6 +1182,39 @@ mod tests {
             assert_eq!(first_definitions(&[c"mlv_agent_no_such_function", c"malloc"]), [0, in_c]);
             libc::dlclose(c);
         }
+    }
+
+    /// A page that cannot be written is told from one that can, and the kernel
+    /// leaves the word that it is asked about as it is.
+    #[test]
+    fn a_page_that_cannot_be_written_is_told() {
+        const VALUE: usize = 0x5a5a_1234_0000_ffff;
+        // SAFETY: a mapping of the test's own, given back at the end.
+        unsafe {
+            let (read, both) = (libc::PROT_READ, libc::PROT_READ | libc::PROT_WRITE);
+            let private = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+            let page = libc::mmap(core::ptr::null_mut(), page_size(), both, private, -1, 0);
+            assert_ne!(page, libc::MAP_FAILED);
+            let word: *mut usize = page.cast();
+            word.write(VALUE);
+            assert!(writable(word));
+            libc::mprotect(page, page_size(), read);
+            assert!(!writable(word));
+            assert_eq!(word.read(), VALUE);
+            libc::munmap(page, page_size());
+        }
+    }
+
+    /// The functions that stand in for the program's all differ, so a word that
+    /// holds the address of one says which function it stood for.
+    #[test]
+    fn no_two_functions_of_the_agent_share_an_address() {
+        let named = (0..NAMES.len()).map(ours);
+        let mut all: Vec<usize> = named.chain(crate::cxx::trampolines().map(|(ours, _)| ours)).collect();
+        let count = all.len();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), count);
     }
 
     /// The pages taken as read-only for a RELRO segment are those the

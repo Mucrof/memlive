@@ -835,12 +835,11 @@ pub mod agent {
         pub ring_lost: AtomicU64,
 
         // Written by an agent loaded into a running program.
-        /// Global-offset-table slots and symbols the agent could not point
-        /// at itself, their pages read-only and sealed (`mseal`) against
-        /// `mprotect`: calls through them are not traced. How many there
-        /// are now, set after each pass over the loaded objects (falling
-        /// when the program closes a library that held some); memlive
-        /// reports a rise as a loss.
+        /// Global-offset-table slots, words of data and symbols the agent
+        /// could not point at itself, in pages that cannot be written: calls
+        /// through them are not traced. How many there are now, set after
+        /// each pass over the loaded objects (falling when the program closes
+        /// a library that held some); memlive reports a rise as a loss.
         pub skipped_slots: AtomicU32,
         /// Global-offset-table slots of the functions the agent takes over
         /// bound to another definition of the function than the program's

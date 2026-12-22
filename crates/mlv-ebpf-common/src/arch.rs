@@ -72,6 +72,14 @@ pub mod x86_64 {
     /// pointer: they do here, in the ELF standard's variant II.
     pub const TLS_BELOW_THREAD_POINTER: bool = true;
 
+    /// The relocation that writes the address of a symbol into data,
+    /// `R_X86_64_64`.
+    pub const R_ABS64: u32 = 1;
+
+    /// The relocation that copies a variable of a library into the program,
+    /// `R_X86_64_COPY`.
+    pub const R_COPY: u32 = 5;
+
     /// The relocation that fills a global offset table's slot for data,
     /// `R_X86_64_GLOB_DAT`.
     pub const R_GLOB_DAT: u32 = 6;
@@ -148,6 +156,14 @@ pub mod aarch64 {
     /// pointer: here they lie above it, after a header of 16 bytes, in the
     /// ELF standard's variant I.
     pub const TLS_BELOW_THREAD_POINTER: bool = false;
+
+    /// The relocation that writes the address of a symbol into data,
+    /// `R_AARCH64_ABS64`.
+    pub const R_ABS64: u32 = 257;
+
+    /// The relocation that copies a variable of a library into the program,
+    /// `R_AARCH64_COPY`.
+    pub const R_COPY: u32 = 1024;
 
     /// The relocation that fills a global offset table's slot for data,
     /// `R_AARCH64_GLOB_DAT`.
