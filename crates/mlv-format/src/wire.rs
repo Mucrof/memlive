@@ -127,11 +127,12 @@ pub struct Process {
 /// scan at the program's exit, which the collector makes, as events and in the
 /// model, and the heap's peak there; version 22, the search for contents of
 /// memory; version 23, where events are missing from a damaged recording, as
-/// events and in the model.
+/// events and in the model; version 24, the first viewer's go-ahead over a
+/// socket too ([`go_ahead`]).
 /// New fields go into [`Process`], which comes after the version is
 /// checked, not into [`Hello`], whose fields an older or newer viewer must
 /// still decode to find the version.
-pub const VERSION: u32 = 23;
+pub const VERSION: u32 = 24;
 
 /// From the collector to the viewer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -236,11 +237,11 @@ pub enum Request {
     },
 }
 
-/// What a viewer sends first to a collector that it started itself (`serve
-/// --stdio`), once it has read the greeting and speaks the same version. It
-/// is a request about no process and asks for nothing. The collector starts a
-/// program, or attaches to one, only once it has this: a viewer that leaves at
-/// the greeting, being of another version, has then done nothing to it.
+/// What a viewer sends first, once it has read the greeting and speaks the same
+/// version. It is a request about no process and asks for nothing. The collector
+/// starts a program, or attaches to one, only once its first viewer sent this: a
+/// viewer that leaves at the greeting, being of another version, has then done
+/// nothing to the program.
 pub fn go_ahead() -> ToServer {
     ToServer::For { pid: 0, request: Request::Heat { writes: false, accesses: false } }
 }

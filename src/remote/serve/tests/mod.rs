@@ -15,6 +15,7 @@ use super::*;
 use crate::cli::{LaunchArgs, PollArgs, ServeArgs, ServeTarget};
 
 mod ended;
+mod first;
 mod follow;
 mod requests;
 mod stdio;
@@ -38,8 +39,17 @@ fn wait_for<T>(reader: &mut UnixStream, mut f: impl FnMut(ToViewer) -> Option<T>
     }
 }
 
-/// A viewer's connection, whose reads give up after [`PATIENCE`].
+/// The connection of a viewer that goes on past the greeting. Its reads give up
+/// after [`PATIENCE`].
 fn connect(socket: &Path) -> UnixStream {
+    let stream = connect_only(socket);
+    // It fails if serve refused the connection, which shows as it is read.
+    let _ = wire::write_frame(&mut &stream, &wire::go_ahead());
+    stream
+}
+
+/// A connection to serve on which nothing has been sent.
+fn connect_only(socket: &Path) -> UnixStream {
     let deadline = std::time::Instant::now() + PATIENCE;
     let stream = loop {
         std::thread::sleep(Duration::from_millis(20));

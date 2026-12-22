@@ -204,7 +204,12 @@ temporary directory. You can choose another place with `--socket PATH`.
 - When the last viewer quits, `serve` ends too. If it started the program, it
   stops it. With `--stay`, it keeps running until you press Ctrl-C, and a viewer
   can connect again.
-- If you stop `serve` before a viewer connects, the program never starts.
+- If you stop `serve` before a viewer connects, the program never starts. If you
+  watch a running process and it ends before that, `serve` ends too.
+- Only one `serve` can use a socket. A second one with the same `--socket` stops
+  with an error, and the first one keeps running.
+- Both sides need the same version of memlive. If the versions differ, the viewer
+  tells you and quits before memlive has done anything to the program.
 - With `-f`, the viewers also show the child processes.
 - `memlive view --record FILE` records what a viewer shows.
 

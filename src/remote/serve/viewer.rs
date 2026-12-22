@@ -223,6 +223,13 @@ impl Viewer {
         }
     }
 
+    /// Tells the viewer `why` it gets nothing, and lets it go.
+    pub(super) fn turn_away(&self, why: String) {
+        self.answer(&ToViewer::Warning { pid: 0, text: why });
+        self.wait_while(|out| out.answer_bytes > 0);
+        self.leave(None);
+    }
+
     /// Lets the viewer go: its connection is shut down, which ends its
     /// writer and its reader, and what waited for it is dropped. With
     /// `why`, serve says so.

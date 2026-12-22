@@ -17,15 +17,8 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use mlv_format::wire::{self, ToServer};
-
-use crate::remote::serve::viewer::Viewer;
-use crate::remote::serve::{INTERRUPTED, hello};
 
 /// Serve's standard input and output, which carry the wire.
 pub(super) struct Wire {
@@ -74,7 +67,7 @@ impl Wire {
     /// join to standard input and output. Unlike those, it can be shut down,
     /// which ends a read or a write that waits: so serve lets a viewer go that
     /// reads nothing.
-    fn connect(self) -> io::Result<UnixStream> {
+    pub(super) fn connect(self) -> io::Result<UnixStream> {
         let (ours, theirs) = UnixStream::pair()?;
         let Wire { input, output } = self;
         let requests = theirs.try_clone()?;
@@ -87,50 +80,6 @@ impl Wire {
             let _ = theirs.shutdown(Shutdown::Both);
         })?;
         Ok(ours)
-    }
-
-    /// Greets the viewer and waits for its go-ahead (see [`wire::go_ahead`]).
-    /// Nothing has been done to the program until then.
-    pub(super) fn greet(self, follows: bool) -> Result<Greeted> {
-        let stream = self.connect().context("cannot create the viewer's connection")?;
-        let viewer = Viewer::start(&stream, None)?;
-        viewer.answer(&hello(follows, 1));
-        stream.set_read_timeout(Some(Duration::from_millis(100)))?;
-        let first = wire::read_request(&mut UntilTold(&stream));
-        stream.set_read_timeout(None)?;
-        match first {
-            Ok(first) => Ok(Greeted::Viewer { viewer, stream, first }),
-            Err(_) if INTERRUPTED.load(Ordering::Relaxed) => Ok(Greeted::Interrupted),
-            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                bail!("the data on standard input is not from `memlive view` ({e})")
-            }
-            Err(_) => Ok(Greeted::Left),
-        }
-    }
-}
-
-/// What came of the greeting.
-pub(super) enum Greeted {
-    /// The viewer goes on, with its first request.
-    Viewer { viewer: Arc<Viewer>, stream: UnixStream, first: ToServer },
-    /// It left.
-    Left,
-    /// Serve was told to stop meanwhile.
-    Interrupted,
-}
-
-/// A viewer's connection, read until serve is told to stop. It must have a
-/// read timeout, at which that is looked at.
-struct UntilTold<'a>(&'a UnixStream);
-
-impl Read for UntilTold<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        loop {
-            match self.0.read(buf) {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock && !INTERRUPTED.load(Ordering::Relaxed) => {}
-                read => return read,
-            }
-        }
     }
 }
 

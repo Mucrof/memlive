@@ -4,9 +4,7 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::os::unix::fs::FileTypeExt;
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,16 +16,19 @@ use mlv_proc::target;
 use mlv_tui::TargetSummary;
 
 use crate::cli::{LaunchArgs, PollArgs, ServeArgs};
-use crate::collectors::{Collectors, ProgramIo, launched_summary, prepare_launch, summary};
+use crate::collectors::{Collectors, Launch, ProgramIo, launched_summary, prepare_launch, summary};
 use crate::family::Family;
 use crate::monotonic_ns;
+use crate::remote::serve::first::{first_to_connect, greet};
 use crate::remote::serve::process::{ANOTHER_USER, Process, refuse};
-use crate::remote::serve::stdio::{Greeted, Wire};
+use crate::remote::serve::socket::{Socket, admitted, listen};
+use crate::remote::serve::stdio::Wire;
 use crate::remote::serve::viewer::Viewer;
 use crate::remote::{default_socket, lock};
-use crate::rewind::invoking_user;
 
+mod first;
 mod process;
+mod socket;
 mod stdio;
 #[cfg(test)]
 mod tests;
@@ -349,112 +350,20 @@ impl Server {
     }
 }
 
-/// Listens at `path`, for the user memlive works for: under sudo the socket
-/// is made with that user's file-system identity, so that it is theirs and
-/// made only where they may write, and with a umask that leaves it readable and
-/// writable by its owner alone from the start, with no `chmod` after `bind`,
-/// which a link put at the path meanwhile would redirect. A socket left by an
-/// earlier `serve` is replaced; nothing else is.
-fn listen(path: &Path) -> std::io::Result<UnixListener> {
-    mlv_format::output::as_owner(invoking_user(), || {
-        if let Ok(m) = std::fs::symlink_metadata(path) {
-            if !m.file_type().is_socket() {
-                return Err(std::io::Error::other(format!("{} already exists and is not a socket", path.display())));
-            }
-            std::fs::remove_file(path)?;
-        }
-        // SAFETY: umask only swaps the process's mask, put back at once.
-        // Files other threads make meanwhile are private too.
-        let mask = unsafe { libc::umask(0o177) };
-        let bound = UnixListener::bind(path);
-        // SAFETY: as above.
-        unsafe { libc::umask(mask) };
-        bound
-    })
-}
-
-/// Whether the peer of `stream` may view: the user memlive works for (who
-/// ran sudo, or who runs serve) and root, by the user ID the kernel gives
-/// for the process that connected (`SO_PEERCRED`). The socket is theirs
-/// alone already; this holds even if its mode were changed. Gives the pid
-/// of that process.
-fn admitted(stream: &UnixStream) -> Result<u32, String> {
-    use std::os::fd::AsRawFd;
-    // SAFETY: ucred is plain data, which getsockopt fills.
-    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: our own socket, an out-parameter of the size given.
-    let status = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut cred as *mut libc::ucred).cast(),
-            &mut len,
-        )
-    };
-    if status != 0 {
-        return Err(format!(
-            "refused a viewer, because memlive serve could not find out who runs it ({})",
-            std::io::Error::last_os_error()
-        ));
-    }
-    // SAFETY: geteuid has no preconditions.
-    let user = invoking_user().map_or_else(|| unsafe { libc::geteuid() }, |(uid, _)| uid);
-    if cred.uid == user || cred.uid == 0 {
-        Ok(cred.pid as u32)
-    } else {
-        Err(format!("refused a viewer of user {} (pid {}): only user {user} and root can connect", cred.uid, cred.pid))
-    }
-}
-
-/// The first viewer, at whose coming collection starts.
-enum First {
-    /// It connected to the socket, from process `peer`.
-    Connected { stream: UnixStream, peer: u32 },
-    /// It started serve, and was greeted: `first` is what it asked first.
-    Greeted { viewer: Arc<Viewer>, stream: UnixStream, first: ToServer },
-}
-
-/// Waits for the first viewer admitted to connect, with the process it
-/// connects from; None once serve is told to stop.
-fn first_to_connect(listener: &UnixListener) -> Result<Option<(UnixStream, u32)>> {
-    listener.set_nonblocking(true)?;
-    loop {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                let _ = stream.set_nonblocking(false);
-                match admitted(&stream) {
-                    Ok(peer) => return Ok(Some((stream, peer))),
-                    Err(why) => say!("{why}"),
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if INTERRUPTED.load(Ordering::Relaxed) {
-                    return Ok(None);
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Err(e) => return Err(e).context("cannot wait for a viewer"),
-        }
-    }
-}
-
-/// Welcomes the viewers that connect to `listener`, which does not wait, as
-/// long as `accepting` holds.
+/// Welcomes the viewers that connect to `socket`, as long as `accepting` holds.
+/// The socket's file goes at the end.
 fn accept_more(
     server: &Arc<Server>,
-    listener: UnixListener,
+    socket: Socket,
     accepting: &Arc<AtomicBool>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     let (server, accepting) = (server.clone(), accepting.clone());
     std::thread::Builder::new().name("mlv-serve-accept".into()).spawn(move || {
         while accepting.load(Ordering::Relaxed) {
-            let Ok((stream, _)) = listener.accept() else {
+            let Ok(Some(stream)) = socket.accept() else {
                 std::thread::sleep(Duration::from_millis(100));
                 continue;
             };
-            let _ = stream.set_nonblocking(false);
             match admitted(&stream) {
                 Err(why) => say!("{why}"),
                 Ok(peer) => {
@@ -467,9 +376,32 @@ fn accept_more(
     })
 }
 
-/// Removes serve's socket at `path`.
-fn forget(path: &Path) {
-    let _ = mlv_format::output::as_owner(invoking_user(), || std::fs::remove_file(path));
+/// Starts to collect from the process that `pin` holds, for the first viewer.
+fn collect(
+    pin: &target::Pin,
+    poll: &PollArgs,
+    target: &mut TargetSummary,
+    launch: Option<Launch>,
+    family: Option<&Arc<Family>>,
+) -> Result<Collectors> {
+    let pid = pin.pid();
+    // Ended while serve waited for its first viewer, the process may have given
+    // its pid to another, root's maybe, which collecting by the pid would stop
+    // for a heap walk, and load the agent into: nothing starts.
+    if pin.ended() {
+        bail!("process {pid} ended before memlive could collect anything");
+    }
+    // Nor for one that came to run as another user meanwhile, which its own may
+    // not read.
+    if pin.changed_owner() {
+        bail!("process {pid} changed to another user before memlive could collect anything: {ANOTHER_USER}");
+    }
+    let c = Collectors::start(pid, poll, target, launch, false, family, None)?;
+    if !pin.holds() {
+        c.stop();
+        bail!("process {pid} ended before memlive could collect anything");
+    }
+    Ok(c)
 }
 
 /// `memlive serve`: collects for the viewers that connect to the socket of
@@ -524,21 +456,27 @@ fn serve_on(wire: Option<Wire>, what: Served, poll: &PollArgs, args: ServeArgs) 
         false => "nothing was collected".into(),
     };
     let (first, socket) = match wire {
-        Some(wire) => match wire.greet(follow_forks)? {
-            Greeted::Viewer { viewer, stream, first } => (First::Greeted { viewer, stream, first }, None),
-            left => {
-                let why = if matches!(left, Greeted::Left) {
-                    "the viewer left before anything started"
-                } else {
-                    "interrupted"
-                };
-                say!("{why}; {untouched}");
-                return Ok(());
+        Some(wire) => {
+            let stream = wire.connect().context("cannot create the viewer's connection")?;
+            let told_to_stop = || INTERRUPTED.load(Ordering::Relaxed);
+            match greet(stream, None, follow_forks, || !told_to_stop()) {
+                Ok(first) => (first, None),
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    bail!("the data on standard input is not from `memlive view` ({e})")
+                }
+                Err(_) => {
+                    let why = match told_to_stop() {
+                        true => "interrupted",
+                        false => "the viewer left before anything started",
+                    };
+                    say!("{why}; {untouched}");
+                    return Ok(());
+                }
             }
-        },
+        }
         None => {
             let path = socket.unwrap_or_else(|| default_socket(pid));
-            let listener = listen(&path).with_context(|| format!("cannot listen on {}", path.display()))?;
+            let socket = listen(&path).with_context(|| format!("cannot listen on {}", path.display()))?;
             if started {
                 say!(
                     "memlive starts {} in this terminal as soon as a viewer connects. In another terminal, run:\n  \
@@ -553,12 +491,11 @@ fn serve_on(wire: Option<Wire>, what: Served, poll: &PollArgs, args: ServeArgs) 
                     path.display()
                 );
             }
-            let Some((stream, peer)) = first_to_connect(&listener)? else {
-                forget(&path);
+            let Some(first) = first_to_connect(&socket, &pin, follow_forks)? else {
                 say!("interrupted before a viewer connected; {untouched}");
                 return Ok(());
             };
-            (First::Connected { stream, peer }, Some((listener, path)))
+            (first, Some(socket))
         }
     };
 
@@ -570,22 +507,16 @@ fn serve_on(wire: Option<Wire>, what: Served, poll: &PollArgs, args: ServeArgs) 
     let terminal = on_terminal.then(saved_terminal).flatten();
     // With -f, the tracer and the agent follow children from their fork.
     let family = follow_forks.then(|| Arc::new(Family::default()));
-    // Ended while serve waited for its first viewer, the process may have given
-    // its pid to another, root's maybe, which collecting by the pid would stop
-    // for a heap walk, and load the agent into: nothing starts.
-    if pin.ended() {
-        bail!("process {pid} ended before memlive could collect anything");
-    }
-    // Nor for one that came to run as another user meanwhile, which its own may
-    // not read.
-    if pin.changed_owner() {
-        bail!("process {pid} changed to another user before memlive could collect anything: {ANOTHER_USER}");
-    }
-    let c = Collectors::start(pid, poll, &mut target, launch, false, family.as_ref(), None)?;
-    if !pin.holds() {
-        c.stop();
-        bail!("process {pid} ended before memlive could collect anything");
-    }
+    let c = match collect(&pin, poll, &mut target, launch, family.as_ref()) {
+        Ok(c) => c,
+        Err(e) => {
+            // The viewer that started serve shows what serve prints.
+            if socket.is_some() {
+                first.viewer.turn_away(format!("{e:#}"));
+            }
+            return Err(e);
+        }
+    };
     let server = Arc::new(Server {
         poll: poll.clone(),
         family,
@@ -602,23 +533,15 @@ fn serve_on(wire: Option<Wire>, what: Served, poll: &PollArgs, args: ServeArgs) 
     // that comes later does: the stream's thread may apply them first.
     let mut welcomed = Ok(());
     let main = Process::spawn(&server, c, target.clone(), pin, Model::default(), false, || {
-        welcomed = match first {
-            First::Connected { stream, peer } => server.welcome(stream, peer),
-            First::Greeted { viewer, stream, first } => {
-                let processes = lock(&server.processes).clone();
-                server.admit(viewer, stream, &processes, Some(first))
-            }
-        };
+        let processes = lock(&server.processes).clone();
+        welcomed = server.admit(first.viewer, first.stream, &processes, Some(first.asked));
     })?;
     if let Err(e) = welcomed {
         say!("{}", mlv_core::text::printable_lines(&format!("{e:#}")));
     }
     // Later viewers, a second one or one that comes back.
     let accepting = Arc::new(AtomicBool::new(true));
-    let (acceptor, path) = match socket {
-        Some((listener, path)) => (Some(accept_more(&server, listener, &accepting)?), Some(path)),
-        None => (None, None),
-    };
+    let acceptor = socket.map(|socket| accept_more(&server, socket, &accepting)).transpose()?;
     // Until the last viewer goes away (or, once a program serve started
     // has ended, until Ctrl-C; with --stay, until Ctrl-C only).
     while !INTERRUPTED.load(Ordering::Relaxed) && (stay || server.connected() > 0) {
@@ -637,9 +560,6 @@ fn serve_on(wire: Option<Wire>, what: Served, poll: &PollArgs, args: ServeArgs) 
     accepting.store(false, Ordering::Relaxed);
     if let Some(acceptor) = acceptor {
         let _ = acceptor.join();
-    }
-    if let Some(path) = path {
-        forget(&path);
     }
     // Without waiting for any viewer: one that reads nothing holds no lock
     // this takes (see `Viewer`).

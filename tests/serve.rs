@@ -2,9 +2,9 @@
 //! nothing. The failure this guards against: the viewer's stream waits for it
 //! under a lock that ending serve takes too, and serve goes on for as long as
 //! the viewer stays connected. Here serve starts a program that allocates in a
-//! loop, which the preload agent traces without root, a viewer connects and
-//! reads nothing, and SIGTERM ends serve and the program well before serve
-//! would let that viewer go by itself. Told before its first viewer, serve
+//! loop, which the preload agent traces without root, a viewer connects, asks
+//! for the program and reads nothing, and SIGTERM ends serve and the program
+//! well before serve would let that viewer go by itself. Told before its first viewer, serve
 //! stops at once, and the program it holds never runs.
 #![cfg(feature = "collect")]
 
@@ -13,6 +13,7 @@ use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use mlv_format::wire;
 use mlv_testkit::{Need, is_root, skip};
 
 /// Serve, and the program it started, killed when dropped (a test that
@@ -85,13 +86,14 @@ fn serve_ends_on_sigterm_while_a_viewer_reads_nothing() {
     let mut s = Serve { serve, program: Vec::new() };
     let deadline = Instant::now() + Duration::from_secs(60);
     // The viewer, which starts the program and reads nothing.
-    let viewer = loop {
+    let mut viewer = loop {
         if let Ok(viewer) = UnixStream::connect(&socket) {
             break viewer;
         }
         assert!(Instant::now() < deadline, "serve never listened");
         std::thread::sleep(Duration::from_millis(20));
     };
+    wire::write_frame(&mut viewer, &wire::go_ahead()).unwrap();
     while s.program.is_empty() {
         s.program = children(s.serve.id());
         assert!(Instant::now() < deadline, "serve started no program");
@@ -247,9 +249,10 @@ impl Drop for Successor {
 /// `sudo memlive serve PID` holds the process from its start, and waits
 /// for a first viewer before it collects anything. Should the process end
 /// meanwhile, and its pid go to another process, root's here, serve starts
-/// nothing for that one when the viewer connects: it neither stops it to
-/// walk its heap nor, with `--alloc-via agent`, loads the agent into it. As
-/// root only.
+/// nothing for that one, also if a viewer is there already as serve sees the
+/// end: it neither stops it to walk its heap nor, with `--alloc-via agent`,
+/// loads the agent into it. Serve is stopped (SIGSTOP) here until both have
+/// happened. As root only.
 #[test]
 fn serve_collects_nothing_of_a_process_given_the_pid_before_the_first_viewer() {
     if !is_root() {
@@ -279,12 +282,19 @@ fn serve_collects_nothing_of_a_process_given_the_pid_before_the_first_viewer() {
             assert!(Instant::now() < deadline, "serve never listened");
             std::thread::sleep(Duration::from_millis(20));
         }
-        // The program ends, its parent reaps it, and the pid goes to root's
-        // process before anyone views.
+        // The program ends, its parent reaps it, the pid goes to root's
+        // process, and a viewer connects, before serve sees any of it.
+        let signal = |signal| {
+            // SAFETY: plain signal delivery to the serve this test started.
+            assert_eq!(unsafe { libc::kill(s.serve.id() as libc::pid_t, signal) }, 0);
+        };
+        signal(libc::SIGSTOP);
         target.kill().unwrap();
         target.wait().unwrap();
         let successor = Successor::start(pid);
-        let viewer = UnixStream::connect(&socket).expect("connecting to serve");
+        let mut viewer = UnixStream::connect(&socket).expect("connecting to serve");
+        wire::write_frame(&mut viewer, &wire::go_ahead()).unwrap();
+        signal(libc::SIGCONT);
         // Whatever serve stops shows a tracer in its status, and the agent
         // shows in its mappings.
         let watched = Instant::now() + Duration::from_secs(3);
@@ -322,7 +332,7 @@ fn serve_collects_nothing_of_a_process_given_the_pid_before_the_first_viewer() {
 /// made before is refused after, saying why. As root only.
 #[test]
 fn serve_reads_nothing_of_a_process_that_came_to_run_as_another_user() {
-    use mlv_format::wire::{self, Reply, Request, ToServer, ToViewer};
+    use mlv_format::wire::{Reply, Request, ToServer, ToViewer};
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::process::CommandExt;
     if !is_root() {

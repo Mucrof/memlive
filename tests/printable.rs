@@ -12,6 +12,8 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
+use mlv_format::wire;
+
 const MEMLIVE: &str = env!("CARGO_BIN_EXE_memlive");
 
 /// OSC 0 with a new title: as the name of the program's file, it is the
@@ -128,12 +130,13 @@ fn serve_prints_the_program_escaped() {
     });
     // A viewer, which serve waits for before it starts the program, and
     // which takes what serve sends until it goes.
-    let viewer = (0..250)
+    let mut viewer = (0..250)
         .find_map(|_| {
             std::thread::sleep(Duration::from_millis(20));
             UnixStream::connect(&socket).ok()
         })
         .expect("serve listens");
+    wire::write_frame(&mut viewer, &wire::go_ahead()).unwrap();
     let mut reader = viewer.try_clone().unwrap();
     let drain = std::thread::spawn(move || std::io::copy(&mut reader, &mut std::io::sink()));
     let mut printed = Vec::new();

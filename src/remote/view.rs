@@ -432,10 +432,8 @@ pub fn view(serve: Reached, record: Option<PathBuf>, no_dvr: bool, rewind_limit:
     // from ours by this much.
     let offset = hello.monotonic_ns as i128 - monotonic_ns() as i128;
     let mut reader = stream.try_clone()?;
-    if carrier.is_some() {
-        // One that is gone already shows as the next frame is read.
-        let _ = wire::write_frame(&mut &stream, &wire::go_ahead());
-    }
+    // A collector that is gone already shows as the next frame is read.
+    let _ = wire::write_frame(&mut &stream, &wire::go_ahead());
     // The processes served now, the target first, each with its stream.
     // The collector joins this viewer to each in turn, so the stream of a
     // process joined first can send frames before the next process is
@@ -455,6 +453,8 @@ pub fn view(serve: Reached, record: Option<PathBuf>, no_dvr: bool, rewind_limit:
                 initial.push((p, rx));
             }
             frame @ (ToViewer::Events { .. } | ToViewer::Warning { .. }) if !initial.is_empty() => early.push(frame),
+            // It could not collect, and says why.
+            ToViewer::Warning { text, .. } => bail!("{}", mlv_core::text::printable(&text)),
             _ => bail!("memlive serve did not say which process it collects from"),
         }
     }
