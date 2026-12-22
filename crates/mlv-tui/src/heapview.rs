@@ -5,12 +5,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use mlv_core::Model;
 use mlv_core::arena::ArenaId;
 use mlv_core::chunks::ArenaUse;
 use mlv_core::heap::{
     Allocation, FastMap, Heap, HeapError, HeapErrorKind, HeldBy, Lifetimes, StackId, holding_thread, stackless,
 };
+use mlv_core::walk::MallocReport;
+use mlv_core::{Model, Vma};
 
 use crate::history::Trend;
 use mlv_core::site::SiteRule;
@@ -42,6 +43,28 @@ pub fn site_name(heap: &Heap, stack: StackId) -> String {
 }
 
 pub use mlv_core::heap::untraced;
+
+/// The program that the process runs, and since when, if memlive does not trace
+/// its allocations: one that it executed, and that the agent is not in. The
+/// figures of the heap are then those of the program before. With eBPF, tracing
+/// starts anew at the very time of an exec.
+pub fn untraced_program(model: &Model) -> Option<&(u64, Arc<str>)> {
+    let (since, execs) = (model.heap().since_ns?, model.execs());
+    let by_ebpf = execs.iter().any(|(at, _)| *at == since);
+    execs.last().filter(|(at, _)| *at > since && !by_ebpf && !model.vmas().any(Vma::is_the_agents))
+}
+
+/// Whether memlive traces the allocations of the program that the process runs.
+pub fn is_traced(model: &Model) -> bool {
+    model.heap().since_ns.is_some() && untraced_program(model).is_none()
+}
+
+/// What the latest heap walk read of malloc's records: none where it walked the
+/// heap of the program before an [`untraced_program`].
+pub fn malloc_report(model: &Model) -> Option<&Arc<MallocReport>> {
+    let since = untraced_program(model).map(|(at, _)| *at);
+    model.heap().malloc.as_ref().filter(|report| since.is_none_or(|at| report.ts_ns > at))
+}
 
 /// Who holds a block, as the map colors cells: its site, by an index into
 /// the names a [`Holders`] keeps, or its thread.
@@ -1027,6 +1050,45 @@ mod tests {
             })
             .collect();
         assert_eq!(kinds, ["make_buffer(int)", "init < main false", "worker < main true", "make_vector()"]);
+    }
+
+    /// Tracing goes on in the next program where the agent is in that one too, and
+    /// with eBPF. The poller may report an exec a second time, with a name that
+    /// the program gave itself since.
+    #[test]
+    fn only_a_program_without_the_agent_is_not_traced() {
+        let exec = |name: &str| Body::Exec { name: name.into() };
+        let events = |list: Vec<(u64, Body)>| {
+            let mut m = Model::default();
+            list.into_iter().for_each(|(ts_ns, body)| m.apply(Event::new(ts_ns, Source::Agent, body)));
+            untraced_program(&m).map(|(at, name)| (*at, name.to_string()))
+        };
+        let from_start = || Body::HeapTraced { from_start: true };
+        let rings = || {
+            let perms = mlv_core::Perms::parse("rw-s").unwrap();
+            let name: Arc<str> = "/memfd:memlive-agent-rings (deleted)".into();
+            let kind = mlv_core::vma::classify(perms, 1, Some(&name));
+            Body::map(Vma {
+                start: 0x1000,
+                end: 0x2000,
+                perms,
+                offset: 0,
+                dev: (0, 1),
+                inode: 1,
+                kind,
+                name: Some(name),
+            })
+        };
+        assert_eq!(events(vec![(1, exec("static"))]), None, "nothing was traced before");
+        let gone = || Body::Unmap { start: 0x1000, len: 0x1000, stack: mlv_core::heap::NO_STACK };
+        let first = || vec![(1, rings()), (2, from_start())];
+        let then = |more: Vec<(u64, Body)>| events(first().into_iter().chain(more).collect());
+        assert_eq!(then(vec![]), None);
+        assert_eq!(then(vec![(5, exec("static")), (6, gone())]), Some((5, "static".into())));
+        assert_eq!(then(vec![(5, exec("dynamic")), (6, gone()), (7, rings()), (8, from_start())]), None);
+        assert_eq!(then(vec![(5, gone()), (6, rings()), (7, from_start()), (8, exec("dynamic"))]), None, "seen late");
+        let ebpf = vec![(2, from_start()), (5, exec("server")), (5, from_start()), (9, exec("main-loop"))];
+        assert_eq!(events(ebpf), None);
     }
 
     /// A path cut at the frames kept ends in "…": it stays apart from a path

@@ -18,6 +18,7 @@ use mlv_format::biography::{self, Biography};
 
 use crate::app::playback::tell;
 use crate::app::{App, HEX_ROW_BYTES, Tab};
+use crate::heapview::untraced_program;
 use crate::history::Mode;
 
 /// An address range's biography, being read from the recording or read.
@@ -258,8 +259,12 @@ impl App {
     /// Whether the model shown knows any of the program's blocks: from the calls
     /// that made them, or from a walk of the heap.
     pub(crate) fn knows_blocks(&self) -> bool {
-        let heap = self.view().heap();
-        heap.since_ns.is_some() || heap.last_walk.is_some()
+        let walk = self.view().heap().last_walk;
+        match untraced_program(self.view()) {
+            // The calls made the blocks of the program before.
+            Some((since, _)) => walk.is_some_and(|walk| walk.ts_ns > *since),
+            None => self.view().heap().since_ns.is_some() || walk.is_some(),
+        }
     }
 
     /// Which of the program's blocks the model shown does not know, and why, in
@@ -272,9 +277,7 @@ impl App {
             );
         }
         if !self.knows_blocks() {
-            return Some(
-                "memlive does not know the program's blocks, because it is not tracing allocations in this session",
-            );
+            return Some("memlive does not know the program's blocks, because it is not tracing its allocations");
         }
         (!heap.all_known() && heap.last_walk.is_none())
             .then_some("memlive does not know the blocks from before tracing started (W: walk the heap to find them)")

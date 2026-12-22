@@ -10,6 +10,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::app::App;
+use crate::heapview::malloc_report;
 use crate::lists::List;
 use crate::ui::corefile::NOT_WALKED;
 use crate::ui::fit::{cuts_a_number, indented, joined};
@@ -70,7 +71,7 @@ pub(crate) fn start_of(a: &WalkedArena) -> u64 {
 /// debugging it.
 pub(super) fn draw_malloc(f: &mut Frame, area: Rect, app: &mut App) {
     let size = |b: u64| format_size_short(b);
-    let Some(report) = app.view().heap().malloc.clone() else {
+    let Some(report) = malloc_report(app.view()).cloned() else {
         let why = if app.core.is_some() {
             NOT_WALKED
         } else if app.replay {

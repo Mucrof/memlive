@@ -105,7 +105,7 @@ impl App {
 
     /// Where the arena selected in the Malloc tab starts.
     pub(super) fn selected_arena(&self) -> Option<u64> {
-        let report = self.view().heap().malloc.as_ref()?;
+        let report = heapview::malloc_report(self.view())?;
         let arenas = in_order(report);
         match self.malloc.chosen.thing(self.malloc.selected) {
             Some(start) => arenas.iter().map(|a| start_of(a)).find(|a| a == start),

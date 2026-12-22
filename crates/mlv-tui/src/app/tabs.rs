@@ -318,8 +318,12 @@ impl App {
     }
 
     /// The lines of the Sites tab as they are drawn, each site with its trend at
-    /// the playhead.
+    /// the playhead. None of a program whose allocations are not traced: the heap
+    /// has the sites of the one before.
     pub fn sites_lines(&self) -> Vec<SitesLine> {
+        if heapview::untraced_program(self.view()).is_some() {
+            return Vec::new();
+        }
         let trends = self.timeline.site_trends(self.playhead());
         let open = self.sites.open.as_deref();
         heapview::sites_lines_with(self.view().heap(), self.diff.as_ref(), self.sites.sort, open, Some(&trends))

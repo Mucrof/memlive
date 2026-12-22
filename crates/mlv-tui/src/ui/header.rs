@@ -12,6 +12,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::app::{App, stop_name};
+use crate::heapview::is_traced;
 use crate::history::Mode;
 use crate::spots::Spot;
 use crate::ui::fit::{Part, drop_to_fit, numbers_whole};
@@ -140,7 +141,7 @@ fn second_line(app: &App, width: u16) -> (Line<'static>, Line<'static>) {
     part(0, marked_layers(app));
     // While allocations are traced: the live heap, the calls a second, and
     // what tracing them costs the program.
-    if app.view().heap().since_ns.is_some() {
+    if is_traced(app.view()) {
         let t = app.view().heap().total();
         part(
             1,

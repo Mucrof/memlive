@@ -8,6 +8,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::Paragraph;
 
 use crate::app::{App, Tab};
+use crate::heapview::untraced_program;
 use crate::messages::missing_events;
 use crate::ui::fit::wrapped;
 use crate::ui::{corefile, table_block};
@@ -44,12 +45,15 @@ fn session_lines(app: &App) -> Vec<Line<'static>> {
     let heap = app.view().heap();
     lines.push(field(
         "allocations",
-        match heap.since_ns {
-            Some(since) => format!("traced since {}", rel(since)),
-            None if ledger.notes().is_empty() => {
+        match (heap.since_ns, untraced_program(app.view())) {
+            (_, Some((at, name))) => {
+                format!("not traced since the program executed {name} at {} (see the messages below)", rel(*at))
+            }
+            (Some(since), None) => format!("traced since {}", rel(since)),
+            (None, None) if ledger.notes().is_empty() => {
                 "not traced. memlive can trace them only if it starts the program, or as root".to_string()
             }
-            None => "not traced (see the messages below)".to_string(),
+            (None, None) => "not traced (see the messages below)".to_string(),
         },
     ));
     let skip = app.view().site_rule().added();

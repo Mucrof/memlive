@@ -158,7 +158,7 @@ pub(super) fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
 
 /// What the `?` of the columns about blocks stand for.
 fn untraced_line(app: &App) -> Line<'static> {
-    let why = " ? is not known: memlive is not tracing allocations in this session, and the Help tab says why";
+    let why = " ? is not known: memlive is not tracing the program's allocations, and the Help tab says why";
     let can_walk = app.walker.is_some() && app.following();
     let walk = if can_walk { ". W: walk the heap to find its blocks" } else { "" };
     Line::styled(format!("{why}{walk}"), Style::new().fg(Color::White))

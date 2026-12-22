@@ -1294,7 +1294,7 @@ fn an_untraced_session_says_what_it_does_not_know() {
     for w in [80, 120, 250] {
         let shown = screen(&mut app, Tab::Stats, w);
         assert!(shown.contains("stats · memlive does not know the program's blocks"), "{shown}");
-        assert!(shown.contains("? is not known: memlive is not tracing allocations in this session"), "{shown}");
+        assert!(shown.contains("? is not known: memlive is not tracing the program's allocations"), "{shown}");
         assert!(!shown.contains("W: walk the heap"), "there is no walker: {shown}");
         assert!(!shown.contains(" 0 blocks") && !shown.contains(" * "), "{shown}");
         // What it uses and has in RAM is known, where there is a column for it.
@@ -1315,7 +1315,7 @@ fn an_untraced_session_says_what_it_does_not_know() {
         app.handle_key(key(KeyCode::Enter));
         app.status().unwrap_or_default().to_string()
     };
-    let why = "memlive does not know the program's blocks, because it is not tracing allocations in this session";
+    let why = "memlive does not know the program's blocks, because it is not tracing its allocations";
     assert_eq!(said(&mut app, "/make_node"), format!("no mapping or thread matches make_node. {why}"));
     screen(&mut app, Tab::Map, 120);
     app.handle_key(key(KeyCode::Char('}')));
@@ -1333,6 +1333,65 @@ fn an_untraced_session_says_what_it_does_not_know() {
     assert_eq!(said(&mut app, "/make_node"), "nothing matches make_node");
     let shown = screen(&mut app, Tab::Stats, 120);
     assert!(!shown.contains(" * "), "no arena has a star: {shown}");
+}
+
+/// Once the program executed one that the agent is not in, no figure of the heap
+/// before is shown as the new program's.
+#[test]
+fn a_heap_is_not_taken_for_that_of_the_next_program() {
+    use mlv_core::walk::HeapWalk;
+    let heap = (0x5555_0000, 0x5557_1000, "rw-p", "[heap]");
+    let agent = (0x7000_0000, 0x7000_1000, "rw-s", "/memfd:memlive-agent-rings (deleted)");
+    let mut app = app_with_mappings(&[heap, agent]);
+    let screen = |app: &mut App, tab: Tab| {
+        app.tab = tab;
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 50)).unwrap();
+        term.draw(|f| crate::ui::draw(f, app)).unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..50).map(|y| (0..160).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n").collect::<String>()
+    };
+    let at = |s: u64, src, body| Event::new(s * 1_000_000_000, src, body);
+    app.ingest(Message::Events(vec![
+        at(1, Source::Agent, Body::HeapTraced { from_start: true }),
+        at(2, Source::Agent, Body::Alloc { addr: 0x5555_0100, size: 4096, stack: 0 }),
+        at(3, Source::Walker, Body::HeapWalk(Arc::new(HeapWalk { glibc: "2.43".into(), ..HeapWalk::default() }))),
+    ]));
+    assert!(screen(&mut app, Tab::Map).contains("heap 4K in 1 block"));
+    assert!(screen(&mut app, Tab::Malloc).contains("glibc 2.43 · heap walk at +"));
+    assert!(!screen(&mut app, Tab::Stats).contains("is not known"));
+    assert!(screen(&mut app, Tab::Sites).contains("(no call stack)"));
+    assert!(screen(&mut app, Tab::Help).contains("traced since +"));
+    let unmap = |(start, end, ..): (u64, u64, &str, &str)| Body::Unmap { start, len: end - start, stack: 0 };
+    let perms = Perms::parse("rw-p").unwrap();
+    let new = Vma {
+        start: 0x40_0000,
+        end: 0x42_1000,
+        perms,
+        offset: 0,
+        dev: (0, 0),
+        inode: 0,
+        kind: classify(perms, 0, Some("[heap]")),
+        name: Some("[heap]".into()),
+    };
+    app.ingest(Message::Events(vec![
+        at(4, Source::ProcPoll, Body::Exec { name: "static".into() }),
+        at(4, Source::Reconcile, unmap(heap)),
+        at(4, Source::Reconcile, unmap(agent)),
+        at(4, Source::Reconcile, Body::map(new)),
+    ]));
+    let map = screen(&mut app, Tab::Map);
+    assert!(!map.contains(" in 0 blocks") && !map.contains(" in 1 block"), "{map}");
+    let stats = screen(&mut app, Tab::Stats);
+    assert!(stats.contains("? is not known: memlive is not tracing the program's allocations"), "{stats}");
+    let sites = screen(&mut app, Tab::Sites);
+    assert!(sites.contains("The program executed static at +"), "{sites}");
+    assert!(!sites.contains("(no call stack)"), "{sites}");
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!((app.tab, app.status()), (Tab::Sites, Some("this list is empty")));
+    let malloc = screen(&mut app, Tab::Malloc);
+    assert!(malloc.contains("No heap walk yet."), "{malloc}");
+    let help = screen(&mut app, Tab::Help);
+    assert!(help.contains("not traced since the program executed static at +"), "{help}");
 }
 
 /// What changed the watched cell is told as it happens, with what the model knew

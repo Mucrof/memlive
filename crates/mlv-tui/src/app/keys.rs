@@ -143,7 +143,7 @@ impl App {
                 Tab::Stats => self.unbound(key),
                 Tab::Malloc if !is_scroll_key(key) => self.unbound(key),
                 Tab::Malloc => {
-                    let n = self.view().heap().malloc.as_ref().map_or(0, |m| m.arenas.len());
+                    let n = heapview::malloc_report(self.view()).map_or(0, |m| m.arenas.len());
                     let to = list_nav(key, self.malloc.selected, n, self.grid.rows_visible as usize);
                     self.choose_row(List::Arenas, to);
                 }

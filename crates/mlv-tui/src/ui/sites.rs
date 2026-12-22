@@ -10,9 +10,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::app::{App, Order, SitesThing};
-use crate::heapview::{SiteSort, SitesLine, Solo, lifetime_range, site_name, temporary_percent};
+use crate::heapview::{SiteSort, SitesLine, Solo, lifetime_range, site_name, temporary_percent, untraced_program};
 use crate::history::Trend;
-use crate::lists::List;
+use crate::lists::{Chosen, List};
 use crate::spots::Spot;
 use crate::ui::corefile::draw_nothing;
 use crate::ui::fit::{cuts_a_number, first_parts_of, indented};
@@ -126,18 +126,27 @@ pub(super) fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
     let rows_visible = area.height.saturating_sub(3) as u64;
     app.grid.rows_visible = rows_visible.max(1);
     let heap = app.view().heap();
-    if heap.since_ns.is_none() {
-        let text = vec![
-            Line::raw(""),
-            Line::raw("  memlive is not tracing allocations in this session."),
-            Line::styled(
+    let untraced = untraced_program(app.view());
+    if heap.since_ns.is_none() || untraced.is_some() {
+        let [what, more] = match untraced {
+            Some((at, name)) => [
+                format!(
+                    "  The program executed {name} at +{:.1}s, and memlive is not tracing the allocations of that one.",
+                    app.timeline.rel(*at)
+                ),
+                "  The Help tab says why. To see the sites of the program before it, go back in time with `<`.".into(),
+            ],
+            None => [
+                "  memlive is not tracing allocations in this session.".into(),
                 "  To trace them, start the program with `memlive run`, or attach as root. The Help tab says what \
-                 went wrong.",
-                dim(),
-            ),
-        ];
+                 went wrong."
+                    .into(),
+            ],
+        };
+        let text = vec![Line::raw(""), Line::raw(what), Line::styled(more, dim())];
         let text = indented(text, area.width.saturating_sub(2));
         f.render_widget(Paragraph::new(text).block(table_block(" sites ".into(), area.width)), area);
+        app.sites.chosen = Chosen::default();
         return;
     }
     let lines = app.sites_lines();
