@@ -27,7 +27,7 @@ use common::{Pipeline, memlive};
 use mlv_core::{Message, Model};
 use mlv_testkit::{Need, built_part, skip};
 use mlv_trace::agent::{Agent, AgentConfig};
-use mlv_trace::{TraceConfig, Tracer};
+use mlv_trace::{AllocMode, TraceConfig, Tracer};
 
 const SITES: [&str; 5] = ["make_node", "make_buffer", "make_vector", "make_string", "grow_block"];
 
@@ -252,27 +252,70 @@ fn uprobes_trace_programs_on_other_allocators_from_the_start() {
         return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
     }
     for (name, program) in programs() {
-        let objects = mlv_proc::launch::loaded_objects(std::path::Path::new(program));
-        let path = |p: &std::path::PathBuf| p.to_string_lossy().into_owned();
-        let mut files: Vec<String> =
-            objects.iter().map(|(_, p)| path(p)).filter(|p| mlv_trace::is_malloc_library(p)).collect();
-        files.extend(objects.iter().find(|(n, _)| n.starts_with("libc.so")).map(|(_, p)| path(p)));
-        let held = mlv_proc::launch::spawn_held(command(program), Vec::new()).expect("forking heap-workers");
-        let (tx, rx) = mpsc::sync_channel(1 << 16);
-        let cfg = TraceConfig {
-            allocator_objects: files,
-            program: Some(program.to_string()),
-            from_start: true,
-            ..TraceConfig::default()
-        };
-        let tracer = Tracer::start(held.pid(), cfg, tx, None).expect("starting eBPF tracing");
-        let probed = tracer.allocator.clone().unwrap_or_else(|e| panic!("{name}: {e}"));
-        eprintln!("{name}: probed {probed}");
-        let mut t = Testbed::new(held.release().expect("starting heap-workers"));
+        let (mut t, tracer, rx) = launch_probed(name, program, TraceConfig::default());
         assert!(t.line().starts_with("early "));
         phases(name, &mut t, &rx, false, true);
         drop(t);
         drop(tracer);
+    }
+}
+
+/// Launches `program` with uprobes on its allocators, as `cfg` has the rest.
+fn launch_probed(name: &str, program: &str, cfg: TraceConfig) -> (Testbed, Tracer, Receiver<Message>) {
+    let objects = mlv_proc::launch::loaded_objects(std::path::Path::new(program));
+    let path = |p: &std::path::PathBuf| p.to_string_lossy().into_owned();
+    let mut files: Vec<String> =
+        objects.iter().map(|(_, p)| path(p)).filter(|p| mlv_trace::is_malloc_library(p)).collect();
+    files.extend(objects.iter().find(|(n, _)| n.starts_with("libc.so")).map(|(_, p)| path(p)));
+    let held = mlv_proc::launch::spawn_held(command(program), Vec::new()).expect("forking the program");
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
+    let cfg = TraceConfig { allocator_objects: files, program: Some(program.to_string()), from_start: true, ..cfg };
+    let tracer = Tracer::start(held.pid(), cfg, tx, None).expect("starting eBPF tracing");
+    let probed = tracer.allocator.clone().unwrap_or_else(|e| panic!("{name}: {e}"));
+    eprintln!("{name}: probed {probed}");
+    (Testbed::new(held.release().expect("starting the program")), tracer, rx)
+}
+
+/// Told to report no blocks under 4096 bytes (`--min-alloc 4K`), uprobes
+/// report the others whole: also one that a realloc makes larger than that, or
+/// smaller. No block stays after its free, and no free is of an unknown one.
+/// It takes no header before the blocks, which only glibc's malloc keeps.
+#[test]
+fn a_minimum_size_follows_blocks_whole() {
+    if !common::is_root() {
+        return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
+    }
+    let programs = [
+        ("glibc", built_part!("MLV_SIZES")),
+        ("jemalloc", built_part!("MLV_SIZES_JEMALLOC")),
+        ("mimalloc", built_part!("MLV_SIZES_MIMALLOC")),
+        ("tcmalloc", built_part!("MLV_SIZES_TCMALLOC")),
+    ];
+    for (name, program) in programs {
+        let Some(program) = program else { continue };
+        for alloc in [AllocMode::Events, AllocMode::State] {
+            let cfg = TraceConfig { min_alloc: 4096, alloc, ..TraceConfig::default() };
+            let (t, tracer, rx) = launch_probed(name, program, cfg);
+            let line = t.line();
+            let words: Vec<&str> = line.split_whitespace().skip(1).collect();
+            let addr = |w: &str| u64::from_str_radix(w.trim_start_matches("0x"), 16).unwrap();
+            let mut kept: Vec<(u64, u64)> = words.chunks(2).map(|w| (addr(w[0]), w[1].parse().unwrap())).collect();
+            kept.sort_unstable();
+            let mut p = Pipeline::new();
+            p.settle(&rx, Duration::from_millis(1500));
+            let heap = p.model.heap();
+            // A C++ library keeps a larger block of its own.
+            let live: Vec<(u64, u64)> =
+                heap.allocations().map(|(a, al)| (a, al.size)).filter(|&(_, size)| size <= 9000).collect();
+            assert_eq!(live, kept, "{name}, {alloc:?}: the live blocks (address, bytes)");
+            assert_eq!(heap.frees_of_unknown, 0, "{name}, {alloc:?}: {:?}", heap.errors());
+            if alloc == AllocMode::Events {
+                let calls = heap.total();
+                assert!(calls.frees >= 3 * 200, "{name}: only {} frees were traced", calls.frees);
+            }
+            drop(t);
+            drop(tracer);
+        }
     }
 }
 

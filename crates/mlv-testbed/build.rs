@@ -203,6 +203,8 @@ fn main() {
         "-I../../include",
     ];
     const THROWING: &[&str] = &["-O2", "-g", "-fno-omit-frame-pointer", "-fno-optimize-sibling-calls", "-pthread"];
+    // Without optimization, which leaves out a malloc whose block is only freed.
+    const SIZES: &[&str] = &["-O0"];
     let c = |var: &str, file: &str, flags: &'static [&'static str], source: &'static str| Program {
         var: var.into(),
         file: file.into(),
@@ -231,6 +233,7 @@ fn main() {
             "cpp/leaks.c",
         ),
         c("MLV_HEAP_ERRORS", "heap-errors", &["-O0", "-g", "-fno-omit-frame-pointer"], "cpp/heap_errors.c"),
+        c("MLV_SIZES", "sizes", SIZES, "cpp/sizes.c"),
         c("MLV_THREADS", "threads", &["-O2", "-pthread", "-fno-omit-frame-pointer"], "cpp/threads.c"),
         // More threads than the agent has rings, then an exec.
         c("MLV_CROWDED", "crowded", &["-O2", "-pthread"], "cpp/crowded.c"),
@@ -277,7 +280,7 @@ fn main() {
     // and mimalloc as shared libraries, whose malloc takes over from the C
     // library's, and tcmalloc linked into the program, which then defines
     // malloc itself. And throwing, a program that catches std::bad_alloc
-    // from operator new, on each.
+    // from operator new, and sizes, on each.
     let allocators: [(&str, &[&str], &str); 3] = [
         ("jemalloc", &["-ljemalloc"], "libjemalloc-dev"),
         ("mimalloc", &["-lmimalloc"], "libmimalloc-dev"),
@@ -292,6 +295,7 @@ fn main() {
         for (var, file, flags, source) in [
             (format!("MLV_HEAP_WORKERS_{upper}"), format!("heap-workers-{name}"), HEAP_WORKERS, "cpp/heap_workers.cpp"),
             (format!("MLV_THROWING_{upper}"), format!("throwing-{name}"), THROWING, "cpp/throwing.cpp"),
+            (format!("MLV_SIZES_{upper}"), format!("sizes-{name}"), SIZES, "cpp/sizes.c"),
         ] {
             programs.push(Program { var, file, cxx: true, flags, source, libraries, lacks: Some((name, package)) });
         }

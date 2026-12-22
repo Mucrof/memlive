@@ -1621,6 +1621,8 @@ fn report_allocation(ctx: &RetProbeContext, tid: u32, st: *const AllocState) {
         return;
     }
     if cfg.alloc_state_mode != 0 {
+        // A block made too small by a realloc is no longer kept.
+        let addr = if size < cfg.min_alloc { 0 } else { addr };
         live_update(ctx, tid, st, addr, size, realloc);
         return;
     }
@@ -1712,7 +1714,7 @@ fn frameless_caller(ctx: &RetProbeContext, ip: u64) -> u64 {
 }
 
 /// State mode: forgets the block a realloc replaced and records the new
-/// one in `LIVE`. A block that cannot be recorded counts as lost.
+/// one, if any, in `LIVE`. A block that cannot be recorded counts as lost.
 #[inline(always)]
 fn live_update(ctx: &RetProbeContext, tid: u32, st: *const AllocState, addr: u64, size: u64, realloc: bool) {
     if realloc {
@@ -1767,7 +1769,10 @@ fn free_enter(ptr: u64, given: u64) {
     // three bits. The freeing thread still owns the chunk, so it is stable.
     // SAFETY: reading user memory through the helper, which fails safely.
     let header: u64 = unsafe { bpf_probe_read_user((ptr - 8) as *const u64).unwrap_or(0) };
-    if cfg.min_alloc > 0 && (header & !7) < cfg.min_alloc {
+    // The most the block can hold, 0 if not known: a header on a page that
+    // is swapped out cannot be read here.
+    let size = if cfg.glibc_headers != 0 { header & !7 } else { given };
+    if size != 0 && size < cfg.min_alloc {
         return;
     }
     let Some(mut entry) = EVENTS.reserve::<Record>(0) else {

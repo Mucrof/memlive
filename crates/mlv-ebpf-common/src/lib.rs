@@ -474,7 +474,11 @@ pub struct Config {
     pub stack_window: u32,
     /// Minimum time between two stack-pointer samples of one thread.
     pub sp_interval_ns: u64,
-    /// Allocations smaller than this are not reported (0: all).
+    /// Allocations of blocks smaller than this are not reported, nor frees
+    /// known to be of such blocks (0: all are). What else the kernel side
+    /// cannot tell is reported, and left to the reader, which knows the
+    /// blocks it was told of: every realloc, and a free whose block's size
+    /// is not known.
     pub min_alloc: u64,
     /// 0: report every allocation and free; 1: state mode, only keep the
     /// live blocks in the `LIVE` map, which the user side reads.
@@ -503,6 +507,10 @@ pub struct Config {
     /// bounds of a mapping: of a System V segment as `shmat` maps it.
     pub vma_start: u32,
     pub vma_end: u32,
+    /// 1: the word before each block traced is glibc's chunk header, which
+    /// gives the block's size. Other allocators keep none.
+    pub glibc_headers: u32,
+    pub _pad: u32,
 }
 
 impl Default for Config {
@@ -532,6 +540,8 @@ impl Default for Config {
             inode_ino: u32::MAX,
             vma_start: u32::MAX,
             vma_end: u32::MAX,
+            glibc_headers: 0,
+            _pad: 0,
         }
     }
 }

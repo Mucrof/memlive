@@ -75,7 +75,7 @@ use crate::inherit::InheritedProbes;
 use crate::mapped_array::MappedArray;
 use crate::ring::{Bell, Ring, Waiter};
 use crate::symbols::Symbols;
-use crate::translate::{FileInfo, Translator};
+use crate::translate::{FileInfo, Headers, Translator};
 
 /// Where the events of the target's child processes go when they are
 /// followed from their fork. The tracer and the agent's reader then watch the
@@ -582,6 +582,30 @@ fn program_path(pid: u32) -> String {
 /// preloaded library: the preload agent never sees them.
 pub fn defines_malloc(path: &str) -> bool {
     inherit::offsets(path, &["malloc"]).is_ok_and(|found| found[0].is_some())
+}
+
+/// Which of the blocks that the probes on the C library or malloc libraries
+/// `files` and on the program file `program` report have glibc's chunk header
+/// before them.
+fn glibc_headers(files: &[String], program: &str) -> Headers {
+    let other = |file: &String| {
+        let path = shown_path(file);
+        is_malloc_library(&path) || mapped::is_musl(path.rsplit('/').next().unwrap_or("").as_bytes())
+    };
+    if files.iter().any(other) {
+        return Headers::None;
+    }
+    // The file of a static program defines malloc, which is glibc's if what
+    // glibc keeps with it is there too.
+    let linked = STATIC_ALLOCATORS.iter().flat_map(|(_, set)| set.iter().map(|p| p.0));
+    let symbols: Vec<&str> = ["malloc", "__libc_mallopt"].into_iter().chain(linked).collect();
+    let Ok(found) = inherit::offsets(program, &symbols) else { return Headers::All };
+    let defined: Vec<bool> = found.iter().map(Option::is_some).collect();
+    match (defined[0] && !defined[1], defined[2..].contains(&true)) {
+        (true, _) => Headers::None,
+        (false, true) => Headers::Some,
+        (false, false) => Headers::All,
+    }
 }
 
 /// The allocator other than the C library's that the program at `path`
@@ -1448,9 +1472,13 @@ impl Tracer {
     ) -> Result<Tracer> {
         let streams = streams.filter(|_| cfg.alloc != AllocMode::State);
         let mut ebpf = load(&cfg)?;
+        let files = if cfg.allocator_objects.is_empty() { allocator_files(pid) } else { cfg.allocator_objects.clone() };
+        let program = cfg.program.clone().unwrap_or_else(|| program_path(pid));
+        let headers = glibc_headers(&files, &program);
         let mut layout = layout();
         layout.sp_interval_ns = cfg.sp_interval.as_nanos() as u64;
         layout.min_alloc = cfg.min_alloc;
+        layout.glibc_headers = (headers == Headers::All) as u32;
         layout.alloc_state_mode = (cfg.alloc == AllocMode::State) as u32;
         layout.follow_forks = streams.is_some() as u32;
         exits::configure(&mut layout);
@@ -1502,8 +1530,6 @@ impl Tracer {
         if follow && let Some(why) = &probes.why_not {
             missing.push(format!("allocations of child processes: {why}"));
         }
-        let files = if cfg.allocator_objects.is_empty() { allocator_files(pid) } else { cfg.allocator_objects.clone() };
-        let program = cfg.program.clone().unwrap_or_else(|| program_path(pid));
         let allocator = match cfg.alloc {
             AllocMode::Off => Err("off".to_string()),
             _ => attach_allocator(&mut ebpf, pid, &files, Some(&program), &mut probes),
@@ -1598,12 +1624,9 @@ impl Tracer {
         let mut translator = Translator::new(current_brk(pid, &maps), resolve_fd)
             .with_segments(mlv_proc::segments::attached_segment)
             .with_attached(&maps)
-            .with_symbolizer(symbols.sender());
-        // Sizes of blocks freed come from glibc's chunk headers, which
-        // another allocator does not keep: a malloc library, or a malloc
-        // the program defines (a static program's is its C library's).
-        translator.glibc_headers = !files.iter().any(|f| is_malloc_library(&shown_path(f)))
-            && (files.contains(&program) || !defines_malloc(&program));
+            .with_symbolizer(symbols.sender())
+            .with_min_alloc(cfg.min_alloc, cfg.from_start);
+        translator.headers = headers;
         if allocator.is_ok() {
             // From here on every allocation is seen; older blocks are unknown.
             let body = Body::HeapTraced { from_start: cfg.from_start };
@@ -1640,6 +1663,7 @@ impl Tracer {
                 owners: StdHashMap::new(),
                 streams,
                 heap_traced: allocator.is_ok(),
+                min_alloc: cfg.min_alloc,
                 unwatch: Vec::new(),
             },
             probes,
@@ -1756,6 +1780,8 @@ struct Followed {
     streams: Option<Arc<dyn Streams>>,
     /// Whether allocations are traced.
     heap_traced: bool,
+    /// The smallest block reported (`TraceConfig::min_alloc`).
+    min_alloc: u64,
     /// Processes to take out of the kernel side's targets.
     unwatch: Vec<u32>,
 }
@@ -1868,7 +1894,8 @@ impl Followed {
             Some(p) if copy => p.translator.fork(ts, Some(symbols.sender()), None, None),
             _ => Translator::new(None, resolve_fd)
                 .with_segments(mlv_proc::segments::attached_segment)
-                .with_symbolizer(symbols.sender()),
+                .with_symbolizer(symbols.sender())
+                .with_min_alloc(self.min_alloc, true),
         };
         let mut batch = Vec::new();
         if !copy && self.heap_traced {
@@ -2446,6 +2473,10 @@ impl Reader {
             None => Some(program_path(self.pid)),
         };
         self.verify_until = None;
+        // Another program, or one with another C library than foreseen.
+        if target.is_some() || !self.program_probed {
+            self.expect_headers(glibc_headers(&allocator_files(self.pid), &program_path(self.pid)));
+        }
         if let Some(target) = target {
             self.move_allocator(&probed, target);
         }
@@ -2454,6 +2485,24 @@ impl Reader {
             // A static program's malloc is probed already as its allocator.
             let own = FileId::of(&program_path(self.pid)).is_none_or(|f| !self.probed_files.contains(&f));
             let _ = attach_program(&mut self.ebpf, self.pid, own, &mut self.probes);
+        }
+    }
+
+    /// From now on fewer blocks have glibc's header before them, if `headers`
+    /// says so: neither the kernel side nor the reader then takes the word
+    /// before a block for one.
+    fn expect_headers(&mut self, headers: Headers) {
+        if headers == Headers::All {
+            return;
+        }
+        for p in self.followed.procs.values_mut().filter(|p| p.translator.headers != Headers::None) {
+            p.translator.headers = headers;
+        }
+        if let Some(Ok(mut config)) = self.ebpf.map_mut("CONFIG").map(Array::<_, Config>::try_from)
+            && let Ok(mut layout) = config.get(&0, 0)
+        {
+            layout.glibc_headers = 0;
+            let _ = config.set(0, &layout, 0);
         }
     }
 
@@ -2493,9 +2542,7 @@ impl Reader {
         }
         for (file, id) in fresh {
             self.probed_files.push(id);
-            for p in self.followed.procs.values_mut() {
-                p.translator.glibc_headers = false;
-            }
+            self.expect_headers(Headers::None);
             let shown = shown_path(&file);
             let text = match attach_allocator(
                 &mut self.ebpf,

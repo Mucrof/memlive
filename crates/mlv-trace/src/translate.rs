@@ -132,6 +132,19 @@ impl Hasher for FrameHasher {
 /// stacks within milliseconds, and a busy machine may take much longer.
 const NAMES_LATE_NS: u64 = 2_000_000_000;
 
+/// Which of the blocks traced have glibc's chunk header before them. Other
+/// allocators keep none: the word there is whatever lies before the block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Headers {
+    /// Every one: malloc is glibc's, and no other allocator is probed.
+    All,
+    /// Those of malloc, which is glibc's. An allocator linked into the program
+    /// is probed too, and may have made the block.
+    Some,
+    /// None that is known: another malloc is in use.
+    None,
+}
+
 pub struct Translator {
     /// The current program break (end of the brk heap), once known.
     brk: Option<u64>,
@@ -185,11 +198,19 @@ pub struct Translator {
     freeing: mlv_core::heap::FastMap<u32, ()>,
     /// Frees reported twice, whose repeat was dropped.
     pub repeated_frees: u64,
-    /// The allocator probed is glibc's, whose chunk header before each
-    /// block gives the size of a block freed that was allocated before
-    /// tracing. Another allocator keeps no such header: the word there is
-    /// whatever lies before the block, and no size is taken from it.
-    pub glibc_headers: bool,
+    /// Which blocks freed have glibc's chunk header before them, which gives
+    /// the size of one that was allocated before tracing.
+    pub headers: Headers,
+    /// The smallest block reported, by the size asked for (0: every block).
+    /// The kernel side leaves out the calls it knows to be about smaller
+    /// ones, and this leaves out the rest (see [`Translator::reported`]).
+    min_alloc: u64,
+    /// With a minimum, the live blocks reported: whatever happens to them is
+    /// reported too.
+    kept: mlv_core::heap::FastMap<u64, ()>,
+    /// Tracing started with the program, so that every block it has was
+    /// seen allocated: one that is not in `kept` was too small.
+    from_start: bool,
 }
 
 /// The usable size of a glibc chunk from its header: the chunk size is in
@@ -200,6 +221,12 @@ pub fn glibc_usable_size(header: u64) -> Option<u64> {
     let overhead = if header & 2 != 0 { 16 } else { 8 };
     (32..1 << 40).contains(&chunk).then(|| chunk - overhead)
 }
+
+/// The most bytes that a chunk in one of glibc's arenas holds beyond the size
+/// asked for: 15 to round it up, and a rest too small for a chunk of its own,
+/// which memalign leaves up to 32 bytes of. A chunk with a mapping of its own
+/// can hold much more.
+const CHUNK_SPARE: u64 = 15 + 32;
 
 /// Return addresses as the kernel's walk of a program's stack gave them,
 /// without signatures: on aarch64 those it read from frame records may
@@ -272,8 +299,19 @@ impl Translator {
             freed_by: Default::default(),
             freeing: Default::default(),
             repeated_frees: 0,
-            glibc_headers: true,
+            headers: Headers::All,
+            min_alloc: 0,
+            kept: Default::default(),
+            from_start: false,
         }
+    }
+
+    /// Reports only what happens to blocks of at least `bytes`, by the size
+    /// asked for (0: to every block). `from_start` says that tracing starts
+    /// with the program, which has no blocks from before then.
+    pub fn with_min_alloc(mut self, bytes: u64, from_start: bool) -> Translator {
+        (self.min_alloc, self.from_start) = (bytes, from_start);
+        self
     }
 
     /// Marks the events as coming from `source` (the preload agent uses
@@ -308,6 +346,8 @@ impl Translator {
     pub fn program_started(&mut self, exec_ns: u64, id: Option<Identity>, reading: Option<Reading>) {
         self.stacks.retain(|_, &mut (_, first)| first >= exec_ns);
         self.cut_stacks.retain(|_, &mut (_, first)| first >= exec_ns);
+        self.kept.clear();
+        self.from_start = true;
         if self.symbolize.is_some() {
             self.to_name.push((exec_ns, Ask::Program(id, reading.map(Box::new))));
         }
@@ -434,7 +474,10 @@ impl Translator {
             freed_by: Default::default(),
             freeing: Default::default(),
             repeated_frees: 0,
-            glibc_headers: self.glibc_headers,
+            headers: self.headers,
+            min_alloc: self.min_alloc,
+            kept: self.kept.clone(),
+            from_start: self.from_start,
         }
     }
 
@@ -489,6 +532,52 @@ impl Translator {
         }
     }
 
+    /// Which blocks of an allocation call are reported: the one that a
+    /// realloc gave up, `old` (0: none), or 0 if it is not, and whether the
+    /// block of `size` bytes that the call returned at `new` is.
+    ///
+    /// With a minimum size, a block is reported if at least that much was
+    /// asked for, and then whatever happens to it, so that a block reported
+    /// always leaves the heap again, and one that is not never seems to be
+    /// freed.
+    fn reported(&mut self, old: u64, new: u64, size: u64) -> (u64, bool) {
+        if self.min_alloc == 0 {
+            return (old, true);
+        }
+        let known = old != 0 && self.kept.remove(&old).is_some();
+        let large = new != 0 && size >= self.min_alloc;
+        if large {
+            self.kept.insert(new, ());
+        }
+        // A walk of the heap may have found a block from before tracing
+        // started, so its end is passed on. One made small most likely was
+        // small before, as most are, and is left out.
+        let older = !self.from_start && (large || new == 0);
+        (if known || older { old } else { 0 }, large)
+    }
+
+    /// Whether the free of the block at `addr` is reported (see
+    /// [`Translator::reported`]). `header` is the word before the block, and
+    /// `given` the size the call gave (0: none).
+    fn free_reported(&mut self, addr: u64, header: u64, given: u64) -> bool {
+        if self.min_alloc == 0 || self.kept.remove(&addr).is_some() {
+            return true;
+        }
+        // What the block can hold, where the word before it looks like
+        // glibc's header, whose chunk sizes are multiples of 16.
+        let usable = glibc_usable_size(header).filter(|_| header & 8 == 0).unwrap_or(0);
+        if !self.from_start {
+            // It may be a block from before tracing started.
+            return if given != 0 { given >= self.min_alloc } else { usable >= self.min_alloc };
+        }
+        // The block was too small to be reported, or was freed before. The
+        // second is a wrong free, and is reported where the block's size
+        // rules out the first.
+        let known = self.headers == Headers::All && header & 2 == 0;
+        let large = known && usable >= self.min_alloc + CHUNK_SPARE;
+        large || given >= self.min_alloc
+    }
+
     /// An annotation from the program's USDT probes: the same events the
     /// preload agent makes of the same calls.
     pub fn translate_note(&mut self, r: &NoteRecord, out: &mut Vec<Event>) {
@@ -529,7 +618,6 @@ impl Translator {
     ) {
         self.forget_free(tid);
         self.given(ret);
-        let stack = self.intern(frames, ts_ns, out);
         // A product that does not fit asks for more than there is: the
         // call fails.
         let size = match func {
@@ -543,12 +631,20 @@ impl Translator {
         // Null from realloc means that the block was freed if the size asked
         // for is 0. For any other size the call failed, and the block is as
         // it was.
-        let released = ret != 0 || size == 0;
-        let body = match func {
-            func::REALLOC | func::REALLOCARRAY if a[0] != 0 && released => {
-                Body::Realloc { old: a[0], new: ret, size, begin_ns: entry_ns, stack }
-            }
-            _ => Body::Alloc { addr: ret, size, stack },
+        let old = match func {
+            func::REALLOC | func::REALLOCARRAY if ret != 0 || size == 0 => a[0],
+            _ => 0,
+        };
+        let (old, reported) = self.reported(old, ret, size);
+        if old == 0 && !reported {
+            return;
+        }
+        let stack = self.intern(frames, ts_ns, out);
+        let (ts_ns, body) = match old {
+            0 => (ts_ns, Body::Alloc { addr: ret, size, stack }),
+            // Of the block's move into one too small, the end is reported.
+            _ if !reported && ret != 0 => (entry_ns, Body::Free { addr: old, size: None, stack }),
+            _ => (ts_ns, Body::Realloc { old, new: ret, size, begin_ns: entry_ns, stack }),
         };
         out.push(Event { ts_ns, tid, src: self.source, body });
     }
@@ -579,6 +675,10 @@ impl Translator {
     /// the system call that made it (innermost first; empty if unknown).
     pub fn translate_with_stack(&mut self, r: &Record, frames: &[u64], out: &mut Vec<Event>) {
         let a = r.args;
+        if r.kind == kind::FREE && !self.free_reported(a[0], a[1], a[2]) {
+            self.forget_free(r.tid);
+            return;
+        }
         // A free of the same block by the same thread, with no allocation
         // of that thread between the two, is one call reported twice: the
         // kernel fired the probe twice, or one probed free function called
@@ -682,7 +782,7 @@ impl Translator {
             }
             kind::FREE => {
                 let size = match a[2] {
-                    0 if self.glibc_headers => glibc_usable_size(a[1]),
+                    0 if self.headers != Headers::None => glibc_usable_size(a[1]),
                     0 => None,
                     size => Some(size),
                 };
@@ -1235,6 +1335,73 @@ mod tests {
 
     fn rec_free(ptr: u64, header: u64) -> Record {
         rec(kind::FREE, 9, 9, [ptr, header, 0, 0, 0, 0], 0)
+    }
+
+    /// What `t` makes of a realloc of `old` to `size` bytes, entered at 5,
+    /// that returned `new` at 6 (`old` 0: a new block).
+    fn resized(t: &mut Translator, old: u64, size: u64, new: u64) -> Vec<(u64, Body)> {
+        let mut out = Vec::new();
+        t.translate_alloc_parts(func::REALLOC, 11, 5, 6, [old, size, 0], new, &[], &mut out);
+        out.into_iter().map(|e| (e.ts_ns, e.body)).collect()
+    }
+
+    /// With a minimum size, what is reported of each block goes by the size
+    /// it was asked for, from its allocation to its end.
+    #[test]
+    fn a_minimum_size_reports_blocks_whole_or_not_at_all() {
+        const NONE: StackId = mlv_core::heap::NO_STACK;
+        let mut t = Translator::new(None, |_, _| None).with_min_alloc(4096, true);
+        let alloc = |addr, size| vec![(6, Body::Alloc { addr, size, stack: NONE })];
+        let freed = |size| vec![Body::Free { addr: 0x6000, size, stack: NONE }];
+        let bodies = |events: Vec<Event>| events.into_iter().map(|e| e.body).collect::<Vec<_>>();
+        // Small, then grown to be reported, moved and resized.
+        assert_eq!(resized(&mut t, 0, 100, 0x5000), []);
+        assert_eq!(resized(&mut t, 0x5000, 200, 0x5000), []);
+        assert_eq!(resized(&mut t, 0x5000, 4096, 0x6000), alloc(0x6000, 4096));
+        let moved = Body::Realloc { old: 0x6000, new: 0x7000, size: 5000, begin_ns: 5, stack: NONE };
+        assert_eq!(resized(&mut t, 0x6000, 5000, 0x7000), vec![(6, moved)]);
+        // Made small, its end is reported, and nothing after it.
+        assert_eq!(
+            resized(&mut t, 0x7000, 4095, 0x7000),
+            vec![(5, Body::Free { addr: 0x7000, size: None, stack: NONE })]
+        );
+        assert_eq!(run(&mut t, rec_free(0x7000, 0x1011)), [], "4095 bytes take a chunk of 0x1010");
+        let ended = Body::Realloc { old: 0x7000, new: 0, size: 0, begin_ns: 5, stack: NONE };
+        assert_eq!(resized(&mut t, 0, 4096, 0x7000), alloc(0x7000, 4096));
+        assert_eq!(resized(&mut t, 0x7000, 0, 0), vec![(6, ended)]);
+        // A block reported is freed, whatever the word before it says; a
+        // wrong free of it is told where the chunk is no small block's.
+        assert_eq!(resized(&mut t, 0, 9000, 0x6000), alloc(0x6000, 9000));
+        assert_eq!(bodies(run(&mut t, rec_free(0x6000, 0))), freed(None));
+        assert_eq!(run(&mut t, rec_free(0x5000, 0x71)), [], "a small block's");
+        assert_eq!(bodies(run(&mut t, rec_free(0x6000, 0x2341))), freed(Some(0x2338)));
+        t.headers = Headers::Some;
+        assert_eq!(run(&mut t, rec_free(0x5000, 0x2341)), [], "no header");
+        assert_eq!(bodies(run(&mut t, rec(kind::FREE, 9, 9, [0x6000, 0, 5000, 0, 0, 0], 0))), freed(Some(5000)));
+    }
+
+    /// The blocks from before tracing started are not known: their frees
+    /// and moves are reported if they may have been large enough.
+    #[test]
+    fn a_minimum_size_reports_the_ends_of_older_large_blocks() {
+        const NONE: StackId = mlv_core::heap::NO_STACK;
+        let mut t = Translator::new(None, |_, _| None).with_min_alloc(4096, false);
+        let bodies = |events: Vec<Event>| events.into_iter().map(|e| e.body).collect::<Vec<_>>();
+        let freed = |addr, size| vec![Body::Free { addr, size: Some(size), stack: NONE }];
+        assert_eq!(bodies(run(&mut t, rec_free(0x6000, 0x2341))), freed(0x6000, 0x2338));
+        assert_eq!(run(&mut t, rec_free(0x7000, 0x71)), []);
+        assert_eq!(run(&mut t, rec_free(0x7000, 0x7f12_3456_7890)), [], "a pointer, no header");
+        let moved = Body::Realloc { old: 0x8000, new: 0x9000, size: 5000, begin_ns: 5, stack: NONE };
+        assert_eq!(resized(&mut t, 0x8000, 5000, 0x9000), vec![(6, moved)]);
+        assert_eq!(resized(&mut t, 0x7000, 100, 0x7000), []);
+        // A forked child has the blocks of its parent, and a program that a
+        // process executes none.
+        let mut child = t.fork(50, None, None, None);
+        assert_eq!(resized(&mut t, 0x9000, 0, 0).len(), 1);
+        assert_eq!(run(&mut child, rec_free(0x9000, 0)).len(), 1);
+        assert_eq!(resized(&mut child, 0, 5000, 0xa000).len(), 1);
+        child.program_started(60, None, None);
+        assert_eq!(run(&mut child, rec_free(0xa000, 0x1011)), []);
     }
 
     #[test]
