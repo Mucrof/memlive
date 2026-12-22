@@ -31,6 +31,7 @@ pub(super) fn summary(info: &target::TargetInfo, launched: bool) -> TargetSummar
         parent: None,
         arch: std::env::consts::ARCH.into(),
         page_size: page_size(),
+        boot: boot_id(),
     }
 }
 
@@ -38,6 +39,13 @@ pub(super) fn summary(info: &target::TargetInfo, launched: bool) -> TargetSummar
 fn page_size() -> u64 {
     // SAFETY: sysconf has no preconditions.
     u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(0)
+}
+
+/// The boot of this machine, as its kernel names it, for the same; empty where
+/// it does not say.
+fn boot_id() -> String {
+    let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
+    id.trim().to_string()
 }
 
 /// While eBPF reports every change, /proc snapshots only fill in what
@@ -451,6 +459,7 @@ pub(super) fn launched_summary(pid: u32, command: &[OsString]) -> TargetSummary 
         parent: None,
         arch: std::env::consts::ARCH.into(),
         page_size: page_size(),
+        boot: boot_id(),
     }
 }
 

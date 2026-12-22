@@ -91,7 +91,7 @@ impl App {
         let input = free_name(Path::new(""), &t.name, t.pid, "svg").display().to_string();
         let seconds = self.timeline.rel(self.playhead());
         let at = if self.core.is_some() { String::new() } else { format!(" at +{seconds:.1}s") };
-        let title = format!("memlive: {} (pid {}){at}", t.name, t.pid);
+        let title = format!("memlive: {}{at}", t.titled());
         let taken = TakenScreen { screen: Screen { cells, title }, contents, at };
         self.prompt = Some(Prompt { kind: PromptKind::Screen(Box::new(taken)), input });
     }

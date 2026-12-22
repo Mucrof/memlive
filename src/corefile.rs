@@ -72,6 +72,7 @@ fn session(core: Arc<CoreFile>, path: &Path) -> (App, Receiver<Message>) {
         parent: None,
         arch: std::env::consts::ARCH.into(),
         page_size: 4096,
+        boot: String::new(),
     };
     let mut app = App::new(target)
         .with_memory(Box::new(core.memory()))

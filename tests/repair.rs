@@ -117,6 +117,41 @@ fn a_damaged_recording_is_made_whole_beside_it() {
     assert_eq!(Player::new(Reader::open(&repaired).unwrap()).total_events(), 851);
 }
 
+/// The beginning of a file says which program it is of. Where it is damaged,
+/// that is told by whatever opens it, and by the repaired one from then on.
+#[test]
+fn a_damaged_beginning_is_told() {
+    let dir = Dir::new("beginning");
+    let file = dir.0.join("s.mlvr");
+    write_marks(&file, 10);
+    let mut bytes = std::fs::read(&file).unwrap();
+    let name = bytes.windows(6).position(|w| w == b"server").unwrap();
+    bytes[name] = b'S';
+    std::fs::write(&file, &bytes).unwrap();
+    let doubt = "its process ID or the start time may be wrong, because the beginning of the file was damaged";
+    let (done, said) = repair(&file, &[]);
+    assert!(done && said.starts_with(&format!("{} is damaged: ", file.display())), "{said}");
+    let repaired = dir.0.join("s-repaired.mlvr");
+    assert!(said.contains(doubt) && said.contains(&format!("\nwrote {} (", repaired.display())), "{said}");
+    assert!(repair(&repaired, &[]).1.ends_with("nothing to repair\n"));
+    for recording in [&file, &repaired] {
+        assert_eq!(Reader::open(recording).unwrap().header().target_name, "Server");
+        let mut export = Command::new(MEMLIVE);
+        let out = export.args(["export", "--format", "html", "-o", "-"]).arg(recording).output().unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains(doubt), "{}", recording.display());
+        assert!(String::from_utf8_lossy(&out.stderr).contains(doubt), "{}", recording.display());
+    }
+
+    // With the length of its first part, all that it says is lost.
+    bytes[12 + 3] = 0xff;
+    std::fs::write(&file, &bytes).unwrap();
+    let out = Command::new(MEMLIVE).args(["export", "--format", "html", "-o", "-"]).arg(&file).output().unwrap();
+    let (report, said) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && said.contains(doubt), "{said}");
+    assert!(report.contains("<title>unknown: memlive report</title>"), "{report}");
+    assert!(report.contains("The file does not say which process this is"), "{report}");
+}
+
 /// A recording goes on being written by the memlive that records it: until
 /// that one is gone, what it holds can be copied, and nothing is put in its
 /// place. Killed, it leaves a file without an index, which `repair` ends.

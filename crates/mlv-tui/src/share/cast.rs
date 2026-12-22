@@ -148,7 +148,7 @@ pub fn write(app: &mut App, options: &CastOptions, recorded_at: u64, out: &mut d
 /// shows.
 fn header(app: &App, options: &CastOptions, recorded_at: u64) -> String {
     let (width, height) = options.size;
-    let title = format!("memlive: {} (pid {})", app.target.name, app.target.pid);
+    let title = format!("memlive: {}", app.target.titled());
     let palette: Vec<String> = theme::NAMED.iter().map(|&(_, color)| hex(color)).collect();
     format!(
         "{{\"version\": 2, \"width\": {width}, \"height\": {height}, \"timestamp\": {recorded_at}, \"title\": {}, \

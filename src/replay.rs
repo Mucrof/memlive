@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use mlv_core::Message;
 use mlv_format::output::{self, Existing};
 use mlv_format::{Header, Player, Reader, WriterConfig};
+use mlv_tui::messages::DOUBTFUL;
 use mlv_tui::share::cast::{self, CastOptions, CastSummary};
 use mlv_tui::share::report::{self, About};
 use mlv_tui::{App, TargetSummary};
@@ -309,6 +310,7 @@ fn replaying(reader: Reader) -> App {
         parent: h.parent_pid,
         arch: h.origin.arch.clone(),
         page_size: h.origin.page_size,
+        boot: h.origin.boot.clone(),
     };
     App::new(target).replaying(Player::new(reader))
 }
@@ -318,11 +320,11 @@ fn replaying(reader: Reader) -> App {
 /// clock when they were made on the same boot of the machine.
 pub(super) fn replay(files: &[PathBuf]) -> Result<()> {
     let mut sessions = Vec::new();
-    let mut boots = Vec::new();
+    let mut headers = Vec::new();
     for file in files {
         let reader = Reader::open(file)?;
         let damage = damage(file, &reader);
-        boots.push(boot_time_ns(reader.header()));
+        headers.push(reader.header().clone());
         let app = replaying(reader);
         // `g` finds functions by name in the program's files, read where
         // the recording says they were: only where they were recorded.
@@ -338,18 +340,22 @@ pub(super) fn replay(files: &[PathBuf]) -> Result<()> {
     }
     let n = sessions.len();
     let mut procs = mlv_tui::Processes::new(sessions);
-    procs.shared_clock = same_boot(&boots);
+    let same = same_boot(&headers);
+    procs.shared_clock = same == Some(true);
     if n > 1 {
-        let text = if procs.shared_clock {
-            format!(
+        let text = match same {
+            Some(true) => format!(
                 "{n} recordings with the same clock, so you move through time in all of them at once (P: next \
-                     recording)"
-            )
-        } else {
-            format!(
-                "{n} recordings from different boots of the machine: their clocks do not match, so each has its own \
+                 recording)"
+            ),
+            Some(false) => format!(
+                "{n} recordings from different machines or boots: their clocks do not match, so each has its own \
                  timeline (P: next recording)"
-            )
+            ),
+            None => format!(
+                "{n} recordings, and memlive cannot tell whether their clocks match, so each has its own timeline \
+                 (P: next recording)"
+            ),
         };
         procs.shown().set_status(text);
     }
@@ -365,11 +371,12 @@ pub(super) fn replay(files: &[PathBuf]) -> Result<()> {
     result
 }
 
-/// What is wrong with the recording `file`, if it had to be recovered: what is
-/// missing first, for the status line of a narrow terminal.
+/// What is wrong with the recording `file`, if anything is: what is missing
+/// first, for the status line of a narrow terminal.
 fn damage(file: &Path, reader: &Reader) -> Option<String> {
+    let doubtful = reader.header().origin.doubtful.then(|| DOUBTFUL.to_string());
     if !reader.was_recovered() {
-        return None;
+        return doubtful;
     }
     if written_still(file) {
         return Some("memlive is still recording to this file, so you only see the part so far".into());
@@ -383,7 +390,8 @@ fn damage(file: &Path, reader: &Reader) -> Option<String> {
         (1, _) => format!("the recording is damaged: {events} missing in one place"),
         (n, _) => format!("the recording is damaged: {events} missing in {n} places"),
     };
-    Some(format!("{what}. To repair it: memlive repair {}", file.display()))
+    let repair = format!("{what}. To repair it: memlive repair {}", file.display());
+    Some([Some(repair), doubtful].into_iter().flatten().collect::<Vec<_>>().join("; "))
 }
 
 /// When the machine that made a recording booted, in nanoseconds since
@@ -394,11 +402,58 @@ fn boot_time_ns(h: &Header) -> i128 {
     h.created_unix_ms as i128 * 1_000_000 - h.monotonic_at_creation_ns as i128
 }
 
-/// Whether recordings were all made on one boot. The two clocks were read
-/// one after the other, and the wall clock can be stepped by a few seconds
-/// while the machine runs; another boot is at least the minute a reboot
-/// takes away.
-fn same_boot(boots: &[i128]) -> bool {
+/// Whether recordings were all made during one boot of one machine, as far as
+/// their headers tell. The kernel's name of the boot tells for sure. Where one
+/// does not have it, the clocks do: they were read one after the other, and the
+/// wall clock can be stepped by a few seconds while the machine runs; another
+/// boot is at least the minute a reboot takes away. But the monotonic clock
+/// stands still while the machine is suspended, so clocks that differ can be of
+/// one boot, and nothing is known then.
+fn same_boot(headers: &[Header]) -> Option<bool> {
     const SLACK_NS: i128 = 5_000_000_000;
-    boots.iter().all(|b| (b - boots[0]).abs() <= SLACK_NS)
+    // One that may be wrong says nothing.
+    fn boot(h: &Header) -> &str {
+        if h.origin.doubtful { "" } else { &h.origin.boot }
+    }
+    let same = |a: &Header, b: &Header| match (boot(a), boot(b)) {
+        ("", _) | (_, "") => ((boot_time_ns(a) - boot_time_ns(b)).abs() <= SLACK_NS).then_some(true),
+        (a, b) => Some(a == b),
+    };
+    let pairs = || headers.iter().enumerate().flat_map(|(i, a)| headers[..i].iter().map(move |b| same(a, b)));
+    if pairs().any(|p| p == Some(false)) { Some(false) } else { pairs().all(|p| p.is_some()).then_some(true) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A header made `after_s` seconds later than another by the wall clock,
+    /// `awake_s` of which the machine ran, during the boot named `boot`.
+    fn header(after_s: u64, awake_s: u64, boot: &str) -> Header {
+        Header {
+            created_unix_ms: 1_700_000_000_000 + after_s * 1000,
+            monotonic_at_creation_ns: 5_000_000_000 + awake_s * 1_000_000_000,
+            origin: mlv_format::Origin { boot: boot.into(), ..Default::default() },
+            ..Header::default()
+        }
+    }
+
+    /// A child's recording can begin after the machine was suspended: its boot
+    /// is still that of its parent's. Another machine that booted at the same
+    /// moment is another.
+    #[test]
+    fn recordings_of_one_boot_share_a_clock() {
+        let told = |headers: &[Header]| same_boot(headers);
+        assert_eq!(told(&[header(0, 0, "a")]), Some(true));
+        assert_eq!(told(&[header(0, 0, "a"), header(3600, 60, "a"), header(3700, 160, "a")]), Some(true));
+        assert_eq!(told(&[header(0, 0, "a"), header(60, 60, "b")]), Some(false));
+        // One that does not say which boot it was.
+        assert_eq!(told(&[header(0, 0, ""), header(60, 58, "a")]), Some(true));
+        assert_eq!(told(&[header(0, 0, "a"), header(3600, 60, "")]), None);
+        assert_eq!(told(&[header(0, 0, ""), header(60, 60, "a"), header(60, 60, "b")]), Some(false));
+        // One whose beginning was damaged may name another.
+        let mut damaged = header(3600, 60, "b");
+        damaged.origin.doubtful = true;
+        assert_eq!(told(&[header(0, 0, "a"), damaged]), None);
+    }
 }

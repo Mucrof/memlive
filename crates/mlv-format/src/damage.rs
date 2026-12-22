@@ -102,6 +102,14 @@ pub(crate) fn survey(file: &File, version: u32, start: u64) -> Result<Survey> {
     Ok(found)
 }
 
+/// The first whole chunk of `file`, a recording of `version` whose opening does
+/// not tell where that is.
+pub(crate) fn first_chunk(file: &File, version: u32) -> Result<Option<ChunkMeta>> {
+    let len = file.metadata()?.len();
+    let mut look = Look { file, version, len, claims: Claims::new(len, 0), effort: (4 * len).max(LEAST_EFFORT) };
+    Ok(look.search(0).and_then(|at| look.header_at(at)))
+}
+
 /// Whether a recorder writes chunks of `kind` only when it closes the file.
 fn written_last(kind: ChunkKind) -> bool {
     matches!(kind, ChunkKind::Summary | ChunkKind::Touches | ChunkKind::Index)

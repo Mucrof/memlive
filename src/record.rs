@@ -554,6 +554,7 @@ fn recording_header(target: &TargetSummary) -> Header {
             arch: target.arch.clone(),
             page_size: target.page_size,
             collection: target.events.clone(),
+            boot: target.boot.clone(),
             ..this_build()
         },
         created_unix_ms: now.as_millis() as u64,
@@ -645,7 +646,9 @@ pub(super) fn start_recording(
     let limit = (!*kept).then(|| rewind_limit(path, uid, size));
     let bytes = limit.map(|l| l.bytes);
     let (keyframes, outside_keyframes) = mpsc::channel();
-    let header = recording_header(target);
+    let mut header = recording_header(target);
+    // Events are stamped with the clock of the machine they come from.
+    header.monotonic_at_creation_ns = app.now_ns().unwrap_or(header.monotonic_at_creation_ns);
     let recorder = if outside {
         Recorder::spawn_live(path, &header, cfg, collected, to_ui, bytes, outside_keyframes)
     } else {
@@ -776,5 +779,22 @@ mod tests {
         let kept = dir.join("c-3.mlvr").display().to_string();
         assert!(said.ends_with(&format!(". Its index is missing. To repair it: memlive repair {kept}")), "{said}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `memlive view` records what another machine sends, whose clock the events
+    /// are stamped with: the recording's header has the time by that clock.
+    #[test]
+    fn a_recording_begins_by_the_clock_of_its_events() {
+        let path = std::env::temp_dir().join(format!("memlive-clock-{}.mlvr", std::process::id()));
+        let target = TargetSummary { pid: 7, name: "far".into(), ..TargetSummary::default() };
+        let mut app = App::new(target.clone()).with_clock(|| 42);
+        let (_, collected) = mpsc::channel();
+        let (marks, _marks) = mpsc::sync_channel(1);
+        let record = (path.clone(), true);
+        let recording =
+            start_recording(&target, Some(&record), RewindSize::default(), collected, &mut app, marks, None).unwrap();
+        assert_eq!(Reader::open(&path).unwrap().header().monotonic_at_creation_ns, 42);
+        drop((app, recording));
+        std::fs::remove_file(&path).unwrap();
     }
 }

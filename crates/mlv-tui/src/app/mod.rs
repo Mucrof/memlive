@@ -123,6 +123,20 @@ pub struct TargetSummary {
     /// `serve` or the recording says, for the header of recordings.
     pub arch: String,
     pub page_size: u64,
+    /// The boot of that machine, as its kernel names it, for the same; empty
+    /// where it is not known.
+    pub boot: String,
+}
+
+impl TargetSummary {
+    /// The process as a title names it: by its name alone where a recording
+    /// lost its beginning, which says the process ID.
+    pub fn titled(&self) -> String {
+        match self.pid {
+            0 => self.name.clone(),
+            pid => format!("{} (pid {pid})", self.name),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -671,6 +685,12 @@ impl App {
     pub fn with_clock(mut self, clock: impl Fn() -> u64 + 'static) -> App {
         self.clock = Some(Box::new(clock));
         self
+    }
+
+    /// What the clock that events are stamped with shows, where there is one:
+    /// that of the machine they come from.
+    pub fn now_ns(&self) -> Option<u64> {
+        self.clock.as_ref().map(|clock| clock())
     }
 
     /// The kernel keeps no soft-dirty bits: write heat is not offered.

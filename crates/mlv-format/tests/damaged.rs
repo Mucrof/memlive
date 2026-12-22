@@ -11,7 +11,7 @@ use mlv_core::{Body, Collector, Event, Gap, Model, Source};
 use mlv_format::damage::Hole;
 use mlv_format::file::VERSION;
 use mlv_format::repair::repair;
-use mlv_format::{ChunkKind, ChunkMeta, Player, Reader, Summarizer, Writer, WriterConfig, export};
+use mlv_format::{ChunkKind, ChunkMeta, Header, Player, Reader, Summarizer, Writer, WriterConfig, export};
 use serde_json::Value;
 
 use crate::sessions::{BASE, Rng, header, session, vma};
@@ -88,8 +88,12 @@ struct Recorded {
 }
 
 fn record(name: &str, events: &[Event]) -> Recorded {
+    record_as(name, &header(), events)
+}
+
+fn record_as(name: &str, header: &Header, events: &[Event]) -> Recorded {
     let path = temp_path(name);
-    let mut w = Writer::create(&path, &header(), config()).unwrap();
+    let mut w = Writer::create(&path, header, config()).unwrap();
     events.iter().for_each(|e| w.push(e.clone()).unwrap());
     w.finish().unwrap();
     let chunks = Reader::open(&path).unwrap().chunks();
@@ -624,6 +628,52 @@ fn damage_of_any_kind_leaves_events_as_they_were() {
         assert!(began.elapsed() < Duration::from_secs(10), "seed {seed}: {:?}", began.elapsed());
     }
     std::fs::remove_file(&path).unwrap();
+}
+
+/// The opening says which program was recorded and when, and no chunk depends on
+/// it. A byte of it changed, whichever, loses no event and is told: the
+/// recording says that these facts can be wrong, and so does one made of it.
+/// Of the version's bytes, none is read as if nothing were.
+#[test]
+fn a_damaged_opening_is_told_and_loses_no_event() {
+    let header = Header { target_name: "loader".into(), ..header() };
+    let recorded = record_as("opening", &header, &heap_session(600, 3));
+    let first = recorded.chunks[0].offset as usize;
+    let whole = open("opening", &recorded.bytes);
+    assert!(!whole.opening_is_damaged() && !whole.header().origin.doubtful);
+    let path = temp_path("opening-changed");
+    let changed = |at: usize, to: u8| {
+        let mut bytes = recorded.bytes.clone();
+        bytes[at] = to;
+        std::fs::write(&path, &bytes).unwrap();
+        Reader::open(&path)
+    };
+    for bit in 0..32 {
+        let at = 8 + bit / 8;
+        // As one of another version, no chunk's checksum is right.
+        if let Ok(reader) = changed(at, recorded.bytes[at] ^ (1 << (bit % 8))) {
+            assert!(reader.was_recovered() && reader.chunks().is_empty(), "bit {bit} of the version");
+        }
+    }
+    let mut unknown = 0;
+    for (at, byte) in recorded.bytes[..first].iter().enumerate().skip(12) {
+        for to in [byte ^ 1, byte ^ 0x80] {
+            let reader = changed(at, to).unwrap_or_else(|e| panic!("byte {at}: {e:#}"));
+            assert!(reader.opening_is_damaged() && reader.header().origin.doubtful, "byte {at}");
+            assert!(!reader.was_recovered() && reader.gaps().count() == 0, "byte {at}");
+            unknown += usize::from(reader.header().target_name == "unknown");
+            assert_eq!(Player::new(reader).total_events(), 600, "byte {at}");
+        }
+    }
+    assert!(unknown > 0 && unknown < first, "{unknown} of {first} bytes");
+    std::fs::remove_file(&path).unwrap();
+    // The first letter of the name.
+    let at = recorded.bytes[..first].windows(6).position(|w| w == b"loader").unwrap();
+    let mut bytes = recorded.unclosed();
+    bytes[at] ^= 1;
+    let copy = repaired("opening-repaired", &bytes);
+    assert!(!copy.opening_is_damaged() && copy.header().origin.doubtful);
+    assert_eq!((&*copy.header().target_name, copy.header().target_pid), ("moader", header.target_pid));
 }
 
 /// A file made by hand so that looking for its chunks would take for ever: a

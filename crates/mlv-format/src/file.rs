@@ -3,6 +3,7 @@
 //! ```text
 //! "MLVREC\0\0"   u32 version  u32 prefix length  prefix (lines of key=value)
 //!                u32 header length  header (postcard)
+//!                u32 CRC-32 of all before it
 //! chunk*         48-byte chunk header + zstd payload: events, a keyframe,
 //!                or the bytes of a capture of memory contents
 //! index chunk    the list of all chunks (postcard), written on close
@@ -14,7 +15,9 @@
 //! file whose writer crashed or was killed has no index and no footer. The
 //! reader then finds the chunks by walking them from the start, past those that
 //! are damaged (see `crate::damage`): what it lists says where events are
-//! missing.
+//! missing. The opening before the first chunk has a checksum too. Where that
+//! is wrong, the reader takes from the opening what it can and says that it
+//! can be wrong ([`Origin::doubtful`]): the chunks do not depend on it.
 //!
 //! A writer whose write fails, on a full disk or at the file size limit,
 //! ends the file itself: after the last chunk written whole come a warning
@@ -120,7 +123,8 @@ pub(crate) const FOOTER_MAGIC: &[u8; 8] = b"MLVINDEX";
 ///   and in the model's ledger; and chunk checksums that cover the chunk's
 ///   header too.
 /// - 34: in what the leak scan at the exit found, the blocks that the program
-///   lost and what leaked with them.
+///   lost and what leaked with them; and a checksum of the opening, which is all
+///   that comes before the first chunk.
 ///
 /// The versions from [`OLDEST`] on are read. A build that cannot read a file
 /// still reads its prefix, and its refusal names the build that wrote the
@@ -135,6 +139,8 @@ pub const VERSION: u32 = 34;
 pub const OLDEST: u32 = 32;
 /// The first version whose chunks' checksums cover their headers.
 const HEADERS_CHECKED: u32 = 33;
+/// The first version whose opening ends with a checksum of it.
+const OPENING_CHECKED: u32 = 34;
 pub(crate) const CHUNK_HEADER_LEN: u64 = 48;
 /// Refuse chunks claiming to be larger than this: a damaged length field
 /// must not make the reader allocate gigabytes.
@@ -1110,9 +1116,9 @@ impl Writer {
     pub fn create(path: &Path, header: &Header, cfg: WriterConfig) -> Result<Writer> {
         let existing = if cfg.exclusive { Existing::Refuse } else { Existing::Replace };
         let mut file = output::open(path, existing, cfg.owner)?;
-        let mut start = Vec::new();
-        let pos = write_header(&mut start, header)?;
+        let start = opening(header)?;
         file.write_all(&start)?;
+        let pos = start.len() as u64;
         let index: SharedIndex = Arc::new(Mutex::new(Index::default()));
         let state = Arc::new(SinkState { pos: AtomicU64::new(pos), ..SinkState::default() });
         let events = cfg.snapshots_every.is_none();
@@ -1651,6 +1657,8 @@ pub struct Reader {
     path: std::path::PathBuf,
     file: File,
     header: Header,
+    /// Its opening's checksum is wrong.
+    opening_damaged: bool,
     index: IndexSource,
     recovered: bool,
     closed: bool,
@@ -1662,32 +1670,65 @@ pub struct Reader {
     redaction: Option<Arc<Redaction>>,
 }
 
-/// Writes the start of a recording: the magic number, the version, who
-/// wrote it (the prefix every build reads) and the rest of the header;
-/// returns where the first chunk starts.
-fn write_header(out: &mut impl Write, header: &Header) -> Result<u64> {
+/// The opening of a recording, all that comes before its first chunk: the magic
+/// number, the version, who wrote it (the prefix every build reads), the rest
+/// of the header, and the checksum of all that.
+fn opening(header: &Header) -> Result<Vec<u8>> {
     let header = Header { version: VERSION, ..header.clone() };
     let rest = postcard::to_stdvec(&header).context("cannot encode the header")?;
-    out.write_all(FILE_MAGIC)?;
-    out.write_all(&VERSION.to_le_bytes())?;
-    let prefix = origin::write(out, &header.origin)?;
-    out.write_all(&(rest.len() as u32).to_le_bytes())?;
-    out.write_all(&rest)?;
-    out.flush()?;
-    Ok(12 + prefix + 4 + rest.len() as u64)
+    let mut bytes = FILE_MAGIC.to_vec();
+    bytes.extend_from_slice(&VERSION.to_le_bytes());
+    origin::write(&mut bytes, &header.origin)?;
+    bytes.extend_from_slice(&(rest.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&rest);
+    let checksum = crc32fast::hash(&bytes);
+    bytes.extend_from_slice(&checksum.to_le_bytes());
+    Ok(bytes)
 }
 
-fn read_header(file: &mut File) -> Result<(Header, u64)> {
-    let (version, origin, raw, data_start) = read_header_bytes(file)?;
-    let header: Header = crate::budget::decode(&raw, version, crate::budget::of_file(file.metadata()?.len()))
-        .map_err(anyhow::Error::msg)
-        .context("cannot decode the file header")?;
-    Ok((Header { version, origin, ..header }, data_start))
+/// The opening of a recording, as it is read.
+struct Opening {
+    version: u32,
+    /// Who wrote it.
+    origin: Origin,
+    /// The rest of its header, as it is stored.
+    header: Vec<u8>,
+    /// Where the first chunk starts.
+    end: u64,
+    /// Its checksum is wrong.
+    damaged: bool,
 }
 
-/// The start of a recording: its version, who wrote it, the rest of its
-/// header as it is stored, and where the first chunk starts.
-fn read_header_bytes(file: &mut File) -> Result<(u32, Origin, Vec<u8>, u64)> {
+/// The header of the recording `file`, where its first chunk starts, and
+/// whether the opening that says so is damaged. No chunk depends on it: of a
+/// damaged one, the header is what can be read, or that of a program not known,
+/// and the first chunk is where one is found.
+fn read_header(file: &mut File) -> Result<(Header, u64, bool)> {
+    let budget = crate::budget::of_file(file.metadata()?.len());
+    let read = read_opening(file).and_then(|Opening { version, origin, header, end, damaged }| {
+        let header: Header = crate::budget::decode(&header, version, budget)
+            .map_err(anyhow::Error::msg)
+            .context("cannot decode the file header")?;
+        let origin = Origin { doubtful: origin.doubtful || damaged, ..origin };
+        Ok((Header { version, origin, ..header }, end, damaged))
+    });
+    if let Ok((_, _, false)) = read {
+        return read;
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let Ok(version @ OLDEST..=VERSION) = origin::read_version(file) else { return read };
+    let Some(first) = damage::first_chunk(file, version)? else { return read };
+    let unknown = |_| Header {
+        version,
+        origin: Origin { doubtful: true, ..Origin::default() },
+        monotonic_at_creation_ns: first.t_first,
+        target_name: "unknown".into(),
+        ..Header::default()
+    };
+    Ok((read.map_or_else(unknown, |(header, ..)| header), first.offset, true))
+}
+
+fn read_opening(file: &mut File) -> Result<Opening> {
     // What every build reads, whatever the version: a version this build
     // does not read is refused, naming the build that wrote the file.
     let (version, origin, prefix) = origin::read_start(file)?;
@@ -1698,13 +1739,25 @@ fn read_header_bytes(file: &mut File) -> Result<(u32, Origin, Vec<u8>, u64)> {
     file.read_exact(&mut len).context("cannot read the file header")?;
     let len = u32::from_le_bytes(len);
     // Within the file, before anything is made for it.
-    let data_start = 12 + prefix + 4 + len as u64;
-    if len > MAX_CHUNK_BYTES || data_start > file.metadata()?.len() {
+    let before = 12 + prefix + 4;
+    let end = before + len as u64;
+    if len > MAX_CHUNK_BYTES || end > file.metadata()?.len() {
         bail!("the file header is damaged");
     }
-    let mut raw = vec![0u8; len as usize];
-    file.read_exact(&mut raw).context("cannot read the file header")?;
-    Ok((version, origin, raw, data_start))
+    let mut header = vec![0u8; len as usize];
+    file.read_exact(&mut header).context("cannot read the file header")?;
+    if version < OPENING_CHECKED {
+        return Ok(Opening { version, origin, header, end, damaged: false });
+    }
+    let mut checksum = [0u8; 4];
+    file.read_exact(&mut checksum).context("cannot read the file header")?;
+    let mut start = vec![0u8; before as usize];
+    file.read_exact_at(&mut start, 0).context("cannot read the file header")?;
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(&start);
+    crc.update(&header);
+    let damaged = crc.finalize() != u32::from_le_bytes(checksum);
+    Ok(Opening { version, origin, header, end: end + 4, damaged })
 }
 
 impl Reader {
@@ -1731,7 +1784,8 @@ impl Reader {
     /// Opens a recording to write what is left of it anew: as
     /// [`Reader::open`], but every chunk is read, whether an index lists it or
     /// not, and one that cannot be is left out. So all that is listed can be
-    /// read, and a recording without holes that was not recovered is whole.
+    /// read, and a recording without holes that was not recovered is whole, but
+    /// for its opening (see [`Reader::opening_is_damaged`]).
     pub fn open_to_repair(path: &Path) -> Result<Reader> {
         let (mut reader, data_start) = Reader::start(path)?;
         let mut found = match reader.read_footer_index(data_start) {
@@ -1767,14 +1821,16 @@ impl Reader {
     fn start(path: &Path) -> Result<(Reader, u64)> {
         let open = || {
             let mut file = File::open(path)?;
-            let (header, data_start) = read_header(&mut file)?;
-            anyhow::Ok((file, header, data_start))
+            let (header, data_start, opening_damaged) = read_header(&mut file)?;
+            anyhow::Ok((file, header, data_start, opening_damaged))
         };
-        let (file, header, data_start) = open().with_context(|| format!("cannot open {}", path.display()))?;
+        let (file, header, data_start, opening_damaged) =
+            open().with_context(|| format!("cannot open {}", path.display()))?;
         let reader = Reader {
             path: path.to_path_buf(),
             file,
             header,
+            opening_damaged,
             index: IndexSource::Fixed(Vec::new()),
             recovered: false,
             closed: true,
@@ -1817,6 +1873,7 @@ impl Reader {
             path: self.path.clone(),
             file,
             header: self.header.clone(),
+            opening_damaged: self.opening_damaged,
             index,
             recovered: self.recovered,
             closed: self.closed,
@@ -1857,6 +1914,14 @@ impl Reader {
     /// decoded.
     fn version(&self) -> u32 {
         self.header.version
+    }
+
+    /// Whether the opening of this file is not as it was written. What it says
+    /// of the session is what could be read of it, and doubtful (see
+    /// [`Origin::doubtful`]); a repaired recording says so too, and its own
+    /// opening is whole.
+    pub fn opening_is_damaged(&self) -> bool {
+        self.opening_damaged
     }
 
     /// True when the file had no valid index and was reconstructed.
@@ -2084,7 +2149,7 @@ impl Reader {
 #[cfg(test)]
 impl Reader {
     pub(crate) fn raw_header(path: &Path) -> Vec<u8> {
-        read_header_bytes(&mut File::open(path).unwrap()).unwrap().2
+        read_opening(&mut File::open(path).unwrap()).unwrap().header
     }
 
     pub(crate) fn raw(&mut self, meta: &ChunkMeta) -> Vec<u8> {

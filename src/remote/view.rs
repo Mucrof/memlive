@@ -207,6 +207,8 @@ impl ViewContext {
             // The collector's machine, which the recording describes.
             arch: p.arch.clone(),
             page_size: p.page_size,
+            // It does not say which boot that is.
+            boot: String::new(),
         };
         let model = match p.model.is_empty() {
             true => None,

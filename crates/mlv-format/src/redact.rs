@@ -18,6 +18,7 @@
 //!   memlive numbers itself (`mark 2`) stay.
 //! - Memory contents, and the summary the recorder made, which a reader makes
 //!   again from the events.
+//! - The name of the machine's boot, which its logs have too.
 //!
 //! Everything else stays, since a recording says nothing without it: the
 //! times, the kernel, the process id, and the names of programs, threads,
@@ -95,7 +96,7 @@ impl Redaction {
         let text = |s: &String| self.text(s, None).into_owned();
         Header {
             version: *version,
-            origin: crate::Origin { collection: text(&origin.collection), ..origin.clone() },
+            origin: crate::Origin { collection: text(&origin.collection), boot: String::new(), ..origin.clone() },
             created_unix_ms: *created_unix_ms,
             monotonic_at_creation_ns: *monotonic_at_creation_ns,
             host: text(host),

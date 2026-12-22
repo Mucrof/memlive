@@ -27,7 +27,12 @@ fn temp_path(name: &str) -> PathBuf {
 fn header() -> Header {
     Header {
         version: mlv_format::file::VERSION,
-        origin: Origin { tool: "test".into(), collection: format!("polling, see {HOME}"), ..Default::default() },
+        origin: Origin {
+            tool: "test".into(),
+            collection: format!("polling, see {HOME}"),
+            boot: format!("of {HOME}"),
+            ..Default::default()
+        },
         host: "Linux 1.2".into(),
         target_pid: 7,
         target_name: "server".into(),

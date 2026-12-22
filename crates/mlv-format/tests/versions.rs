@@ -25,6 +25,7 @@ fn author() -> Origin {
         arch: "x86_64".into(),
         page_size: 4096,
         collection: "agent + /proc, read 10 times per second".into(),
+        ..Origin::default()
     }
 }
 
@@ -91,13 +92,18 @@ fn another_version_is_refused_naming_the_build_that_wrote_it() {
 }
 
 /// A prefix claiming more than a recording holds is damage, not something
-/// to allocate.
+/// to allocate. What comes after it is found without it; where there is
+/// nothing, the file is refused.
 #[test]
 fn a_prefix_too_long_is_damage() {
     let path = written("damaged", author());
     let mut bytes = std::fs::read(&path).unwrap();
     bytes[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
-    std::fs::write(&path, bytes).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    let reader = Reader::open(&path).unwrap();
+    assert!(reader.opening_is_damaged() && !reader.was_recovered());
+    assert_eq!((&*reader.header().target_name, &*reader.header().origin.tool), ("unknown", ""));
+    std::fs::write(&path, &bytes[..100]).unwrap();
     let refused = format!("{:#}", Reader::open(&path).err().expect("damaged"));
     assert!(refused.contains(&format!(": the file header is damaged: in format {VERSION}")), "{refused}");
     std::fs::remove_file(&path).unwrap();

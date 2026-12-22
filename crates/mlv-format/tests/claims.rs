@@ -24,14 +24,15 @@ fn temp_path(name: &str) -> PathBuf {
 }
 
 /// The start of the newest golden recording: its magic number, its version,
-/// who wrote it and its header, which every chunk follows.
+/// who wrote it, its header and the checksum of these, which every chunk
+/// follows.
 fn start() -> Vec<u8> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/v{VERSION}.mlvr"));
     let bytes = std::fs::read(path).unwrap();
     let prefix = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
     let at = 16 + prefix;
     let header = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
-    bytes[..at + 4 + header].to_vec()
+    bytes[..at + 4 + header + 4].to_vec()
 }
 
 /// What a chunk's header says, at `offset`.

@@ -1122,8 +1122,9 @@ If memlive was killed or the file is damaged, memlive uses every chunk that is s
 - The Stats tab lists each missing part, and from when on everything is known again.
 - Everything after the last complete chunk is lost. The status line says how much of the file
   could not be read.
-- The beginning of a recording says which format it has. If that part is damaged, memlive cannot
-  read anything.
+- The beginning of a recording says which program was recorded, and when. If this part is damaged,
+  memlive shows the rest, and tells you that the name, the command, the process ID or the start
+  time may be wrong. If the format version in it is damaged, memlive cannot read anything.
 
 A damaged recording takes longer to open, because memlive has to read every event again.
 `memlive repair` makes a new recording that opens at once:
@@ -1144,8 +1145,8 @@ but you cannot replace the file itself.
 
 A recording contains what memlive saw:
 
-- when and where it was made: the kernel, the processor architecture, the page size and the
-  version of memlive;
+- when and where it was made: the kernel, the boot ID of the machine, the processor architecture,
+  the page size and the version of memlive;
 - the ID, the name and the whole command line of the program;
 - the paths of its files, which can contain the name of your home directory;
 - the names of its threads, its child processes and the programs that it executed;
@@ -1214,7 +1215,8 @@ With `--redact`, an export contains nothing personal about you:
   your own. If another person's home directory has a space in its name, only the part before the
   space is removed;
 - the labels of marks are replaced by `mark` (marks that memlive numbered keep their names);
-- contents of memory that you saved with `X` are removed.
+- contents of memory that you saved with `X` are removed;
+- the boot ID of your machine is removed, because its logs contain it too.
 
 The names of programs, threads, functions, files and pools stay, and so do the kernel version and
 the times, because the export would be useless without them. Check them before you share the

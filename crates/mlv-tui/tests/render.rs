@@ -1647,6 +1647,19 @@ fn text_from_the_program_cannot_drive_the_terminal() {
     assert!(shown > 0, "the text is shown, without what was taken out");
 }
 
+/// A recording whose beginning was damaged says neither which process it is of
+/// nor how memlive came to it.
+#[test]
+fn the_header_leaves_out_what_a_damaged_recording_lost() {
+    let mut app = App::new(TargetSummary { name: "unknown".into(), ..TargetSummary::default() });
+    for width in [120, 60] {
+        let screen = render(&mut app, width, 30);
+        assert!(screen.starts_with(" memlive · unknown "), "{screen}");
+    }
+    // Here what stands on the right takes the whole line.
+    assert!(render(&mut app, 30, 30).starts_with("  ● LIVE cell "));
+}
+
 /// The numbers of an event are those that a program reported, or what is left
 /// in a damaged recording. The list ends a range at the last address, and one
 /// that ends before it starts has no bytes.

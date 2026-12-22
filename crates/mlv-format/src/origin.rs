@@ -41,21 +41,33 @@ pub struct Origin {
     /// How changes were collected: "eBPF + agent + /proc each 1s", or
     /// "/proc, read 10 times per second" and why not eBPF.
     pub collection: String,
+    /// The boot of that machine during which it was, as the kernel names it: a
+    /// random number, new at each boot. Event times count from the boot, so
+    /// they compare between recordings that have the same one. Empty where it
+    /// is not known.
+    pub boot: String,
+    /// The opening that these facts and the rest of the header were read from
+    /// was damaged, so each of them can be wrong. A recording made of that one
+    /// says so too.
+    pub doubtful: bool,
 }
 
 impl Origin {
-    /// The prefix's text: a `key=value` line per fact.
+    /// The prefix's text: a `key=value` line per fact that is known.
     pub fn encode(&self) -> Vec<u8> {
         let page_size = self.page_size.to_string();
+        let doubtful = if self.doubtful { "yes" } else { "" };
         let facts = [
             ("tool", self.tool.as_str()),
             ("commit", &self.commit),
             ("arch", &self.arch),
             ("page_size", &page_size),
             ("collection", &self.collection),
+            ("boot_id", &self.boot),
+            ("doubtful", doubtful),
         ];
         let mut text = String::new();
-        for (key, value) in facts {
+        for (key, value) in facts.into_iter().filter(|(_, value)| !value.is_empty()) {
             text.push_str(key);
             text.push('=');
             text.push_str(&one_line(value));
@@ -77,6 +89,8 @@ impl Origin {
                 "arch" => origin.arch = value,
                 "page_size" => origin.page_size = value.parse().unwrap_or(0),
                 "collection" => origin.collection = value,
+                "boot_id" => origin.boot = value,
+                "doubtful" => origin.doubtful = value == "yes",
                 _ => {}
             }
         }
@@ -111,9 +125,8 @@ fn one_line(value: &str) -> String {
     value.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
 }
 
-/// Writes the prefix (its length, then its text), after the version;
-/// returns the bytes it took.
-pub(crate) fn write(out: &mut impl Write, origin: &Origin) -> Result<u64> {
+/// Writes the prefix (its length, then its text), after the version.
+pub(crate) fn write(out: &mut impl Write, origin: &Origin) -> Result<()> {
     let text = origin.encode();
     // A reader refuses a larger one as damaged.
     if text.len() > MAX_BYTES as usize {
@@ -121,13 +134,12 @@ pub(crate) fn write(out: &mut impl Write, origin: &Origin) -> Result<u64> {
     }
     out.write_all(&(text.len() as u32).to_le_bytes())?;
     out.write_all(&text)?;
-    Ok(4 + text.len() as u64)
+    Ok(())
 }
 
-/// Reads the start of a recording, which every build reads: the magic
-/// number, the format version and who wrote it, with the bytes its prefix
-/// took.
-pub(crate) fn read_start(input: &mut impl Read) -> Result<(u32, Origin, u64)> {
+/// Reads the magic number and the format version, with which every recording
+/// starts.
+pub(crate) fn read_version(input: &mut impl Read) -> Result<u32> {
     let mut start = [0u8; 12];
     input.read_exact(&mut start).context("cannot read the file header")?;
     if start.starts_with(b"\x7fELF") {
@@ -136,7 +148,14 @@ pub(crate) fn read_start(input: &mut impl Read) -> Result<(u32, Origin, u64)> {
     if &start[0..8] != FILE_MAGIC {
         bail!("this is not a memlive recording");
     }
-    let version = u32::from_le_bytes(start[8..12].try_into().expect("4 bytes"));
+    Ok(u32::from_le_bytes(start[8..12].try_into().expect("4 bytes")))
+}
+
+/// Reads the start of a recording, which every build reads: the magic
+/// number, the format version and who wrote it, with the bytes its prefix
+/// took.
+pub(crate) fn read_start(input: &mut impl Read) -> Result<(u32, Origin, u64)> {
+    let version = read_version(input)?;
     let mut len = [0u8; 4];
     input.read_exact(&mut len).context("cannot read who wrote the recording")?;
     let len = u32::from_le_bytes(len);
@@ -178,6 +197,8 @@ mod tests {
             arch: "x86_64".into(),
             page_size: 4096,
             collection: "eBPF + agent + /proc each 1s".into(),
+            boot: "5a4e1c0b-2f7d-4c39-9a61-0d3b8e5f7a21".into(),
+            doubtful: false,
         }
     }
 
@@ -195,9 +216,11 @@ mod tests {
         assert_eq!(
             String::from_utf8(text.clone()).unwrap(),
             "tool=memlive 0.1.0\ncommit=0fa42b2c1d3e5f60718293a4b5c6d7e8f9012345-dirty\narch=x86_64\npage_size=4096\n\
-             collection=eBPF + agent + /proc each 1s\n"
+             collection=eBPF + agent + /proc each 1s\nboot_id=5a4e1c0b-2f7d-4c39-9a61-0d3b8e5f7a21\n"
         );
         assert_eq!(Origin::decode(&text), origin());
+        let doubtful = Origin { doubtful: true, boot: String::new(), ..origin() };
+        assert_eq!(Origin::decode(&doubtful.encode()), doubtful);
     }
 
     /// A later build may add facts and an earlier one may lack some: keys

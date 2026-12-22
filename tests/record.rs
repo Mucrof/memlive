@@ -250,3 +250,15 @@ fn the_summary_says_for_how_long_it_recorded() {
     let seconds: f64 = line.and_then(|l| l.parse().ok()).unwrap_or_else(|| panic!("no time: {said}"));
     assert!((1.2..2.0).contains(&seconds), "{said}");
 }
+
+/// A recording has the kernel's name for the boot that it was made in: event
+/// times count from it.
+#[test]
+fn a_recording_says_which_boot_it_was_made_in() {
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
+    let dir = Dir::new("boot");
+    let output = dir.0.join("boot.mlvr");
+    let (done, said) = ended(record(&[], &output, &["true"]));
+    assert!(done, "{said}");
+    assert_eq!(Reader::open(&output).unwrap().header().origin.boot, boot.trim());
+}

@@ -33,12 +33,17 @@ pub(super) fn draw_header(f: &mut Frame, area: Rect, app: &App) {
     };
     // Each part has its rank, as in the second line: a narrow terminal leaves
     // out the highest first.
-    let mut left: Vec<Part> = vec![
-        (0, vec![" memlive".bold()]),
-        (2, vec![Span::styled(format!(" · pid {}", t.pid), dim())]),
-        (1, vec![Span::styled(format!(" · {mode}"), dim())]),
-        (0, vec![Span::styled(" · ", dim()), Span::raw(what)]),
-    ];
+    let mut left: Vec<Part> = vec![(0, vec![" memlive".bold()])];
+    // A recording that lost its beginning says neither of these two.
+    let known = t.pid != 0;
+    if known {
+        left.push((2, vec![Span::styled(format!(" · pid {}", t.pid), dim())]));
+    }
+    if known || app.core.is_some() {
+        left.push((1, vec![Span::styled(format!(" · {mode}"), dim())]));
+    }
+    let at_command = left.len();
+    left.push((0, vec![Span::styled(" · ", dim()), Span::raw(what)]));
     // The program it runs now, if it executed another since it started.
     if let Some((_, name)) = app.view().execs().last() {
         left.push((0, vec![Span::styled("  ⇒ ", dim()), Span::raw(name.to_string()).bold()]));
@@ -83,7 +88,7 @@ pub(super) fn draw_header(f: &mut Frame, area: Rect, app: &App) {
     if area.width < MIN_WIDTH_FOR_INSPECTOR && columns(&left) > room {
         // The directories of the program could take all the columns there are
         // for it.
-        let command = &mut left[3].1[1].content;
+        let command = &mut left[at_command].1[1].content;
         let program = command.split(' ').next().unwrap_or_default();
         // A core file keeps 80 bytes of the command. A path that fills them
         // has lost the program's name, which the file holds apart as well.
@@ -96,7 +101,7 @@ pub(super) fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         // The name takes the place of other parts. What follows it may end at
         // the edge.
         let named = Span::raw(command.split(' ').next().unwrap_or_default()).width();
-        let after = columns(&left[3..]) - Span::raw(" · ").width() - named;
+        let after = columns(&left[at_command..]) - Span::raw(" · ").width() - named;
         drop_to_fit(&mut left, room + after, columns);
     }
     let left = Line::from(left.into_iter().flat_map(|(_, spans)| spans).collect::<Vec<_>>());

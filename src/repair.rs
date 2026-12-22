@@ -9,6 +9,7 @@ use mlv_core::units::format_size;
 use mlv_format::damage::Hole;
 use mlv_format::output;
 use mlv_format::{ChunkKind, Player, Reader, WriterConfig};
+use mlv_tui::messages::DOUBTFUL;
 
 use crate::record::written_anew;
 use crate::replay::{kept_older, same_file};
@@ -21,7 +22,7 @@ const MOST_PLACES: usize = 20;
 /// `in_place` of it, and says what is missing. A whole one is left as it is.
 pub(super) fn repair(file: &Path, output: Option<PathBuf>, in_place: bool) -> Result<()> {
     let mut reader = Reader::open_to_repair(file)?;
-    if !reader.was_recovered() && reader.holes().is_empty() {
+    if !reader.was_recovered() && reader.holes().is_empty() && !reader.opening_is_damaged() {
         eprintln!("{} is not damaged, so there is nothing to repair", file.display());
         return Ok(());
     }
@@ -92,12 +93,18 @@ pub(super) fn repair(file: &Path, output: Option<PathBuf>, in_place: bool) -> Re
 fn found(file: &Path, reader: &Reader) -> Vec<String> {
     let mut lines = Vec::new();
     let (holes, unread) = (reader.holes(), format_size(reader.unread_bytes()));
-    lines.push(match (reader.was_recovered(), holes.len()) {
-        (true, 0) => format!("{} was not closed properly, but memlive can read everything in it", file.display()),
-        (true, n) => {
-            format!("{} was not closed properly, and memlive cannot read {unread} in {}:", file.display(), places(n))
-        }
-        (false, n) => format!("{} is damaged. memlive cannot read {unread} in {}:", file.display(), places(n)),
+    if reader.opening_is_damaged() {
+        lines.push(format!("{} is damaged: {DOUBTFUL}", file.display()));
+    }
+    lines.extend(match (reader.was_recovered(), holes.len()) {
+        (true, 0) => Some(format!("{} was not closed properly, but memlive can read everything in it", file.display())),
+        (true, n) => Some(format!(
+            "{} was not closed properly, and memlive cannot read {unread} in {}:",
+            file.display(),
+            places(n)
+        )),
+        (false, 0) => None,
+        (false, n) => Some(format!("{} is damaged. memlive cannot read {unread} in {}:", file.display(), places(n))),
     });
     let hole = |h: &Hole| {
         let what = h.kind.map_or("", |k| match k {

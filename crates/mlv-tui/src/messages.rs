@@ -12,6 +12,11 @@ use mlv_core::{Event, Gap, Ledger};
 
 use crate::heap_end::{HeapEnd, LEAKED_MEANS};
 
+/// What a recording whose opening was damaged is said to be (see
+/// `mlv_format::Origin::doubtful`).
+pub const DOUBTFUL: &str = "the program's name, its command, its process ID or the start time may be wrong, because \
+                            the beginning of the file was damaged";
+
 /// `--log FILE`: each message as it comes, a line with the time (UTC), the
 /// process and the message's source. Shared by every session of a run.
 #[derive(Clone)]

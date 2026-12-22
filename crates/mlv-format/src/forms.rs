@@ -82,6 +82,7 @@ fn write(path: &Path) {
             arch: "x86_64".into(),
             page_size: 4096,
             collection: told("from"),
+            ..Origin::default()
         },
         created_unix_ms: 1_796_000_000_000,
         monotonic_at_creation_ns: 900_000_000,

@@ -36,7 +36,7 @@ use crate::heapview::{
     site_rows_with, temporary_percent,
 };
 use crate::history::{Extremes, Moment, TREND_MIN_NS};
-use crate::messages::{loss_lines, utc};
+use crate::messages::{DOUBTFUL, loss_lines, utc};
 use crate::share::page_head;
 use crate::share::report::chart::{Class, Curve, PARTS, Time, folded, over_time, small_curve};
 use crate::share::report::page::Page;
@@ -101,7 +101,7 @@ pub fn html(app: &mut App, about: &About, at: Option<u64>) -> Result<String> {
     how(&mut page, app, about, traced_from);
     page.around("<footer>Created from a recording by memlive ", env!("CARGO_PKG_VERSION"), ". ");
     page.raw("1 KiB is 1024 bytes. Times count from the start of the recording.</footer>\n</main>\n");
-    let title = format!("{} (pid {}): memlive report", app.target.name, app.target.pid);
+    let title = format!("{}: memlive report", app.target.titled());
     let mut out = page_head(&title, include_str!("report.css"));
     out.push_str(&page.into_string());
     out.push_str("</body>\n</html>\n");
@@ -134,11 +134,19 @@ fn heading(page: &mut Page, app: &App, about: &About, end: Option<&HeapEnd>) {
         (true, None) => "started by memlive".into(),
         (false, None) => "which was already running".into(),
     };
-    page.around(
-        "<p class=\"soft\">",
-        format!("Process {}{ran}, {how}; recorded from {made} UTC for {seconds:.1} s on {}.", h.target_pid, h.host),
-        "</p>\n",
-    );
+    let of = match h.created_unix_ms {
+        // The beginning of the file could not be read.
+        0 => {
+            format!(
+                "The file does not say which process this is or when it was recorded. The recording is {seconds:.1} s \
+                 long."
+            )
+        }
+        _ => {
+            format!("Process {}{ran}, {how}; recorded from {made} UTC for {seconds:.1} s on {}.", h.target_pid, h.host)
+        }
+    };
+    page.around("<p class=\"soft\">", of, "</p>\n");
     let ended = match (end, model.exited()) {
         (Some(end), _) => end.ended.clone(),
         (None, Some(exit)) => exit.sentence(),
@@ -226,6 +234,9 @@ fn missing(page: &mut Page, app: &App, about: &About) {
                 ),
             },
         );
+    }
+    if about.header.origin.doubtful {
+        lines.insert(0, DOUBTFUL.into());
     }
     if let Some(kept) = &about.header.filter {
         lines.push(format!("the recording only has some of the heap's blocks: {kept}"));
