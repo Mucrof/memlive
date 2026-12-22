@@ -25,9 +25,9 @@
 //! - after `fork`, the child stops recording, or with children followed
 //!   takes rings of its own: it would otherwise write into the parent's;
 //! - stacks are walked through frame pointers, or with the call frame
-//!   information of the code on them (module `unwind`), and only inside
-//!   the thread's own stack, whose bounds are known, so a frame the walk
-//!   cannot follow ends the stack but never makes a bad memory access.
+//!   information of the code on them (module `unwind`), and only as far up as
+//!   the stack can be read (module `reach`), so a frame the walk cannot follow
+//!   ends the stack but never makes a bad memory access.
 //!
 //! The effect-timestamp rule decides when each call is stamped: a free before
 //! the block is released, an allocation after it exists, and a realloc at both
@@ -50,6 +50,7 @@ mod cxx;
 mod exit;
 mod got;
 mod next;
+mod reach;
 mod unwind;
 
 unsafe extern "C" {
@@ -183,8 +184,8 @@ struct ThreadState {
     /// Inside the agent right now: a call arriving now comes from a signal
     /// handler.
     busy: Cell<bool>,
-    /// Upper bound of the thread's stack for walking frames (0: unknown).
-    stack_top: Cell<usize>,
+    /// The thread's own stack, for walking frames.
+    own_stack: reach::OwnStack,
     /// Calls left until the next cost measurement; 0 before the first call.
     countdown: Cell<u32>,
     /// When the thread was about to fork, for the child's first record.
@@ -210,7 +211,7 @@ thread_local! {
             session: Cell::new(0),
             tid: Cell::new(0),
             busy: Cell::new(false),
-            stack_top: Cell::new(0),
+            own_stack: reach::OwnStack::unknown(),
             countdown: Cell::new(0),
             fork_ns: Cell::new(0),
             tail_seen: Cell::new(0),
@@ -693,7 +694,7 @@ extern "C" fn after_fork_in_child() {
         t.busy.set(false);
         t.tid.set(pid);
         // SAFETY: reads registers and the stack bounds of this thread.
-        t.stack_top.set(unsafe { stack_top_after_fork() });
+        t.own_stack.ends_at(unsafe { stack_top_after_fork() });
         // SAFETY: the agent's own key; the ring it named is the parent's.
         unsafe { libc::pthread_setspecific(KEY.load(Ordering::Relaxed), core::ptr::null()) };
         let ts = match t.fork_ns.get() {
@@ -1099,41 +1100,31 @@ fn thread_pointer() -> usize {
 }
 
 /// The highest address of the calling thread's stack that frames can be
-/// in. For the main thread, where the program started; for threads made
-/// by glibc, the thread descriptor, which glibc puts at the top of the
-/// thread's stack mapping (see [`thread_pointer`]). Otherwise unknown.
-unsafe fn stack_top(tid: u32) -> usize {
-    if tid == PID.load(Ordering::Relaxed) {
-        return __libc_stack_end as usize;
-    }
-    let tcb = thread_pointer();
-    let sp = stack_pointer();
-    if tcb > sp && tcb - sp < 1 << 30 { tcb } else { 0 }
+/// in. For the main thread (`main`), where the program started; for threads
+/// made by glibc, the thread descriptor, which glibc puts at the top of the
+/// thread's stack mapping (see [`thread_pointer`]).
+unsafe fn stack_top(main: bool) -> usize {
+    if main { __libc_stack_end as usize } else { thread_pointer() }
 }
 
 /// Return addresses, innermost first, from the frame at `fp` (the hook's
 /// own frame, so the first one is in the hook's caller). Every frame read
-/// lies between the current stack pointer and the top of the stack, which
-/// are mapped, so a chain broken by code without frame pointers just ends.
+/// lies above the current stack pointer and as far up as the stack can be
+/// read, so a chain broken by code without frame pointers just ends.
 #[inline(always)]
-unsafe fn walk(mut fp: usize, top: usize, out: &mut [u64; MAX_FRAMES], max: usize) -> u32 {
+unsafe fn walk(mut fp: usize, own: &reach::OwnStack, out: &mut [u64; MAX_FRAMES], max: usize) -> u32 {
     // The hook's own frame is always valid: its return address is the call site.
     out[0] = strip_signature(*((fp + 8) as *const u64));
-    if top == 0 {
-        return 1;
-    }
-    let sp = stack_pointer();
+    let stack = own.from(stack_pointer(), fp + 8);
     let mut n = 1;
     while n < max {
-        let next = *(fp as *const usize);
-        if next <= fp || next < sp || next + 16 > top || next & 7 != 0 {
+        let Some(next) = stack.word(fp as u64) else { break };
+        let Some(ret) = stack.word(next.wrapping_add(8)).map(strip_signature) else { break };
+        // Each frame lies above the one it called.
+        if next as usize <= fp || ret == 0 {
             break;
         }
-        fp = next;
-        let ret = strip_signature(*((fp + 8) as *const u64));
-        if ret == 0 {
-            break;
-        }
+        fp = next as usize;
         out[n] = ret;
         n += 1;
     }
@@ -1146,17 +1137,17 @@ unsafe fn walk(mut fp: usize, top: usize, out: &mut [u64; MAX_FRAMES], max: usiz
 /// return address on; by frame pointers otherwise, or when that walk could
 /// not reach the hook.
 #[inline(always)]
-unsafe fn stack(fp: usize, top: usize, out: &mut [u64; MAX_FRAMES], max: usize) -> u32 {
+unsafe fn stack(fp: usize, own: &reach::OwnStack, out: &mut [u64; MAX_FRAMES], max: usize) -> u32 {
     if max == 0 {
         return 0;
     }
     if UNWIND.load(Ordering::Relaxed) != 0 {
-        let n = unwind::walk(fp, top, out, max);
+        let n = unwind::walk(fp, own, out, max);
         if n != 0 {
             return n as u32;
         }
     }
-    walk(fp, top, out, max)
+    walk(fp, own, out, max)
 }
 
 // ----- recording ---------------------------------------------------------------
@@ -1334,7 +1325,7 @@ unsafe fn know_thread(t: &ThreadState) {
     if t.tid.get() == 0 {
         let tid = libc::syscall(libc::SYS_gettid) as u32;
         t.tid.set(tid);
-        t.stack_top.set(stack_top(tid));
+        t.own_stack.ends_at(stack_top(tid == PID.load(Ordering::Relaxed)));
     }
 }
 
@@ -1386,7 +1377,7 @@ unsafe fn allocation(fp: usize, f: u32, args: [u64; 3], real: impl FnOnce() -> *
         rec.h.ret = ret as u64;
         know_thread(t);
         let max = MAX_FRAMES_NOW.load(Ordering::Relaxed) as usize;
-        rec.h.nframes = stack(fp, t.stack_top.get(), &mut rec.frames, max) as u16;
+        rec.h.nframes = stack(fp, &t.own_stack, &mut rec.frames, max) as u16;
         rec.h.len = (RECORD_HEADER_BYTES + rec.h.nframes as usize * 8) as u16;
         call.finish(&mut rec, before, after, if realloc { 2 } else { 1 });
         ret
@@ -1516,7 +1507,7 @@ unsafe fn record_free(t: &ThreadState, fp: usize, ptr: *mut c_void, chunk: u64) 
     let stacks = FREE_STACKS.load(Ordering::Relaxed) != 0;
     if stacks {
         let max = MAX_FRAMES_NOW.load(Ordering::Relaxed) as usize;
-        rec.h.nframes = stack(fp, t.stack_top.get(), &mut rec.frames, max) as u16;
+        rec.h.nframes = stack(fp, &t.own_stack, &mut rec.frames, max) as u16;
     }
     rec.h.len = (RECORD_HEADER_BYTES + rec.h.nframes as usize * 8) as u16;
     call.finish(&mut rec, at, at, 1);
@@ -1564,7 +1555,7 @@ unsafe fn annotate(fp: usize, k: u32, text: *const c_char, args: [u64; 3], stack
         rec.h.entry_ns = ts;
         rec.h.ts_ns = ts;
         let max = (MAX_FRAMES_NOW.load(Ordering::Relaxed) as usize).min(MAX_FRAMES - MAX_TEXT / 8);
-        rec.h.nframes = if stack { self::stack(fp, t.stack_top.get(), &mut rec.frames, max) as u16 } else { 0 };
+        rec.h.nframes = if stack { self::stack(fp, &t.own_stack, &mut rec.frames, max) as u16 } else { 0 };
         let mut n = 0;
         if !text.is_null() {
             while n < MAX_TEXT && *text.add(n) != 0 {
@@ -1751,7 +1742,7 @@ unsafe fn mapping_call(fp: usize, k: u32, func_: u8, args: [u64; 3], ret: u64, e
         };
         know_thread(t);
         let max = MAX_FRAMES_NOW.load(Ordering::Relaxed) as usize;
-        rec.h.nframes = stack(fp, t.stack_top.get(), &mut rec.frames, max) as u16;
+        rec.h.nframes = stack(fp, &t.own_stack, &mut rec.frames, max) as u16;
         rec.h.len = (RECORD_HEADER_BYTES + rec.h.nframes as usize * 8) as u16;
         call.finish(&mut rec, ts, ts, 2);
     });

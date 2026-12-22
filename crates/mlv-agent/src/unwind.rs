@@ -52,12 +52,13 @@
 //!
 //! # Safety
 //!
-//! Every word read lies between the walk's own stack pointer and the top of
-//! the thread's stack, as for the walk by frame pointers: a wrong rule gives
-//! wrong frames, never a bad memory access. Nothing here allocates or takes
-//! a lock, apart from `dl_iterate_phdr`'s lock on a rule not yet known. The
-//! C runtime's own unwinder takes it in the same way, and the rule is read
-//! under it, so that its object stays loaded.
+//! Every word read lies above the walk's own stack pointer, and only as far up
+//! as the stack can be read (module `reach`), as for the walk by frame
+//! pointers: a wrong rule gives wrong frames, never a bad memory access.
+//!
+//! Nothing here allocates or takes a lock, apart from `dl_iterate_phdr`'s lock
+//! on a rule not yet known. The C runtime's own unwinder takes it in the same
+//! way, and the rule is read under it, so that its object stays loaded.
 
 use core::ffi::{c_int, c_void};
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -68,6 +69,8 @@ use gimli::{
 };
 use mlv_ebpf_common::agent::MAX_FRAMES;
 use mlv_ebpf_common::arch::native;
+
+use crate::reach::{OwnStack, Reach};
 
 /// The stack pointer and the frame pointer in the machine's call frame
 /// information.
@@ -445,10 +448,9 @@ fn registers() -> (u64, u64, u64) {
 /// Return addresses, innermost first, of the call into the agent's
 /// function whose frame record is at `fp` (a wrapper of malloc, free or
 /// another, built with frame pointers) and of the calls above it, at most
-/// `max`, into `out`; `top` is the top of the thread's stack. Returns 0
-/// when the walk could not be made (no table, a stack of unknown extent)
-/// or did not reach the wrapper's caller: the caller then walks by frame
-/// pointers.
+/// `max`, into `out`; `own` is the thread's own stack. Returns 0 when the walk
+/// could not be made (no table) or did not reach the wrapper's caller: the
+/// caller then walks by frame pointers.
 ///
 /// On x86-64 a function with a frame pointer always lays its frame out
 /// the same way: the record holds its caller's frame pointer, then its
@@ -458,25 +460,25 @@ fn registers() -> (u64, u64, u64) {
 /// the agent's own frames, which have call frame information as any code
 /// does, up to the wrapper's return address.
 #[inline(always)]
-pub(crate) unsafe fn walk(fp: usize, top: usize, out: &mut [u64; MAX_FRAMES], max: usize) -> usize {
+pub(crate) unsafe fn walk(fp: usize, own: &OwnStack, out: &mut [u64; MAX_FRAMES], max: usize) -> usize {
     #[cfg(target_arch = "x86_64")]
     {
         let Some(table) = entries() else { return 0 };
-        if top == 0 || max == 0 {
+        if max == 0 {
             return 0;
         }
-        let low = crate::stack_pointer() as u64;
+        let stack = own.from(crate::stack_pointer(), fp + 8);
         let fp = fp as u64;
         // SAFETY: the wrapper's own frame record, on this thread's stack.
         let (caller_fp, ret) = unsafe { (*(fp as *const u64), *((fp + 8) as *const u64)) };
         out[0] = ret;
-        1 + frames(table, (ret, fp + 16, caller_fp), true, (low, top as u64), 0, &mut out[1..], max - 1)
+        1 + frames(table, (ret, fp + 16, caller_fp), true, &stack, 0, &mut out[1..], max - 1)
     }
     #[cfg(target_arch = "aarch64")]
     {
         // SAFETY: the wrapper's own frame record, on this thread's stack.
         let first = native::strip_signature(unsafe { *((fp + 8) as *const u64) });
-        walk_here(first, top, out, max)
+        walk_here(first, own, out, max)
     }
 }
 
@@ -485,18 +487,15 @@ pub(crate) unsafe fn walk(fp: usize, top: usize, out: &mut [u64; MAX_FRAMES], ma
 /// function's caller on), and recorded from there.
 #[cfg(any(test, target_arch = "aarch64"))]
 #[inline(never)]
-pub(crate) unsafe fn walk_here(first: u64, top: usize, out: &mut [u64; MAX_FRAMES], max: usize) -> usize {
+pub(crate) unsafe fn walk_here(first: u64, own: &OwnStack, out: &mut [u64; MAX_FRAMES], max: usize) -> usize {
     let Some(table) = entries() else { return 0 };
-    if top == 0 {
-        return 0;
-    }
     let (pc, sp, fp) = registers();
-    frames(table, (pc, sp, fp), false, (sp, top as u64), first, out, max.min(MAX_FRAMES))
+    frames(table, (pc, sp, fp), false, &own.from(sp as usize, sp as usize), first, out, max.min(MAX_FRAMES))
 }
 
 /// The walk itself, from the frame where the program counter, stack
 /// pointer and frame pointer are `regs` (the program counter is a return
-/// address if `returned`), reading the stack only within `bounds`: return
+/// address if `returned`), reading only what `stack` allows: return
 /// addresses into `out`, at most `max`, from the one equal to `first` on
 /// (from the first if `first` is 0). Returns how many, or 0 if `first`
 /// never came up.
@@ -505,7 +504,7 @@ unsafe fn frames(
     table: &[Entry],
     regs: (u64, u64, u64),
     mut returned: bool,
-    (low, top): (u64, u64),
+    stack: &Reach,
     first: u64,
     out: &mut [u64],
     max: usize,
@@ -515,9 +514,7 @@ unsafe fn frames(
     let generation = GENERATION.load(Ordering::Acquire);
     let mut started = first == 0;
     let mut n = 0;
-    // SAFETY: a word between the walk's own stack pointer and the top of
-    // the thread's stack, all of it mapped.
-    let read = |at: u64| (at & 7 == 0 && at >= low && at <= top - 8).then(|| unsafe { *(at as *const u64) });
+    let read = |at: u64| stack.word(at);
     for _ in 0..max + AGENT_FRAMES {
         if n == max {
             break;
@@ -621,9 +618,12 @@ mod tests {
     /// rest of the test, with or without them.
     #[inline(never)]
     fn inner(out: &mut [u64; MAX_FRAMES]) -> usize {
-        // SAFETY: the test thread's stack.
-        let top = unsafe { crate::stack_top(libc::syscall(libc::SYS_gettid) as u32) };
-        let n = unsafe { walk_here(0, top, out, 8) };
+        let own = OwnStack::unknown();
+        // SAFETY: the test's thread, which is not the main one.
+        let n = unsafe {
+            own.ends_at(crate::stack_top(false));
+            walk_here(0, &own, out, 8)
+        };
         core::hint::black_box(n)
     }
 

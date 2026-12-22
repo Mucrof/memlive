@@ -4,6 +4,7 @@
 #![cfg(feature = "collect")]
 
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -102,6 +103,8 @@ enum How {
     /// A shell that `memlive run -f` starts, in a terminal, starts it, and
     /// memlive follows it.
     Followed,
+    /// `memlive record -p` attaches to it while it runs (see [`same_attached`]).
+    Attached,
 }
 
 const EVERY_WAY: [How; 3] = [How::Recorded, How::Child, How::Followed];
@@ -116,6 +119,27 @@ fn same(dir: &Dir, how: &[How], program: &[&str]) -> Did {
         assert_eq!(did, alone, "{how:?}, {program:?} (left) does not do what it does alone (right); memlive:\n{said}");
     }
     alone
+}
+
+/// The same with memlive attached to `program` while it runs, which takes root.
+/// The program says that it is "ready", and then reads a line from its input:
+/// memlive attaches in between.
+#[track_caller]
+fn same_attached(dir: &Dir, program: &[&str]) {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        return skip_part(Need::Root, "memlive attaches to a running program as root (run the test binary with sudo)");
+    }
+    same(dir, &[How::Attached], program);
+}
+
+/// Waits until `ready` holds, for at most [`LIMIT`].
+fn until(what: &str, ready: impl Fn() -> bool) {
+    let deadline = Instant::now() + LIMIT;
+    while !ready() {
+        assert!(Instant::now() < deadline, "waited {LIMIT:?} until {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// The files that a run leaves in its directory.
@@ -158,6 +182,8 @@ impl Files {
 /// The program takes the shell's place, so that memlive's own program is the
 /// one tested.
 const EXEC: &str = r#"exec "$@" >"$OUTPUT" 2>"$ERRORS" </dev/null"#;
+/// The same for a program that gets a line of input once memlive is attached.
+const WITH_INPUT: &str = r#"exec "$@" >"$OUTPUT" 2>"$ERRORS""#;
 /// The shell starts the program, and writes how it ended.
 const CHILD: &str = r#""$@" >"$OUTPUT" 2>"$ERRORS" </dev/null; echo $? >"$STATUS""#;
 
@@ -166,14 +192,19 @@ fn alone(dir: &Dir, program: &[&str]) -> Did {
     // `env` stands where memlive does.
     let mut cmd = Command::new("/usr/bin/env");
     files.shell(&mut cmd, EXEC, program);
-    let status = Reap(cmd.spawn().unwrap()).wait("the program alone");
-    files.did(status.code().unwrap_or_else(|| 128 + status.signal().unwrap()))
+    files.did(as_shell(Reap(cmd.spawn().unwrap()).wait("the program alone")))
+}
+
+/// How a program ended, as a [`Did::status`].
+fn as_shell(status: ExitStatus) -> i32 {
+    status.code().unwrap_or_else(|| 128 + status.signal().unwrap())
 }
 
 /// What `program` did under memlive, and what memlive said.
 fn recorded(dir: &Dir, how: How, program: &[&str]) -> (Did, String) {
     let files = Files::new(dir);
     let mut cmd = Command::new(MEMLIVE);
+    let mut status = None;
     let said = match how {
         How::Recorded | How::Child => {
             let script = if let How::Recorded = how { EXEC } else { CHILD };
@@ -194,8 +225,30 @@ fn recorded(dir: &Dir, how: How, program: &[&str]) -> (Did, String) {
             memlive.ends();
             memlive.screen.text()
         }
+        How::Attached => {
+            let mut alone = Command::new("/usr/bin/env");
+            files.shell(&mut alone, WITH_INPUT, program);
+            let mut running = Reap(alone.stdin(Stdio::piped()).spawn().unwrap());
+            until("the program is ready", || files.did(0).output.starts_with("ready\n"));
+            let said = files.recording.with_extension("said");
+            cmd.args(["record", "-p", &running.0.id().to_string(), "-o"]).arg(&files.recording);
+            cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(fs::File::create(&said).unwrap());
+            let mut memlive = Reap(cmd.spawn().expect("starting memlive"));
+            until("memlive records", || fs::read_to_string(&said).unwrap().contains("Press Ctrl-C"));
+            running.0.stdin.take().unwrap().write_all(b"\n").unwrap();
+            status = Some(as_shell(running.wait("the program")));
+            let ended = memlive.wait("memlive");
+            let said = fs::read_to_string(&said).unwrap();
+            assert!(ended.success(), "memlive: {ended}\n{said}");
+            assert!(said.contains("agent (malloc"), "the agent is not in the program:\n{said}");
+            said
+        }
     };
-    let status = if let How::Recorded = how { Some(ended_with(&said)) } else { files.status() };
+    let status = match how {
+        How::Recorded => Some(ended_with(&said)),
+        How::Child | How::Followed => files.status(),
+        How::Attached => status,
+    };
     (files.did(status.unwrap_or(-1)), said)
 }
 
@@ -300,6 +353,69 @@ fn a_python_program_ends_in_an_exception() {
     let did = same(&dir, &EVERY_WAY, &["python3", &script]);
     assert_eq!((did.output.as_str(), did.status), ("{'a': [1, 2]}\n", 1));
     assert!(did.errors.ends_with("KeyError: 'b'\n"), "{}", did.errors);
+}
+
+// ----- stacks of the program's own -----------------------------------------------
+
+/// A program that calls a function on a stack that it made, with a guard page on
+/// each side, on its main thread and on another. A few lines of assembly switch
+/// to it, as in small coroutine libraries: nothing on that stack says where it
+/// ends.
+const STACKS: &str = r#"
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#define SIZE (256 << 10)
+static volatile long total;
+__attribute__((noinline)) static void work(void) {
+    void *volatile p = malloc(100);
+    total += p != NULL;
+    free(p);
+}
+__attribute__((noinline)) static void run_on(char *top, void (*f)(void)) {
+#if defined(__x86_64__)
+    register void *saved __asm__("rbx");
+    __asm__ volatile("mov %%rsp, %0\n\tmov %1, %%rsp\n\tcall *%2\n\tmov %0, %%rsp" : "=&r"(saved) : "r"(top), "r"(f)
+                     : "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "memory", "cc");
+#elif defined(__aarch64__)
+    register void *saved __asm__("x19");
+    __asm__ volatile("mov %0, sp\n\tmov sp, %1\n\tblr %2\n\tmov sp, %0" : "=&r"(saved) : "r"(top), "r"(f)
+                     : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14",
+                       "x15", "x16", "x17", "x18", "x30", "memory", "cc");
+#endif
+}
+static void *rounds(void *arg) {
+    char *m = mmap(0, SIZE + 2 * 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    mprotect(m + 4096, SIZE, PROT_READ | PROT_WRITE);
+    for (int i = 0; i < 100; i++) run_on(m + 4096 + SIZE, work);
+    return arg;
+}
+int main(void) {
+    puts("ready");
+    fflush(stdout);
+    getchar();
+    pthread_t t;
+    rounds(0);
+    pthread_create(&t, 0, rounds, 0);
+    pthread_join(t, 0);
+    printf("%ld\n", total);
+    return 0;
+}
+"#;
+
+/// The agent walks the stack of each allocation. On a stack that the program
+/// made, it must stop at the end: what lies above cannot be read.
+#[test]
+fn a_program_allocates_on_stacks_that_it_made() {
+    let dir = Dir::new("stacks");
+    let source = dir.file("stacks.c", STACKS);
+    if !dir.build("gcc", &["-O2", "-o", "stacks", &source]) {
+        return skip(Need::Gcc, "gcc could not build the program");
+    }
+    let did = same(&dir, &EVERY_WAY, &[&dir.path("stacks")]);
+    assert_eq!((did.output.as_str(), did.status), ("ready\n200\n", 0));
+    same_attached(&dir, &[&dir.path("stacks")]);
 }
 
 // ----- errno ---------------------------------------------------------------------

@@ -334,6 +334,71 @@ fn check_unwinding(compiler: &str, file: &str, source: &str) {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// The chain of functions of [`PROGRAM`], each with a large frame, run on stacks
+/// that the program makes: first on the main thread, then on another. Between
+/// two rounds, the main thread allocates on its own stack.
+const FIBERS: &str = r#"
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include <ucontext.h>
+#define SIZE (64 << 10)
+#define ROOM volatile char room[3000]; room[n] = 1
+__attribute__((noinline)) void *leaf(int n) { ROOM; void *p = malloc(700 + n + room[n]); __asm__ volatile("" : : "r"(p) : "memory"); return p; }
+__attribute__((noinline)) void *middle(int n) { ROOM; void *p = leaf(n * 2); room[n + 1] = 2; return p; }
+__attribute__((noinline)) void *outer(int n) { ROOM; void *p = middle(n + 1); room[n + 1] = 2; return p; }
+static __thread ucontext_t back, fiber;
+static void body(void) { for (int i = 0;; i++) { void *p = outer(i & 7); swapcontext(&fiber, &back); free(p); } }
+__attribute__((noinline)) static void *rounds(void *arg) {
+    char *m = mmap(0, SIZE + 2 * 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    mprotect(m + 4096, SIZE, PROT_READ | PROT_WRITE);
+    getcontext(&fiber);
+    fiber.uc_stack.ss_sp = m + 4096;
+    fiber.uc_stack.ss_size = SIZE;
+    makecontext(&fiber, body, 0);
+    for (int i = 0; i < 100; i++) { swapcontext(&back, &fiber); free(outer(i & 7)); }
+    return arg;
+}
+int main(void) {
+    void *functions[] = {leaf, middle, outer, body, rounds};
+    for (int i = 0; i < 5; i++) printf("%lu ", (unsigned long)functions[i]);
+    puts("");
+    fflush(stdout);
+    pthread_t t;
+    rounds(0);
+    return pthread_create(&t, 0, rounds, 0) || pthread_join(t, 0);
+}
+"#;
+
+/// Stacks that a program makes for its fibers are walked whole too, though they
+/// take several pages, each of which the agent asks the kernel about before it
+/// reads it.
+#[test]
+fn stacks_on_fibers_are_whole() {
+    if !mlv_trace::agent::built_in() {
+        return skip(Need::Agent, "memlive was built without the preload agent");
+    }
+    let dir = std::env::temp_dir().join(format!("mlv-unwind-{}-fibers", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (src, exe) = (dir.join("fibers.c"), dir.join("fibers"));
+    std::fs::write(&src, FIBERS).unwrap();
+    if !Command::new("gcc").args(["-O1", "-o"]).arg(&exe).arg(&src).status().is_ok_and(|s| s.success()) {
+        return skip(Need::Gcc, "gcc could not build the program");
+    }
+    let run = run_with(AgentConfig::default(), &exe, &[], None);
+    assert!(run.status.success(), "{}", run.status);
+    let f = &run.lines[0];
+    // gcc lays the functions out in the order of the source.
+    let within = |ret: Option<&u64>, i: usize| ret.is_some_and(|&ret| ret > f[i] && ret < f[i + 1]);
+    let blocks: Vec<&Vec<u64>> =
+        run.allocations.iter().filter(|(size, _)| (700..720).contains(size)).map(|(_, s)| s).collect();
+    let whole = blocks.iter().filter(|s| (0..3).all(|i| within(s.get(i), i))).count();
+    let on_fibers = blocks.iter().filter(|s| within(s.get(3), 3)).count();
+    assert_eq!((blocks.len(), whole, on_fibers), (400, 400, 200), "blocks, stacks through outer, and from a fiber");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// A library without frame pointers, in assembly so that its two builds
 /// differ only where meant to: plugin_entry calls plugin_mid, which calls
 /// plugin_leaf, which allocates 601 to 608 bytes. plugin_mid takes FRAME
