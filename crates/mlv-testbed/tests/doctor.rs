@@ -58,15 +58,15 @@ fn sleep() -> Command {
 }
 
 /// Checks the reason given for `pid`, and that it is uprobes, which then
-/// say whether the program keeps frame pointers, or nothing where this
-/// memlive has no eBPF.
+/// say whether the program keeps frame pointers, or nothing where memlive has no
+/// eBPF.
 fn cannot_take_the_agent(pid: u32, why: &str, what: &str) {
     let (line, frame_pointers) = answer(pid);
     assert!(line.contains(why), "{what}: {line}");
     if line.contains("traced with eBPF uprobes") {
         assert!(frame_pointers.is_some(), "{what}: uprobes walk stacks by frame pointers, which doctor checks");
     } else {
-        assert!(line.contains("built without eBPF, which uprobes need"), "{what}: {line}");
+        assert!(line.contains("memlive cannot use uprobes either: "), "{what}: {line}");
     }
 }
 

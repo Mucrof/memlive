@@ -38,7 +38,11 @@ this if memlive may trace the program, which depends on
 | 1 (the default on Ubuntu) | programs that memlive started |
 | 3 | nothing, not even as root |
 
-In a container, root also needs `CAP_SYS_PTRACE`.
+In a container, root also needs `CAP_SYS_PTRACE`. eBPF does not work if memlive
+itself runs in a container (or in LXC or WSL 2), because the kernel's process IDs are
+different there. memlive then reads `/proc`, and the agent still traces allocations.
+To use eBPF, run memlive outside of the container, or start the container with the
+process IDs of the machine (`--pid=host` in Docker and Podman).
 
 **Tracing with eBPF, as root.** This needs a memlive that was built with its eBPF
 programs. If kernel lockdown is on, it must not block tracing. The kernel also

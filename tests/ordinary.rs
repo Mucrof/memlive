@@ -1208,6 +1208,50 @@ fn a_program_that_gives_up_system_calls() {
     same_attached(&dir, &[&program]);
 }
 
+/// memlive in a container knows its program by another process ID than the
+/// kernel's eBPF programs do. Those would see nothing of the program, or take
+/// another one for it, so memlive leaves them out, and says so. The agent traces
+/// the allocations.
+#[test]
+fn memlive_in_a_container() {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        return skip(Need::Root, "a PID namespace of its own needs root (run the test binary with sudo)");
+    }
+    let dir = Dir::new("inside");
+    let source = dir.file("allocates.c", ALLOCATES);
+    if !dir.build("gcc", &["-O1", "-o", "allocates", &source]) {
+        return skip(Need::Gcc, "gcc could not build the program");
+    }
+    let inside = |args: &[&str]| {
+        let mut cmd = Command::new("unshare");
+        cmd.args(["--pid", "--fork", "--mount-proc", MEMLIVE]).args(args).stdin(Stdio::null());
+        let out = cmd.output().expect("starting unshare");
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        [out.stdout, out.stderr].map(|text| String::from_utf8(text).unwrap())
+    };
+    let program = dir.path("allocates");
+    let [_, said] = inside(&["record", "-o", &dir.path("inside.mlvr"), "--", &program]);
+    assert!(said.contains("no eBPF in a container") && allocations(&said) >= 1000, "{said}");
+    // The agent cannot trace a static program, and here nothing else can.
+    if dir.build("gcc", &["-O1", "-static", "-o", "static", &source]) {
+        let [_, said] = inside(&["record", "-o", &dir.path("static.mlvr"), "--", &dir.path("static")]);
+        assert!(said.contains("memlive cannot use the agent: the program is statically linked"), "{said}");
+        assert!(said.contains("allocations are not traced: memlive needs eBPF"), "{said}");
+    }
+    // --via ebpf asks for nothing else.
+    let mut cmd = Command::new("unshare");
+    cmd.args(["--pid", "--fork", "--mount-proc", MEMLIVE, "record", "--via", "ebpf", "-o"]);
+    let out = cmd.arg(dir.path("ebpf.mlvr")).args(["--", &program]).stdin(Stdio::null()).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("memlive runs in a container"), "{said}");
+    let [checks, _] = inside(&["doctor"]);
+    assert!(checks.contains("memlive runs in a container"), "{checks}");
+    // Outside, it uses eBPF.
+    let (_, said) = recorded(&dir, How::Recorded, &[&program]);
+    assert!(said.contains("eBPF + agent"), "{said}");
+}
+
 // ----- the loader's locks --------------------------------------------------------
 
 /// A thread that holds a lock of the dynamic loader's, and waits for another one

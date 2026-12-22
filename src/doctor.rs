@@ -103,12 +103,16 @@ pub(super) fn ebpf_checks() -> (String, Vec<doctor::Check>) {
             format!("{mode}: {}", if ok { "does not block tracing" } else { "blocks reading kernel memory from BPF" }),
         ));
     }
+    if !built {
+        return ("eBPF tracing".into(), checks);
+    }
+    if let Some(why) = mlv_trace::unusable() {
+        checks.push(check("process IDs", Status::No, why.into()));
+        return ("eBPF tracing".into(), checks);
+    }
     // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } != 0 {
         checks.push(check("programs load", Status::Unknown, "to test this, run `sudo memlive doctor`".into()));
-        return ("eBPF tracing".into(), checks);
-    }
-    if !built {
         return ("eBPF tracing".into(), checks);
     }
     match mlv_trace::probe() {

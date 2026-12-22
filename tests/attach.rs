@@ -537,7 +537,8 @@ fn a_root_attach_without_ebpf_traces_allocations_through_the_agent() {
     assert!(ok, "{printed}");
     assert!(!agent_mapped(pid), "the agent was loaded into the program:\n{printed}");
     assert!(
-        printed.contains("warning: setting up: allocations are not traced: --via poll turns off eBPF"),
+        printed
+            .contains("warning: setting up: allocations are not traced: memlive needs eBPF for this, and --via poll"),
         "{printed}"
     );
     assert!(replayed(&out).heap().since_ns.is_none(), "allocations were traced:\n{printed}");

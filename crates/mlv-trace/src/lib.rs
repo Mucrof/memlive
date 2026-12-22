@@ -140,6 +140,28 @@ pub fn built_in() -> bool {
     !OBJECT.is_empty()
 }
 
+/// Why eBPF is of no use to this memlive, if so, whoever runs it.
+pub fn unusable() -> Option<&'static str> {
+    if !built_in() {
+        Some("this memlive was built without eBPF")
+    } else if in_a_container() {
+        Some("memlive runs in a container, and eBPF only knows the process IDs outside of it")
+    } else {
+        None
+    }
+}
+
+/// Whether memlive runs in another PID namespace than the machine's first one.
+/// The eBPF programs are told the program's number as memlive knows it, and
+/// compare it with the numbers of the first namespace: they would find nothing,
+/// or take the events of another process for the program's.
+fn in_a_container() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    /// The inode that the kernel gives the first PID namespace.
+    const FIRST: u64 = 0xEFFF_FFFC;
+    std::fs::metadata("/proc/self/ns/pid").is_ok_and(|namespace| namespace.ino() != FIRST)
+}
+
 /// The programs and where they attach: (program, category, tracepoint, required).
 /// Without a required one the model would miss changes; the others add detail.
 const ATTACH: &[(&str, &str, &str, bool)] = &[
@@ -1336,6 +1358,9 @@ pub(crate) fn resolve_fd(tgid: u32, fd: i32) -> Option<FileInfo> {
 fn load(cfg: &TraceConfig) -> Result<Ebpf> {
     if !built_in() {
         bail!("this memlive was built without eBPF support (see crates/mlv-ebpf/README.md)");
+    }
+    if let Some(why) = unusable() {
+        bail!("{why}");
     }
     let mut loader = EbpfLoader::new();
     loader.map_max_entries("EVENTS", cfg.ring_bytes).map_max_entries("LIVE", cfg.live_capacity);

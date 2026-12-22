@@ -77,6 +77,10 @@ fn traced_only_end(pid: u32, gone: u64) -> Message {
 const UPROBES_HOLD_NOTHING: &str = "memlive traced the allocations with uprobes, and only the agent can stop a \
                                     program at its exit";
 
+/// Said when the agent traces the allocations and `--alloc state` was given: the
+/// table of live blocks that it reads is eBPF's.
+const STATE_WITH_THE_AGENT: &str = "--alloc state needs eBPF (root), so the agent reports every call instead";
+
 /// Said when the agent traces the allocations and `--min-alloc` was given:
 /// only uprobes leave the small ones out.
 const MIN_ALLOC_WITH_THE_AGENT: &str = "--min-alloc does not work with the agent, which reports every call. It only works with uprobes, and with \
@@ -97,11 +101,19 @@ fn send_unblocked(tx: &mpsc::SyncSender<Message>, msg: Message) {
     }
 }
 
+/// Whether memlive can trace a program's allocations with uprobes: as root, and
+/// where eBPF may run.
+fn uprobes_work(poll: &PollArgs) -> bool {
+    // SAFETY: geteuid has no preconditions.
+    let root = unsafe { libc::geteuid() } == 0;
+    root && poll.via != Via::Poll && mlv_trace::unusable().is_none()
+}
+
 /// Loads the preload agent into running process `pid` when attaching as
 /// root. It is not loaded when:
 ///
 /// - allocations are not traced (`--alloc off`), uprobes were asked for, or
-///   `--alloc state` keeps the live blocks, which only eBPF reads;
+///   `--alloc state` keeps the live blocks, which eBPF reads;
 /// - the program cannot take it: a statically linked one, one on musl, or one
 ///   whose executable defines malloc, stays with uprobes;
 /// - an allocator linked into the program would escape it (a Rust allocator
@@ -141,18 +153,19 @@ fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> (O
         }
         return (None, asked);
     }
+    // What traces the allocations otherwise.
+    let uprobes = uprobes_work(poll);
     if poll.alloc == Alloc::State {
-        if asked {
-            warn("memlive does not use the agent, because --alloc state only works with eBPF".into());
+        if !uprobes {
+            warn(STATE_WITH_THE_AGENT.into());
+        } else {
+            if asked {
+                warn("memlive does not use the agent, because --alloc state only works with eBPF".into());
+            }
+            return (None, false);
         }
-        return (None, false);
     }
-    // What then traces the allocations: uprobes, where eBPF may run.
-    let instead = if poll.via == Via::Poll || !mlv_trace::built_in() {
-        "allocations are not traced"
-    } else {
-        "it traces the allocations with uprobes"
-    };
+    let instead = if uprobes { "it traces the allocations with uprobes" } else { "allocations are not traced" };
     let not_loaded =
         |why: &str| warn(format!("memlive could not load the agent into the program ({why}), so {instead}"));
     if let Some(why) = injection_blocker(pid) {
@@ -164,12 +177,12 @@ fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> (O
     // An allocator linked into the program, which its code calls directly
     // (Rust's allocator crates): the agent sees none of its calls, which
     // uprobes on its functions see. Such a program is traced with uprobes, as
-    // `run` traces it. Asked for by name, the agent is loaded all the same,
-    // and memlive says what it misses.
+    // `run` traces it. Asked for by name, or where uprobes do not work, the
+    // agent is loaded all the same, and memlive says what it misses.
     if let Some(linked) = &linked
         && !linked.probed.is_empty()
     {
-        if !asked {
+        if !asked && uprobes {
             return (None, false);
         }
         warn(linked_untraced(&linked.probed));
@@ -233,19 +246,16 @@ pub(super) enum AttachPath {
 }
 
 pub(super) fn attach_path(pid: u32) -> AttachPath {
-    // What the agent cannot trace, uprobes do, where eBPF may run.
-    let instead = |why: String| {
-        if mlv_trace::built_in() {
-            AttachPath::Uprobes(why)
-        } else {
-            AttachPath::Untraced(format!("{why}, and this memlive was built without eBPF, which uprobes need"))
-        }
+    // What the agent cannot trace, uprobes do, where they work.
+    let instead = |why: String| match mlv_trace::unusable() {
+        None => AttachPath::Uprobes(why),
+        Some(no) => AttachPath::Untraced(format!("{why}. memlive cannot use uprobes either: {no}")),
     };
     if let Some(why) = injection_blocker(pid) {
         return instead(format!("memlive cannot load the agent, because {why}"));
     }
     let linked = mlv_trace::linked_allocators(&mlv_proc::target::memory_file(pid, "exe").to_string_lossy());
-    if !linked.probed.is_empty() {
+    if !linked.probed.is_empty() && mlv_trace::unusable().is_none() {
         let (names, it) = (linked.probed.join(" and "), if linked.probed.len() == 1 { "it" } else { "them" });
         return instead(format!(
             "the program has {names} linked into it (probably by a Rust crate) and calls {it} directly, but the \
@@ -324,15 +334,18 @@ fn start_tracer(
     };
     match via {
         Via::Poll => {
-            untraced("--via poll turns off eBPF, which memlive needs for this");
+            untraced("memlive needs eBPF for this, and --via poll turns it off");
             return Ok((None, String::new()));
         }
         Via::Auto if !root => return Ok((None, "eBPF needs root".into())),
-        Via::Auto if !mlv_trace::built_in() => {
-            untraced("this memlive was built without eBPF, which it needs for this");
-            return Ok((None, "built without eBPF".into()));
+        Via::Auto => {
+            if let Some(why) = mlv_trace::unusable() {
+                untraced(&format!("memlive needs eBPF for this, but {why}"));
+                let short = if mlv_trace::built_in() { "no eBPF in a container" } else { "built without eBPF" };
+                return Ok((None, short.into()));
+            }
         }
-        _ => {}
+        Via::Ebpf => {}
     }
     let cfg = mlv_trace::TraceConfig {
         alloc: match poll.alloc {
@@ -525,6 +538,7 @@ pub(super) fn prepare_launch(
         Some(f) if !f.privileged && !f.script => mlv_trace::linked_allocators(&path.to_string_lossy()),
         _ => mlv_trace::Linked::default(),
     };
+    let uprobes = uprobes_work(poll);
     let use_agent = poll.alloc != Alloc::Off
         && match poll.alloc_via {
             AllocVia::Agent => match agent_blocker {
@@ -534,7 +548,7 @@ pub(super) fn prepare_launch(
             AllocVia::Uprobes => false,
             // State mode exists only in eBPF.
             AllocVia::Auto => {
-                agent_blocker.is_none() && !(poll.alloc == Alloc::State && root) && !(root && !linked.probed.is_empty())
+                agent_blocker.is_none() && !(uprobes && (poll.alloc == Alloc::State || !linked.probed.is_empty()))
             }
         };
     if use_agent {
@@ -543,7 +557,7 @@ pub(super) fn prepare_launch(
         }
         notes.extend(linked_unseen(&linked));
         if poll.alloc == Alloc::State {
-            notes.push("--alloc state needs eBPF (root), so the agent reports every call instead".into());
+            notes.push(STATE_WITH_THE_AGENT.into());
         }
         if poll.min_alloc.is_some() {
             notes.push(MIN_ALLOC_WITH_THE_AGENT.into());
@@ -552,7 +566,7 @@ pub(super) fn prepare_launch(
         // Said whatever traces the allocations instead.
         match (root, poll.alloc) {
             (_, Alloc::Off) => {}
-            (true, Alloc::Events) => {
+            (true, Alloc::Events) if uprobes => {
                 notes.push(format!("memlive uses uprobes instead of the agent to trace allocations: {why}"))
             }
             (true, _) => {}
@@ -563,6 +577,14 @@ pub(super) fn prepare_launch(
         notes.push(format!("allocations are not traced: {why}, and uprobes need root"));
     } else if poll.alloc != Alloc::Off {
         notes.extend(linked_unseen(&linked));
+    }
+    // Why eBPF does not trace them either is said once collection starts.
+    if root
+        && !uprobes
+        && poll.alloc != Alloc::Off
+        && let Some(why) = &agent_blocker
+    {
+        notes.push(format!("memlive cannot use the agent: {why}"));
     }
     let agent = if use_agent {
         let cfg = mlv_trace::agent::AgentConfig {
@@ -585,7 +607,7 @@ pub(super) fn prepare_launch(
     // C library, and the tracer moves them once it sees what is mapped.
     let allocator_objects: Vec<String> = match &file {
         Some(f) if !use_agent && !f.dynamic => vec![path.to_string_lossy().into_owned()],
-        Some(f) if !use_agent && root && poll.alloc != Alloc::Off && !f.privileged => {
+        Some(f) if !use_agent && uprobes && poll.alloc != Alloc::Off && !f.privileged => {
             let name = |p: &Path| p.to_string_lossy().into_owned();
             let mut files: Vec<String> =
                 objects.iter().map(|(_, p)| name(p)).filter(|p| mlv_trace::is_malloc_library(p)).collect();
