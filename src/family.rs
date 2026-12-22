@@ -34,7 +34,7 @@
 //! children of a child that is not followed. Only its events tell of them, and
 //! nobody reads those, so the streams of its children close with its own.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -118,6 +118,8 @@ struct Children {
     decided: HashMap<u32, Decision>,
     /// How many are remembered before those that ended are forgotten.
     remembered: usize,
+    /// Those that started too late to be followed, as memlive was ending.
+    late: HashSet<u32>,
 }
 
 /// Why a child gets no stream.
@@ -199,12 +201,14 @@ impl Family {
     /// parent was: a reader finds the parent's stream closed only when it next
     /// sends something there.
     pub fn open_for(&self, parent: u32, child: u32, copy: bool, source: Source) -> Option<SyncSender<Message>> {
-        if self.closed.load(Ordering::Acquire) {
-            return None;
-        }
         let mut children = self.children();
+        let closed = self.closed.load(Ordering::Acquire);
         if !children.streams.contains_key(&child) {
             if children.why_not(child).is_some() || children.why_not(parent).is_some() {
+                return None;
+            }
+            if closed {
+                children.late.insert(child);
                 return None;
             }
             if children.streams.len() >= MAX_STREAMS {
@@ -212,6 +216,9 @@ impl Family {
                 self.news.notify_all();
                 return None;
             }
+        }
+        if closed {
+            return None;
         }
         let s = children.streams.entry(child).or_insert_with(|| {
             let (tx, events) = std::sync::mpsc::sync_channel(STREAM_DEPTH);
@@ -336,8 +343,21 @@ impl Family {
     /// took are closed, so that no reader waits for room in one.
     pub fn close_all(&self) {
         self.closed.store(true, Ordering::Release);
-        self.children().streams.retain(|_, s| s.events.is_none());
+        let mut children = self.children();
+        let untaken: Vec<u32> =
+            children.streams.extract_if(|_, s| s.events.is_some()).map(|(child, _)| child).collect();
+        children.late.extend(untaken);
         self.news.notify_all();
+    }
+
+    /// The session of `child` was only just starting when memlive quit.
+    pub fn came_late(&self, child: u32) {
+        self.children().late.insert(child);
+    }
+
+    /// How many children started too late to be followed, as memlive was ending.
+    pub fn late(&self) -> usize {
+        self.children().late.len()
     }
 }
 
@@ -442,6 +462,27 @@ mod tests {
         // A child that is followed has its events, and its children theirs.
         assert!(feed.tx.send(Message::Events(Vec::new())).is_ok());
         assert!(open(taken.pid(), &later).is_some());
+    }
+
+    /// Nothing else tells of a child that starts as memlive ends: it has neither a
+    /// session nor a recording.
+    #[test]
+    fn the_children_that_come_too_late_are_counted() {
+        let family = streaming();
+        let [taken, declined, untaken, starting, later] = std::array::from_fn(|_| Running::new());
+        let open = |c: &Running, source| family.open_for(TARGET, c.pid(), true, source).is_some();
+        assert!([&taken, &declined, &untaken, &starting].map(|c| open(c, Source::Agent)) == [true; 4]);
+        assert!([&taken, &starting].iter().all(|c| matches!(family.claim(c.pid()), Claim::Stream(_))));
+        family.close(declined.pid());
+        assert_eq!(family.late(), 0);
+        family.close_all();
+        assert_eq!(family.late(), 1);
+        // Another reader reports them again.
+        assert!(![&taken, &declined, &untaken].iter().any(|c| open(c, Source::Ebpf)));
+        assert_eq!(family.late(), 1);
+        family.came_late(starting.pid());
+        assert!(!open(&later, Source::Agent));
+        assert_eq!(family.late(), 3);
     }
 
     /// Only a child refused for lack of room is said to be.

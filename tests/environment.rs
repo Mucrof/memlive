@@ -763,6 +763,15 @@ fn children_that_end_before_they_are_followed_are_recorded() {
     args.extend(["--", "sh", "-c", script].map(OsStr::new));
     let mut session = Session::start(&args, interface_up);
     session.program_gone("its children ended");
+    // On a slow machine memlive comes to the last children later.
+    let recordings = || {
+        let files = std::fs::read_dir(&dir.0).unwrap().flatten();
+        files.filter(|file| file.file_name().to_string_lossy().starts_with("r-")).count()
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while recordings() < 4 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     // A child found gone has its end marked a moment after.
     std::thread::sleep(Duration::from_secs(1));
     session.keys("q");

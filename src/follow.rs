@@ -183,13 +183,15 @@ impl Follower {
     }
 
     /// Stops every child's collectors, in parallel, and finishes their
-    /// recordings; returns the recordings kept.
+    /// recordings; returns the recordings kept. The family counts the children
+    /// whose collectors were still starting: they have no recording.
     pub(super) fn finish(mut self) -> Vec<Kept> {
         // Collectors still starting are stopped as they arrive. Without
         // this end of the channel, the wait ends when the last thread that
         // starts some is gone, also if it panicked without a word.
         drop(self.started_tx);
         for (pid, started) in self.started_rx.iter() {
+            self.family.came_late(pid);
             if let Ok((c, _, _)) = started {
                 self.children.push(FollowedChild::new(pid, c));
             }

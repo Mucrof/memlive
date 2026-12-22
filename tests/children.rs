@@ -137,3 +137,26 @@ fn a_child_that_ends_soon_is_said_to_have_ended() {
     let report = report(&mut terminal);
     assert!(report.contains("1 child process was not followed, for one of these reasons"), "{report}");
 }
+
+/// memlive needs a moment to follow a child. One that has just started when memlive
+/// ends has no recording, and memlive says so.
+#[test]
+fn a_child_without_a_recording_is_told() {
+    let dir = std::env::temp_dir().join(format!("memlive-late-child-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let done = dir.join("done");
+    let mut cmd = Command::new(MEMLIVE);
+    cmd.args(["run", "-f", "--record"]).arg(dir.join("shell.mlvr"));
+    // memlive has the time to follow the first child, but not the second one.
+    cmd.args(["--", "sh", "-c", r#"sleep 1; /bin/echo; echo > "$0"; exec sleep 1000"#]).arg(&done);
+    cmd.env("MEMLIVE_GRAPHICS", "off").env("TERM", "xterm-256color");
+    let mut terminal = Terminal::start(&mut cmd, (160, 40), PATIENCE);
+    terminal.until("the second child has ended", |_| done.exists());
+    terminal.write(b"q");
+    let report = report(&mut terminal);
+    let files = std::fs::read_dir(&dir).unwrap().map(|file| file.unwrap().path());
+    let recordings = files.filter(|path| path.extension().is_some_and(|e| e == "mlvr")).count();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let told = report.contains("1 child process has no recording: it had just started when memlive ended");
+    assert_eq!(recordings, if told { 2 } else { 3 }, "{report}");
+}

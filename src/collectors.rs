@@ -1321,6 +1321,11 @@ pub(super) fn watch_with(
         let files: Vec<String> = kept.iter().map(|k| k.path.display().to_string()).collect();
         report.push_str(&format!("To replay them together: memlive replay {}\n", files.join(" ")));
     }
+    let late = family.as_ref().map_or(0, |f| f.late());
+    if session.record.is_some() && late > 0 {
+        report.push_str(&crate::record::without_recording(late));
+        report.push('\n');
+    }
     if let Some(still) = ended_with.get().and_then(|d: &Descendants| d.still_running(&target.name)) {
         report.push_str(&still);
         report.push('\n');

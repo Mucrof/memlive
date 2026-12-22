@@ -610,6 +610,14 @@ pub(super) fn record_path_for(
     }
 }
 
+/// What memlive says at its end of `late` child processes that started shortly before.
+pub(super) fn without_recording(late: usize) -> String {
+    match late {
+        1 => "1 child process has no recording: it had just started when memlive ended".into(),
+        n => format!("{n} child processes have no recording: they had just started when memlive ended"),
+    }
+}
+
 /// What the interface reads, the recorder, and the size limit of a rewind
 /// buffer.
 type Recording = (mpsc::Receiver<Message>, Option<Recorder>, Option<u64>);

@@ -1,7 +1,7 @@
 //! `memlive view`: the viewer's side. It runs the interface on what serve
 //! sends, and asks serve for what only the collector can do.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -22,7 +22,7 @@ use mlv_format::wire::{self, Hello, NoGreeting, Reply, Request, ToServer, ToView
 use mlv_tui::{App, TargetSummary};
 
 use crate::monotonic_ns;
-use crate::record::{Kept, finish_recording, record_path_for, start_recording};
+use crate::record::{Kept, finish_recording, record_path_for, start_recording, without_recording};
 use crate::remote::carrier::Carrier;
 use crate::remote::memory::RemoteMemory;
 use crate::remote::{Reached, lock};
@@ -189,6 +189,8 @@ struct ViewContext {
     recordings: Vec<SessionRecording>,
     /// Recordings of dropped sessions, being finished.
     finishing: Vec<std::thread::JoinHandle<Option<Kept>>>,
+    /// The children that the interface follows and whose streams have not arrived yet.
+    starting: HashSet<u32>,
 }
 
 impl ViewContext {
@@ -320,6 +322,7 @@ impl mlv_tui::Follow for RemoteFollow<'_> {
         // The collector keeps its own copy of the parent's model at the
         // fork, which the child's session starts from.
         self.ctx.client.send(&ToServer::Follow { child, parent });
+        self.ctx.starting.insert(child);
     }
 
     fn decline(&mut self, child: u32) {
@@ -329,6 +332,7 @@ impl mlv_tui::Follow for RemoteFollow<'_> {
     fn started(&mut self) -> Vec<(u32, Result<mlv_tui::sessions::Session, String>)> {
         let mut out = Vec::new();
         while let Ok((pid, arrived)) = self.arrived.try_recv() {
+            self.ctx.starting.remove(&pid);
             let session = arrived.and_then(|(p, rx)| self.ctx.open(p, rx).map_err(|e| format!("{e:#}")));
             out.push((pid, session));
         }
@@ -547,6 +551,7 @@ pub fn view(serve: Reached, record: Option<PathBuf>, no_dvr: bool, rewind_limit:
         buffers: Buffers::default(),
         recordings: Vec::new(),
         finishing: Vec::new(),
+        starting: HashSet::new(),
     };
     // What each session shows, and whether it shows write or access heat,
     // go to the collector when they change.
@@ -608,6 +613,7 @@ pub fn view(serve: Reached, record: Option<PathBuf>, no_dvr: bool, rewind_limit:
     // routes, the streams the recorders read: they finish their files.
     let _ = stream.shutdown(std::net::Shutdown::Both);
     lock(&routes).clear();
+    let late = ctx.record.as_ref().map_or(0, |_| ctx.starting.len());
     let kept = ctx.finish();
     // What the programs left in their heaps, and the copies saved with
     // Ctrl+S, told once the terminal is given back. That waits for a terminal
@@ -635,6 +641,9 @@ pub fn view(serve: Reached, record: Option<PathBuf>, no_dvr: bool, rewind_limit:
     if kept.len() > 1 {
         let files: Vec<String> = kept.iter().map(|k| k.path.display().to_string()).collect();
         say!("To replay them together: memlive replay {}", files.join(" "));
+    }
+    if late > 0 {
+        say!("{}", without_recording(late));
     }
     if let Some(carrier) = &carrier {
         carrier.finish();
@@ -723,6 +732,36 @@ pub(super) mod tests {
         assert_eq!(collector.join().unwrap(), [(7, what.clone(), 0, 100), (7, what.clone(), 0x7f00_0010_0000, 99)]);
         reader.join().unwrap();
         assert_eq!(searcher.look(&what, 0, 1), Err("memlive serve has ended".into()));
+    }
+
+    /// A child whose stream has not arrived when the viewer ends has no recording, and
+    /// the viewer says so. The interface tells of one that serve could not follow.
+    #[test]
+    fn the_children_that_have_not_arrived_are_known() {
+        use mlv_tui::Follow;
+        let (client, reader, theirs) = connected();
+        let mut ctx = ViewContext {
+            client,
+            through: String::new(),
+            offset: 0,
+            focuses: Arc::default(),
+            record: None,
+            no_dvr: true,
+            rewind_limit: None,
+            buffers: Buffers::default(),
+            recordings: Vec::new(),
+            finishing: Vec::new(),
+            starting: HashSet::new(),
+        };
+        let (arrives, arrived) = mpsc::channel();
+        let mut follow = RemoteFollow { ctx: &mut ctx, arrived };
+        follow.follow(5, 1, "early", None);
+        follow.follow(6, 1, "late", None);
+        arrives.send((5, Err("it has ended".to_string()))).unwrap();
+        assert_eq!(follow.started().len(), 1);
+        assert_eq!(ctx.starting, HashSet::from([6]));
+        drop(theirs);
+        reader.join().unwrap();
     }
 
     /// A mark serve could not set is kept, as a warning of the interface,
