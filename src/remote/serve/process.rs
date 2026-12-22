@@ -771,11 +771,7 @@ fn forward(server: &Arc<Server>, p: &Arc<Process>, collected: mpsc::Receiver<Mes
                     // parent's model then, as the interface copies it
                     // without serve (see `App::with_fork_snapshots`).
                     let fork = match &e.body {
-                        Body::Fork { child, .. }
-                            if copies(*child) && !s.model.children().iter().any(|c| c.pid == *child) =>
-                        {
-                            Some(*child)
-                        }
+                        Body::Fork { child, .. } if copies(*child) && !s.model.children().lists(*child) => Some(*child),
                         _ => None,
                     };
                     if asked {

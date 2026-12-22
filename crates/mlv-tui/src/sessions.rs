@@ -104,7 +104,7 @@ pub struct Process {
     /// The collectors are gone: the stream has ended.
     ended: bool,
     /// How many of the model's children were looked at.
-    children_seen: usize,
+    children_seen: u64,
     /// Its exit was passed on to the follower.
     exit_told: bool,
     /// When it was first seen to have ended (exited, or its stream gone).
@@ -118,7 +118,7 @@ impl Process {
         // A session that starts from a model (a viewer that connected to
         // `memlive serve` later) leaves the children it lists already to
         // whoever followed them then.
-        let children_seen = app.live().children().len();
+        let children_seen = app.live().children().count();
         Process { app, rx, ended: false, children_seen, exit_told: false, ended_at: None, synced: None }
     }
 }
@@ -315,11 +315,11 @@ impl Processes {
         let mut new: Vec<(Pending, Option<Model>)> = Vec::new();
         for p in &mut self.list {
             let children = p.app.live().children();
-            if children.len() == p.children_seen || p.app.replay {
+            if children.count() == p.children_seen || p.app.replay {
                 continue;
             }
-            let reported: Vec<Pending> = children[p.children_seen..]
-                .iter()
+            let reported: Vec<Pending> = children
+                .after(p.children_seen)
                 .map(|c| Pending {
                     child: c.pid,
                     parent: p.app.target.pid,
@@ -327,7 +327,7 @@ impl Processes {
                     seen_ns: c.seen_ns,
                 })
                 .collect();
-            p.children_seen = children.len();
+            p.children_seen = children.count();
             new.extend(reported.into_iter().map(|c| {
                 let inherited = p.app.take_fork(c.child);
                 (c, inherited)
@@ -685,7 +685,7 @@ impl Processes {
             if self.list.len() > 1 {
                 self.switch(1);
             } else {
-                let text = if app.live().children().is_empty() {
+                let text = if app.live().children().count() == 0 {
                     "there is only one process. To follow child processes too, start memlive with -f"
                 } else {
                     "memlive is not following its child processes. To follow them, start memlive with -f"

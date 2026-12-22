@@ -768,7 +768,7 @@ fn children_that_end_before_they_are_followed_are_recorded() {
     session.keys("q");
     let status = session.ended("q");
     assert!(status.success(), "memlive ended with {status}: {}", session.screen());
-    let children: Vec<u32> = replayed(&path).children().iter().map(|c| c.pid).collect();
+    let children: Vec<u32> = replayed(&path).children().latest().map(|c| c.pid).collect();
     assert_eq!(children.len(), 4, "the shell's children: {children:?}");
     let mut found_gone = 0;
     for pid in children {

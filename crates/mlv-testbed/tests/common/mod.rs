@@ -131,11 +131,7 @@ impl Pipeline {
             .extend(out.iter().filter(|e| e.body.changes_vmas() || matches!(e.body, Body::Synced { .. })).cloned());
         for e in out {
             let fork = match &e.body {
-                Body::Fork { child, .. }
-                    if self.snapshot_forks && !self.model.children().iter().any(|c| c.pid == *child) =>
-                {
-                    Some(*child)
-                }
+                Body::Fork { child, .. } if self.snapshot_forks && !self.model.children().lists(*child) => Some(*child),
                 _ => None,
             };
             let (tid, ts) = (e.tid, e.ts_ns);

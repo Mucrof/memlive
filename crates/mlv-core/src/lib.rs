@@ -7,6 +7,7 @@
 
 pub mod arena;
 pub mod cells;
+pub mod children;
 pub mod chunks;
 pub mod contents;
 pub mod event;
@@ -34,11 +35,12 @@ pub mod units;
 pub mod vma;
 pub mod walk;
 
+pub use children::ChildProcess;
 pub use event::{
     AccessRound, Body, Counters, Event, ExitInfo, MARK_NOT_SET, MAX_BATCH, Message, NOTHING_MORE, PIPELINE_DEPTH,
     PendingCall, PendingChange, Source, VmaSnapshot, VmaUsage, pipeline,
 };
 pub use ledger::{Collector, Gap, Layer, Layers, Ledger, Loss};
-pub use model::{ChildProcess, Model};
+pub use model::Model;
 pub use stacks::{FrameName, SourceLine};
 pub use vma::{Perms, Vma, VmaKind};

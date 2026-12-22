@@ -816,7 +816,7 @@ impl App {
                     let fork = match &e.body {
                         Body::Fork { child, .. }
                             if self.fork_copies.as_ref().is_some_and(|copies| copies(*child))
-                                && !self.live.children().iter().any(|c| c.pid == *child) =>
+                                && !self.live.children().lists(*child) =>
                         {
                             Some(*child)
                         }

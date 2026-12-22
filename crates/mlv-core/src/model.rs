@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::children::{ChildProcess, Children};
 use crate::contents::Capture;
 use crate::event::{AccessRound, Body, Counters, Event, ExitInfo, Source, VmaUsage};
 use crate::heap::{Heap, StackId};
@@ -73,15 +74,6 @@ impl ThreadInfo {
     fn new(tid: u32, name: Arc<str>, ts_ns: u64) -> ThreadInfo {
         ThreadInfo { tid, name, first_seen_ns: ts_ns, stack: None, sp: None, sp_lowest: None }
     }
-}
-
-/// A child process of the target (see [`Body::Fork`]).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChildProcess {
-    pub pid: u32,
-    pub name: Arc<str>,
-    /// When it was created, or first seen.
-    pub seen_ns: u64,
 }
 
 /// A thread stack, known from the `clone3` call that created the thread.
@@ -217,8 +209,8 @@ pub struct Model {
     /// Time of the most recent residency scan.
     last_scan_ns: Option<u64>,
     threads: BTreeMap<u32, ThreadInfo>,
-    /// The target's child processes, in the order they were reported.
-    children: Vec<ChildProcess>,
+    /// The target's child processes.
+    children: Children,
     /// The programs the target executed, with when, oldest first.
     execs: Vec<(u64, Arc<str>)>,
     /// The descriptions of the memory contents captured so far, with when,
@@ -317,7 +309,7 @@ impl Model {
         let mut m = self.clone();
         let forking = m.threads.remove(&forking_tid);
         m.threads.clear();
-        let reported = self.children.iter().find(|c| c.pid == child).map(|c| c.name.clone());
+        let reported = self.children.latest().rfind(|c| c.pid == child).map(|c| c.name.clone());
         let name = forking.as_ref().map(|t| t.name.clone()).or(reported).unwrap_or_else(|| "?".into());
         let mut main = ThreadInfo::new(child, name, ts_ns);
         if let Some(t) = forking {
@@ -331,7 +323,7 @@ impl Model {
                 None => {}
             }
         }
-        m.children.clear();
+        m.children = Children::default();
         m.ledger = self.ledger.inherit();
         // The child's recording holds no contents of its parent's.
         m.captures.clear();
@@ -522,6 +514,7 @@ impl Model {
                         st.owner = None;
                     }
                 }
+                self.heap.forget_ended_threads(|tid| self.threads.contains_key(&tid));
                 true
             }
             Body::ThreadRename { tid, name } => {
@@ -706,15 +699,8 @@ impl Model {
             }
             Body::Fork { child, name } => {
                 // eBPF reports a fork when it happens, and the next /proc
-                // snapshot finds the same child: keep the first report. A
-                // pid is reused only after its process is gone, which takes
-                // far longer than a session on systems with 4 million pids.
-                if self.children.iter().any(|c| c.pid == *child) {
-                    false
-                } else {
-                    self.children.push(ChildProcess { pid: *child, name: name.clone(), seen_ns: ts });
-                    true
-                }
+                // snapshot finds the same child: keep the first report.
+                !self.lean && self.children.add(ChildProcess { pid: *child, name: name.clone(), seen_ns: ts })
             }
         };
         if keep_in_log && !self.lean {
@@ -1375,8 +1361,8 @@ impl Model {
         self.captures.iter().rev().find(|(_, c)| c.covers(addr))
     }
 
-    /// The target's child processes reported so far, oldest first.
-    pub fn children(&self) -> &[ChildProcess] {
+    /// The target's child processes reported so far.
+    pub fn children(&self) -> &Children {
         &self.children
     }
 
@@ -1699,9 +1685,35 @@ mod tests {
         m.apply(at(5, Body::Fork { child: 77, name: "server".into() }));
         m.apply(Event::new(9, Source::ProcPoll, Body::Fork { child: 77, name: "worker".into() }));
         m.apply(Event::new(9, Source::ProcPoll, Body::Fork { child: 78, name: "ls".into() }));
-        let got: Vec<_> = m.children().iter().map(|c| (c.pid, &*c.name, c.seen_ns)).collect();
+        let got: Vec<_> = m.children().latest().map(|c| (c.pid, &*c.name, c.seen_ns)).collect();
         assert_eq!(got, vec![(77, "server", 5), (78, "ls", 9)]);
         assert_eq!(m.event_log().len(), 2, "the repeated report is not logged");
+    }
+
+    /// A program can start hundreds of thousands of threads one after another.
+    /// The figures of those that ended go, but where a block is left that the
+    /// thread allocated.
+    #[test]
+    fn the_figures_of_ended_threads_do_not_pile_up() {
+        let mut m = Model::default();
+        for tid in 1..=20_000 {
+            let (ts, addr) = (100 * tid as u64, 0x10000 + 64 * tid as u64);
+            let mut by = |after, body| m.apply(Event { tid, ..at(ts + after, body) });
+            by(0, Body::ThreadStart { tid, name: "worker".into() });
+            by(1, Body::Alloc { addr, size: 32, stack: NO_STACK });
+            if tid % 5000 != 0 {
+                by(2, Body::Free { addr, size: None, stack: NO_STACK });
+            }
+            if tid != 7 {
+                by(3, Body::ThreadExit { tid });
+            }
+        }
+        let figures = m.heap().threads();
+        assert!(figures.len() < 5000, "the figures of {} threads", figures.len());
+        // Thread 7 still runs, and every 5000th left a block.
+        assert_eq!((figures[&7].tally.allocs, figures[&7].frees_done), (1, 1));
+        assert!((1..=4).all(|n| figures[&(5000 * n)].tally.live_bytes == 32));
+        assert_eq!((m.heap().total().allocs, m.heap().total().live_count), (20_000, 4));
     }
 
     fn anon(start: u64, end: u64, perms: &str) -> Vma {
@@ -1997,7 +2009,7 @@ mod tests {
         assert_eq!(c.threads().keys().copied().collect::<Vec<_>>(), vec![91]);
         assert_eq!(&*c.threads()[&91].name, "worker");
         assert_eq!(c.stack_at(0x12000).and_then(|s| s.owner), Some(91), "the forking thread's stack");
-        assert!(c.children().is_empty() && c.event_log().is_empty());
+        assert!(c.children().count() == 0 && c.event_log().is_empty());
         assert_eq!((c.syncs(), c.events_applied(), c.last_ts_ns()), (0, 0, 16));
         // The parent's other threads do not exist in the child: their
         // stacks are mapped there, owned by nobody.

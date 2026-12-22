@@ -1833,6 +1833,9 @@ struct RecentFree {
     unknown: bool,
 }
 
+/// Threads whose figures are kept without asking which of them have ended.
+const MANY_THREADS: usize = 1024;
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Heap {
     /// The live blocks within a page and the memory known to be free, page
@@ -1853,7 +1856,13 @@ pub struct Heap {
     /// thread allocates again: freed by that thread first, it was a
     /// temporary allocation (see [`Lifetimes`]).
     last_blocks: FastMap<u32, u64>,
+    /// The figures of each thread that runs, and of ended ones until
+    /// [`Heap::forget_ended_threads`] drops them.
     threads: FastMap<u32, ThreadHeap>,
+    /// How many of `threads` were left when they were last gone through for
+    /// ended ones. Not stored: at worst it is done once more.
+    #[serde(skip)]
+    threads_left: usize,
     /// Memory mapped while allocations were traced: everything the allocator
     /// did there is known, so nothing in it is unknown.
     fresh: RangeSet,
@@ -2090,6 +2099,22 @@ impl Heap {
 
     pub fn threads(&self) -> &FastMap<u32, ThreadHeap> {
         &self.threads
+    }
+
+    /// Drops the figures of the threads that have ended, as `runs` tells, and
+    /// have no block left, whenever there are twice as many threads as the last
+    /// time left. A program can start hundreds of thousands in hours, and every
+    /// keyframe and every copy for a forked child would hold the figures of
+    /// each.
+    pub fn forget_ended_threads(&mut self, runs: impl Fn(u32) -> bool) {
+        if self.threads.len() < 2 * self.threads_left.max(MANY_THREADS) {
+            return;
+        }
+        self.threads.retain(|&tid, t| t.tally.live_count > 0 || runs(tid));
+        self.last_blocks.retain(|&tid, _| runs(tid));
+        self.threads.shrink_to_fit();
+        self.last_blocks.shrink_to_fit();
+        self.threads_left = self.threads.len();
     }
 
     pub fn add_stack(&mut self, id: StackId, frames: Vec<u64>, cut: bool) {

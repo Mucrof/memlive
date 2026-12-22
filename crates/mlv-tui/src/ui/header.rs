@@ -179,8 +179,9 @@ fn second_line(app: &App, width: u16) -> (Line<'static>, Line<'static>) {
     part(7, vec![Span::styled("  threads ", dim()), Span::raw(app.view().threads().len().to_string())]);
     // Child processes, once there are any: all those started so far, since
     // an exit is seen only by a child's own session.
-    if !app.view().children().is_empty() {
-        part(13, vec![Span::styled(format!("  child processes {}", app.view().children().len()), dim())]);
+    let children = app.view().children().count();
+    if children > 0 {
+        part(13, vec![Span::styled(format!("  child processes {children}"), dim())]);
     }
     part(14, vec![Span::styled(format!("  color: {}", app.color_mode.label()), dim())]);
     // memlive's own footprint goes on the right, after the process's RSS in
