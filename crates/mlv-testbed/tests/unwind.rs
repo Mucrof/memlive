@@ -585,8 +585,10 @@ fn stacks_through_a_library_closed_and_replaced_are_whole() {
 /// library's strdup. The kernel walks frame pointers, which this program does
 /// not keep, whether or not its C library does; its stacks come with a window
 /// of the stack that the reader unwinds with the call frame information of
-/// each function.
+/// each function. Its first block, of 5000 bytes, comes through `last`, which ends
+/// with a call that does not return.
 const WAITING_PROGRAM: &str = r#"
+#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -599,11 +601,22 @@ __attribute__((noinline)) void *leaf(int n) {
 }
 __attribute__((noinline)) void *middle(int n) { void *p = leaf(n * 2); __asm__ volatile("" ::: "memory"); return p; }
 __attribute__((noinline)) void *outer(int n) { void *p = middle(n + 1); __asm__ volatile("" ::: "memory"); return p; }
+static jmp_buf back;
+__attribute__((noinline, noreturn)) void leave(void) {
+    void *p = malloc(5000);
+    __asm__ volatile("" : : "r"(p) : "memory");
+    free(p);
+    longjmp(back, 1);
+}
+__attribute__((noinline)) void last(int n) { volatile char room[200]; room[n] = 1; leave(); }
 int main(void) {
-    printf("%lu %lu %lu\n", (unsigned long)leaf, (unsigned long)middle, (unsigned long)outer);
+    void *functions[] = {leaf, middle, outer, last, main};
+    for (int i = 0; i < 5; i++) printf("%lu ", (unsigned long)functions[i]);
+    puts("");
     fflush(stdout);
     char line[8];
     if (!fgets(line, sizeof line, stdin)) return 1;
+    if (!setjmp(back)) last(line[0]);
     void *keep[16] = {0};
     for (int i = 0; i < 200; i++) { free(keep[i & 15]); keep[i & 15] = outer(i & 7); usleep(1000); }
     return 0;
@@ -680,7 +693,9 @@ fn unwound_from_a_window(name: &str, flags: &[&str], need: Need) {
     let (src, exe) = (dir.join("waiting.c"), dir.join("waiting"));
     std::fs::write(&src, WAITING_PROGRAM).unwrap();
     let mut gcc = Command::new("gcc");
-    let built = gcc.args(["-O2", "-fomit-frame-pointer"]).args(flags).arg("-o").arg(&exe).arg(&src).status();
+    // Calls that do not return stay in their function, too.
+    let whole = "-fno-reorder-blocks-and-partition";
+    let built = gcc.args(["-O2", "-fomit-frame-pointer", whole]).args(flags).arg("-o").arg(&exe).arg(&src).status();
     if !built.is_ok_and(|s| s.success()) {
         return skip(need, "gcc could not build the program");
     }
@@ -688,17 +703,19 @@ fn unwound_from_a_window(name: &str, flags: &[&str], need: Need) {
     let mut line = String::new();
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
     let f: Vec<u64> = line.split_whitespace().map(|w| w.parse().unwrap()).collect();
+    let (last, main) = (f[3], f[4]);
     let f = [f[0], f[1], f[2]];
     let (tx, rx) = std::sync::mpsc::sync_channel(1 << 16);
     let tracer = mlv_trace::Tracer::start(child.id(), mlv_trace::TraceConfig::default(), tx, None).expect("eBPF");
     std::io::Write::write_all(child.stdin.as_mut().unwrap(), b"go\n").unwrap();
-    let (mut frames, mut used) = (std::collections::HashMap::new(), Vec::new());
+    let (mut frames, mut used, mut first) = (std::collections::HashMap::new(), Vec::new(), None);
     let deadline = Instant::now() + Duration::from_secs(10);
     while used.len() < 150 && Instant::now() < deadline {
         if let Ok(Message::Events(events)) = rx.recv_timeout(Duration::from_millis(50)) {
             for e in events {
                 match e.body {
                     Body::Stack { id, frames: fr, .. } => drop(frames.insert(id, fr)),
+                    Body::Alloc { size: 5000, stack, .. } => first = Some(stack),
                     Body::Alloc { size, stack, .. } if size >= 32 => used.push(stack),
                     _ => {}
                 }
@@ -707,6 +724,10 @@ fn unwound_from_a_window(name: &str, flags: &[&str], need: Need) {
     }
     let _ = child.wait();
     drop(tracer);
+    // It returns to the end of `last`, where the next function may begin.
+    let s = first.and_then(|s| frames.get(&s)).expect("the block of 5000 bytes");
+    let ends = |i: usize, f: u64| s.get(i).is_some_and(|a| (f + 1..f + 0x400).contains(a));
+    assert!(ends(1, last) && ends(2, main), "through last, at {last:#x}, from main, at {main:#x}: {s:x?}");
     let within = |a: u64, i: usize| a > f[i] && (i == 2 || a < f[i + 1]) && a < f[i] + 0x100;
     let stacks: Vec<Vec<u64>> = used.iter().filter_map(|s| frames.get(s).cloned()).collect();
     // Its own blocks begin in leaf, strdup's one frame before it.

@@ -313,7 +313,10 @@ impl Unwinder {
         if self.refreshed.is_some_and(|t| t.elapsed() >= REFRESH_EVERY) {
             self.refresh();
         }
-        walk(frames, window, |ip| self.rule(ip))
+        // Each frame is where a call returns to, and the rule is that of the call. A
+        // call that never returns can be the end of its function: what comes after it
+        // is another one.
+        walk(frames, window, |ip| self.rule(ip.saturating_sub(1)))
     }
 
     /// How the function at `ip` of the process keeps its frame there.
