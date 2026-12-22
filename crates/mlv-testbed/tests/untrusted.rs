@@ -401,6 +401,49 @@ fn records_that_the_program_started_anew_in_every_ring_leave_run_going() {
     assert!(status.success(), "the program ended with {status}");
 }
 
+/// `untrusted times`: five records of times that lie before the program's start
+/// or in the future. An event of the far future would be held back until the end
+/// of the session, and stretch its recording over years. Each gets a time of the
+/// session instead, and those of the other records stay as they are.
+#[test]
+fn records_of_impossible_times_get_a_time_of_the_session() {
+    if built!("MLV_UNTRUSTED").is_none() {
+        return;
+    }
+    if !mlv_trace::agent::built_in() {
+        return skip(Need::Agent, "memlive was built without the preload agent");
+    }
+    const FORGED: u64 = 54321;
+    let start = mlv_proc::clock::monotonic_ns();
+    let (mut child, stdin, lines, reader, rx) = launched(&["times"], None);
+    let (mut done, mut markers, mut forged) = (false, 0, Vec::new());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !(done && markers >= 10 && forged.len() >= 5) {
+        assert!(Instant::now() < deadline, "the program or the reader stopped short: {markers} blocks, {forged:?}");
+        while let Ok(line) = lines.try_recv() {
+            assert!(!line.starts_with("no "), "the program said {line}");
+            done |= line == "done";
+        }
+        let Ok(Message::Events(events)) = rx.recv_timeout(Duration::from_millis(20)) else { continue };
+        let now = mlv_proc::clock::monotonic_ns();
+        for e in events.iter().filter(|e| e.src == Source::Agent) {
+            assert!((start..=now).contains(&e.ts_ns), "not between {start} and {now}: {e:?}");
+            match e.body {
+                Body::Alloc { size: MARKER, .. } => markers += 1,
+                Body::Alloc { size: FORGED, .. } => forged.push(e.ts_ns - start),
+                _ => {}
+            }
+        }
+    }
+    eprintln!("the forged records, in ns after the start: {forged:?}");
+    assert_eq!((markers, forged.len()), (10, 5));
+    drop(rx);
+    drop(reader);
+    drop(stdin);
+    let status = child.0.wait().expect("waiting for the program");
+    assert!(status.success(), "the program ended with {status}");
+}
+
 /// `untrusted forks`: a million records that each name a new pid as the
 /// program's child. Each is refused, no process having that pid, and
 /// counted; the reader kept every pid it refused, or set apart as a child

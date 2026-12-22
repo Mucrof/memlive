@@ -39,6 +39,7 @@ pub mod sandbox;
 pub mod skips;
 mod split;
 pub mod symbols;
+mod times;
 pub mod tracefs;
 pub mod translate;
 pub mod usdt;

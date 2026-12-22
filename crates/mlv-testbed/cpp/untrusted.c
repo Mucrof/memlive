@@ -9,6 +9,7 @@
  *   untrusted idle
  *   untrusted dlmopen
  *   untrusted stop
+ *   untrusted times
  *
  * `rings` damages the preload agent's shared memory. It prints "waiting",
  * then allocates and frees blocks until it finds the agent's rings (rings.h
@@ -84,6 +85,12 @@
  * slots sealed, and records never read and records dropped, each the
  * largest count there is; then sets `detached` to say the agent stopped,
  * prints "done", and waits for its input to close.
+ *
+ * `times` writes records of times that no clock shows here. It finds its ring
+ * as above, takes a free ring, and writes five allocations of 54321 bytes into
+ * it, made at 0, 1 ns after it, in an hour, and at the last times that fit. Then
+ * it allocates and frees the ten blocks, prints "done", and waits for its input
+ * to close.
  *
  * cc -O2 -fno-omit-frame-pointer untrusted.c -o untrusted -ldl */
 #define _GNU_SOURCE
@@ -533,6 +540,25 @@ static void idle(void) {
 }
 
 /* See the comment at the top. */
+static void times(void) {
+    puts("waiting");
+    fflush(stdout);
+    struct view v = take_ring(find_rings());
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    const uint64_t bad[] = {0, 1, ((uint64_t)now.tv_sec + 3600) * 1000000000, INT64_MAX, UINT64_MAX};
+    uint64_t at = v.r->head;
+    for (size_t k = 0; k < sizeof bad / sizeof *bad; k++) {
+        /* A new ring's records lie one after the other. */
+        struct record *rec = (struct record *)(v.data + at);
+        at = put_record(v, at, KIND_ALLOC, 54321, 0, getpid());
+        rec->entry_ns = rec->ts_ns = bad[k];
+    }
+    __atomic_store_n(&v.r->head, at, __ATOMIC_RELEASE);
+    finish();
+}
+
+/* See the comment at the top. */
 static void stop(void) {
     puts("waiting");
     fflush(stdout);
@@ -548,13 +574,15 @@ static void stop(void) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fputs("usage: untrusted rings|forge SIBLING|images N|forks N|orphan|setuid PROGRAM|idle|dlmopen|stop\n", stderr);
+        fputs("usage: untrusted rings|forge SIBLING|images N|forks N|orphan|setuid PROGRAM|idle|dlmopen|stop|times\n", stderr);
         return 2;
     }
     if (strcmp(argv[1], "rings") == 0)
         rings();
     else if (strcmp(argv[1], "stop") == 0)
         stop();
+    else if (strcmp(argv[1], "times") == 0)
+        times();
     else if (strcmp(argv[1], "forge") == 0 && argc == 3)
         forge(atoi(argv[2]));
     else if (strcmp(argv[1], "images") == 0 && argc == 3)

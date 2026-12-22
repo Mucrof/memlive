@@ -116,6 +116,7 @@ sudo. So memlive treats it as data from the program:
 - all sizes come from memlive's own settings;
 - if a record is inconsistent, it is counted as lost;
 - a block at an address that no program can have is ignored, and memlive tells you so;
+- a record cannot claim a time from before memlive started, or from the future;
 - nobody can change the size of the memory files;
 - memlive checks the file descriptors that it copies when it attaches;
 - the agent checks that a file is memlive's before it writes to it;

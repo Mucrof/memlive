@@ -1553,10 +1553,11 @@ fn pointers_that_the_program_stored_are_counted() {
     round(&mut stdin, &lines, pid, "with the agent loaded");
 }
 
-/// Enters a new time namespace whose monotonic clock lags the machine's by
-/// half its uptime (at most 500 s), then forks: the child, in it, says
-/// "child PID" and runs as `CHURN` does, until its parent, which waits for
-/// it, dies. Says "unshared no" if the namespace could not be made.
+/// Enters a new time namespace whose monotonic clock lags the machine's by as
+/// many seconds as its argument says, or by half its uptime (at most 500 s), then
+/// forks: the child, in it, says "child PID" and runs as `CHURN` does, until its
+/// parent, which waits for it, dies. Says "unshared no" if the namespace could not
+/// be made.
 const TIME_NAMESPACE: &str = r#"
 #define _GNU_SOURCE
 #include <fcntl.h>
@@ -1596,12 +1597,14 @@ static int no(void) {
     fflush(stdout);
     return 0;
 }
-int main(void) {
+int main(int argc, char **argv) {
     long lag = (long)(now() / 2);
     if (lag > 500) lag = 500;
-    if (lag < 10 || unshare(CLONE_NEWTIME) != 0) return no();
+    if (lag < 10) return no();
+    if (argc > 1) lag = atol(argv[1]);
+    if (unshare(CLONE_NEWTIME) != 0) return no();
     char offsets[64];
-    snprintf(offsets, sizeof offsets, "monotonic -%ld 0", lag);
+    snprintf(offsets, sizeof offsets, "monotonic %ld 0", -lag);
     int fd = open("/proc/self/timens_offsets", O_WRONLY);
     if (fd < 0 || write(fd, offsets, strlen(offsets)) < 0) return no();
     close(fd);
@@ -1630,6 +1633,45 @@ int main(void) {
     }
 }
 "#;
+
+/// A program in another time namespace, as in a container that was restored,
+/// stamps its calls with a clock that is not memlive's. memlive puts the times on
+/// its own clock. Otherwise, the calls of a program whose clock is ahead would be
+/// held back until memlive's clock is as far, and its heap would look empty.
+#[test]
+fn the_calls_of_a_program_with_another_clock_have_times_of_memlives() {
+    if !able() {
+        return;
+    }
+    let Some(exe) = build_with("another_clock", TIME_NAMESPACE, &["-pthread"]) else {
+        return skip(Need::Gcc, "gcc could not build the program");
+    };
+    for lag in ["-1000", "10"] {
+        let mut cmd = Command::new(&exe);
+        cmd.arg(lag);
+        let (_parent, _stdin, lines) = spawn(cmd);
+        let line = next_line(&lines);
+        let Some(pid) = after::<u32>(&line, "child") else {
+            return skip(Need::Kernel, format!("no time namespace could be made here ({line})"));
+        };
+        let _child = KillPid(pid);
+        let start = mlv_proc::clock::monotonic_ns();
+        let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent");
+        let (tx, rx) = mlv_core::pipeline();
+        let _reader = agent.start(pid, tx, mlv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
+        // Of calls over a while, the times are spread over that while.
+        let (mut first, mut last, until) = (u64::MAX, 0, Instant::now() + Duration::from_secs(1));
+        while Instant::now() < until {
+            let Ok(Message::Events(batch)) = rx.recv_timeout(Duration::from_millis(50)) else { continue };
+            let now = mlv_proc::clock::monotonic_ns();
+            for e in batch.iter().filter(|e| matches!(e.body, Body::Alloc { .. })) {
+                assert!((start..=now).contains(&e.ts_ns), "{lag} s behind: not between {start} and {now}: {e:?}");
+                (first, last) = (first.min(e.ts_ns), last.max(e.ts_ns));
+            }
+        }
+        assert!(last.saturating_sub(first) > 500_000_000, "{lag} s behind: calls from {first} to {last}");
+    }
+}
 
 /// An agent left behind in a program whose monotonic clock lags memlive's (in
 /// a time namespace, as a container restored on another machine is) stops by

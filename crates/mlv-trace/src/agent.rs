@@ -49,6 +49,7 @@ use mlv_proc::stored::{self, Stored};
 use crate::grace::Grace;
 use crate::keeper::{Keeper, Places};
 use crate::symbols::{Identity, Reading, Symbols};
+use crate::times::Times;
 use crate::translate::{Translator, glibc_usable_size};
 
 /// The most frames of a call stack the agent keeps (see
@@ -163,6 +164,8 @@ pub(crate) struct Shared {
     /// When the memory was made, in clock ticks since boot: a process the
     /// agent reports as forked or started since started after it.
     made: u64,
+    /// The same, by memlive's clock: every record is newer.
+    made_ns: u64,
 }
 
 // SAFETY: the memory is only accessed through atomics (control fields) or
@@ -530,8 +533,14 @@ impl Agent {
         // makes each one it reads.
         // SAFETY: advice on the mapping just made; it changes no contents.
         unsafe { libc::madvise(ptr, len, libc::MADV_DONTDUMP) };
-        let shared =
-            Shared { ptr: ptr.cast(), len, layout, cap: cfg.max_frames.min(MOST_FRAMES as u32), made: boot_ticks() };
+        let shared = Shared {
+            ptr: ptr.cast(),
+            len,
+            layout,
+            cap: cfg.max_frames.min(MOST_FRAMES as u32),
+            made: boot_ticks(),
+            made_ns: mlv_proc::clock::monotonic_ns(),
+        };
         // SAFETY: the file is new, zero-filled and at least a header long;
         // nobody else maps it yet.
         unsafe {
@@ -767,6 +776,7 @@ impl Agent {
         // The target's start time, to tell it from a process given its pid
         // after its end.
         let target = Proc::new(tx, translator, None, process_state(pid).map(|(t, _)| t), pin.clone());
+        let times = Times::new(clock, self.shared.made_ns);
         let reader = Reader {
             shared: self.shared,
             stop: stop.clone(),
@@ -779,6 +789,7 @@ impl Agent {
             owner: kin(pid).and_then(|k| k.owner),
             streams,
             clock,
+            times,
             pid,
             started: Instant::now(),
             warned_absent: false,
@@ -1569,9 +1580,9 @@ fn record_len(h: &RecordHeader) -> Option<u64> {
 }
 
 /// When the record whose header is `h` was made: the earlier of its entry
-/// and exit times, either of which may be 0 for none.
-fn stamp(h: &RecordHeader) -> Option<u64> {
-    [h.entry_ns, h.ts_ns].into_iter().filter(|&t| t != 0).min()
+/// and exit times.
+fn stamp(h: &RecordHeader) -> u64 {
+    h.entry_ns.min(h.ts_ns)
 }
 
 /// A process whose records the reader turns into events: the launched
@@ -1780,6 +1791,7 @@ struct Reader {
     /// Where the events of child processes go, when they are followed.
     streams: Option<Arc<dyn crate::Streams>>,
     clock: fn() -> u64,
+    times: Times,
     pid: u32,
     started: Instant,
     /// Whether it was said that the agent has not started in the program: while
@@ -2228,7 +2240,7 @@ impl Reader {
         let now = (self.clock)();
         let first = if used == 0 { 0 } else { self.next_ring % used };
         let order = std::iter::once(slots).chain(first..used).chain(0..first);
-        let oldest = order.clone().filter_map(|i| self.next_record(i)).filter_map(|(h, _)| stamp(&h)).min();
+        let oldest = order.clone().filter_map(|i| self.next_record(i)).map(|(h, _)| stamp(&h)).min();
         let end = oldest.map_or(u64::MAX, |t| t.saturating_add(self.window));
         let mut records = 0;
         let mut filled = None;
@@ -2278,7 +2290,7 @@ impl Reader {
     fn horizon(&self, pid: u32) -> Option<u64> {
         let slots = self.shared.slots();
         let own = (0..self.used()).filter(|&i| self.shared.ring(i).pid.load(Ordering::Relaxed) == pid);
-        own.chain(std::iter::once(slots)).filter_map(|i| self.next_record(i)).filter_map(|(h, _)| stamp(&h)).min()
+        own.chain(std::iter::once(slots)).filter_map(|i| self.next_record(i)).map(|(h, _)| stamp(&h)).min()
     }
 
     /// The first unread record of ring `i`, and its length; none in a ring
@@ -2293,7 +2305,8 @@ impl Reader {
         let mut raw = [0u8; RECORD_HEADER_BYTES];
         self.shared.read(i, tail, &mut raw);
         // SAFETY: RecordHeader is plain integers; any bytes are valid.
-        let h: RecordHeader = unsafe { std::ptr::read_unaligned(raw.as_ptr().cast()) };
+        let mut h: RecordHeader = unsafe { std::ptr::read_unaligned(raw.as_ptr().cast()) };
+        self.times.correct(&mut h);
         record_len(&h).map(|len| (h, len as usize))
     }
 
@@ -2311,6 +2324,7 @@ impl Reader {
         }
         r.tid.store(0, Ordering::Relaxed);
         r.pid.store(0, Ordering::Relaxed);
+        self.times.starts_over(i);
         r.state.store(RING_FREE, Ordering::Release);
         // The next thread to start looks for a free ring from here: the
         // rings in use stay at the start of the file, where the reader reads.
@@ -2363,7 +2377,11 @@ impl Reader {
             }
             shared.read(i, tail, &mut raw[..RECORD_HEADER_BYTES]);
             // SAFETY: RecordHeader is plain integers; any bytes are valid.
-            let h: RecordHeader = unsafe { std::ptr::read_unaligned(raw.as_ptr().cast()) };
+            let mut h: RecordHeader = unsafe { std::ptr::read_unaligned(raw.as_ptr().cast()) };
+            if matches!(h.kind as u32, kind::FORK | kind::IMAGE) {
+                self.times.started(h.pid, i, tail);
+            }
+            self.times.correct(&mut h);
             let frames = h.nframes as usize;
             // Annotations and names carry text after their frames.
             let text = h.payload as usize;
@@ -2377,7 +2395,7 @@ impl Reader {
                 self.lose(r.pid.load(Ordering::Relaxed), Loss::AgentDamaged, 1);
                 break;
             };
-            if stamp(&h).is_some_and(|t| t >= before) {
+            if stamp(&h) >= before {
                 break;
             }
             let len = len as usize;
