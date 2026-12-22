@@ -128,6 +128,7 @@ const SHOWN: &[(&str, &[&[Seen]])] = &[
             &[Text("sorted by RSS"), Text("2.0M")],
             &[Text("800K in 8 blocks"), Text("[heap]")],
             &[Text("2.8M in 9 blocks"), Row(&[" 2.", "[heap]"])],
+            &[Text("No heap walk yet")],
             &[Text("mmap threshold 2.0M")],
         ],
     ),

@@ -33,9 +33,15 @@ pub const SCENARIO: Scenario = Scenario {
         },
         Step {
             hint: "This time the photo is in [heap], which grew to make room for it. To see why, press `7` for the \
-                   Malloc tab and `W` to read malloc's own records.",
+                   Malloc tab.",
             view: View::Tab(Tab::Mappings),
-            ends: Ends::Done(|app| app.tab == Tab::Malloc && app.view().heap().malloc.is_some()),
+            ends: Ends::Done(|app| app.tab == Tab::Malloc),
+        },
+        Step {
+            hint: "malloc keeps records of its memory. Press `W` and memlive reads them, which stops the program for \
+                   a moment.",
+            view: View::Tab(Tab::Malloc),
+            ends: Ends::Done(|app| app.view().heap().malloc.is_some()),
         },
         Step {
             hint: "The mmap threshold decides this: only bigger blocks get their own mapping. Freeing the photo \
