@@ -360,6 +360,17 @@ impl Player {
         Ok(())
     }
 
+    /// Moves to the start of the window `(t, …]`, as [`Player::seek_time`] does. A
+    /// window that starts before the recording also holds the events of its first
+    /// moment: in the recording of a child, some can have the same time as the
+    /// snapshot that it begins with.
+    pub fn seek_window(&mut self, t: u64) -> Result<()> {
+        match self.time_range() {
+            Some((first, _)) if t < first => self.seek_index(0),
+            _ => self.seek_time(t),
+        }
+    }
+
     /// Plays forward up to time `t`, calling `on_event` after each event;
     /// stops early if it returns true.
     pub fn advance_to(&mut self, t: u64, on_event: impl FnMut(&Model, &Event) -> bool) -> Result<Stop> {

@@ -996,6 +996,35 @@ fn a_recording_started_from_a_model_replays_from_it() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// The recording of a child begins with a snapshot of its parent at the fork, and
+/// its first events can have the same time. An export of the whole recording holds
+/// them.
+#[test]
+fn an_export_from_the_start_holds_the_events_of_the_first_moment() {
+    const FORK: u64 = 10_000_000;
+    let mut parent = Model::default();
+    parent.apply(Event::new(1, Source::Agent, Body::HeapTraced { from_start: true }));
+    let event = |ts_ns, body| Event { ts_ns, tid: 77, src: Source::Agent, body };
+    let alloc = |ts_ns, addr| event(ts_ns, Body::Alloc { addr, size: 100, stack: 1 });
+    let path = temp_path("first-moment");
+    let mut w = Writer::create(&path, &header(), WriterConfig::default()).unwrap();
+    w.start_from(parent.inherit(77, 100, FORK)).unwrap();
+    let late = event(FORK, Body::HeapTraced { from_start: false });
+    for e in [late, alloc(FORK, 0x1000), alloc(FORK + 5, 0x2000)] {
+        w.push(e).unwrap();
+    }
+    w.finish().unwrap();
+    let mut player = Player::new(Reader::open(&path).unwrap());
+    for (from, events, allocated) in [(FORK - 1, 3, 200), (FORK, 1, 100)] {
+        let mut out = Vec::new();
+        let n = mlv_format::export::jsonl(&mut player, from, FORK + 5, &mut out).unwrap();
+        assert_eq!(n, events, "the events after {from}: {}", String::from_utf8_lossy(&out));
+        let w = mlv_format::export::window(&mut player, from, FORK + 5).unwrap();
+        assert_eq!(w.stacks[&1].alloc_bytes, allocated, "bytes allocated after {from}");
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
 #[test]
 fn an_exclusive_recording_is_never_created_through_a_link() {
     let path = temp_path("exclusive");

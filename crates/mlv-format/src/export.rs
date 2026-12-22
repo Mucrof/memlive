@@ -484,7 +484,7 @@ pub struct Window {
 /// still live at `to`. The player is left at `to`, whose model has the
 /// names of the stacks.
 pub fn window(player: &mut Player, from: u64, to: u64) -> Result<Window> {
-    player.seek_time(from)?;
+    player.seek_window(from)?;
     let mut stacks: BTreeMap<StackId, WindowTally> = BTreeMap::new();
     let mut allocated = |stack: StackId, size: u64| {
         let t = stacks.entry(stack).or_default();
@@ -719,7 +719,7 @@ fn skip_value(s: &[u8], mut i: usize) -> usize {
 /// the model; returns how many events were written.
 pub fn jsonl(player: &mut Player, from: u64, to: u64, out: &mut impl Write) -> Result<u64> {
     let (first, _) = player.time_range().context("the recording is empty")?;
-    player.seek_time(from)?;
+    player.seek_window(from)?;
     let mut n = 0u64;
     let mut lines = JsonLines::default();
     let mut stacks: Vec<_> =
