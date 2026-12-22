@@ -869,10 +869,7 @@ impl App {
                         Body::ExitScan(_) => self.exit_scanned(&e),
                         _ => {}
                     }
-                    let heap = self.live.heap();
-                    if heap.since_ns.is_some() {
-                        self.timeline.heap_at(e.ts_ns, heap.total().live_bytes);
-                    }
+                    self.timeline.heap_of(&self.live);
                     if e.ts_ns >= self.timeline.next_sample_ns {
                         self.timeline.add(Sample::of(&self.live, e.ts_ns));
                     }

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use mlv_core::vma::classify;
 use mlv_core::{Body, Counters, Event, Message, Perms, Source, Vma};
-use mlv_format::{ChunkKind, Header, Player, Reader, Writer, WriterConfig};
+use mlv_format::{ChunkKind, Header, Player, Reader, SummarizerFactory, Writer, WriterConfig};
 use mlv_tui::app::Tab;
 use mlv_tui::history::{BufferLimit, LimitBy, Mode, RecordingInfo};
 use mlv_tui::{App, TargetSummary};
@@ -324,6 +324,46 @@ fn feed(app: &mut App, writer: &mut Writer, e: Event) {
     writer.tick().unwrap();
     writer.sync().unwrap();
     app.ingest(Message::Events(vec![e]));
+}
+
+/// The names of a stack can take a while to find, and come when the heap has
+/// grown since. Each size is shown from when the heap had it: in the interface,
+/// in the curve that a recording keeps, and in a replay that draws it from the
+/// events.
+#[test]
+fn the_heaps_curve_shows_no_size_before_the_heap_had_it() {
+    const MS: u64 = 1_000_000;
+    let ebpf = |ms, body| Event::new(ms * MS, Source::Ebpf, body);
+    let events = [
+        ebpf(1, Body::HeapTraced { from_start: true }),
+        ebpf(2, Body::Alloc { addr: 0x1000, size: 10, stack: 1 }),
+        ebpf(55, Body::Alloc { addr: 0x2000, size: 900, stack: 1 }),
+        ebpf(3, Body::StackNames { id: 1, names: vec!["load".into()] }),
+    ];
+    let sizes = |app: &App| -> Vec<u64> { app.timeline.heap.iter().filter(|e| !e.is_empty()).map(|e| e.max).collect() };
+    let (mut live, mut writer, path) = live_app_named("late-names");
+    for e in &events {
+        feed(&mut live, &mut writer, e.clone());
+    }
+    assert_eq!(sizes(&live), [10, 910], "live");
+    drop(writer);
+    std::fs::remove_file(&path).unwrap();
+    for (what, summarizer) in [("kept", Some(mlv_tui::history::summarizer as SummarizerFactory)), ("read", None)] {
+        let path = temp(&format!("late-names-{what}"));
+        let cfg = WriterConfig { summarizer, ..Default::default() };
+        let mut writer = Writer::create(&path, &Header { version: 1, ..Default::default() }, cfg).unwrap();
+        for e in &events {
+            writer.push(e.clone()).unwrap();
+        }
+        writer.finish().unwrap();
+        let mut app = App::new(TargetSummary::default()).replaying(Player::new(Reader::open(&path).unwrap()));
+        assert_eq!(app.tick_at(Instant::now()).is_none(), summarizer.is_some(), "drawn at once from the curve kept");
+        while app.tick_at(Instant::now()).is_some() {
+            app.tick(Duration::from_millis(1));
+        }
+        assert_eq!(sizes(&app), [10, 910], "{what}");
+        std::fs::remove_file(&path).unwrap();
+    }
 }
 
 /// Regression test: while paused, the map and everything outside the

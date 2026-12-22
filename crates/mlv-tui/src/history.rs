@@ -466,11 +466,23 @@ impl Timeline {
         b
     }
 
-    /// Takes in the live bytes of the traced heap after an event at `ts`.
+    /// Takes in the live bytes of the traced heap at `ts`.
     #[inline]
     pub fn heap_at(&mut self, ts: u64, bytes: u64) {
         let b = self.bucket_of(ts);
         self.heap[b].add(bytes);
+    }
+
+    /// Takes in the live bytes of `model`'s heap, if it is traced, after an
+    /// event was applied. They are those of the latest event: one that comes
+    /// late, such as the names of a stack that took a while to find, is applied
+    /// to a heap that has grown since.
+    #[inline]
+    pub fn heap_of(&mut self, model: &Model) {
+        let heap = model.heap();
+        if heap.since_ns.is_some() {
+            self.heap_at(model.last_ts_ns(), heap.total().live_bytes);
+        }
     }
 
     /// Takes in what the heap did during a span of time starting at `ts`,
@@ -651,9 +663,10 @@ pub fn sample_recording(mut player: Player, start: u64, to: Sender<Sample>) {
     let mut t = first;
     let mut spans: Vec<(u64, Extremes)> = Vec::new();
     loop {
-        let advanced = player.advance_to(t, |m, e| {
+        let advanced = player.advance_to(t, |m, _| {
             if m.heap().since_ns.is_some() {
-                let at = start + e.ts_ns.saturating_sub(start) / FIRST_BUCKET_NS * FIRST_BUCKET_NS;
+                // As `Timeline::heap_of` takes it in.
+                let at = start + m.last_ts_ns().saturating_sub(start) / FIRST_BUCKET_NS * FIRST_BUCKET_NS;
                 let bytes = m.heap().total().live_bytes;
                 match spans.last_mut() {
                     Some((s, span)) if *s == at => span.add(bytes),
@@ -718,10 +731,7 @@ impl mlv_format::Summarizer for TimelineSummary {
             self.rule = Some(model.site_rule().clone());
         }
         self.timeline.observe(e);
-        let heap = model.heap();
-        if heap.since_ns.is_some() {
-            self.timeline.heap_at(e.ts_ns, heap.total().live_bytes);
-        }
+        self.timeline.heap_of(model);
         if e.ts_ns >= self.timeline.next_sample_ns {
             self.timeline.add(Sample::of(model, e.ts_ns));
         }
