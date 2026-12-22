@@ -3065,31 +3065,40 @@ impl Heap {
         true
     }
 
+    /// Forgets the blocks inside `[start, end)`, which was unmapped at `ts`
+    /// (see [`Heap::forget_blocks`]), and what is known of its free memory.
+    pub fn forget_range(&mut self, start: u64, end: u64, ts: u64) {
+        self.forget_blocks(start, end, ts);
+        if self.pages.is_empty() && self.large.is_empty() && self.free_pages.is_empty() && self.fresh.is_empty() {
+            return;
+        }
+        self.remove_free(start, end);
+        self.fresh.remove(start, end);
+        self.forget_walked_free(start, end);
+    }
+
     /// Forgets the blocks inside `[start, end)`, which was unmapped at `ts`,
     /// but not those allocated since: they lie in memory mapped there again,
     /// which an unmap that comes late, or a /proc snapshot (see
     /// [`crate::reconcile::correction`]), knows nothing of.
-    pub fn forget_range(&mut self, start: u64, end: u64, ts: u64) {
+    pub fn forget_blocks(&mut self, start: u64, end: u64, ts: u64) {
         for b in self.pool_blocks.take(start, end, |b| b.born_ns <= ts) {
             self.left_pool(b);
         }
-        if self.pages.is_empty() && self.large.is_empty() && self.free_pages.is_empty() && self.fresh.is_empty() {
+        let inside: Vec<u64> =
+            self.overlapping(start, end).filter(|(_, al)| al.born_ns <= ts).map(|(a, _)| a).collect();
+        if inside.is_empty() {
             return;
         }
         if self.total != self.unmaps.1 {
             self.unmaps.0 = self.total;
         }
-        let inside: Vec<u64> =
-            self.overlapping(start, end).filter(|(_, al)| al.born_ns <= ts).map(|(a, _)| a).collect();
         for a in inside {
             if let Some(al) = self.take(a) {
                 self.unmapped.push(a, al, ts);
             }
         }
         self.unmaps.1 = self.total;
-        self.remove_free(start, end);
-        self.fresh.remove(start, end);
-        self.forget_walked_free(start, end);
     }
 
     /// The mappings were compared with a /proc snapshot read from

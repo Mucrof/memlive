@@ -645,6 +645,11 @@ impl Model {
             Body::PoolAlloc { pool, addr, size, stack } => {
                 if !self.lean {
                     self.heap.pool_alloc(pool.clone(), *addr, *size, event.tid, *stack, ts);
+                    // The program frees no block of a pool in memory that it
+                    // unmaps: one told late, after that, went with its memory.
+                    if self.gone_since(*addr, addr.saturating_add((*size).max(1)), ts) {
+                        self.heap.pool_free(pool, *addr, ts);
+                    }
                 }
                 false
             }
@@ -798,6 +803,26 @@ impl Model {
         self.displaced.extend(old);
     }
 
+    /// The program unmapped `[start, end)` at `ts`, or mapped something over
+    /// it: the blocks it had made there are gone, also where the model has
+    /// another mapping by now, or none. /proc may have shown the change before
+    /// the call was told, and says nothing of blocks made as it was read.
+    fn forget_blocks(&mut self, start: u64, end: u64, ts: u64) {
+        if !self.lean {
+            self.heap.forget_blocks(start, end, ts);
+        }
+    }
+
+    /// Whether some of `[start, end)` was unmapped, or mapped over, after `ts`:
+    /// what the program made there at `ts`, and is told only now, is gone.
+    fn gone_since(&self, start: u64, end: u64, ts: u64) -> bool {
+        // An event that comes in order is the latest.
+        let hit = |s: u64, e: u64, at: u64| at >= ts && s < end && start < e;
+        ts < self.last_ts_ns
+            && (self.tombstones.iter().any(|t| hit(t.start, t.end, t.ts_ns))
+                || self.displaced.iter().any(|d| hit(d.vma.start, d.vma.end, d.ts_ns)))
+    }
+
     /// The mapping that held `addr` at `ts`, if a creation later than `ts`
     /// replaced it: the latest such.
     fn displaced_at(&self, addr: u64, ts: u64) -> Option<Vma> {
@@ -817,6 +842,9 @@ impl Model {
     fn map(&mut self, vma: Vma, ts: u64, describes_existing: bool, made: Option<Origin>) {
         if vma.is_empty() {
             return;
+        }
+        if !describes_existing {
+            self.forget_blocks(vma.start, vma.end, ts);
         }
         for (s, e) in self.free_for_creation(vma.start, vma.end, ts) {
             let Some(piece) = vma.clipped(s, e) else { continue };
@@ -887,6 +915,7 @@ impl Model {
         if start >= end {
             return;
         }
+        self.forget_blocks(start, end, ts);
         for (s, e) in self.pieces_born_by(start, end, ts) {
             self.remove_range(s, e, ts);
         }
@@ -1815,6 +1844,50 @@ mod tests {
             shuffled.into_iter().for_each(|e| model.apply(e));
             assert_eq!(ranges(&model), ranges(&in_order), "round {round}");
             assert_eq!(model.mapped_bytes(), in_order.mapped_bytes());
+        }
+    }
+
+    /// A pool's blocks go with the memory that they were cut from, in whatever
+    /// order that is told: the block after the call that took its memory, or
+    /// that call after /proc showed what it had done. Blocks made since stay.
+    #[test]
+    fn a_pools_blocks_go_with_their_memory_in_any_order() {
+        let of = |ts, src, body| Event::new(ts, src, body);
+        let anon = |start, end| Vma { name: None, inode: 0, dev: (0, 0), ..file_vma(start, end, 0) };
+        let block = |ts, addr| {
+            of(ts, Source::Agent, Body::PoolAlloc { pool: "chunks".into(), addr, size: 64, stack: NO_STACK })
+        };
+        let gone = |ts| of(ts, Source::Reconcile, Body::unmap(0x1000, 0x2000));
+        let moved = Body::Remap {
+            old_start: 0x1000,
+            old_len: 0x2000,
+            new_start: 0x8000,
+            new_len: 0x2000,
+            begin_ns: 40,
+            stack: NO_STACK,
+        };
+        for (what, took) in [
+            ("unmapped", of(40, Source::Ebpf, Body::unmap(0x1000, 0x2000))),
+            ("mapped over", of(45, Source::Ebpf, Body::map(anon(0x1000, 0x3000)))),
+            ("moved", of(45, Source::Ebpf, moved)),
+        ] {
+            let live = |events: &[&Event]| {
+                let mut m = Model::default();
+                events.iter().for_each(|&e| m.apply(e.clone()));
+                let blocks: Vec<u64> = m.heap().pool_blocks_in(0, u64::MAX).map(|(a, _)| a).collect();
+                assert_eq!(m.heap().pools()["chunks"].live_count, blocks.len() as u64, "{what}");
+                blocks
+            };
+            let (mapped, took) = (&of(10, Source::Ebpf, Body::map(anon(0x1000, 0x3000))), &took);
+            let (one, two) = (&block(30, 0x1100), &block(31, 0x1200));
+            assert_eq!(live(&[mapped, one, two, took]), [0; 0], "{what}, in order");
+            assert_eq!(live(&[mapped, took, one, two]), [0; 0], "{what}, blocks late");
+            // /proc described the mapping anew after the blocks were made.
+            let seen = of(35, Source::Reconcile, Body::map(anon(0x1000, 0x3000)));
+            assert_eq!(live(&[mapped, &seen, took, one, two]), [0; 0], "{what}, seen first");
+            // Read from 20 to 42, /proc has the mapping no more.
+            assert_eq!(live(&[mapped, one, &gone(20), two, took]), [0; 0], "{what}, told after /proc");
+            assert_eq!(live(&[mapped, took, &block(50, 0x1100)]), [0x1100], "{what}, a newer block");
         }
     }
 
