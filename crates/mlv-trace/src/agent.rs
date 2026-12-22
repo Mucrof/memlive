@@ -259,10 +259,8 @@ struct Injected {
     pid: u32,
     /// The address of `memlive_agent_detach` in the program.
     detach: u64,
-    /// The program's `mmap`, `pause` and `munmap`, and its code of
-    /// `rt_sigreturn`, with which a thread is prepared for calls (see
-    /// `mlv_proc::inject`).
-    park: (u64, u64, u64, u64),
+    /// The program's code that a thread is prepared for calls with.
+    code: mlv_proc::inject::Code,
 }
 
 impl Agent {
@@ -378,16 +376,14 @@ impl Agent {
             dlopen: need("dlopen")?,
             dlsym: need("dlsym")?,
             dlerror: need("dlerror")?,
-            // For the parking stub (`mlv_proc::inject`): the page's call,
-            // its return address while the page is being made, its
-            // freeing, and the code of `rt_sigreturn` the stub's way out
-            // returns into.
-            park: (
-                need("mmap")?,
-                need("pause")?,
-                need("munmap")?,
-                mlv_proc::inject::signal_return(pid).context("cannot find the code of rt_sigreturn in the program")?,
-            ),
+            code: mlv_proc::inject::Code {
+                mmap: need("mmap")?,
+                munmap: need("munmap")?,
+                pause: need("pause")?,
+                errno_location: need("__errno_location")?,
+                sigreturn: mlv_proc::inject::signal_return(pid)
+                    .context("cannot find the code of rt_sigreturn in the program")?,
+            },
         };
         let (memfd_create, close) = (need("memfd_create")?, need("close")?);
         let avoid = avoided_code(pid, &c)?;
@@ -399,8 +395,7 @@ impl Agent {
         if let Some(why) = seccomp_blocker(pid) {
             bail!("{why}{SECCOMP_REFUSED}");
         }
-        let (mmap, pause, munmap, sigreturn) = calls.park;
-        thread.prepare(mmap, pause, munmap, sigreturn).context("cannot prepare a thread of the program for calls")?;
+        thread.prepare(&calls.code).context("cannot prepare a thread of the program for calls")?;
         // Not closed on exec: a program the target executes preloads the
         // agent from them. Sealed once sized.
         let sealing = libc::MFD_ALLOW_SEALING as u64;
@@ -772,13 +767,13 @@ pub fn defines_malloc(pid: u32) -> bool {
     file.dynamic_symbols().any(|s| s.is_definition() && s.name() == Ok("malloc"))
 }
 
-/// The program's functions that open the agent, and those that prepare a
-/// thread for calls (`Injected::park`).
+/// The program's functions that open the agent, and the code that a thread is
+/// prepared for calls with.
 struct LoadCalls {
     dlopen: u64,
     dlsym: u64,
     dlerror: u64,
-    park: (u64, u64, u64, u64),
+    code: mlv_proc::inject::Code,
 }
 
 /// With `thread` stopped in process `pid`, which made the memory files
@@ -818,7 +813,7 @@ fn load(
         0 => bail!("the agent found no calls of the program's allocator to take over"),
         _ => {}
     }
-    agent.injected = Some(Injected { pid, detach, park: calls.park });
+    agent.injected = Some(Injected { pid, detach, code: calls.code });
     Ok(agent)
 }
 
@@ -1045,8 +1040,7 @@ fn safe_thread(pid: u32, avoid: &[(u64, u64)]) -> Result<mlv_proc::inject::Threa
 fn detach(i: &Injected, avoid: &[(u64, u64)]) -> Result<()> {
     mlv_proc::inject::on_tracer_thread(|| {
         let mut t = safe_thread(i.pid, avoid)?;
-        let (mmap, pause, munmap, sigreturn) = i.park;
-        t.prepare(mmap, pause, munmap, sigreturn)?;
+        t.prepare(&i.code)?;
         t.call(i.detach, &[])?;
         Ok(())
     })?

@@ -252,6 +252,10 @@ pub struct Thread {
     /// by [`Thread::prepare`]: put back through ptrace with its general
     /// registers where the frame does not put them back (a fault).
     vectors: Option<Vectors>,
+    /// Where the thread's `errno` is, and what it was as the thread stopped,
+    /// read by [`Thread::prepare`]. The calls change it, and the program may
+    /// look at it once the system call it was in is over.
+    errno: Option<(u64, u32)>,
     /// memlive's end of the pipe the stub waits on: closing it sends a
     /// parked thread out of the stub.
     hangup: Option<OwnedFd>,
@@ -476,6 +480,7 @@ impl Thread {
             park: None,
             frame: None,
             vectors: None,
+            errno: None,
             hangup: None,
             healthy: true,
             stranded: false,
@@ -516,10 +521,9 @@ impl Thread {
     /// [`Thread::call`], with the signal frame the thread's state comes
     /// back from and the pipe whose hang-up sends it there, and blocks
     /// signals ([`BLOCKED`]) on the thread while its registers are
-    /// hijacked. `mmap`, `pause` and `munmap` are the program's libc
-    /// functions, `sigreturn` its code of `rt_sigreturn` ([`signal_return`]).
-    /// Called once, after the thread is stopped.
-    pub fn prepare(&mut self, mmap: u64, pause: u64, munmap: u64, sigreturn: u64) -> Result<()> {
+    /// hijacked. Called once, after the thread is stopped.
+    pub fn prepare(&mut self, code: &Code) -> Result<()> {
+        let &Code { mmap, munmap, pause, errno_location, sigreturn } = code;
         if !self.has_stack_room() {
             bail!("the thread's stack has less than {} bytes free", STACK_ROOM + FRAME_ROOM);
         }
@@ -593,6 +597,11 @@ impl Thread {
         if !set_sigmask(self.tid, mask | BLOCKED) {
             bail!("cannot let SIGSETXID in: {}", std::io::Error::last_os_error());
         }
+        // Nothing has changed errno so far: the stub makes its system calls
+        // itself.
+        let at = self.run_call(errno_location, &[]).context("cannot find the thread's errno")?;
+        let [value, _] = self.read_words(at).context("cannot read the thread's errno")?;
+        self.errno = Some((at, value as u32));
         Ok(())
     }
 
@@ -1569,6 +1578,9 @@ impl Drop for Thread {
         if self.running {
             let _ = self.interrupt();
         }
+        if let Some((at, value)) = self.errno {
+            let _ = self.write(at, &value.to_ne_bytes());
+        }
         if self.healthy
             && let Some(park) = self.park
             && self.leave_by_stub(&park)
@@ -1624,6 +1636,20 @@ struct Stub {
     loop_end: usize,
     exit: usize,
     syscall: usize,
+}
+
+/// Where the program has the code that a thread is prepared for calls with
+/// ([`Thread::prepare`]): functions of its C library, and that of
+/// `rt_sigreturn`.
+#[derive(Clone, Copy, Debug)]
+pub struct Code {
+    pub mmap: u64,
+    pub munmap: u64,
+    pub pause: u64,
+    /// `__errno_location`, which gives the address of a thread's `errno`.
+    pub errno_location: u64,
+    /// See [`signal_return`].
+    pub sigreturn: u64,
 }
 
 /// The code of `rt_sigreturn`, the system call a signal handler returns
@@ -1979,7 +2005,7 @@ mod tests {
             return skip(Need::Platform, "no C library is named libc.so in the maps");
         };
         let sigreturn = signal_return(pid).expect("the code of rt_sigreturn in the child");
-        let page = on_tracer_thread(|| {
+        let made = on_tracer_thread(|| {
             let mut t = match Thread::stop(pid, pid, LIMIT) {
                 Ok(t) => t,
                 Err(e) => return Err(format!("{e:#}")),
@@ -1987,22 +2013,27 @@ mod tests {
             // The parking trampoline needs the program's mmap, pause and
             // munmap (its libc is this process's, at another address).
             let remote = |f: u64| f - ours + theirs;
-            let mmap = remote(libc::mmap as unsafe extern "C" fn(_, _, _, _, _, _) -> _ as usize as u64);
-            let pause = remote(libc::pause as unsafe extern "C" fn() -> _ as usize as u64);
-            let munmap = remote(libc::munmap as unsafe extern "C" fn(_, _) -> _ as usize as u64);
-            t.prepare(mmap, pause, munmap, sigreturn).expect("preparing the thread for calls");
+            let code = c_library_code(remote, sigreturn);
+            t.prepare(&code).expect("preparing the thread for calls");
             let got = t.call(getpid - ours + theirs, &[]).expect("calling getpid");
             assert_eq!(got, pid as u64);
+            // A call that fails, and sets errno.
+            let errno = t.call(code.errno_location, &[]).expect("calling __errno_location");
+            let before = errno_at(pid, errno);
+            let close = remote(libc::close as unsafe extern "C" fn(_) -> _ as usize as u64);
+            assert_eq!(t.call(close, &[Arg::Int(9999)]).expect("calling close") as i32, -1);
+            assert_eq!(errno_at(pid, errno), libc::EBADF);
+            assert_ne!(before, libc::EBADF, "nothing to put back");
             let libc_text = text_of(pid, "libc.so").expect("the C library's code");
             assert!(
                 !t.at_safe_point(&[libc_text], |_| FrameRule::Outermost),
                 "sleeping inside the C library, yet safe"
             );
-            Ok(t.park.expect("the stub").page)
+            Ok((t.park.expect("the stub").page, errno, before))
         })
         .expect("the thread that made the calls");
-        let page = match page {
-            Ok(page) => page,
+        let (page, errno, before) = match made {
+            Ok(made) => made,
             Err(e) => return skip(Need::Ptrace, format!("the test could not stop its child: {e}")),
         };
         // Back in its sleep, the stub's page gone.
@@ -2014,6 +2045,27 @@ mod tests {
         assert!(asleep(), "the child is not back in its sleep");
         let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
         assert!(!maps.lines().any(|l| l.starts_with(&format!("{page:x}-"))), "the stub's page is still mapped");
+        assert_eq!(errno_at(pid, errno), before, "the child has the errno of a call made for memlive");
+    }
+
+    /// The `errno` at address `at` of process `pid`.
+    fn errno_at(pid: u32, at: u64) -> i32 {
+        let mut value = [0u8; 4];
+        let read = mlv_core::memory::MemoryReader::read(&crate::ProcessMemory::new(pid), at, &mut value);
+        assert_eq!(read.expect("reading errno"), 4);
+        i32::from_ne_bytes(value)
+    }
+
+    /// The code of this process's C library that a thread is prepared with,
+    /// `remote` giving where another process has it.
+    fn c_library_code(remote: impl Fn(u64) -> u64, sigreturn: u64) -> Code {
+        Code {
+            mmap: remote(libc::mmap as unsafe extern "C" fn(_, _, _, _, _, _) -> _ as usize as u64),
+            munmap: remote(libc::munmap as unsafe extern "C" fn(_, _) -> _ as usize as u64),
+            pause: remote(libc::pause as unsafe extern "C" fn() -> _ as usize as u64),
+            errno_location: remote(libc::__errno_location as unsafe extern "C" fn() -> _ as usize as u64),
+            sigreturn,
+        }
     }
 
     /// The environment does not hang an injection: this test program, run again
@@ -2419,10 +2471,7 @@ mod tests {
             };
             assert_ne!(t.saved.eflags & DIRECTION_FLAG, 0, "the child waits with the direction flag clear");
             // A fork: the C library is where it is in this process.
-            let mmap = libc::mmap as unsafe extern "C" fn(_, _, _, _, _, _) -> _ as usize as u64;
-            let pause = libc::pause as unsafe extern "C" fn() -> _ as usize as u64;
-            let munmap = libc::munmap as unsafe extern "C" fn(_, _) -> _ as usize as u64;
-            t.prepare(mmap, pause, munmap, sigreturn).expect("preparing the thread for calls");
+            t.prepare(&c_library_code(|f| f, sigreturn)).expect("preparing the thread for calls");
             let probe = flags as extern "C" fn() -> u64 as usize as u64;
             let seen = t.call(probe, &[]).expect("calling the probe");
             assert_eq!(seen & DIRECTION_FLAG, 0, "the call ran with the direction flag set");
