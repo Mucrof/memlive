@@ -8,6 +8,8 @@
  *           a repeated report of the first, and counts it),
  *   failed  a block given to reallocs that fail, then freed once,
  *   ok      every block freed once.
+ * Its first free is of a block too large for the cache that glibc keeps for
+ * each thread: glibc sets that up at the next one, and calls free again then.
  * It pauses before the wrong free so that memlive reads its memory map
  * while it runs: glibc ends it at once afterwards. */
 #define _GNU_SOURCE
@@ -23,6 +25,8 @@ __attribute__((noinline)) void free_inside(char *p) { free(p + 16); }
 
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "ok";
+    void *volatile large = malloc(5000);
+    free(large);
     char *keep = make_block();
     void *p = make_block();
     first_free(p);

@@ -183,18 +183,21 @@ pub struct Translator {
     /// Who the events come from.
     source: Source,
     /// Per thread, the address it freed last, the size the call gave (0 if
-    /// none) and whether it was the thread's first free, while nothing else
-    /// of that thread came after it: a repeat is the same free reported
-    /// twice (see `translate_with_stack`), and is dropped. Looked up for
-    /// every allocation and free: a fast hash of the thread.
+    /// none) and whether it was the thread's first free of a small block (see
+    /// `freeing`), while nothing else of that thread came after it: a repeat is
+    /// the same free reported twice (see `translate_with_stack`), and is
+    /// dropped. Looked up for every allocation and free: a fast hash of the
+    /// thread.
     last_free: mlv_core::heap::FastMap<u32, (u64, u64, bool)>,
     /// For each address in `last_free`, the thread whose last free it is.
     /// Once any thread is given the block again (an allocation returns its
     /// address), that thread's next free of it is no repeat: glibc hands a
     /// block one thread freed to the next thread that asks, often at once.
     freed_by: mlv_core::heap::FastMap<u64, u32>,
-    /// Under eBPF, the threads seen freeing, until they end: the kernel
-    /// reports a thread's first free twice.
+    /// Under eBPF, the threads that freed a block small enough for the cache
+    /// glibc keeps for each thread ([`CACHED_MOST`]), until they end. The first
+    /// such free of a thread comes twice: glibc (2.42 and later) sets the cache
+    /// up in it, and then jumps to the start of `free`, where the probe is.
     freeing: mlv_core::heap::FastMap<u32, ()>,
     /// Frees reported twice, whose repeat was dropped.
     pub repeated_frees: u64,
@@ -227,6 +230,10 @@ pub fn glibc_usable_size(header: u64) -> Option<u64> {
 /// which memalign leaves up to 32 bytes of. A chunk with a mapping of its own
 /// can hold much more.
 const CHUNK_SPARE: u64 = 15 + 32;
+
+/// The most bytes that a block in the cache of a thread holds (glibc's tcache),
+/// unless the program raises that with the tunable `glibc.malloc.tcache_max`.
+const CACHED_MOST: u64 = 1032;
 
 /// Return addresses as the kernel's walk of a program's stack gave them,
 /// without signatures: on aarch64 those it read from frame records may
@@ -680,8 +687,8 @@ impl Translator {
             return;
         }
         // A free of the same block by the same thread, with no allocation
-        // of that thread between the two, is one call reported twice: the
-        // kernel fired the probe twice, or one probed free function called
+        // of that thread between the two, is one call reported twice: glibc's
+        // free started over (see `freeing`), or one probed free function called
         // another (mimalloc's sized operator delete calls its free), the first
         // with the size and the second without, so the first is kept. Other
         // records of the thread can come between the two (a scheduler's sample
@@ -695,19 +702,22 @@ impl Translator {
         // whose state the eBPF programs lost comes between too
         // (`kind::ALLOC_LOST`, with the address it returned); one whose record
         // did not fit in the ring is not seen. A repeat that is not a sized
-        // free's inner call is counted and shown, since a double free in a row
-        // looks the same: as the kernel's second report if it repeats the
-        // thread's first free under eBPF, which is expected, and as a repeated
-        // free otherwise. A third report is a repeated free.
-        let first = r.kind == kind::FREE && self.source == Source::Ebpf && self.freeing.insert(r.tid, ()).is_none();
+        // free's inner call is counted, since a double free in a row looks the
+        // same: as glibc's own if it repeats the thread's first free of a small
+        // block, which is expected, and as a repeated free otherwise. A third
+        // report is a repeated free.
+        let first = r.kind == kind::FREE
+            && self.source == Source::Ebpf
+            && glibc_usable_size(a[1]).is_some_and(|usable| usable <= CACHED_MOST)
+            && self.freeing.insert(r.tid, ()).is_none();
         if r.kind == kind::FREE {
             match self.last_free.insert(r.tid, (a[0], a[2], first)) {
                 Some((addr, given, was_first)) if addr == a[0] => {
                     self.repeated_frees += 1;
                     if given != 0 && a[2] == 0 {
-                        // The sized free's inner call. The kernel's second
-                        // report of the thread's first free can still follow
-                        // it: glibc's free_sized calls free.
+                        // The sized free's inner call. That one may set up the
+                        // thread's cache, and then comes once more: glibc's
+                        // free_sized calls free.
                         self.last_free.insert(r.tid, (addr, 0, was_first));
                     } else {
                         let loss = if was_first { Loss::FirstFreeTwice } else { Loss::RepeatedFree };
@@ -1410,8 +1420,8 @@ mod tests {
         let mut t = Translator::new(None, |_, _| None);
         assert_eq!(run(&mut t, rec_free(0x7000, 0x41)).len(), 1);
         // The same free, nothing in between: dropped, and counted, since a
-        // double free in a row looks the same. The thread's first free
-        // repeated is the kernel's second report; a third is a repeat.
+        // double free in a row looks the same. The thread's first small free
+        // repeated is glibc's own; a third report is a repeat.
         let twice = Body::Lost { loss: Loss::FirstFreeTwice, count: 1 };
         let repeat = Body::Lost { loss: Loss::RepeatedFree, count: 1 };
         let bodies = |events: Vec<Event>| events.into_iter().map(|e| e.body).collect::<Vec<_>>();
@@ -1458,7 +1468,7 @@ mod tests {
         assert!(run(&mut t, rec_free(0x7000, 0x41)).is_empty());
         assert_eq!(t.repeated_frees, 4);
         // Another thread's first free, reported twice, after a thread that
-        // ended had its id: the kernel's second report again.
+        // ended had its id: glibc's own again.
         let mut exit = rec(kind::TASK_EXIT, 9, 9, [12, 0, 0, 0, 0, 0], 0);
         exit.tid = 12;
         run(&mut t, exit);
@@ -1475,13 +1485,34 @@ mod tests {
         );
     }
 
+    /// A thread whose first frees are of blocks too large for its cache: the
+    /// repeat comes with its first small one, and is no message of a double free
+    /// that the program never made. A large block freed twice in a row is one.
+    #[test]
+    fn a_threads_first_small_free_comes_twice_after_large_ones() {
+        let mut t = Translator::new(None, |_, _| None);
+        let bodies = |events: Vec<Event>| events.into_iter().map(|e| e.body).collect::<Vec<_>>();
+        let twice = Body::Lost { loss: Loss::FirstFreeTwice, count: 1 };
+        let repeat = Body::Lost { loss: Loss::RepeatedFree, count: 1 };
+        // A block with a mapping of its own, and one just past the cache.
+        for (addr, header) in [(0x7f00_0010, 0x10_1002), (0x7000, 0x421)] {
+            assert_eq!(run(&mut t, rec_free(addr, header)).len(), 1);
+        }
+        assert_eq!(bodies(run(&mut t, rec_free(0x7000, 0x421))), std::slice::from_ref(&repeat));
+        // The largest that the cache takes.
+        assert_eq!(run(&mut t, rec_free(0x8000, 0x411)).len(), 1);
+        assert_eq!(bodies(run(&mut t, rec_free(0x8000, 0x411))), [twice]);
+        assert_eq!(run(&mut t, rec_free(0x9000, 0x41)).len(), 1);
+        assert_eq!(bodies(run(&mut t, rec_free(0x9000, 0x41))), [repeat]);
+    }
+
     /// glibc's free_sized calls free, which is probed too: a sized free comes as
     /// two records, the second without the size, and is one call. When it is
-    /// the thread's first free, the kernel's second report of it comes after
-    /// both, and is counted as that, not as a repeated free, which would tell
-    /// of a double free the program never made.
+    /// the thread's first, the inner free sets up the thread's cache and starts
+    /// over: that third record is counted as glibc's own, not as a repeated
+    /// free, which would tell of a double free the program never made.
     #[test]
-    fn a_first_sized_free_reported_again_is_the_kernels_second_report() {
+    fn a_first_sized_free_reported_again_is_glibcs_own() {
         let mut t = Translator::new(None, |_, _| None);
         let bodies = |events: Vec<Event>| events.into_iter().map(|e| e.body).collect::<Vec<_>>();
         let sized = rec(kind::FREE, 9, 9, [0x7000, 0x41, 48, 0, 0, 0], 0);

@@ -379,8 +379,9 @@ pub(super) fn record(
         }
         None => finish_recording_and_model(recorder, path.to_path_buf(), true),
     };
-    if !said.losses().is_empty() {
-        say!("lost: {}", said.summary());
+    let lost = said.summary();
+    if !lost.is_empty() {
+        say!("lost: {lost}");
     }
     // Times count from where a replay's do, so that the summary, the report and
     // an export tell one moment alike.

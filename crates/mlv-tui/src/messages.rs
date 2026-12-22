@@ -163,7 +163,7 @@ pub fn exit_report(ends: &[SessionEnd]) -> String {
 /// from `start_ns`.
 pub(crate) fn loss_lines(l: &Ledger, start_ns: u64) -> Vec<String> {
     let at = |ts: u64| format!("+{:.1}s", ts.saturating_sub(start_ns) as f64 / 1e9);
-    let lost = l.losses().iter().map(|(loss, t)| format!("lost: {}", loss.told(t.count)));
+    let lost = l.told().map(|what| format!("lost: {what}"));
     let marked = l.marked().map(|(layer, st)| {
         let state = match st.stopped {
             Some((_, by)) => format!("stopped: {} failed", by.describe()),

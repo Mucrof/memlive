@@ -285,11 +285,11 @@ fn launch_command_traced(
 /// block resized in place is then freed as that one, and a block moved leaves
 /// it behind. A realloc to size 0 frees through free, which is then seen.
 /// No free is missed and no allocation hidden, so no block is left for a later
-/// allocation at its address to evict, and the only frees dropped are the
-/// kernel's second reports of the 17 threads' first frees. What the program
-/// never frees, which starting each thread allocates, is allocated before the
-/// threads allocate at once (a block never freed whose allocation was lost
-/// would show as no free at all).
+/// allocation at its address to evict, and the only frees dropped are those
+/// that glibc makes come twice, the first of each of the 17 threads. What the
+/// program never frees, which starting each thread allocates, is allocated
+/// before the threads allocate at once (a block never freed whose allocation
+/// was lost would show as no free at all).
 #[test]
 fn allocation_calls_that_lost_their_state_are_counted() {
     count_lost_states("malloc");
@@ -385,8 +385,8 @@ fn count_lost_states(call: &str) {
     // allocations look nested, hidden uncounted: the blocks they left were
     // evicted by later allocations at their addresses, as inferred frees.
     assert_eq!(heap.inferred_frees, 0, "frees missed or allocations hidden, uncounted");
-    // The kernel's second report of each thread's first free: the 16 threads'
-    // and the main thread's.
+    // The first free of each thread, which comes twice: the 16 threads' and
+    // the main thread's.
     assert_eq!(ledger.count(Loss::FirstFreeTwice), 16 + 1);
     assert!(lost > 0, "4 entries for 16 threads lost no state");
     assert_eq!(lost, heap.frees_of_unknown, "each allocation lost shows as a free of a block never seen");
@@ -405,8 +405,8 @@ fn count_lost_states(call: &str) {
 /// A block freed twice in a row by the same thread, which glibc stops the
 /// program for, looks like the probe's own repeated report of one free, which
 /// the translator drops: the dropped free is counted, live and in a replay of
-/// the session's recording. The kernel's second report of a thread's first free
-/// is counted apart, and comes in a right program as well.
+/// the session's recording. The free in which glibc sets up a thread's cache is
+/// counted apart: it comes twice in a right program as well.
 #[test]
 fn a_free_repeated_at_once_is_counted() {
     use mlv_core::{Loss, Model};
@@ -433,18 +433,19 @@ fn a_free_repeated_at_once_is_counted() {
     let (wrong, wrong_replayed) = run("again");
     let counts = |m: &Model| (m.ledger().count(Loss::RepeatedFree), m.ledger().count(Loss::FirstFreeTwice));
     eprintln!(
-        "(repeated frees, first frees reported twice): right program {:?}, freeing twice in a row {:?}",
+        "(repeated frees, frees that glibc made come twice): right program {:?}, freeing twice in a row {:?}",
         counts(&right),
         counts(&wrong)
     );
     assert_eq!(counts(&right).0, 0, "a right program repeats no free");
     assert_eq!(counts(&wrong).0, 1, "the second free in a row was dropped without a count");
-    assert_eq!(counts(&wrong).1, counts(&right).1, "the kernel's second reports of first frees");
+    assert_eq!(counts(&wrong).1, counts(&right).1, "the frees that glibc made come twice");
     assert!(wrong.ledger().marked().next().is_none(), "a repeat makes no layer wrong");
-    // Only the repeated free is a message: the kernel's report is expected. A
-    // warning about a mistake in the kernel comes on top of it.
+    // Only the repeated free is a message, and told as lost. A warning about a
+    // mistake in the kernel comes on top of it.
     let of_the_kernel = usize::from(mlv_trace::sandbox::warning().is_some());
     assert_eq!(wrong.ledger().notes().len(), 1 + of_the_kernel, "{:?}", wrong.ledger().notes());
+    assert_eq!((right.ledger().told().count(), wrong.ledger().told().count()), (0, 1));
     assert_eq!(right_replayed.ledger(), right.ledger(), "the replay shows the same counts");
     assert_eq!(wrong_replayed.ledger(), wrong.ledger(), "the replay shows the same counts");
 }

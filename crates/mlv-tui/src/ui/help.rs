@@ -82,7 +82,7 @@ fn session_lines(app: &App) -> Vec<Line<'static>> {
     if !states.is_empty() {
         lines.push(field("affected", states.join(" · ")));
     }
-    let lost = ledger.losses().iter().map(|(loss, t)| loss.told(t.count));
+    let lost = ledger.told();
     let missing = missing_events(ledger).map(|events| format!("{events} missing, because the recording is damaged"));
     let mut lost: Vec<String> = lost.chain(missing).collect();
     if lost.is_empty() {

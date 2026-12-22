@@ -259,10 +259,11 @@ pub enum Loss {
     /// so, and so does the free of a block whose allocation did not fit in
     /// the eBPF ring.
     RepeatedFree,
-    /// Frees dropped as the kernel's second report of a thread's first
-    /// free, which it gives under uprobes when return probes are in use.
-    /// Expected, so it is no message; counted, because a double free right
-    /// after a thread's first free would look the same.
+    /// Frees that came twice under uprobes, and were taken once: glibc's
+    /// `free` starts over in each thread's first free of a small block, once it
+    /// has set up the thread's cache. Expected, so it is no message and no
+    /// loss; counted, because an older glibc does not do so, and a double free
+    /// there would look the same.
     FirstFreeTwice,
     /// Children of the target not followed.
     ChildNotFollowed,
@@ -408,8 +409,8 @@ impl Loss {
                     .into()
             }
             Loss::FirstFreeTwice => {
-                "frees were dropped, because the kernel reports the first free of a thread twice (a real double free \
-                 would look the same)"
+                "frees came twice, because glibc's free calls itself once in each thread, to set up the thread's \
+                 cache (a real double free would look the same)"
                     .into()
             }
             Loss::ChildNotFollowed => {
@@ -428,11 +429,15 @@ impl Loss {
         }
     }
 
-    /// Whether its first loss is a message. The kernel's second report of a
-    /// thread's first free comes in every session traced with uprobes: it
-    /// is counted and listed with the losses, but tells nothing new. The
-    /// agent's stop and its sealed slots come with a warning of the agent's
-    /// that says more.
+    /// Whether something is missing for it. A free that came twice, as every
+    /// session traced with uprobes has, was taken once.
+    pub fn is_missing(self) -> bool {
+        self != Loss::FirstFreeTwice
+    }
+
+    /// Whether its first loss is a message. A free that came twice tells nothing
+    /// new. The agent's stop and its sealed slots come with a warning of the
+    /// agent's that says more.
     pub fn noted(self) -> bool {
         !matches!(self, Loss::FirstFreeTwice | Loss::AgentStopped | Loss::AgentSealed)
     }
@@ -844,6 +849,11 @@ impl Ledger {
         &self.losses
     }
 
+    /// Those of them for which something is missing, in words.
+    pub fn told(&self) -> impl Iterator<Item = String> + '_ {
+        self.losses.iter().filter(|(l, _)| l.is_missing()).map(|(l, t)| l.told(t.count))
+    }
+
     /// How much of `loss` was lost.
     pub fn count(&self, loss: Loss) -> u64 {
         self.losses.iter().find(|(l, _)| *l == loss).map_or(0, |(_, t)| t.count)
@@ -944,7 +954,7 @@ impl Ledger {
     /// The losses in a line, for reports ("3 records of the heap did not
     /// fit…; …"), empty without any.
     pub fn summary(&self) -> String {
-        self.losses.iter().map(|(l, t)| l.told(t.count)).collect::<Vec<_>>().join("; ")
+        self.told().collect::<Vec<_>>().join("; ")
     }
 }
 
@@ -967,9 +977,10 @@ mod tests {
         assert_eq!(l.layer_losses(), 6);
         let marked: Vec<(Layer, u64)> = l.marked().map(|(layer, st)| (layer, st.lost)).collect();
         assert_eq!(marked, [(Layer::Heap, 5), (Layer::Mappings, 1)]);
-        // The first loss of each kind is a message, once; the kernel's
-        // second report of a thread's first free is none.
+        // The first loss of each kind is a message, once; a free that glibc
+        // made come twice is none, and nothing is missing for it.
         assert_eq!(l.count(Loss::FirstFreeTwice), 2);
+        assert!(l.told().count() == 3 && !l.summary().contains("twice"), "{}", l.summary());
         assert_eq!(l.notes().len(), 3);
         assert_eq!(l.message_count(), 3);
     }
