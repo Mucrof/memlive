@@ -106,6 +106,11 @@ fn main() {
     strip("MLV_SPLIT_CODE_STRIPPED", "split-code", "split-code-stripped", &out);
     build("MLV_TWO_NAMES", "two-names", "programs/two_names.c", &[split], &out);
     build("MLV_SCOPES", "scopes", "programs/scopes.cpp", &[&["-g", "-O2"]], &out);
+    // The same, with most of the debug information in a file beside it.
+    let split = ["-g", "-O2", "-gsplit-dwarf"];
+    build("MLV_SCOPES_SPLIT", "scopes-split", "programs/scopes.cpp", &[&split], &out);
+    let version_4 = [&split[..], &["-gdwarf-4"]].concat();
+    build("MLV_SCOPES_SPLIT_4", "scopes-split-4", "programs/scopes.cpp", &[&version_4], &out);
     // A program that has its functions' names in another file, as dwz leaves
     // them: where each is there, and the build ID both agree on.
     let places = ["-nostdlib", "-DSHARED_WORK=12", "-DSHARED_STEP=25"];

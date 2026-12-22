@@ -929,6 +929,11 @@ separate **debug file**. memlive uses the debug files that are on your machine:
   `objcopy --only-keep-debug` and `objcopy --add-gnu-debuglink` create it);
 - those that gdb or other tools already downloaded with debuginfod.
 
+If you compile with `-gsplit-dwarf`, or in Rust with `split-debuginfo`, most of the debug
+information stays in `.dwo` files, next to the object files. memlive reads them from there, or
+from one `.dwp` file with all of them (`prog.dwp` next to `prog`). Without these files, stacks
+don't show which functions were inlined, and memlive tells you which file is missing.
+
 A debug file must belong to exactly the same build. memlive checks this with the build ID, or
 with the checksum in the link. If the file is from a different build or is damaged, memlive
 doesn't use it and tells you. `memlive doctor PID` shows for every file of a program where its
@@ -1281,9 +1286,9 @@ memlive core core.1234 --files ~/build --files ~/rootfs
 In such a directory, memlive finds a file by its name, by the name that programs use for it
 (`libz.so.1` for `libz.so.1.3.1`), or under its original path, as in a copy of that machine's file
 system. These directories come before the original paths, so you can also use a build that still has
-its debug information. memlive also looks for debug files there: by name (`prog.debug`), by build ID
-(`.build-id`), and as under `/usr/lib/debug`. If a file is missing or from another build, the panel
-and the Help tab say so.
+its debug information. memlive also looks for debug files there: by name (`prog.debug`, `main.dwo`),
+by build ID (`.build-id`), and as under `/usr/lib/debug`. If a file is missing or from another
+build, the panel and the Help tab say so.
 
 **How to get a core file:**
 

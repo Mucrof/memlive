@@ -37,6 +37,7 @@ use mlv_proc::elffile::ElfHeaders;
 use mlv_proc::mapped::{self, MappedFile, Mapping};
 
 use crate::readable::{Answer, Plain, Readable};
+use crate::split::Split;
 use crate::symbols::places;
 
 /// A file, open, with what names its code.
@@ -57,6 +58,8 @@ pub(crate) struct CodeFile {
     origin: Origin,
     /// It was said that one of them is not read any more.
     told_gone: bool,
+    /// It was said that a part of the debug information is not here.
+    told_part: bool,
 }
 
 /// Where the names of a file's code come from.
@@ -98,15 +101,18 @@ impl CodeFile {
             inspector: Inspector::new(),
             origin: Origin::default(),
             told_gone: false,
+            told_part: false,
         };
         if headers.has_debug_information() {
             code.take(&file, &headers, path, places);
+            code.tell_missing_part();
             return code;
         }
         let looked = places.debug_file(&file, &headers, path);
         if let Some(found) = looked.found {
             code.origin.debug_file = Some(found.place.clone());
             code.take(&Rc::new(found.file), &found.headers, &found.place, places);
+            code.tell_missing_part();
         } else {
             // One that was not stripped is nobody's package, but built here.
             code.origin.missing = headers.build_id().filter(|_| !headers.has_symbols()).map(<[u8]>::to_vec);
@@ -135,7 +141,7 @@ impl CodeFile {
                 None
             }
         });
-        match Readable::new(file, headers, shared) {
+        match Readable::new(file, headers, shared, Split::new(places, &self.path, place)) {
             Ok(readable) => {
                 self.origin.lines = headers.has_debug_information();
                 self.origin.functions |= headers.has_symbols() || self.origin.lines;
@@ -146,6 +152,23 @@ impl CodeFile {
                     Some(format!("memlive does not use the debug information in {}: {why}", place.display()));
                 self.tables(file, headers);
             }
+        }
+    }
+
+    /// Says once that the debug information has a part in a file that is not
+    /// here, unless there is something else to say first.
+    fn tell_missing_part(&mut self) {
+        if self.told_part || self.origin.trouble.is_some() {
+            return;
+        }
+        if let Some(part) = self.sources.first().and_then(Readable::missing_part) {
+            self.told_part = true;
+            self.origin.trouble = Some(format!(
+                "{} has its debug information in separate .dwo files, and memlive did not find {}. So stacks do not show \
+                 which functions were inlined there",
+                self.path.display(),
+                part.display()
+            ));
         }
     }
 
@@ -174,6 +197,7 @@ impl CodeFile {
             self.origin.trouble =
                 Some(format!("{place} changed while memlive was using it, so memlive reads no more names from it"));
         }
+        self.tell_missing_part();
         name
     }
 
@@ -277,12 +301,15 @@ mod tests {
     use std::os::unix::fs::FileExt;
 
     use flate2::Compression;
+    use gimli::DebugInfoOffset;
     use mlv_testkit::elf::{COMPRESSED, compressed, section, with_sections};
     use mlv_testkit::programs;
     use object::{Object, ObjectSection, ObjectSymbol};
     use proptest::prelude::*;
 
     use super::*;
+    use crate::dwarf::Information;
+    use crate::split::Stub;
     use crate::symbols::symbolizer;
 
     /// A directory for the files of one test, which goes with it.
@@ -722,6 +749,91 @@ mod tests {
         for name in [&*first, "app::inlined"] {
             let at = named.iter().flatten().find(|n| *n.lines()[0].function == *name).unwrap();
             assert_eq!(&*at.lines()[1].function, "app::Shop::open(int)", "{at:?}");
+        }
+    }
+
+    /// `part`, a `.dwo` file, as `dwp` makes one of all those of a program: with
+    /// a table of where the sections of each unit are, here of one, `id`.
+    fn package(part: &[u8], version: u16, id: u64) -> Vec<u8> {
+        let sections: &[(u32, &str)] = match version {
+            4 => &[(1, "info"), (3, "abbrev"), (4, "line"), (6, "str_offsets")],
+            _ => &[(1, "info"), (3, "abbrev"), (4, "line"), (6, "str_offsets"), (8, "rnglists")],
+        };
+        let version = if version == 4 { 2 } else { 5 };
+        // Of the two places for a unit, the last bit of its number says which.
+        let (mut ids, mut rows) = ([0u64; 2], [0u32; 2]);
+        (ids[id as usize % 2], rows[id as usize % 2]) = (id, 1);
+        let numbers = sections.iter().map(|s| s.0);
+        let sizes = sections.iter().map(|s| section(part, &format!(".debug_{}.dwo", s.1)).len() as u32);
+        let mut table: Vec<u8> = [version, sections.len() as u32, 1, 2].iter().flat_map(|n| n.to_le_bytes()).collect();
+        table.extend(ids.iter().flat_map(|n| n.to_le_bytes()));
+        let offsets = sections.iter().map(|_| 0);
+        table.extend(rows.into_iter().chain(numbers).chain(offsets).chain(sizes).flat_map(u32::to_le_bytes));
+        with_sections(part, &[(".debug_cu_index", Some((0, &table)))])
+    }
+
+    /// A program whose compiler left the debug information beside the object
+    /// file has the names, files and lines of one that has all of it, in both
+    /// versions of the format: wherever the file is, compressed or not, and also
+    /// where `dwp` made a package of it.
+    #[test]
+    fn debug_information_left_beside_the_object_files_is_read() {
+        let Some(whole) = programs::scopes() else { return };
+        let (start, size) = section_range(&fs::read(whole).unwrap(), ".text");
+        let named = |path: &Path, places: &Places| {
+            let mut file = open(path, places);
+            let trouble = file.trouble();
+            (names(&mut file, start..start + size), trouble)
+        };
+        let expected = (named(Path::new(whole), &Places::default()).0, None);
+        let inlined = |names: &[Option<FrameName>]| names.iter().flatten().any(|n| n.lines().len() > 1);
+        assert!(inlined(&expected.0));
+        for (version, path) in [(5, programs::scopes_split()), (4, programs::scopes_split_4())] {
+            let Some(path) = path.map(Path::new) else { return };
+            assert_eq!(named(path, &Places::default()), expected, "version {version}, where it was written");
+
+            // The same program, its file somewhere else.
+            let information = Information::of(&MappedFile::of(fs::File::open(path).unwrap()).unwrap()).unwrap();
+            let stub = Stub::of(&information.dwarf(), DebugInfoOffset(0)).expect("a stub");
+            let part = fs::read(&stub.file).unwrap();
+            let program = fs::read(path).unwrap();
+            let mut text = section(&program, ".debug_str").to_vec();
+            let end = text.windows(5).position(|w| w == b".dwo\0").expect("its path");
+            text[end + 3] = b'x';
+            let program = with_sections(&program, &[(".debug_str", Some((0, &text)))]);
+            let part_name = stub.file.with_extension("dwx");
+            let part_name = part_name.file_name().unwrap().to_str().unwrap();
+            let mut other = part.clone();
+            for at in (0..part.len() - 7).filter(|&at| part[at..at + 8] == stub.id.0.to_le_bytes()) {
+                other[at] ^= 1;
+            }
+            let contents = section(&part, ".debug_info.dwo");
+            let packed = compressed(1, contents, &zlib(contents));
+            let packed = with_sections(&part, &[(".debug_info.dwo", Some((COMPRESSED, &packed)))]);
+            let cases = [
+                ("nowhere", "parts/another-name", &part, false),
+                ("of another build", part_name, &other, false),
+                ("in a directory named", part_name, &part, true),
+                ("compressed", part_name, &packed, true),
+                ("a package", "program.dwp", &package(&part, version, stub.id.0), true),
+                ("a package of another build", "program.dwp", &package(&other, version, stub.id.0 ^ 1), false),
+            ];
+            for (case, name, contents, is_read) in cases {
+                let dir = Dir::new("split");
+                let at = dir.write("program", &program);
+                dir.write(name, contents);
+                let places = Places { named: vec![dir.0.clone()], ..Places::default() };
+                let (names, trouble) = named(&at, &places);
+                if is_read {
+                    assert_eq!((names, trouble), expected, "version {version}, {case}");
+                    continue;
+                }
+                // The lines are known, and the functions that have code.
+                assert!(!inlined(&names), "version {version}, {case}");
+                assert!(names.iter().flatten().any(|n| n.lines()[0].line > 0), "version {version}, {case}");
+                let trouble = trouble.expect("told");
+                assert!(trouble.contains("separate .dwo files") && trouble.contains(part_name), "{trouble}");
+            }
         }
     }
 

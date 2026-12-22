@@ -130,7 +130,8 @@ stage() {
     rm -rf "$stage" && mkdir -p "$stage/$build"
     cd "$root"
     ln "$build/memlive" "$build/mlv-testbed" "$stage/$build/"
-    find "$build/build" -path "*/out/*" -type f -perm -u+x ! -name "*.so" ! -name "*.d" ! -path "*-target/*" |
+    find "$build/build" -path "*/out/*" -type f \( -perm -u+x -o -name "*.dwo" \) ! -name "*.so" ! -name "*.d" \
+        ! -path "*-target/*" |
         while read -r f; do mkdir -p "$stage/$(dirname "$f")" && ln "$f" "$stage/$f"; done
     mkdir -p "$stage/crates/mlv-tui/tests" "$stage/crates/mlv-format/tests" "$stage/crates/mlv-testbed"
     cp -r crates/mlv-tui/tests/snapshots "$stage/crates/mlv-tui/tests/"

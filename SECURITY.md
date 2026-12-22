@@ -94,8 +94,14 @@ path instead of a name, memlive ignores it, because it could point to any file. 
 debug file must be a regular file of at most 1 GiB with the same build ID. For
 files without a build ID, the checksum in the link must match. A debug file can
 refer to another one that contains shared parts. memlive opens that one in the
-same way and checks its build ID too. None of this proves who made a file, so
-memlive treats all of its contents as untrusted data.
+same way and checks its build ID too.
+
+A program that was compiled with `-gsplit-dwarf` contains the paths of its `.dwo`
+files, and such a path can point to any file. memlive only opens regular files of
+at most 1 GiB there, and only uses a file with the ID that the program names.
+
+None of this proves who made a file, so memlive treats all of its contents as
+untrusted data.
 
 memlive unpacks compressed sections itself. It stops at 1 GiB, and at a quarter of
 the available memory for all debug files together, no matter how large a file claims

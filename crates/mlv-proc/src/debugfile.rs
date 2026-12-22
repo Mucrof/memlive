@@ -19,6 +19,10 @@
 //!
 //! A debug file can be cut in two: dwz moves what several of them share into
 //! one more file, which each names in `.gnu_debugaltlink`, with its build ID.
+//!
+//! Debug information can also have been left beside the object files that a
+//! program was linked from, in files whose paths the program has. Whether one is
+//! the right one is for who reads it to say ([`Places::at`]).
 
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
@@ -108,15 +112,30 @@ impl Places {
         // itself is, links followed.
         let here = std::fs::read_link(file.path());
         let whole = here.ok().and_then(|p| Some(p.parent()?.join(&path))).unwrap_or_else(|| path.clone());
-        let flat = self.named.iter().filter_map(|d| Some(Place::new(None, d.join(path.file_name()?))));
-        let roots = self.named.iter().map(|d| Some(&**d)).chain([self.root.as_deref(), None]);
-        let by_path = flat.chain(roots.map(|root| Place::new(root, whole.clone())));
-        let looked = first(self.of_build_id(&build_id).into_iter().chain(by_path), &wanted);
+        let looked = first(self.of_build_id(&build_id).into_iter().chain(self.of_path(&whole)), &wanted);
         let why = match looked.refused {
             Some((place, why)) => format!("{}: {why}", place.display()),
             None => format!("{} is not on this machine", path.display()),
         };
         looked.found.map(Some).ok_or((build_id, why))
+    }
+
+    /// The files that can be the one at `path`, each with its headers: in the
+    /// directories the user named, by its name alone or under its whole path, in
+    /// the program's file system, and here.
+    pub fn at<'a>(&'a self, path: &'a Path) -> impl Iterator<Item = (MappedFile, ElfHeaders)> + 'a {
+        let open = |place: Place| {
+            let file = mapped::open_in(place.root, &place.path, 0, mapped::MAX_FILE_BYTES).ok()?;
+            let headers = ElfHeaders::read(&file)?;
+            Some((file, headers))
+        };
+        self.of_path(path).filter_map(open)
+    }
+
+    fn of_path<'a>(&'a self, path: &'a Path) -> impl Iterator<Item = Place<'a>> {
+        let flat = self.named.iter().filter_map(move |d| Some(Place::new(None, d.join(path.file_name()?))));
+        let roots = self.named.iter().map(|d| Some(&**d)).chain([self.root.as_deref(), None]);
+        flat.chain(roots.map(move |root| Place::new(root, path.to_path_buf())))
     }
 
     /// Where the debug file of build ID `id` can be.

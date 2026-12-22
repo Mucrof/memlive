@@ -333,6 +333,17 @@ pub mod programs {
         crate::built!("MLV_SCOPES")
     }
 
+    /// The same program with most of its debug information in a file beside it,
+    /// which it has the path of.
+    pub fn scopes_split() -> Option<&'static str> {
+        crate::built!("MLV_SCOPES_SPLIT")
+    }
+
+    /// And that in version 4 of DWARF, where this was an extension of GCC's.
+    pub fn scopes_split_4() -> Option<&'static str> {
+        crate::built!("MLV_SCOPES_SPLIT_4")
+    }
+
     /// `shared_names.S`: a program whose debug information leaves the names of
     /// its functions to the file beside it, `shared_part.S`.
     pub fn shared_names() -> Option<&'static str> {

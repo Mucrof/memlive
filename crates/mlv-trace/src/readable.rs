@@ -13,7 +13,7 @@
 //! reads, inflated within a limit, and no link but the one to the file of
 //! shared parts (see [`mlv_proc::debugfile`]), which leads to the very file that
 //! was found and checked. How deep the debug information nests is looked at first
-//! (see [`Information::nests_too_deep`]). A panic is caught, and costs the file its
+//! (see [`Information::look`]). A panic is caught, and costs the file its
 //! debug information, not the session its names. Nor does memlive end where a file
 //! is cut short while it is read (see [`crate::cut_short`]); a file that was
 //! changed in any way names nothing more.
@@ -38,6 +38,7 @@ use mlv_proc::mapped::{MAX_FILE_BYTES, MappedFile};
 use crate::cut_short::{Failure, reading};
 use crate::demangle::{COPIED, SAME, demangle, without, without_version};
 use crate::dwarf::{Information, Names};
+use crate::split::Split;
 
 /// The symbol tables: of all functions, and of those that are exported.
 const TABLES: [&str; 4] = [".symtab", ".strtab", ".dynsym", ".dynstr"];
@@ -59,6 +60,18 @@ const READ: [&str; 14] = [
     ".debug_rnglists",
     ".debug_str",
     ".debug_str_offsets",
+];
+
+/// The sections of a file of split debug information (see [`crate::split`]) that
+/// [`crate::dwarf`] reads.
+const SPLIT: [&str; 7] = [
+    ".debug_abbrev.dwo",
+    ".debug_cu_index",
+    ".debug_info.dwo",
+    ".debug_line.dwo",
+    ".debug_rnglists.dwo",
+    ".debug_str.dwo",
+    ".debug_str_offsets.dwo",
 ];
 
 /// The build ID, by which blazesym knows the file of shared parts.
@@ -168,6 +181,16 @@ impl Plain {
         if is_plain { Ok(Plain::as_it_is(file)) } else { Plain::copy(file, headers, &READ, shared) }
     }
 
+    /// `file`, one of split debug information, as [`crate::dwarf`] can read it.
+    pub(crate) fn of_split(file: &Rc<MappedFile>, headers: &ElfHeaders) -> io::Result<Plain> {
+        let packed = headers.sections().iter().any(is_packed);
+        if packed { Plain::copy(file, headers, &SPLIT, None) } else { Ok(Plain::as_it_is(file)) }
+    }
+
+    pub(crate) fn file(&self) -> &MappedFile {
+        &self.file
+    }
+
     fn as_it_is(file: &Rc<MappedFile>) -> Plain {
         Plain { file: file.clone(), copied: 0 }
     }
@@ -216,24 +239,32 @@ pub(crate) struct Readable {
 }
 
 impl Readable {
-    /// Makes `file` readable, with the file it shares parts with in `shared`. The
-    /// error says why its debug information cannot be read; its symbol tables may
-    /// still be ([`Readable::tables_of`]).
-    pub(crate) fn new(file: &Rc<MappedFile>, headers: &ElfHeaders, shared: Option<Plain>) -> Result<Readable, String> {
+    /// Makes `file` readable, with the file it shares parts with in `shared`, and
+    /// `split` to find what it has stubs of. The error says why its debug
+    /// information cannot be read; its symbol tables may still be
+    /// ([`Readable::tables_of`]).
+    pub(crate) fn new(
+        file: &Rc<MappedFile>,
+        headers: &ElfHeaders,
+        shared: Option<Plain>,
+        split: Split,
+    ) -> Result<Readable, String> {
         let file = Plain::of(file, headers, shared.as_ref()).map_err(|e| e.to_string())?;
         let symbols = headers.has_symbols();
         if !headers.has_debug_information() {
             return Ok(Readable { file, debug: RefCell::new(None), names: None, symbols, gone: Cell::new(false) });
         }
         let own = Information::of(&file.file).ok_or("it cannot be mapped")?;
-        if reading(|| own.nests_too_deep()).map_err(|e| e.to_string())? {
+        let look = reading(|| own.look()).map_err(|e| e.to_string())?;
+        if look.too_deep {
             return Err("its entries nest deeper than those of any program".into());
         }
         // No directories to look for links in: there are no links.
         let parsed = reading(|| ElfResolver::open_with_debug_dirs(file.file.path(), [] as [&Path; 0]));
         let debug = RefCell::new(Some(parsed.map_err(|e| e.to_string())?.map_err(|e| format!("{e:#}"))?));
-        let names = Some((Names::new(own, shared.as_ref().map(|s| &*s.file)), shared));
-        Ok(Readable { file, debug, names, symbols, gone: Cell::new(false) })
+        let names = Names::new(own, shared.as_ref().map(|s| &*s.file), look.split.then_some(split));
+        reading(|| names.look_for_a_part()).map_err(|e| e.to_string())?;
+        Ok(Readable { file, debug, names: Some((names, shared)), symbols, gone: Cell::new(false) })
     }
 
     /// The symbol tables of `file` alone.
@@ -271,6 +302,12 @@ impl Readable {
         self.symbols
     }
 
+    /// The first file with a part of its debug information that was looked for
+    /// and is not here.
+    pub(crate) fn missing_part(&self) -> Option<&Path> {
+        self.names.as_ref()?.0.missing_part()
+    }
+
     /// The function at `address` by the debug information, or by the symbol
     /// table of the file where that has none there. An error says why the debug
     /// information cannot be read; it is not asked again.
@@ -283,11 +320,15 @@ impl Readable {
         });
         drop(asked);
         let mut found = found.inspect_err(|_| drop(self.debug.take()))?;
-        if let (Some(answer), Some((names, _))) = (&mut found, &self.names)
-            && answer.partial
-        {
-            // Without them, the names stay as blazesym gave them.
-            answer.whole = self.read(|| names.complete(address, &mut answer.lines)).unwrap_or(false);
+        // Where neither helps, the names stay as blazesym gave them.
+        if let (Some(answer), Some((names, _))) = (&mut found, &self.names) {
+            let there = answer.lines.first().filter(|_| names.has_stubs());
+            let split = there.and_then(|there| self.read(|| names.of_split(address, there)).ok().flatten());
+            if let Some(lines) = split {
+                (answer.lines, answer.whole) = (lines, true);
+            } else if answer.partial {
+                answer.whole = self.read(|| names.complete(address, &mut answer.lines)).unwrap_or(false);
+            }
         }
         Ok(found)
     }

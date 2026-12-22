@@ -15,23 +15,29 @@
 //!   then has only the function's own name, `helper` or `operator()`, the same
 //!   for every lambda of the program. The entries around the function's say the
 //!   rest: `app::helper`, `app::work()::{lambda at main.cpp:12}::operator()`.
+//!
+//! For code whose debug information is not in the program ([`crate::split`]),
+//! the functions are found here too, with the lines they are called at
+//! ([`Names::of_split`]).
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use gimli::{AttributeValue, DebugInfoOffset, LittleEndian, SectionId, UnitOffset};
+use gimli::{AttributeValue, DebugInfoOffset, DwoId, LittleEndian, SectionId, UnitOffset};
 use memmap2::Mmap;
 use mlv_core::SourceLine;
 use mlv_proc::elffile::ElfHeaders;
 use mlv_proc::mapped::MappedFile;
 
 use crate::demangle::{SAME, demangle, without};
+use crate::split::{Part, Split, Stub};
 
 type Slice<'a> = gimli::EndianSlice<'a, LittleEndian>;
-type Dwarf<'a> = gimli::Dwarf<Slice<'a>>;
+pub(crate) type Dwarf<'a> = gimli::Dwarf<Slice<'a>>;
 type Unit<'a> = gimli::Unit<Slice<'a>>;
 type Entry<'a> = gimli::DebuggingInformationEntry<Slice<'a>>;
 
@@ -58,6 +64,17 @@ pub(crate) struct Information {
     headers: ElfHeaders,
 }
 
+/// What a look through all entries of a file says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Look {
+    /// They nest deeper than a program's do. blazesym calls itself for each
+    /// function inlined in another: a file made for it would use up the thread's
+    /// stack, which ends memlive.
+    pub too_deep: bool,
+    /// Some are stubs of what is in another file.
+    pub split: bool,
+}
+
 impl Information {
     pub(crate) fn of(file: &MappedFile) -> Option<Information> {
         let headers = ElfHeaders::read(file)?;
@@ -69,49 +86,84 @@ impl Information {
         Some(Information { map, headers })
     }
 
-    fn section(&self, id: SectionId) -> Slice<'_> {
-        let section = self.headers.section(id.name()).filter(|s| !s.compressed);
+    fn section(&self, name: &str) -> Slice<'_> {
+        let section = self.headers.section(name).filter(|s| !s.compressed);
         let bytes = section.and_then(|s| self.map.get(s.offset as usize..(s.offset + s.size) as usize));
         Slice::new(bytes.unwrap_or_default(), LittleEndian)
     }
 
-    fn dwarf(&self) -> Dwarf<'_> {
-        let Ok(dwarf) = gimli::Dwarf::load(|id| Ok::<_, Infallible>(self.section(id)));
+    pub(crate) fn dwarf(&self) -> Dwarf<'_> {
+        let Ok(dwarf) = gimli::Dwarf::load(|id| Ok::<_, Infallible>(self.section(id.name())));
         dwarf
     }
 
-    /// Whether its entries nest deeper than a program's do. blazesym calls itself
-    /// for each function inlined in another: a file made for it would use up the
-    /// thread's stack, which ends memlive.
-    pub(crate) fn nests_too_deep(&self) -> bool {
+    /// The unit with the number `id`, if the file is a `.dwo` or a `.dwp` that
+    /// has it: what reads it, and where it is. `program` has its stub.
+    pub(crate) fn part<'a>(&'a self, id: DwoId, program: &Dwarf<'a>) -> Option<(Dwarf<'a>, DebugInfoOffset)> {
+        let load = |id: SectionId| {
+            let section = id.dwo_name().map_or(Slice::new(&[], LittleEndian), |name| self.section(name));
+            Ok::<_, gimli::Error>(section)
+        };
+        let dwarf = if self.headers.section(".debug_cu_index").is_some() {
+            gimli::DwarfPackage::load(load, Slice::new(&[], LittleEndian)).ok()?.find_cu(id, program).ok()??
+        } else {
+            let mut dwarf = gimli::Dwarf::load(load).ok()?;
+            dwarf.make_dwo(program);
+            dwarf
+        };
+        let mut headers = dwarf.units();
+        while let Some(header) = headers.next().ok()? {
+            let at = header.debug_info_offset();
+            if dwarf.unit(header).is_ok_and(|unit| unit.dwo_id == Some(id)) {
+                return Some((dwarf, at?));
+            }
+        }
+        None
+    }
+
+    /// Looks through all entries.
+    pub(crate) fn look(&self) -> Look {
+        let mut look = Look::default();
         let dwarf = self.dwarf();
         let mut headers = dwarf.units();
         while let Ok(Some(header)) = headers.next() {
             let Ok(abbreviations) = dwarf.abbreviations(&header) else { continue };
             let Ok(mut entries) = header.entries_raw(&abbreviations, None) else { continue };
             while !entries.is_empty() {
-                if entries.next_depth() > MAX_DEPTH {
-                    return true;
+                let depth = entries.next_depth();
+                if depth > MAX_DEPTH {
+                    return Look { too_deep: true, ..look };
                 }
                 match entries.read_abbreviation() {
-                    Ok(Some(entry)) if entries.skip_attributes(entry.attributes()).is_err() => break,
-                    Ok(_) => {}
+                    Ok(Some(entry)) => {
+                        // The unit's own entry says that the rest is elsewhere.
+                        if depth == 0 {
+                            let names = [gimli::DW_AT_dwo_name, gimli::DW_AT_GNU_dwo_name];
+                            look.split |= entry.attributes().iter().any(|a| names.contains(&a.name()));
+                        }
+                        if entries.skip_attributes(entry.attributes()).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => {}
                     Err(_) => break,
                 }
             }
         }
-        false
+        look
     }
 }
 
-/// Which file an entry is in: the debug file, or the one it shares parts with.
+/// Which file an entry is in: the debug file, the one it shares parts with, or
+/// the one that has the unit of which the debug file has a stub.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum In {
     Own,
     Shared,
+    Split,
 }
 
-/// An entry: the file, the unit, and where in the unit.
+/// An entry: the file, the unit, or its stub, and where in the unit.
 #[derive(Clone, Copy, Debug)]
 struct Place {
     file: In,
@@ -216,11 +268,28 @@ struct Name {
     whole: Option<String>,
 }
 
+impl Name {
+    /// As blazesym's name is shown.
+    fn shown(&self) -> String {
+        demangle(without(&self.given, SAME))
+    }
+}
+
+/// A function at an address.
+struct At {
+    name: Name,
+    /// For one inlined there: the file and the line of its call. Looked for only
+    /// where blazesym does not have them.
+    called: Option<(String, u64)>,
+}
+
 /// The names of a debug file's functions that blazesym does not give whole.
 pub(crate) struct Names {
     own: Information,
     /// The file it shares parts with.
     shared: Option<Information>,
+    /// The files that have what it has stubs of.
+    split: Option<Split>,
     /// The addresses of the code of each unit of the debug file.
     units: OnceCell<Vec<(Range<u64>, DebugInfoOffset)>>,
     /// Where the units of each file begin.
@@ -230,11 +299,13 @@ pub(crate) struct Names {
 }
 
 impl Names {
-    /// The names of the debug file `own`, which shares parts with `shared`.
-    pub(crate) fn new(own: Information, shared: Option<&MappedFile>) -> Names {
+    /// The names of the debug file `own`, which shares parts with `shared`, and
+    /// has stubs of what is in the files of `split`.
+    pub(crate) fn new(own: Information, shared: Option<&MappedFile>, split: Option<Split>) -> Names {
         Names {
             own,
             shared: shared.and_then(Information::of),
+            split,
             units: OnceCell::new(),
             starts: Default::default(),
             scopes: RefCell::default(),
@@ -246,53 +317,117 @@ impl Names {
     /// there. True if any was completed. `lines` stay as they are unless they are
     /// the functions that the debug information has there.
     pub(crate) fn complete(&self, address: u64, lines: &mut [SourceLine]) -> bool {
-        let files = Files::of(self);
-        let given = |name: &Name| demangle(without(&name.given, SAME));
-        let fits = |names: &Vec<Name>| {
-            let pairs = || names.iter().zip(lines.iter().rev());
-            names.len() == lines.len() && pairs().all(|(n, l)| l.function.is_empty() || *l.function == *given(n))
+        let files = Files::of(self, &[]);
+        let fits = |functions: &Vec<At>| {
+            let pairs = || functions.iter().zip(lines.iter().rev());
+            functions.len() == lines.len()
+                && pairs().all(|(f, l)| l.function.is_empty() || *l.function == *f.name.shown())
         };
-        let Some(names) = files.functions_at(address).into_iter().find(fits) else { return false };
+        let Some(functions) = files.functions_at(address).into_iter().find(fits) else { return false };
         let mut any = false;
-        for (line, name) in lines.iter_mut().rev().zip(&names) {
+        for (line, At { name, .. }) in lines.iter_mut().rev().zip(&functions) {
             match &name.whole {
                 Some(whole) => line.function = whole.as_str().into(),
-                None if line.function.is_empty() => line.function = given(name).into(),
+                None if line.function.is_empty() => line.function = name.shown().into(),
                 None => continue,
             }
             any = true;
         }
         any
     }
+
+    /// Whether the debug file has stubs of what is in other files.
+    pub(crate) fn has_stubs(&self) -> bool {
+        self.split.is_some()
+    }
+
+    /// The functions at `address`, innermost first, where the debug file has a
+    /// stub of what describes them. `there` is what blazesym says of the address,
+    /// of which the file and the line are right.
+    pub(crate) fn of_split(&self, address: u64, there: &SourceLine) -> Option<Vec<SourceLine>> {
+        let split = self.split.as_ref()?;
+        let own = self.own.dwarf();
+        let units = self.units.get_or_init(|| units(&own)).iter().filter(|(code, _)| code.contains(&address));
+        let stubs = units.filter_map(|&(_, unit)| Stub::of(&own, unit));
+        let parts: Vec<(Stub, Rc<Part>)> = stubs.filter_map(|s| split.part(&s, &own).map(|part| (s, part))).collect();
+        if parts.is_empty() {
+            return None;
+        }
+        let functions = Files::of(self, &parts).functions_at(address).into_iter().next()?;
+        // Each is at the call of the one inlined in it, the innermost at the
+        // address itself.
+        let mut place = (there.file.clone(), there.line);
+        let line = |At { name, called }: At| {
+            let called = called.map_or((None, 0), |(file, line)| (Some(file.into()), line as u32));
+            let (file, line) = std::mem::replace(&mut place, called);
+            let function = name.whole.as_deref().map_or_else(|| name.shown().into(), Into::into);
+            SourceLine { function, file, line }
+        };
+        Some(functions.into_iter().rev().map(line).collect())
+    }
+
+    /// Looks for the file of one stub, the first, if there are any. If that is
+    /// not here, the others are hardly.
+    pub(crate) fn look_for_a_part(&self) {
+        let Some(split) = &self.split else { return };
+        let own = self.own.dwarf();
+        let mut units = self.units.get_or_init(|| units(&own)).iter();
+        if let Some(first) = units.find_map(|&(_, unit)| Stub::of(&own, unit)) {
+            split.part(&first, &own);
+        }
+    }
+
+    /// The first file with a part of the debug information that was looked for
+    /// and is not here.
+    pub(crate) fn missing_part(&self) -> Option<&Path> {
+        self.split.as_ref()?.missing()
+    }
 }
 
-/// Both files of a [`Names`], while they are read.
+/// The files of a [`Names`], while they are read.
 struct Files<'a> {
     names: &'a Names,
     own: Dwarf<'a>,
     shared: Option<Dwarf<'a>>,
+    /// Units of which the debug file has stubs: the place of the stub, what
+    /// reads the unit, and where it is in its own file.
+    split: Vec<(DebugInfoOffset, Dwarf<'a>, DebugInfoOffset)>,
 }
 
 impl<'a> Files<'a> {
-    fn of(names: &'a Names) -> Files<'a> {
+    fn of(names: &'a Names, parts: &'a [(Stub, Rc<Part>)]) -> Files<'a> {
         let shared = names.shared.as_ref().map(Information::dwarf);
         let mut own = names.own.dwarf();
         if let Some(shared) = names.shared.as_ref().map(Information::dwarf) {
             own.set_sup(shared);
         }
-        Files { names, own, shared }
+        let of_stub = |(stub, part): &'a (Stub, Rc<Part>)| {
+            let (dwarf, unit) = part.information.part(stub.id, &own)?;
+            Some((stub.unit, dwarf, unit))
+        };
+        let split = parts.iter().filter_map(of_stub).collect();
+        Files { names, own, shared, split }
     }
 
+    /// What reads `file`, one that has more than a unit.
     fn dwarf(&self, file: In) -> Option<&Dwarf<'a>> {
         match file {
             In::Own => Some(&self.own),
             In::Shared => self.shared.as_ref(),
+            In::Split => None,
         }
     }
 
     fn unit(&self, file: In, at: DebugInfoOffset) -> Option<(&Dwarf<'a>, Unit<'a>)> {
+        let unit = |dwarf: &Dwarf<'a>, at| dwarf.unit(dwarf.unit_header(at).ok()?).ok();
+        if file == In::Split {
+            let (_, dwarf, there) = self.split.iter().find(|(stub, ..)| *stub == at)?;
+            let mut whole = unit(dwarf, *there)?;
+            whole.copy_relocated_attributes(&unit(&self.own, at)?);
+            return Some((dwarf, whole));
+        }
         let dwarf = self.dwarf(file)?;
-        Some((dwarf, dwarf.unit(dwarf.unit_header(at).ok()?).ok()?))
+        Some((dwarf, unit(dwarf, at)?))
     }
 
     fn scopes(&self, file: In, at: DebugInfoOffset) -> Option<Rc<Scopes>> {
@@ -309,26 +444,27 @@ impl<'a> Files<'a> {
         Some(scopes)
     }
 
-    /// The names of each function that has code at `address`, and of those
-    /// inlined there, outermost first. The linker can give several functions
-    /// with the same code one place.
-    fn functions_at(&self, address: u64) -> Vec<Vec<Name>> {
+    /// Each function that has code at `address`, and those inlined there,
+    /// outermost first. The linker can give several functions with the same code
+    /// one place.
+    fn functions_at(&self, address: u64) -> Vec<Vec<At>> {
         let units = self.names.units.get_or_init(|| units(&self.own));
         let mut found = Vec::new();
         for &(_, unit) in units.iter().filter(|(code, _)| code.contains(&address)) {
-            let Some(scopes) = self.scopes(In::Own, unit) else { continue };
+            let is_stub = self.split.iter().any(|(stub, ..)| *stub == unit);
+            let file = if is_stub { In::Split } else { In::Own };
+            let Some(scopes) = self.scopes(file, unit) else { continue };
             for (_, entry) in scopes.code.iter().filter(|(code, _)| code.contains(&address)) {
-                found.extend(self.names_in(Place { file: In::Own, unit, entry: *entry }, address));
+                found.extend(self.functions_in(Place { file, unit, entry: *entry }, address));
             }
         }
         found
     }
 
-    /// The names of the function at `place`, and of those inlined in it at
-    /// `address`.
-    fn names_in(&self, place: Place, address: u64) -> Option<Vec<Name>> {
+    /// The function at `place`, and those inlined in it at `address`.
+    fn functions_in(&self, place: Place, address: u64) -> Option<Vec<At>> {
         let (dwarf, unit) = self.unit(place.file, place.unit)?;
-        let mut names = vec![self.name(place)?];
+        let mut functions = vec![At { name: self.name(place)?, called: None }];
         let mut entries = unit.entries_at_offset(place.entry).ok()?;
         let top = entries.next_dfs().ok()??.depth();
         while let Some(entry) = entries.next_dfs().ok()? {
@@ -341,12 +477,35 @@ impl<'a> Files<'a> {
             let mut ranges = dwarf.die_ranges(&unit, entry).ok()?;
             while let Some(range) = ranges.next().ok()? {
                 if (range.begin..range.end).contains(&address) {
-                    names.push(self.name(Place { entry: entry.offset(), ..place })?);
+                    let name = self.name(Place { entry: entry.offset(), ..place })?;
+                    let call = || self.source(place, entry, [gimli::DW_AT_call_file, gimli::DW_AT_call_line]);
+                    let called = if place.file == In::Split { call() } else { None };
+                    functions.push(At { name, called });
                     break;
                 }
             }
         }
-        Some(names)
+        Some(functions)
+    }
+
+    /// The file and the line that two attributes of `entry`, in the unit of
+    /// `place`, name.
+    fn source(&self, place: Place, entry: &Entry, [file, line]: [gimli::DwAt; 2]) -> Option<(String, u64)> {
+        let AttributeValue::FileIndex(file) = entry.attr_value(file)? else { return None };
+        let line = entry.attr_value(line)?.udata_value()?;
+        // The table of the files is in the program with the lines.
+        let has_lines = if place.file == In::Split { In::Own } else { place.file };
+        let (dwarf, unit) = self.unit(has_lines, place.unit)?;
+        let header = unit.line_program.as_ref()?.header();
+        let file = header.file(file)?;
+        let text = |value| Some(dwarf.attr_string(&unit, value).ok()?.to_string_lossy().into_owned());
+        let mut path = PathBuf::from(unit.comp_dir.map(|d| d.to_string_lossy().into_owned()).unwrap_or_default());
+        // The first directory is the one the compiler ran in.
+        if file.directory_index() != 0 {
+            path.push(text(file.directory(header)?)?);
+        }
+        path.push(text(file.path_name())?);
+        Some((path.to_string_lossy().into_owned(), line))
     }
 
     /// The name of what is described at `place`.
@@ -413,8 +572,9 @@ impl<'a> Files<'a> {
         match (own_name(dwarf, &unit, &entry), scope.kind) {
             (_, Kind::Lambda) => {
                 out.push_str("{lambda");
-                if let Some((file, line)) = declared_at(dwarf, &unit, &entry) {
-                    out.push_str(&format!(" at {file}:{line}"));
+                let declared = [gimli::DW_AT_decl_file, gimli::DW_AT_decl_line];
+                if let Some((file, line)) = self.source(place, &entry, declared) {
+                    out.push_str(&format!(" at {}:{line}", file.rsplit('/').next().unwrap_or_default()));
                 }
                 out.push('}');
             }
@@ -425,16 +585,6 @@ impl<'a> Files<'a> {
         }
         (out.len() <= LONGEST).then_some(())
     }
-}
-
-/// The name of the file, without its directories, and the line at which the
-/// source has what `entry` describes.
-fn declared_at(dwarf: &Dwarf, unit: &Unit, entry: &Entry) -> Option<(String, u64)> {
-    let AttributeValue::FileIndex(file) = entry.attr_value(gimli::DW_AT_decl_file)? else { return None };
-    let line = entry.attr_value(gimli::DW_AT_decl_line)?.udata_value()?;
-    let file = unit.line_program.as_ref()?.header().file(file)?.path_name();
-    let path = dwarf.attr_string(unit, file).ok()?.to_string_lossy().into_owned();
-    Some((path.rsplit('/').next()?.to_string(), line))
 }
 
 /// The units of `dwarf` that have code, by its addresses.
