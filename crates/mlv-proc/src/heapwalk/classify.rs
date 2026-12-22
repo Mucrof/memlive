@@ -11,8 +11,8 @@ use crate::heapwalk::arenas::{
     Arenas, anonymous_areas, brk_heap, is_main, read_cache, struct_sized, tcache_bin, tls_offsets, tls_words,
 };
 use crate::heapwalk::chunks::{
-    ChunkSet, Chunks, End, FAST, FINGERPRINT_AT, Raw, Seg, chunk_end, fingerprint, segment_below, walk_chunks,
-    walk_segment,
+    ChunkSet, Chunks, End, FAST, FINGERPRINT_AT, Raw, SURE, Seg, chunk_end, fingerprint, next_part, segment_below,
+    walk_chunks, walk_segment,
 };
 use crate::heapwalk::layout::GLIBC_2_30;
 use crate::heapwalk::mapped::{MAPPED_RESYNC_PAGES, MAPPED_SCAN_PAGES, mapped_block, search_every_page};
@@ -25,11 +25,6 @@ use crate::stop::StoppedThread;
 /// walk read it follows at most, reading the size field there, to tell
 /// whether they can name a cache structure (see [`walk_arenas`]).
 const TLS_POINTER_READS: u32 = 1024;
-
-/// Where a heap starts is searched for, the walk goes along the chunks from each
-/// place that may be it. So many that fit, one after the other, do not come by
-/// chance: the heap starts there, though it is damaged further on.
-const SURE: usize = 64;
 
 /// A heap of an arena to walk: the walk finds them all in the arenas'
 /// records first, and walks them in address order after (see
@@ -228,8 +223,12 @@ pub(super) fn walk_arenas(
     let mut damaged: HashSet<usize> = HashSet::new();
     let mut left_out: Vec<(u64, u64)> = Vec::new();
     for p in &plan {
-        let first = raws.len();
-        let walked = match p.start {
+        let name = match p.main {
+            true => "the main arena".to_string(),
+            false => format!("the heap at {:#x}", p.heap),
+        };
+        let mut first = raws.len();
+        let mut part = match p.start {
             Some(start) => walk_chunks(w, &mut raws, start, p.end, p.top).map(|ended| (start, ended)),
             None => {
                 let mut found = None;
@@ -249,49 +248,62 @@ pub(super) fn walk_arenas(
                 })
             }
         };
-        let name = match p.main {
-            true => "the main arena".to_string(),
-            false => format!("the heap at {:#x}", p.heap),
-        };
-        let (start, damage) = match walked {
-            Ok((start, End::Heap)) => (start, None),
-            Ok((start, End::Damage(at, why))) => {
-                damaged.insert(p.arena);
-                left_out.push((at, if p.main { p.heap } else { p.end }));
-                let Some(last) = raws[first..].last() else {
-                    out.skipped.push(format!("{name}: it is damaged at {at:#x} ({why})"));
-                    continue;
-                };
-                // The commonest damage: the program wrote past the end of this
-                // block.
-                let (block, usable) = (last.addr + CHUNK_HDR, format_size(last.size() - CHUNK_HDR / 2));
-                out.skipped.push(format!(
-                    "{name} from {at:#x} on: it is damaged there ({why}), right after the {}block at {block:#x} \
-                     ({usable})",
-                    if last.in_use() { "" } else { "free " }
-                ));
-                (start, Some(at))
-            }
-            Err(why) => {
-                out.skipped.push(format!("{name}: {why}"));
-                continue;
-            }
-        };
-        let (region, heap) = match (p.main, damage) {
-            (true, at) => {
-                let part = (start, at.unwrap_or(p.heap));
-                (part, part)
-            }
-            (false, None) => ((p.heap, p.heap + HEAP_MAX), (p.heap, p.end)),
-            (false, Some(at)) => ((p.heap, at), (p.heap, at)),
-        };
-        segs.push(Seg { arena: p.arena, chunks: first..raws.len(), region, heap, name });
-        out.regions.push(region);
-        walked_heaps.push((p.order, p.arena, heap));
+        // The main arena's brk heap has a part more for each time the program
+        // moved the break itself.
+        let mut what = name.clone();
+        loop {
+            let (start, ended) = match part {
+                Ok(part) => part,
+                Err(why) => {
+                    out.skipped.push(format!("{what}: {why}"));
+                    break;
+                }
+            };
+            let end = match &ended {
+                End::Heap => None,
+                End::Break(at) => Some(*at),
+                End::Damage(at, why) => {
+                    damaged.insert(p.arena);
+                    left_out.push((*at, if p.main { p.heap } else { p.end }));
+                    let Some(last) = raws[first..].last() else {
+                        out.skipped.push(format!("{name}: it is damaged at {at:#x} ({why})"));
+                        break;
+                    };
+                    // The commonest damage: the program wrote past the end of
+                    // this block.
+                    let (block, usable) = (last.addr + CHUNK_HDR, format_size(last.size() - CHUNK_HDR / 2));
+                    out.skipped.push(format!(
+                        "{name} from {at:#x} on: it is damaged there ({why}), right after the {}block at {block:#x} \
+                         ({usable})",
+                        if last.in_use() { "" } else { "free " }
+                    ));
+                    Some(*at)
+                }
+            };
+            let (region, heap) = match (p.main, end) {
+                (true, end) => {
+                    let part = (start, end.unwrap_or(p.heap));
+                    (part, part)
+                }
+                (false, None) => ((p.heap, p.heap + HEAP_MAX), (p.heap, p.end)),
+                (false, Some(end)) => ((p.heap, end), (p.heap, end)),
+            };
+            segs.push(Seg { arena: p.arena, chunks: first..raws.len(), region, heap, name: what });
+            out.regions.push(region);
+            walked_heaps.push((p.order, p.arena, heap));
+            let (End::Break(from), Some(top)) = (ended, p.top) else { break };
+            what = format!("{name} from {from:#x} on");
+            first = raws.len();
+            part = next_part(w, &mut raws, from, p.end, top).and_then(|found| {
+                found.ok_or_else(|| {
+                    "the program moved the break itself (`sbrk`), and memlive did not find where malloc went on".into()
+                })
+            });
+        }
     }
     // Each arena lists its heaps as they were found: a thread arena's from
     // the one holding its top chunk back.
-    walked_heaps.sort_unstable_by_key(|h| h.0);
+    walked_heaps.sort_by_key(|h| h.0);
     for (_, arena, heap) in walked_heaps {
         out.arenas[arena].heaps.push(heap);
     }

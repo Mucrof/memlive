@@ -32,12 +32,13 @@ fn tls_at(tp: u64, offset: u64) -> u64 {
     if TLS_BELOW { tp - offset } else { tp + offset }
 }
 
-/// The chunks [`walk_chunks`] reads, up to the heap's end; or where the heap is
-/// damaged, and how.
+/// The chunks [`walk_chunks`] reads, up to the heap's end; or where else it
+/// ended, and how.
 fn chunks(w: &mut Window, start: u64, end: u64, top: Option<u64>) -> Result<Vec<Raw>, String> {
     let mut out = Vec::new();
     match walk_chunks(w, &mut out, start, end, top)? {
         End::Heap => Ok(out),
+        End::Break(at) => Err(format!("goes on after {at:#x}")),
         End::Damage(at, why) => Err(format!("damaged at {at:#x}: {why}")),
     }
 }

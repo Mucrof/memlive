@@ -269,6 +269,63 @@ fn a_heap_whose_memory_has_names_is_walked_whole() {
     }
 }
 
+/// A program can move the break itself: its memory then lies between two parts
+/// of the brk heap, the first closed with two fenceposts, or with three where
+/// 48 bytes were left of the top chunk. The walk finds each part, wherever the
+/// program's memory ends, and passes over what looks like a chunk there. A part
+/// it does not find is said.
+#[test]
+fn a_brk_heap_that_the_program_split_is_walked() {
+    let l = GLIBC_2_43;
+    let (b, data) = (0x5600_0000_0000u64, 0x7f10_0000_0000u64);
+    let mem = Fake::default();
+    // What the program keeps in its own memory.
+    mem.0.borrow_mut().insert(b, vec![7; 0x2_0000]);
+    mem.0.borrow_mut().insert(data, vec![0; 0x2000]);
+    let maps = vec![named(anon(b, b + 0x2_0000, "rw-p"), "[heap]"), file(data, data + 0x2000, "libc.so.6")];
+    // Parts of a block in use and a free chunk, the last with the top chunk
+    // after them.
+    let parts = [(b, b + 0x3000), (b + 0x7a30, b + 0x9000), (b + 0x9010, b + 0x2_0000)];
+    let (mut made, mut heaps) = (Vec::new(), Vec::new());
+    for (n, (start, end)) in parts.into_iter().enumerate() {
+        let fenceposts = n as u64 + 2;
+        let (free, last) = (start + 0x400, if n == 2 { start + 0xc00 } else { end - fenceposts * CHUNK_HDR });
+        mem.put_u64(start, 0);
+        main_header(&mem, start, free - start, true);
+        main_header(&mem, free, last - free, true);
+        mem.put_u64(last, last - free);
+        made.extend([(start, ChunkState::InUse), (free, ChunkState::Binned)]);
+        if n == 2 {
+            main_header(&mem, last, end - last, false);
+            made.push((last, ChunkState::Top));
+        } else {
+            (0..fenceposts).for_each(|i| main_header(&mem, last + i * CHUNK_HDR, CHUNK_HDR, i > 0));
+        }
+        heaps.push((start, end));
+    }
+    // Two chunks that lead nowhere, among the program's own.
+    let decoy = b + 0x5000;
+    mem.put_u64(decoy, 0);
+    main_header(&mem, decoy, 0x40, true);
+    main_header(&mem, decoy + 0x40, 0x40, true);
+    let top = made[made.len() - 1].0;
+    state(&mem, &l, data + 0x100, top, data + 0x100);
+    mem.put_u64(data + 0x100 + l.state_next as u64 + 24, 0x2_0000);
+    par(&mem, &l, data + 0x1000, b);
+    let walked = || walk(&mem, &maps, &[], &Glibc::with_layout("libc.so.6", l), false, far()).unwrap().unwrap();
+    let walk = walked();
+    assert!(walk.skipped.is_empty(), "{:?}", walk.skipped);
+    assert_eq!(walk.chunks.iter().map(|c| (c.addr, c.state)).collect::<Vec<_>>(), made);
+    assert_eq!((&walk.regions, &walk.arenas[0].heaps), (&heaps, &heaps));
+    // The top chunk written over: nothing tells the part that holds it.
+    mem.put_u64(top + 8, 0x4141_4141_4141_4141);
+    let walk = walked();
+    assert_eq!((&walk.regions[..], &walk.arenas[0].heaps[..]), (&heaps[..2], &heaps[..2]));
+    let from = parts[1].1;
+    let why = "the program moved the break itself (`sbrk`), and memlive did not find where malloc went on";
+    assert_eq!(walk.skipped, [format!("the main arena from {from:#x} on: {why}")]);
+}
+
 /// Blocks mapped on their own with more of the program's memory between them
 /// than a walk looks at for the next one: malloc's count says that there are
 /// more, and the walk finds them. One of them lies in two mappings, as where the

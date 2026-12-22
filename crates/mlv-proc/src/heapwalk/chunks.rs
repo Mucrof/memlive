@@ -109,6 +109,11 @@ pub(super) fn chunk_end(p: u64, field: u64, end: u64) -> Option<u64> {
 pub(super) enum End {
     /// At the heap's end.
     Heap,
+    /// At this address, right after the fenceposts glibc leaves where the main
+    /// arena goes on elsewhere: here the program moved the break itself
+    /// (`sbrk`), and glibc went on behind the memory it took (see
+    /// [`next_part`]).
+    Break(u64),
     /// At the chunk at this address, where the heap is damaged, and how. The
     /// chunks before it hold together.
     Damage(u64, String),
@@ -136,7 +141,7 @@ pub(super) fn walk_chunks(
     let first = out.len();
     let mut disagree = None;
     let ended = match along_chunks(w, out, start, end, top, &mut disagree) {
-        Ok(End::Heap) => return Ok(End::Heap),
+        Ok(ended @ (End::Heap | End::Break(_))) => return Ok(ended),
         Ok(End::Damage(at, why)) => match disagree {
             Some((chunks, before, why)) if before < at => {
                 out.truncate(first + chunks);
@@ -209,6 +214,13 @@ fn along_chunks(
             // unwalked and unnamed, and the chunk before it taken for free.
             return Ok(End::Heap);
         }
+        if top.is_some()
+            && read > 0
+            && field & !PREV_INUSE == CHUNK_HDR
+            && let Some(behind) = behind_fenceposts(w, p)
+        {
+            return Ok(End::Break(behind));
+        }
         let Some(next) = chunk_end(p, field, end).filter(|_| field & IS_MMAPPED == 0) else {
             return Ok(End::Damage(p, format!("the chunk's size field {field:#x} is impossible")));
         };
@@ -229,6 +241,63 @@ fn along_chunks(
     }
     Ok(End::Damage(p, format!("there are more chunks than fit between {start:#x} and {end:#x}")))
 }
+
+/// Where the fenceposts end that start with the header of 16 bytes at `p`, if
+/// they do at the end of a page, as the main arena's memory does. glibc leaves
+/// two, each a header of 16 bytes, the second saying that the first is in use.
+/// Where 48 bytes were left of the top chunk there are three: what is left
+/// beside two is no chunk, but has a header.
+fn behind_fenceposts(w: &mut Window, p: u64) -> Option<u64> {
+    for behind in [p + 2 * CHUNK_HDR, p + 3 * CHUNK_HDR] {
+        if w.u64(behind - 8) != Some(CHUNK_HDR | PREV_INUSE) {
+            return None;
+        }
+        if behind.is_multiple_of(PAGE) {
+            return Some(behind);
+        }
+    }
+    None
+}
+
+/// Walks the part of the main arena that follows the fenceposts ending at
+/// `from`, up to its top chunk at `top` or to other fenceposts, and says where it
+/// starts and ends: `None` where none is found. The program can have taken any
+/// number of bytes in between, and keep anything there, so the part is looked
+/// for at every 16 bytes of the memory it wrote: the first place that holds what
+/// glibc starts with, and from which the chunks fit (see [`SURE`]). That is
+/// zeros, as the kernel gives them, and a chunk that says the one before it is
+/// in use.
+pub(super) fn next_part(
+    w: &mut Window,
+    out: &mut Vec<Raw>,
+    from: u64,
+    end: u64,
+    top: u64,
+) -> Result<Option<(u64, End)>, String> {
+    let first = out.len();
+    let last_page = top & !(PAGE - 1);
+    for (s, e) in w.written(from, last_page + PAGE) {
+        for at in (s.max(from)..e.min(top + 1)).step_by(16) {
+            if at.is_multiple_of(PAGE) {
+                w.step(at)?;
+            }
+            let field = w.u64(at + 8).filter(|field| field & SIZE_BITS == PREV_INUSE);
+            if w.u64(at) != Some(0) || field.and_then(|field| chunk_end(at, field, end)).is_none() {
+                continue;
+            }
+            match walk_chunks(w, out, at, end, Some(top))? {
+                End::Damage(..) if out.len() - first < SURE => out.truncate(first),
+                ended => return Ok(Some((at, ended))),
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Where a heap starts is searched for, the walk goes along the chunks from each
+/// place that may be it. So many that fit, one after the other, do not come by
+/// chance: the heap starts there, though it is damaged further on.
+pub(super) const SURE: usize = 64;
 
 /// Whether the chunk is in one of its arena's lists of free chunks: both its
 /// neighbours there link back to it.

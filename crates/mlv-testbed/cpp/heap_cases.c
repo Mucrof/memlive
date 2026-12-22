@@ -1,8 +1,8 @@
 /* Heaps for the heap walker to read, built by the testbed dynamically and
  * statically, and by the glibc matrix in containers:
  *
- *   heap-cases [scattered] [threads] [mapped] [stay] [tick] [many=N]
- *              [reserve=GIB] [zeros] [idle=N]
+ *   heap-cases [scattered] [sbrk] [threads] [mapped] [stay] [tick]
+ *              [many=N] [reserve=GIB] [zeros] [idle=N]
  *
  * The main thread allocates blocks of many sizes (and, with "threads", two
  * more threads do the same, each in an arena of its own), writes to them so
@@ -14,6 +14,10 @@
  * walk within a short budget. With "scattered", the main arena's memory is made
  * not contiguous first: after its first allocation a page is mapped where the
  * brk heap would grow, so that glibc has to take mappings of its own instead.
+ * With "sbrk", the program moves the break itself, several times between the
+ * main thread's blocks, by a number of bytes that is no whole page, and writes
+ * to the memory it gets. The first time only 48 bytes are left of the main
+ * arena's memory.
  * With "mapped", it also holds blocks that glibc maps on their own, each beside
  * 1 MiB that the program mapped and wrote itself. The kernel shows the first
  * one in two parts, since the program keeps a page of it out of core files, and
@@ -81,6 +85,9 @@ static void *blocks[3][N];
 static void *mapped_blocks[MAPPED];
 /* The block that starts the main arena, with "scattered". */
 static void *first;
+/* With "sbrk", and the block that takes the main arena's memory. */
+static int own_break;
+static void *most;
 static sem_t done;
 /* With "corrupt": the size fields changed, and what they held. */
 static size_t *changed[2];
@@ -94,6 +101,17 @@ static int zeros;
 static void **many_blocks[3];
 static long many_count[3];
 
+/* Takes all of the main arena's memory but the last 48 bytes. Where glibc goes
+ * on elsewhere, it closes so few with three headers of 16 bytes, not with two:
+ * what is left beside two is too small for a block. */
+static void *leave_little(void) {
+    char *last = malloc(5000);
+    char *rest = last + malloc_usable_size(last) - sizeof(size_t);
+    void *taken = malloc((char *)sbrk(0) - rest - 48 - sizeof(size_t));
+    free(last);
+    return taken;
+}
+
 /* Allocates N blocks, mostly of up to 1000 bytes and every seventh of up
  * to 16 KiB, then frees every other one and the run in the middle. */
 static void churn(void **b) {
@@ -102,6 +120,13 @@ static void churn(void **b) {
         b[i] = malloc(size);
         if (b[i])
             memset(b[i], 0xa5, size);
+        if (own_break && b == blocks[0] && i % 500 == 0) {
+            if (i == 0)
+                most = leave_little();
+            void *own = sbrk(5000);
+            if (own != (void *)-1)
+                memset(own, 7, 5000);
+        }
     }
     for (int i = 0; i < N; i += 2) {
         free(b[i]);
@@ -308,6 +333,7 @@ int main(int argc, char **argv) {
     int scattered = 0, threads = 0, mapped = 0, stay = 0, tick = 0;
     for (int i = 1; i < argc; i++) {
         scattered |= strcmp(argv[i], "scattered") == 0;
+        own_break |= strcmp(argv[i], "sbrk") == 0;
         threads |= strcmp(argv[i], "threads") == 0;
         mapped |= strcmp(argv[i], "mapped") == 0;
         stay |= strcmp(argv[i], "stay") == 0;
@@ -351,6 +377,8 @@ int main(int argc, char **argv) {
     }
     if (first)
         printf("block %p %zu\n", first, malloc_usable_size(first));
+    if (most)
+        printf("block %p %zu\n", most, malloc_usable_size(most));
     for (int i = 0; i < MAPPED; i++)
         if (mapped_blocks[i])
             printf("block %p %zu\n", mapped_blocks[i], malloc_usable_size(mapped_blocks[i]));

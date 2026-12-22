@@ -1,19 +1,20 @@
 //! The heap walker reads glibc's records in a program linked statically, which
 //! does not say which glibc it carries and keeps its arena in its own data, in a
 //! main arena whose memory is not contiguous (brk could not grow, so glibc took
-//! mappings instead), and in blocks mapped on their own between memory that the
-//! program mapped. In each, every block the program says it holds must be a
-//! chunk in use with the usable size malloc_usable_size gave, no part may
-//! be left out, and every cached chunk's thread must be known. The program is
-//! the test's child, so no root is needed. Needs gcc, and glibc's static
-//! library for the static program; without them the tests say they skip.
+//! mappings instead, or the program moved the break itself), and in blocks
+//! mapped on their own between memory that the program mapped. In each, every
+//! block the program says it holds must be a chunk in use with the usable size
+//! malloc_usable_size gave, no part may be left out, and every cached chunk's
+//! thread must be known. The program is the test's child, so no root is needed.
+//! Needs gcc, and glibc's static library for the static program; without them
+//! the tests say they skip.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdout, Command, Stdio};
 
 use mlv_core::walk::{ChunkState, HeapWalk};
-use mlv_testkit::built;
+use mlv_testkit::{built, built_part};
 
 /// The program, running: its output after "ready", and the blocks it said
 /// it holds (address, usable size).
@@ -105,7 +106,8 @@ fn walk_tuned(program: &str, args: &[&str], tunables: &str) -> HeapWalk {
 }
 
 /// The main arena's parts, when its memory is not contiguous: the brk heap
-/// and the mappings glibc took (several of them, a megabyte each).
+/// and the mappings glibc took (several of them, a megabyte each), or the parts
+/// of a brk heap that the program split.
 fn scattered(walk: &HeapWalk) {
     let main = walk.arenas.iter().find(|a| a.main).expect("the main arena");
     assert!(main.heaps.len() > 2, "the main arena's parts: {:x?}", main.heaps);
@@ -115,6 +117,13 @@ fn scattered(walk: &HeapWalk) {
 fn a_main_arena_that_is_not_contiguous_is_walked() {
     let Some(program) = built!("MLV_HEAP_CASES") else { return };
     scattered(&walk_case(program, &["scattered", "threads"]));
+}
+
+#[test]
+fn a_brk_heap_that_the_program_split_is_walked() {
+    for program in [built_part!("MLV_HEAP_CASES"), built_part!("MLV_HEAP_CASES_STATIC")].into_iter().flatten() {
+        scattered(&walk_case(program, &["sbrk", "threads"]));
+    }
 }
 
 #[test]
