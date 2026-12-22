@@ -3,7 +3,7 @@
 
 use std::ffi::OsString;
 use std::path::Path;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -15,6 +15,7 @@ use mlv_tui::{App, TargetSummary};
 use crate::cli::{Alloc, AllocVia, DEFAULT_FRAMES, LaunchArgs, OnFull, PollArgs, SessionArgs, Unwind, Via};
 use crate::family::{Family, Feed};
 use crate::follow::Follower;
+use crate::left_running::Descendants;
 use crate::monotonic_ns;
 use crate::record::{finish_recording, record_path, start_recording, stopped_by};
 use crate::rewind::{Buffers, RewindSize, invoking_user};
@@ -723,7 +724,7 @@ pub(super) struct Collectors {
     pub(super) traced_only: bool,
     /// The program's pin, which guards its pid for as long as anything
     /// here may stop the program's threads (see `Pin::guard`).
-    pin: Option<Arc<mlv_proc::target::Pin>>,
+    pub(super) pin: Option<Arc<mlv_proc::target::Pin>>,
 }
 
 impl Collectors {
@@ -1257,8 +1258,15 @@ pub(super) fn watch_with(
     let leave = || mlv_tui::LEAVE.load(std::sync::atomic::Ordering::Relaxed);
     let mut procs = mlv_tui::Processes::new(vec![(app, rx)]);
     procs.tour = tour;
-    if launched && let Some(pin) = c.pin.clone() {
-        procs.signal_program = Some(Box::new(move |sig| drop(pin.signal(sig))));
+    // What the program had started when memlive ended it.
+    let ended_with = Arc::new(OnceLock::new());
+    let program = c.pin.clone().filter(|_| launched);
+    if let Some(pin) = program.clone() {
+        let ended_with = ended_with.clone();
+        procs.signal_program = Some(Box::new(move |sig| {
+            ended_with.get_or_init(|| Descendants::of(&pin));
+            let _ = pin.signal(sig);
+        }));
     }
     let mut unseen = Vec::new();
     let (result, mut stopping) = if leave() {
@@ -1291,6 +1299,10 @@ pub(super) fn watch_with(
     // the kernel): the children's sessions stop in parallel with this one.
     let children = follower.map(|f| std::thread::spawn(move || f.finish()));
     crate::debuginfod::stop();
+    // Without the interface, stopping the collectors is what ends the program.
+    if let Some(pin) = &program {
+        ended_with.get_or_init(|| Descendants::of(pin));
+    }
     c.stop();
     let mut kept = Vec::new();
     kept.extend(finish_recording(recorder, record_path));
@@ -1308,6 +1320,10 @@ pub(super) fn watch_with(
     if kept.len() > 1 {
         let files: Vec<String> = kept.iter().map(|k| k.path.display().to_string()).collect();
         report.push_str(&format!("To replay them together: memlive replay {}\n", files.join(" ")));
+    }
+    if let Some(still) = ended_with.get().and_then(|d: &Descendants| d.still_running(&target.name)) {
+        report.push_str(&still);
+        report.push('\n');
     }
     Ok((result, report))
 }

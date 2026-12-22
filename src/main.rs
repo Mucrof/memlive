@@ -54,6 +54,8 @@ mod doctor;
 mod family;
 #[cfg(feature = "collect")]
 mod follow;
+#[cfg(feature = "collect")]
+mod left_running;
 mod record;
 mod remote;
 mod repair;

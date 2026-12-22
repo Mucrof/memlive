@@ -137,7 +137,7 @@ only this build works.
 | `demo [LESSON]` | Teaches you memlive step by step, with small example programs (see [The guided tour](#the-guided-tour-demo)). |
 | `attach [PID]` | Watches a running process. Without a PID, you can pick one from the list that `top` shows. |
 | `top` | Lists your processes (or all processes, as root) with their memory and how much it grew in the last ten seconds. `s` sorts by memory or by growth, `/` filters the list, Enter watches the selected process. |
-| `run -- CMD ARGS` | Starts a program and watches it from the beginning. The program gets no input, and what it prints is thrown away unless you use `--program-output FILE`. When you quit memlive, the program ends. |
+| `run -- CMD ARGS` | Starts a program and watches it from the beginning. The program gets no input, and what it prints is thrown away unless you use `--program-output FILE`. When you quit memlive, the program ends, but not the processes that it started. |
 | `record` | Records without the interface (see [Recording](#recording-replay-and-export)). |
 | `serve PID`, `serve CMD ARGS` | Collects data for a viewer in another terminal (see [serve and view](#serve-and-view)). |
 | `view SOCKET` | Shows what `serve` collects. |
@@ -835,6 +835,8 @@ them.
   see its mappings, but not its blocks, and the child's session says why.
 - A child that memlive cannot follow at all is counted among the losses in the Stats tab (`6`).
 - memlive shows at most 16 processes. New children replace the ones that ended first.
+- When you quit, memlive ends a program that it started, but not the processes that this
+  program started. What memlive prints then names those that still run.
 - All processes share one clock. If you pause, go back or play, all of them do, and `P`
   shows the next process at the same moment.
 

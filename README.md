@@ -58,7 +58,7 @@ look at and which key to press. You don't need root or a program of your own.
 
 With any other program, move with the arrow keys, zoom with `+` and `-`, press
 `?` for help and `q` to quit. If memlive started the program, quitting also ends
-the program.
+the program, but not the processes that the program started.
 
 Install memlive into `/usr/local/bin` if you want to use it with `sudo`, which
 usually only looks in system directories.

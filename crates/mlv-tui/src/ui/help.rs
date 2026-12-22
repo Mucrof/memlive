@@ -509,7 +509,10 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
              over ssh.",
         ),
         key("Esc", "Cancel a prompt, stop a search, or clear the message."),
-        key("q, Ctrl+C", "Quit. If memlive started the program, the program ends too."),
+        key(
+            "q, Ctrl+C",
+            "Quit. If memlive started the program, the program ends too, but not the processes that it started.",
+        ),
         key("; :", "In the demo: go to the next step, or back to the previous one."),
     ]);
     let width = usize::from(area.width.saturating_sub(2)).min(WIDEST);

@@ -2,8 +2,9 @@
 //! interface shows them.
 #![cfg(feature = "collect")]
 
+use std::io::Read;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use mlv_testkit::terminal::{Screen, Terminal};
@@ -78,6 +79,13 @@ fn followed(screen: &Screen) -> Option<libc::pid_t> {
     pid.parse().ok()
 }
 
+/// The one process that `report` names as still running, after `before`.
+fn goes_on(report: &str, before: &str) -> libc::pid_t {
+    let named = format!("{before}, but 1 process that it started still runs: ");
+    let (_, runs) = report.split_once(&named).unwrap_or_else(|| panic!("no process is named: {report}"));
+    runs.split(' ').next().unwrap().parse().expect(runs)
+}
+
 /// Ends the process `pid`, which sleeps for a thousand seconds.
 fn end(pid: libc::pid_t) {
     // SAFETY: a signal to a process that a test had started.
@@ -85,7 +93,8 @@ fn end(pid: libc::pid_t) {
 }
 
 /// A child whose program the agent is not in is followed all the same, and its
-/// session says why its allocations are missing.
+/// session says why its allocations are missing. It goes on when memlive ends
+/// the program that started it, and memlive names it.
 #[test]
 fn a_child_without_the_agent_is_followed() {
     let Some(program) = sleeps("followed") else { return };
@@ -97,6 +106,25 @@ fn a_child_without_the_agent_is_followed() {
     end(child);
     assert!(report.contains("allocations are not traced: the agent did not start in this program"), "{report}");
     assert!(!report.contains("not followed"), "{report}");
+    assert_eq!(goes_on(&report, "memlive ended python3"), child);
+}
+
+/// So does `record`, which ends the program too.
+#[test]
+fn record_names_what_goes_on() {
+    let recording = std::env::temp_dir().join(format!("memlive-goes-on-{}.mlvr", std::process::id()));
+    let mut memlive = Command::new(MEMLIVE)
+        .args(["record", "--duration", "2s", "-o"])
+        .arg(&recording)
+        .args(["--", "sh", "-c", "sleep 1000 & wait"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("starting memlive");
+    let mut said = String::new();
+    memlive.stderr.take().unwrap().read_to_string(&mut said).unwrap();
+    memlive.wait().unwrap();
+    let _ = std::fs::remove_file(&recording);
+    end(goes_on(&said, "memlive ended sh"));
 }
 
 /// A child that ends soon is said to have ended, not to have had no room.

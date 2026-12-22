@@ -19,6 +19,7 @@ use crate::cli::{LaunchArgs, PollArgs, ServeArgs};
 use crate::collectors::{Collectors, Launch, ProgramIo, launched_summary, prepare_launch, summary};
 use crate::family::{Claim, Family};
 use crate::follow::{NO_ROOM, may_follow_alone};
+use crate::left_running::Descendants;
 use crate::monotonic_ns;
 use crate::remote::serve::first::{first_to_connect, greet};
 use crate::remote::serve::process::{ANOTHER_USER, Process, refuse};
@@ -588,6 +589,7 @@ fn serve_on(wire: Option<Wire>, what: Served, poll: &PollArgs, args: ServeArgs) 
         .filter(|p| !Arc::ptr_eq(p, &main))
         .map(|p| std::thread::spawn(move || p.stop()))
         .collect();
+    let ended_with = started.then(|| Descendants::of(&main.pin));
     main.stop();
     for c in children {
         let _ = c.join();
@@ -605,6 +607,9 @@ fn serve_on(wire: Option<Wire>, what: Served, poll: &PollArgs, args: ServeArgs) 
             say!("the last viewer quit, so memlive serve stopped, and {name} with it")
         }
         (false, false) => say!("the last viewer quit, so memlive serve stopped"),
+    }
+    if let Some(still) = ended_with.and_then(|d| d.still_running(&target.name)) {
+        say!("{still}");
     }
     Ok(())
 }

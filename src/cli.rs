@@ -114,7 +114,8 @@ Examples:
     ///
     /// memlive needs the terminal for its interface, so the program gets no input
     /// (/dev/null), and what it prints is thrown away unless you use
-    /// --program-output. When you quit memlive, the program is stopped.
+    /// --program-output. When you quit memlive, the program is stopped, but not the
+    /// processes that it started.
     #[command(after_help = "\
 Examples:
   memlive run -- python3 script.py                 watch a program from the beginning

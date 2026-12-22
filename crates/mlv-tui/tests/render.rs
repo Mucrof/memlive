@@ -161,11 +161,11 @@ fn help_scrolls_to_its_end() {
     use ratatui::crossterm::event::{KeyCode, KeyEvent};
     let mut app = sample_app();
     app.tab = Tab::Help;
-    assert!(!render(&mut app, 120, 30).contains("Quit. If memlive started the program, the program ends too."));
+    assert!(!render(&mut app, 120, 30).contains("Quit. If memlive started the program, the program ends too,"));
     app.handle_key(KeyEvent::from(KeyCode::End));
     let screen = render(&mut app, 120, 30);
     assert!(
-        screen.contains("Quit. If memlive started the program, the program ends too."),
+        screen.contains("Quit. If memlive started the program, the program ends too,"),
         "the last line is reachable"
     );
     app.handle_key(KeyEvent::from(KeyCode::Home));

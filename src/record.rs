@@ -16,6 +16,8 @@ use crate::cli::{PollArgs, SessionArgs};
 use crate::collectors::{Collectors, Launch};
 #[cfg(feature = "collect")]
 use crate::debuginfod::Awaited;
+#[cfg(feature = "collect")]
+use crate::left_running::Descendants;
 use crate::monotonic_ns;
 use crate::rewind::{RewindSize, in_ram, invoking_user, is_stale, rewind_limit, rewind_path};
 #[cfg(feature = "collect")]
@@ -310,6 +312,8 @@ pub(super) fn record(
     // From here on a signal ends the waiting for debug files, and one that asks
     // memlive to leave has none of it.
     let stopped = STOP_RECORDING.swap(true, std::sync::atomic::Ordering::Relaxed);
+    // A program that memlive started ends with the collectors.
+    let ended_with = c.pin.as_ref().filter(|_| target.launched).map(|pin| Descendants::of(pin));
     signals::leave_on(&ENOUGH, &[]);
     // What collection says as it stops is printed and logged too: the
     // readers of the agent's rings and of eBPF count what they lost in
@@ -387,6 +391,9 @@ pub(super) fn record(
         Some(info) => say!("the program {}", info.sentence()),
         None if stopped => say!("stopped"),
         None => say!("recorded for {:.1} s", recorded.as_secs_f64()),
+    }
+    if let Some(still) = ended_with.and_then(|d| d.still_running(&target.name)) {
+        say!("{still}");
     }
     let complete = kept.as_ref().is_none_or(|k| k.complete);
     match (kept, snapshots) {
