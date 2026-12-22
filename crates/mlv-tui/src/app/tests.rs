@@ -1152,6 +1152,68 @@ fn keys_that_do_nothing_say_so() {
     }
 }
 
+/// Of a program whose allocations are not traced, memlive knows no block. It
+/// says so, where it would otherwise look as if the program had none.
+#[test]
+fn an_untraced_session_says_what_it_does_not_know() {
+    let mut app = app_with_mappings(&[(0x5555_0000, 0x5557_1000, "rw-p", "[heap]")]);
+    let screen = |app: &mut App, tab: Tab, w: u16| {
+        app.tab = tab;
+        app.clear_status();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, 44)).unwrap();
+        term.draw(|f| crate::ui::draw(f, app)).unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..44).map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n").collect::<String>()
+    };
+    let arena = |screen: &str| {
+        let row = screen.lines().find_map(|l| l.split_once("main arena (")).unwrap_or_else(|| panic!("{screen}")).1;
+        let (_, figures) = row.split_once(')').unwrap();
+        figures.trim_matches('│').split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    for w in [80, 120, 250] {
+        let shown = screen(&mut app, Tab::Stats, w);
+        assert!(shown.contains("stats · memlive does not know the program's blocks"), "{shown}");
+        assert!(shown.contains("? is not known: memlive is not tracing allocations in this session"), "{shown}");
+        assert!(!shown.contains("W: walk the heap"), "there is no walker: {shown}");
+        assert!(!shown.contains(" 0 blocks") && !shown.contains(" * "), "{shown}");
+        // What it uses and has in RAM is known, where there is a column for it.
+        let row = arena(&shown);
+        let known = if w == 80 { "0B ? " } else { "132K 0B ? " };
+        let blocks = row.strip_prefix(known).unwrap_or_else(|| panic!("{row}: {shown}"));
+        assert!(blocks.split(char::is_whitespace).all(|figure| figure == "?"), "{row}: {shown}");
+    }
+    // Which sends the reader to Help for the reason.
+    let help = screen(&mut app, Tab::Help, 120);
+    assert!(help.contains("not traced. memlive can trace them only if it starts the program, or as root"), "{help}");
+    app.ingest(Message::warning(1, mlv_core::Collector::Setup, "allocations are not traced: no tracefs"));
+    let help = screen(&mut app, Tab::Help, 120);
+    assert!(help.contains("not traced (see the messages below)"), "{help}");
+    let said = |app: &mut App, keys: &str| {
+        app.tab = Tab::Map;
+        keys.chars().for_each(|c| app.handle_key(key(KeyCode::Char(c))));
+        app.handle_key(key(KeyCode::Enter));
+        app.status().unwrap_or_default().to_string()
+    };
+    let why = "memlive does not know the program's blocks, because it is not tracing allocations in this session";
+    assert_eq!(said(&mut app, "/make_node"), format!("no mapping or thread matches make_node. {why}"));
+    screen(&mut app, Tab::Map, 120);
+    app.handle_key(key(KeyCode::Char('}')));
+    assert_eq!(app.status(), Some(why));
+    // From here on they are, but what came before is still not known.
+    let traced = Event::new(1, Source::Agent, Body::HeapTraced { from_start: false });
+    app.ingest(Message::Events(vec![traced]));
+    let before = "memlive does not know the blocks from before tracing started (W: walk the heap to find them)";
+    assert_eq!(said(&mut app, "/make_node"), format!("nothing matches make_node. {before}"));
+    let shown = screen(&mut app, Tab::Stats, 120);
+    assert!(shown.contains(" 0 blocks") && shown.contains("* This arena existed before tracing"), "{shown}");
+    // Traced from its start, nothing is unknown.
+    let traced = Event::new(2, Source::Agent, Body::HeapTraced { from_start: true });
+    app.ingest(Message::Events(vec![traced]));
+    assert_eq!(said(&mut app, "/make_node"), "nothing matches make_node");
+    let shown = screen(&mut app, Tab::Stats, 120);
+    assert!(!shown.contains(" * "), "no arena has a star: {shown}");
+}
+
 /// What changed the watched cell is told as it happens, with what the model knew
 /// of the block just before.
 #[test]

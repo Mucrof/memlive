@@ -40,13 +40,17 @@ pub(super) fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
     let arenas = arena_rows(app.view());
     // Only the walk tells a core file's blocks.
     let unwalked = app.core.is_some() && heap.last_walk.is_none();
+    // Neither calls nor a walk told of any block: what the arenas hold is not
+    // known, and must not read as nothing.
+    let untraced = app.core.is_none() && !app.knows_blocks();
     // A narrow terminal is most often a low one too. There the notes take
     // the rows that the arenas leave, rather than the other way round.
     let narrow = area.width < MIN_WIDTH_FOR_INSPECTOR;
     // What the walk found is numbers, whole at every width.
-    let mut notes = vec![walk_line(app)];
+    let mut notes = vec![if untraced { untraced_line(app) } else { walk_line(app) }];
     let chunks = arenas.iter().all(|r| r.chunks);
-    notes.extend(if app.core.is_some() { arena_notes() } else { column_notes(chunks) });
+    let starred = !untraced && arenas.iter().any(|r| r.partly_unknown);
+    notes.extend(if app.core.is_some() { arena_notes() } else { column_notes(chunks, starred) });
     let notes = indented(notes, area.width);
     let [table_height, notes_height] = if narrow && !unwalked {
         let room = area.height.saturating_sub(own_height + losses_height + 1);
@@ -85,20 +89,23 @@ pub(super) fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
     let rows: Vec<ListRow> = arenas
         .iter()
         .map(|r| {
-            let cells = vec![
-                Line::from(format!("{}{}", r.name(), if r.partly_unknown { " *" } else { "" })),
-                Line::from(size(r.used.usable)),
-                Line::from(in_ram(r.used.resident)),
-                Line::from(size(r.used.live)),
-                Line::from(r.overhead().map_or("?".into(), size)),
-                Line::from(count_text(r.used.blocks, 8)),
-                Line::from(size(r.used.free)),
-                Line::from(in_ram(r.bloat())),
-                Line::from(if r.standalone() { "-".into() } else { trim(r) }),
-                Line::from(if r.standalone() { "-".into() } else { size(r.used.largest_free) }),
-                Line::from(if r.standalone() { "-".into() } else { format!("{:.0}%", 100.0 * r.fragmentation()) }),
+            let blocks = [
+                size(r.used.live),
+                r.overhead().map_or("?".into(), size),
+                count_text(r.used.blocks, 8),
+                size(r.used.free),
+                in_ram(r.bloat()),
+                if r.standalone() { "-".into() } else { trim(r) },
+                if r.standalone() { "-".into() } else { size(r.used.largest_free) },
+                if r.standalone() { "-".into() } else { format!("{:.0}%", 100.0 * r.fragmentation()) },
             ];
-            ListRow { cells, style: Style::new() }
+            let arena = [
+                format!("{}{}", r.name(), if r.partly_unknown && !untraced { " *" } else { "" }),
+                size(r.used.usable),
+                in_ram(r.used.resident),
+            ];
+            let blocks = blocks.map(|text| if untraced { "?".to_string() } else { text });
+            ListRow { cells: arena.into_iter().chain(blocks).map(Line::from).collect(), style: Style::new() }
         })
         .collect();
     // The columns that say "?" of every arena go first.
@@ -134,6 +141,7 @@ pub(super) fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
         }
     };
     let title = match app.core {
+        _ if untraced => " stats · memlive does not know the program's blocks ".to_string(),
         Some(_) => format!(" stats · {} live in {} ", size(t.live_bytes), counted(t.live_count, "block")),
         None => format!(
             " stats · {} live in {} · {}, {} · {unknown} · {} ",
@@ -146,6 +154,14 @@ pub(super) fn draw_stats(f: &mut Frame, area: Rect, app: &mut App) {
     };
     draw_listing(f, table_area, app, Listing { title, list: None, columns, rows, selected: None });
     f.render_widget(Paragraph::new(notes), notes_area);
+}
+
+/// What the `?` of the columns about blocks stand for.
+fn untraced_line(app: &App) -> Line<'static> {
+    let why = " ? is not known: memlive is not tracing allocations in this session, and the Help tab says why";
+    let can_walk = app.walker.is_some() && app.following();
+    let walk = if can_walk { ". W: walk the heap to find its blocks" } else { "" };
+    Line::styled(format!("{why}{walk}"), Style::new().fg(Color::White))
 }
 
 /// What the latest heap walk found.
@@ -193,8 +209,8 @@ fn walk_line(app: &App) -> Line<'static> {
 }
 
 /// What the columns of the table mean. With `chunks`, what malloc takes for a
-/// block is known.
-fn column_notes(chunks: bool) -> Vec<Line<'static>> {
+/// block is known; with `starred`, an arena has a star.
+fn column_notes(chunks: bool, starred: bool) -> Vec<Line<'static>> {
     let overhead = if chunks {
         " overhead: what malloc needs besides the blocks: a header for each one, padding, and its own records · \
          free: the rest"
@@ -202,7 +218,7 @@ fn column_notes(chunks: bool) -> Vec<Line<'static>> {
         " overhead: not known, because the program does not use glibc's malloc · free: usable minus live, so it \
          includes the overhead"
     };
-    vec![
+    let mut notes = vec![
         Line::styled(
             " usable: memory that the program can use · in RAM: how much of it is in RAM · live: blocks in use",
             dim(),
@@ -218,12 +234,15 @@ fn column_notes(chunks: bool) -> Vec<Line<'static>> {
              that stretch (0% = all free memory is in one piece)",
             dim(),
         ),
-        Line::styled(
+    ];
+    if starred {
+        notes.push(Line::styled(
             " * This arena existed before tracing started. memlive does not count blocks from before that, so live \
              is too low and free is too high.",
             dim(),
-        ),
-    ]
+        ));
+    }
+    notes
 }
 
 /// What watching costs the machine: memlive's own CPU and memory, and its

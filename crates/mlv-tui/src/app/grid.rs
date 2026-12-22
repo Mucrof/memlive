@@ -407,7 +407,9 @@ impl App {
         let Some(search) = self.search.clone() else { return };
         let hits = self.matches(&search.query);
         if hits.is_empty() {
-            self.set_status(format!("nothing matches {}", search.text));
+            let known = if self.knows_blocks() { "nothing" } else { "no mapping or thread" };
+            let unknown = self.unknown_blocks().map_or(String::new(), |why| format!(". {why}"));
+            self.set_status(format!("{known} matches {}{unknown}", search.text));
             return;
         }
         // From the word under the hex cursor, or the cursor's cell.
@@ -1207,7 +1209,11 @@ impl App {
             (None, false) => heap.prev_before(cursor),
         };
         let Some((a, al)) = next.map(|(a, al)| (a, *al)) else {
-            self.set_status("there are no more traced blocks in this direction");
+            self.set_status(match self.unknown_blocks() {
+                Some(why) if !self.knows_blocks() => why.to_string(),
+                Some(why) => format!("there are no more known blocks in this direction. {why}"),
+                None => "there are no more blocks in this direction".to_string(),
+            });
             return;
         };
         let of = match self.core {

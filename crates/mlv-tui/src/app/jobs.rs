@@ -233,6 +233,31 @@ impl App {
         self.set_status(text);
     }
 
+    /// Whether the model shown knows any of the program's blocks: from the calls
+    /// that made them, or from a walk of the heap.
+    pub(crate) fn knows_blocks(&self) -> bool {
+        let heap = self.view().heap();
+        heap.since_ns.is_some() || heap.last_walk.is_some()
+    }
+
+    /// Which of the program's blocks the model shown does not know, and why, in
+    /// a sentence; `None` where it knows them all.
+    pub(super) fn unknown_blocks(&self) -> Option<&'static str> {
+        let heap = self.view().heap();
+        if self.core.is_some() {
+            return heap.last_walk.is_none().then_some(
+                "memlive does not know any blocks: it is still reading the heap, or could not read it (see Help)",
+            );
+        }
+        if !self.knows_blocks() {
+            return Some(
+                "memlive does not know the program's blocks, because it is not tracing allocations in this session",
+            );
+        }
+        (!heap.all_known() && heap.last_walk.is_none())
+            .then_some("memlive does not know the blocks from before tracing started (W: walk the heap to find them)")
+    }
+
     /// Once the program has ended, its pid may name another process, which the
     /// collectors that stop and read the program by its pid would stop and read
     /// in its place: what asks them is refused, saying `why`. True if it was.

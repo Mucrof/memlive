@@ -40,6 +40,9 @@ fn session_lines(app: &App) -> Vec<Line<'static>> {
         "allocations",
         match heap.since_ns {
             Some(since) => format!("traced since {}", rel(since)),
+            None if ledger.notes().is_empty() => {
+                "not traced. memlive can trace them only if it starts the program, or as root".to_string()
+            }
             None => "not traced (see the messages below)".to_string(),
         },
     ));

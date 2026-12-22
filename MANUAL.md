@@ -640,6 +640,9 @@ memlive records every malloc, free and realloc with its call stack and its threa
   program for at most 100 ms. If the heap is too large for that, memlive leaves a
   part of it out and tells you which. Press `A` to walk the whole heap, no matter
   how long that takes.
+- **If memlive does not trace the allocations**, it does not know the program's
+  blocks. The Stats tab then shows `?` for their number and their size, and a search for
+  blocks says why it finds none. A heap walk (`W`) finds the blocks of that moment.
 - **Sites.** The site of a block is the code that allocated it: the first function
   in its call stack that is not part of malloc. For each site, memlive shows how
   much memory it holds and how that changed over time, how long its blocks live,
