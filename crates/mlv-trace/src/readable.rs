@@ -195,8 +195,8 @@ fn is_packed(section: &Section) -> bool {
 /// memory there would be without any copies, a quarter for all of them.
 fn room() -> u64 {
     let copied = TAKEN.load(Ordering::Relaxed);
-    let available = mlv_proc::exit_copy::memory_available();
-    available.map_or(MAX_FILE_BYTES, |a| ((a + copied) / 4).saturating_sub(copied).min(MAX_FILE_BYTES))
+    let available = mlv_proc::limits::room(std::process::id());
+    (available.saturating_add(copied) / 4).saturating_sub(copied).min(MAX_FILE_BYTES)
 }
 
 /// A file blazesym can read.

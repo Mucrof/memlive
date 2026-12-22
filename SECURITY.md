@@ -321,9 +321,10 @@ memlive can be killed at any moment, for example with `kill -9`, by the out-of-m
 killer, or when you close its terminal. These things protect your program:
 
 - **An agent that is left behind stops by itself.** memlive sends the agent a heartbeat.
-  If it stops for five seconds, the agent stops recording and frees its memory. If the
-  agent was loaded into a running program, it also removes its hooks, so that no call goes
-  through it any more.
+  When the program next allocates or frees something, and there was no heartbeat for five
+  seconds, the agent stops recording and gives its memory back. If the agent was loaded
+  into a running program, it also removes its hooks, so that no call goes through it any
+  more.
 - **A program at its exit continues.** At its exit, the program waits until memlive has
   copied its memory. It waits on a value in shared memory, which the kernel changes as soon
   as memlive ends, so the program continues. The kernel also lets all threads continue that

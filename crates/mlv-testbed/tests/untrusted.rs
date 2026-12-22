@@ -37,7 +37,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use mlv_core::{Body, Loss, Message, Source};
@@ -50,9 +50,17 @@ use mlv_trace::agent::{Agent, AgentConfig, AgentReader};
 /// damage, which the test looks for.
 const MARKER: u64 = 12345;
 
-/// Each program that looks into the agent's memory (`untrusted.c`, `crowded.c`
-/// and `many_threads.c`) has a copy of its layout.
+/// The programs that look into the agent's memory have a copy of its layout, in
+/// `rings.h`.
 const _: () = assert!(HEADER_BYTES == 2240 && RING_HEADER_BYTES == 128, "the layout changed: so must the copies");
+
+/// Held by the tests that measure the memory of this process, and by one that takes
+/// much of it: the tests of this file run in one process, at the same time.
+static MEMORY: Mutex<()> = Mutex::new(());
+
+fn alone_with_the_memory() -> MutexGuard<'static, ()> {
+    MEMORY.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// The program, built by this crate's build script from `cpp/untrusted.c`.
 /// Each test that runs it first asks `built!`, which skips the test when the
@@ -368,6 +376,7 @@ fn records_that_the_program_started_anew_in_every_ring_leave_run_going() {
     if !mlv_trace::agent::built_in() {
         return skip(Need::Agent, "memlive was built without the preload agent");
     }
+    let _alone = alone_with_the_memory();
     let (mut child, stdin, lines, reader, rx) = launched(&["images", "64"], None);
     let (mut rings, mut done, mut seen) = (0u64, false, Tally::default());
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -407,6 +416,7 @@ fn records_that_each_name_a_new_child_leave_the_reader_small() {
     if !mlv_trace::agent::built_in() {
         return skip(Need::Agent, "memlive was built without the preload agent");
     }
+    let _alone = alone_with_the_memory();
     let count = 1_000_000;
     let (mut child, mut stdin, lines, reader, rx) = launched(&["forks", &count.to_string()], None);
     let (mut half, mut done, mut seen) = (None, false, Tally::default());
@@ -899,6 +909,7 @@ fn links_put_in_place_of_a_mapped_c_library_are_never_followed() {
     if built!("MLV_UNTRUSTED").is_none() {
         return;
     }
+    let _alone = alone_with_the_memory();
     let dir = scratch("links");
     let library = copy_c_library(&dir);
     let fifo = dir.join("fifo");

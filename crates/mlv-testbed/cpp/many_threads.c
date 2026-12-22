@@ -40,7 +40,7 @@ static void *worker(void *arg) {
     const struct header *h = (const struct header *)base;
     uint32_t tid = (uint32_t)gettid();
     for (uint32_t i = 0; base && i < h->slots_used && i < h->slots; i++) {
-        struct ring *r = ring_at(base, layout_of(h), i);
+        struct ring *r = ring_at(base, i);
         if (__atomic_load_n(&r->state, __ATOMIC_ACQUIRE) == RING_OWNED &&
             __atomic_load_n(&r->tid, __ATOMIC_RELAXED) == tid)
             found[me] = i < h->large_rings ? 1 : 2;

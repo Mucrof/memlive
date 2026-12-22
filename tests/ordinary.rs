@@ -770,8 +770,7 @@ fn programs_built_with_a_sanitizer() {
         // SAFETY: geteuid has no preconditions.
         if unsafe { libc::geteuid() } == 0 {
             // Those of the program's loop, and some that its start and its end make.
-            let frees = said.split_once(" frees").and_then(|(before, _)| before.rsplit(' ').next()?.parse().ok());
-            assert!(frees.is_some_and(|n: u32| (1000..1500).contains(&n)), "{sanitizer}: {said}");
+            assert!((1000..1500).contains(&allocations(&said)), "{sanitizer}: {said}");
         } else {
             assert!(said.contains("allocations are not traced: the program was built with"), "{sanitizer}: {said}");
         }
@@ -940,6 +939,273 @@ fn a_program_with_a_limit_of_the_size_of_files() {
     let memlive = Command::new("/bin/sh").args(["-c", script, MEMLIVE, &dir.path("limited")]).output().unwrap();
     let said = String::from_utf8_lossy(&memlive.stderr);
     assert!(!memlive.status.success() && said.contains("ulimit -f"), "{said}");
+}
+
+/// A program that can have 256 MiB of addresses, and needs most of them. It says
+/// how many of its blocks it did not get.
+const LITTLE_ROOM: &str = r#"
+#include <malloc.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+static void *work(void *size) {
+    long failed = 0;
+    for (int i = 0; i < 100; i++) {
+        char *volatile p = malloc((size_t)size);
+        if (p) p[0] = 1; else failed++;
+        free(p);
+    }
+    return (void *)failed;
+}
+int main(void) {
+    struct rlimit most = {256 << 20, 256 << 20};
+    mallopt(M_ARENA_MAX, 1);
+    if (setrlimit(RLIMIT_AS, &most)) perror("setrlimit");
+    puts("ready");
+    fflush(stdout);
+    getchar();
+    printf("%ld of 100 large blocks not given\n", (long)work((void *)(200L << 20)));
+    pthread_attr_t small;
+    pthread_attr_init(&small);
+    pthread_attr_setstacksize(&small, 256 << 10);
+    pthread_t threads[8];
+    long failed = 0;
+    for (int i = 0; i < 8; i++)
+        if (pthread_create(&threads[i], &small, work, (void *)(20L << 20))) return 1;
+    for (int i = 0; i < 8; i++) {
+        void *of_one;
+        pthread_join(threads[i], &of_one);
+        failed += (long)of_one;
+    }
+    printf("%ld of 800 smaller ones not given\n", failed);
+    return 0;
+}
+"#;
+
+/// The agent takes addresses of the program's for the records of its threads. A
+/// program with a limit on them (`ulimit -v`) keeps nearly all, and is recorded.
+#[test]
+fn a_program_with_a_limit_on_its_addresses() {
+    let dir = Dir::new("addresses");
+    let source = dir.file("room.c", LITTLE_ROOM);
+    if !dir.build("gcc", &["-O1", "-pthread", "-o", "room", &source]) {
+        return skip(Need::Gcc, "gcc could not build the program");
+    }
+    let room = dir.path("room");
+    let did = same(&dir, &EVERY_WAY, &[&room]);
+    assert!(did.output.contains("\n0 of 100") && did.output.contains("\n0 of 800"), "{}", did.output);
+    same_attached(&dir, &[&room]);
+    // The limit holds from the program's start.
+    let limited = ["/bin/sh", "-c", r#"ulimit -v 262144; exec "$0""#, &room];
+    let (_, said) = recorded(&dir, How::Recorded, &limited);
+    assert!(allocations(&said) >= 900, "the program is not recorded:\n{said}");
+}
+
+/// How many allocations of the program's memlive reports.
+fn allocations(said: &str) -> u32 {
+    let mut before = said.split(" allocations");
+    before.find_map(|text| text.rsplit(' ').next()?.parse().ok()).unwrap_or(0)
+}
+
+/// A program that locks its memory, as databases and real-time programs do, so
+/// that all of it is in RAM. It says whether that is more than it asked for.
+const LOCKS_MEMORY: &str = r#"
+#include <malloc.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#define THREADS 40
+static pthread_barrier_t all;
+static void *work(void *arg) {
+    for (int i = 0; i < 1000; i++) {
+        void *volatile p = malloc(100);
+        free(p);
+    }
+    pthread_barrier_wait(&all);
+    pthread_barrier_wait(&all);
+    return arg;
+}
+static long locked(void) {
+    char line[200];
+    long kb = -1;
+    FILE *f = fopen("/proc/self/status", "r");
+    while (fgets(line, sizeof line, f)) sscanf(line, "VmLck: %ld", &kb);
+    fclose(f);
+    return kb;
+}
+int main(void) {
+    mallopt(M_ARENA_MAX, 1);
+    if (mlockall(MCL_CURRENT | MCL_FUTURE)) perror("mlockall");
+    puts("ready");
+    fflush(stdout);
+    getchar();
+    pthread_barrier_init(&all, 0, THREADS + 1);
+    pthread_attr_t small;
+    pthread_attr_init(&small);
+    pthread_attr_setstacksize(&small, 256 << 10);
+    pthread_t threads[THREADS];
+    for (int i = 0; i < THREADS; i++) pthread_create(&threads[i], &small, work, 0);
+    pthread_barrier_wait(&all);
+    long kb = locked();
+    pthread_barrier_wait(&all);
+    for (int i = 0; i < THREADS; i++) pthread_join(threads[i], 0);
+    if (kb > 0 && kb < 32 << 10) puts("little is locked");
+    else printf("%ld KiB are locked\n", kb);
+    return 0;
+}
+"#;
+
+/// The agent's memory does not all go into RAM with that of the program: neither
+/// what is mapped as the program locks its own, nor what its threads need later.
+#[test]
+fn a_program_that_locks_its_memory() {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        return skip(Need::Root, "a program may lock all its memory as root (run the test binary with sudo)");
+    }
+    let dir = Dir::new("locks-memory");
+    let source = dir.file("locks.c", LOCKS_MEMORY);
+    if !dir.build("gcc", &["-O1", "-pthread", "-o", "locks", &source]) {
+        return skip(Need::Gcc, "gcc could not build the program");
+    }
+    let program = dir.path("locks");
+    let did = same(&dir, &EVERY_WAY, &[&program]);
+    assert_eq!(did.output, "ready\nlittle is locked\n");
+    same_attached(&dir, &[&program]);
+}
+
+/// A program whose threads each allocate enough to fill a ring of the agent's
+/// several times. They stay until all have.
+const MANY_THREADS: &str = r#"
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#define THREADS 100
+static pthread_barrier_t all;
+static void *work(void *arg) {
+    for (int i = 0; i < 10000; i++) {
+        void *volatile p = malloc(100);
+        free(p);
+    }
+    pthread_barrier_wait(&all);
+    return arg;
+}
+int main(void) {
+    pthread_attr_t small;
+    pthread_attr_init(&small);
+    pthread_attr_setstacksize(&small, 256 << 10);
+    pthread_barrier_init(&all, 0, THREADS + 1);
+    puts("ready");
+    fflush(stdout);
+    getchar();
+    for (int i = 0; i < THREADS; i++) {
+        pthread_t t;
+        if (pthread_create(&t, &small, work, 0)) return 1;
+    }
+    pthread_barrier_wait(&all);
+    puts("done");
+    return 0;
+}
+"#;
+
+/// The kernel ends a program of a container (a control group) that has more
+/// memory than the container's limit. The records that wait for memlive count as
+/// the program's memory.
+#[test]
+fn a_program_in_a_small_container() {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        return skip(Need::Root, "memlive attaches to a running program as root (run the test binary with sudo)");
+    }
+    let dir = Dir::new("container");
+    let source = dir.file("threads.c", MANY_THREADS);
+    if !dir.build("gcc", &["-O1", "-pthread", "-o", "threads", &source]) {
+        return skip(Need::Gcc, "gcc could not build the program");
+    }
+    // It puts itself into the control group, and then becomes the program.
+    let limited = ["systemd-run", "--scope", "--collect", "-q", "-p", "MemoryMax=48M", "-p", "MemorySwapMax=0"];
+    if !Command::new(limited[0]).args(&limited[1..]).arg("true").status().is_ok_and(|s| s.success()) {
+        return skip(Need::System, "systemd-run cannot start a program with a limit on its memory");
+    }
+    let threads = dir.path("threads");
+    let program = [&limited[..], &[&threads]].concat();
+    same_attached(&dir, &program);
+}
+
+/// A program that gives up the system calls it does not need, as servers do before
+/// they talk to anyone, and then starts threads. The kernel ends it if any other
+/// call is made.
+const GIVES_UP_CALLS: &str = r#"
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <pthread.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#define THREADS 12
+static const int needed[] = {
+    SYS_brk, SYS_clock_gettime, SYS_clock_nanosleep, SYS_clone, SYS_clone3, SYS_close, SYS_exit, SYS_exit_group,
+    SYS_futex, SYS_fstat, SYS_getpid, SYS_getrandom, SYS_gettid, SYS_lseek, SYS_madvise, SYS_mmap, SYS_mprotect,
+    SYS_mremap, SYS_munmap, SYS_newfstatat, SYS_openat, SYS_prctl, SYS_read, SYS_restart_syscall, SYS_rseq,
+    SYS_rt_sigaction, SYS_rt_sigprocmask, SYS_rt_sigreturn, SYS_sched_getaffinity, SYS_sched_yield,
+    SYS_set_robust_list, SYS_tgkill, SYS_write,
+};
+static pthread_barrier_t all;
+static void *work(void *arg) {
+    for (int i = 0; i < 1000; i++) {
+        void *volatile p = malloc(100);
+        free(p);
+    }
+    pthread_barrier_wait(&all);
+    return arg;
+}
+int main(void) {
+    enum { CALLS = sizeof needed / sizeof *needed };
+    struct sock_filter filter[CALLS + 3];
+    filter[0] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+    for (int i = 0; i < CALLS; i++)
+        filter[1 + i] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, needed[i], CALLS - i, 0);
+    filter[1 + CALLS] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
+    filter[2 + CALLS] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+    struct sock_fprog program = {CALLS + 3, filter};
+    pthread_barrier_init(&all, 0, THREADS + 1);
+    puts("ready");
+    fflush(stdout);
+    getchar();
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program)) {
+        perror("seccomp");
+        return 1;
+    }
+    pthread_t threads[THREADS];
+    for (int i = 0; i < THREADS; i++)
+        if (pthread_create(&threads[i], 0, work, 0)) return 1;
+    pthread_barrier_wait(&all);
+    for (int i = 0; i < THREADS; i++) pthread_join(threads[i], 0);
+    puts("done");
+    return 5;
+}
+"#;
+
+/// The agent maps memory as threads start, and makes no other calls for that than
+/// malloc does.
+#[test]
+fn a_program_that_gives_up_system_calls() {
+    let dir = Dir::new("gives-up");
+    let source = dir.file("gives_up.c", GIVES_UP_CALLS);
+    if !dir.build("gcc", &["-O1", "-pthread", "-o", "gives_up", &source]) {
+        return skip(Need::Gcc, "gcc could not build the program");
+    }
+    let program = dir.path("gives_up");
+    let did = same(&dir, &EVERY_WAY, &[&program]);
+    assert_eq!((did.output.as_str(), did.errors.as_str(), did.status), ("ready\ndone\n", "", 5));
+    same_attached(&dir, &[&program]);
 }
 
 // ----- the loader's locks --------------------------------------------------------

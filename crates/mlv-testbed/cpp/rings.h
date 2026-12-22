@@ -56,12 +56,38 @@ __attribute__((unused)) static struct layout layout_of(const struct header *h) {
     return (struct layout){h->slots, h->large_rings, h->ring_bytes, h->small_ring_bytes, h->fallback_bytes};
 }
 
-/* Where ring `i` starts: the large rings first, then the small ones; ring
- * `slots` is the fallback ring. */
-__attribute__((unused)) static struct ring *ring_at(char *base, struct layout l, uint32_t i) {
-    uint64_t large = i < l.large_rings ? i : l.large_rings;
-    return (struct ring *)(base + HEADER_BYTES + large * (sizeof(struct ring) + l.ring_bytes) +
-                           (i - large) * (sizeof(struct ring) + l.small_ring_bytes));
+/* The header of ring `i`. The rings' headers follow the file's own, side by
+ * side; ring `slots` is the fallback ring. */
+__attribute__((unused)) static struct ring *ring_at(char *base, uint32_t i) {
+    return (struct ring *)(base + HEADER_BYTES) + i;
+}
+
+/* A ring, and the bytes that it holds. */
+struct view {
+    struct ring *r;
+    char *data;
+    uint32_t size;
+};
+
+static uint64_t next_multiple(uint64_t n, uint64_t of) {
+    return (n + of - 1) / of * of;
+}
+
+/* Ring `i`. The rings' data follows all their headers: first the fallback
+ * ring's, then that of the large rings and of the small ones. */
+__attribute__((unused)) static struct view view_of(char *base, struct layout l, uint32_t i) {
+    uint64_t start = next_multiple(HEADER_BYTES + (l.slots + 1ULL) * sizeof(struct ring), 64 << 10);
+    uint64_t large = next_multiple(l.fallback_bytes, l.ring_bytes);
+    uint64_t small = next_multiple(large + (uint64_t)l.large_rings * l.ring_bytes, l.small_ring_bytes);
+    struct view v = {ring_at(base, i), base + start, l.fallback_bytes};
+    if (i < l.slots && i < l.large_rings) {
+        v.data += large + (uint64_t)i * l.ring_bytes;
+        v.size = l.ring_bytes;
+    } else if (i < l.slots) {
+        v.data += small + (uint64_t)(i - l.large_rings) * l.small_ring_bytes;
+        v.size = l.small_ring_bytes;
+    }
+    return v;
 }
 
 /* Opens the file with the rings; -1 if there is none yet. A program that was

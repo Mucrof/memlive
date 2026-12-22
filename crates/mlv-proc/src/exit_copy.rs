@@ -10,7 +10,6 @@
 //! program goes on: a copy of a part would not tell which blocks the rest
 //! points at.
 
-use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -20,6 +19,7 @@ use mlv_core::pages::{PageFlags, PageRun};
 use mlv_core::units::format_size;
 use mlv_core::vma::Vma;
 
+use crate::limits;
 use crate::pagemap::{Method, PageScanner};
 use crate::stop::{Stopped, StoppedThread, TooLong};
 use crate::target::{MapsRead, Pin, read_maps};
@@ -123,9 +123,10 @@ pub fn copy(
     if total > MAX_COPY_BYTES {
         return Err(too_large());
     }
-    if total > SMALL_COPY_BYTES
-        && let Some(room) = memory_available().filter(|&room| total > room / 2)
-    {
+    // In a container, taking more has the kernel kill a process of it, the
+    // program as likely as memlive.
+    let room = if total > SMALL_COPY_BYTES { limits::room(std::process::id()) } else { u64::MAX };
+    if total > room / 2 {
         return Err(format!(
             "a copy of its {} of memory would take more than half of the available memory ({})",
             format_size(total),
@@ -225,31 +226,6 @@ fn read_into(tid: u32, remote: &[libc::iovec], room: &mut [u8]) -> usize {
         libc::process_vm_readv(tid as libc::pid_t, &local, 1, remote.as_ptr(), remote.len() as libc::c_ulong, 0)
     };
     usize::try_from(n).unwrap_or(0)
-}
-
-/// The memory memlive can take without pushing out what is in use, its
-/// control groups' limits included, where the kernel says: in a container,
-/// taking more has the kernel kill a process of it, the program as likely as
-/// memlive.
-pub fn memory_available() -> Option<u64> {
-    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let kib = info.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?.trim().strip_suffix("kB")?;
-    let mut available = kib.trim().parse::<u64>().ok()? * 1024;
-    // The unified hierarchy: each group up to the root may have a limit.
-    let groups = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
-    let group = groups.lines().find_map(|l| l.strip_prefix("0::/")).unwrap_or_default();
-    let root = Path::new("/sys/fs/cgroup");
-    for dir in root.join(group).ancestors().take_while(|d| d.starts_with(root)) {
-        let read = |file: &str| std::fs::read_to_string(dir.join(file)).ok();
-        let number = |file: &str| read(file).and_then(|s| s.trim().parse::<u64>().ok());
-        let (Some(max), Some(used)) = (number("memory.max"), number("memory.current")) else { continue };
-        // Pages of files can go.
-        let files = read("memory.stat")
-            .and_then(|s| s.lines().find_map(|l| l.strip_prefix("file ")?.trim().parse::<u64>().ok()))
-            .unwrap_or(0);
-        available = available.min(max.saturating_sub(used.saturating_sub(files)));
-    }
-    Some(available)
 }
 
 /// What a program can have written.

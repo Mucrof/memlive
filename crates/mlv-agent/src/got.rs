@@ -12,6 +12,7 @@
 //! - `dlopen` and `dlsym`, to look at the slots of a library that the program
 //!   opened;
 //! - `dlclose`, whose wrapper forgets the rules of module `unwind`;
+//! - `mlockall`, whose wrapper unlocks the rings;
 //! - the exec family, whose wrappers start the program executed with the
 //!   agent preloaded.
 //!
@@ -66,7 +67,7 @@ use crate::environment::{self, Argv, Room};
 use crate::object;
 
 /// The functions taken over besides the C++ operators, by name.
-const NAMES: [&CStr; 16] = [
+const NAMES: [&CStr; 17] = [
     c"malloc",
     c"free",
     c"calloc",
@@ -83,15 +84,17 @@ const NAMES: [&CStr; 16] = [
     c"execvpe",
     c"dlclose",
     c"dlsym",
+    c"mlockall",
 ];
 const DLOPEN: usize = 9;
 const EXECVE: usize = 10;
 const EXECVPE: usize = 13;
+const DLCLOSE: usize = 14;
 const DLSYM: usize = 15;
 
 /// The program's definition of each of [`NAMES`], from its own lookup
 /// when the agent was attached (0: it has none).
-static REAL: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
+static REAL: [AtomicUsize; NAMES.len()] = [const { AtomicUsize::new(0) }; NAMES.len()];
 
 /// The agent's function for each of [`NAMES`].
 fn ours(i: usize) -> usize {
@@ -112,7 +115,8 @@ fn ours(i: usize) -> usize {
         11 => execv_hook as unsafe extern "C" fn(*const c_char, Argv) -> c_int as usize,
         12 => execvp_hook as unsafe extern "C" fn(*const c_char, Argv) -> c_int as usize,
         EXECVPE => execvpe_hook as unsafe extern "C" fn(*const c_char, Argv, Argv) -> c_int as usize,
-        _ => a::dlclose as unsafe extern "C" fn(*mut c_void) -> c_int as usize,
+        DLCLOSE => a::dlclose as unsafe extern "C" fn(*mut c_void) -> c_int as usize,
+        _ => a::mlockall as unsafe extern "C" fn(c_int) -> c_int as usize,
     }
 }
 

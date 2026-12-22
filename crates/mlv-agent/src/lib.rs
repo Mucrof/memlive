@@ -40,8 +40,8 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize
 
 use mlv_ebpf_common::agent::{
     FLAG_DROP_WHEN_FULL, FLAG_FOLLOW_FORKS, FLAG_FREE_STACKS, FLAG_TRACE_MAPPINGS, FLAG_UNWIND, HEADER_BYTES, Header,
-    Layout, MAGIC, MAX_FRAMES, MAX_TEXT, RECORD_HEADER_BYTES, RING_BROKEN, RING_FREE, RING_HEADER_BYTES, RING_OWNED,
-    RING_RETIRED, RecordHeader, RingHeader, SILENT, SILENT_NS, VERSION,
+    Layout, MAGIC, MAX_FRAMES, MAX_TEXT, RECORD_HEADER_BYTES, RING_BROKEN, RING_FREE, RING_OWNED, RING_RETIRED,
+    RecordHeader, RingHeader, SILENT, SILENT_NS, VERSION,
 };
 use mlv_ebpf_common::arch::native::strip_signature;
 use mlv_ebpf_common::{func, kind};
@@ -54,6 +54,7 @@ mod got;
 mod next;
 mod object;
 mod reach;
+mod rings;
 mod unwind;
 
 unsafe extern "C" {
@@ -89,9 +90,8 @@ const STOPPING: u8 = 4;
 const INERT: u8 = 5;
 
 static STATE: AtomicU8 = AtomicU8::new(UNINIT);
-/// The shared memory, its layout, and our process id. Written once before
-/// `STATE` becomes `ACTIVE`, read only after.
-static BASE: AtomicUsize = AtomicUsize::new(0);
+/// The shared memory (module `rings`).
+static RINGS: rings::Rings = rings::Rings::none();
 
 /// The dynamic loader's code (start and end), set when the agent is loaded
 /// into a running program; 0 otherwise. See [`from_loader`].
@@ -128,11 +128,8 @@ unsafe fn from_loader(fp: usize) -> bool {
     let ret = strip_signature(*((fp + 8) as *const u64)) as usize;
     (LOADER_START.load(Ordering::Relaxed)..end).contains(&ret)
 }
-static SLOTS: AtomicU32 = AtomicU32::new(0);
-static LARGE_RINGS: AtomicU32 = AtomicU32::new(0);
-static RING_BYTES: AtomicU32 = AtomicU32::new(0);
-static SMALL_RING_BYTES: AtomicU32 = AtomicU32::new(0);
-static FALLBACK_BYTES: AtomicU32 = AtomicU32::new(0);
+/// What memlive asked for in the header, and our process id. Written before
+/// `STATE` becomes `ACTIVE`, read only after.
 static MAX_FRAMES_NOW: AtomicU32 = AtomicU32::new(0);
 static SAMPLE_EVERY: AtomicU32 = AtomicU32::new(0);
 static DROP_WHEN_FULL: AtomicU32 = AtomicU32::new(0);
@@ -141,11 +138,6 @@ static FOLLOW_FORKS: AtomicU32 = AtomicU32::new(0);
 /// Whether frees carry their call stack (FLAG_FREE_STACKS).
 static FREE_STACKS: AtomicU32 = AtomicU32::new(0);
 static PID: AtomicU32 = AtomicU32::new(0);
-/// The recording session, counted from 1: each start of the agent from a
-/// memory file (`setup_fd`) begins one. A program the agent was loaded
-/// into and detached from can be attached again, to new rings, and its
-/// threads then still name the rings they had (see `ThreadState::session`).
-static SESSION: AtomicU32 = AtomicU32::new(0);
 /// Whether the thread-specific keys and the fork handlers are made: once
 /// for the library's life, however many sessions it has.
 static KEYS_MADE: AtomicBool = AtomicBool::new(false);
@@ -180,9 +172,12 @@ const FALLBACK: u32 = u32::MAX;
 struct ThreadState {
     /// Index of the thread's ring plus one, or one of the values above.
     ring: Cell<u32>,
-    /// The session (`SESSION`) `ring` belongs to: a ring of an earlier one
-    /// lies in other rings, and the thread claims one anew.
+    /// The session that `ring` belongs to ([`rings::Rings::session`]): the
+    /// thread claims a new ring in a later one.
     session: Cell<u32>,
+    /// Where the data of the thread's ring is, and how many bytes it takes.
+    data: Cell<*mut u8>,
+    size: Cell<u32>,
     tid: Cell<u32>,
     /// Inside the agent right now: a call arriving now comes from a signal
     /// handler.
@@ -212,6 +207,8 @@ thread_local! {
         ThreadState {
             ring: Cell::new(NO_RING_YET),
             session: Cell::new(0),
+            data: Cell::new(core::ptr::null_mut()),
+            size: Cell::new(0),
             tid: Cell::new(0),
             busy: Cell::new(false),
             own_stack: reach::OwnStack::unknown(),
@@ -224,10 +221,10 @@ thread_local! {
     };
 }
 
+/// The header of the shared memory. Only once the agent has started.
+#[inline(always)]
 fn header() -> &'static Header {
-    // SAFETY: only called while ACTIVE, when BASE points at the mapped file,
-    // whose first bytes are the header.
-    unsafe { &*(BASE.load(Ordering::Relaxed) as *const Header) }
+    RINGS.header()
 }
 
 fn now() -> u64 {
@@ -345,8 +342,8 @@ unsafe fn hold_for_reader() {
         return;
     }
     let (end, tid) = (FIRST_RECORD_END.load(Ordering::Relaxed), FIRST_RECORD_TID.load(Ordering::Relaxed));
-    let fallback = index == SLOTS.load(Ordering::Relaxed);
-    let r = ring_header(index);
+    let fallback = index == RINGS.slots();
+    let r = RINGS.ring(index);
     let mut woken = false;
     while STATE.load(Ordering::Acquire) == ACTIVE && header().detached.load(Ordering::Relaxed) == 0 {
         let given_back = !fallback
@@ -402,7 +399,7 @@ unsafe fn setup() -> bool {
     let Some((place, _)) = environment::place() else { return false };
     let recorded = match environment::open(&place) {
         Some(fd) => {
-            let recorded = setup_fd(fd);
+            let recorded = setup_fd(fd, false);
             environment::settle(&place, fd, recorded);
             recorded
         }
@@ -414,8 +411,9 @@ unsafe fn setup() -> bool {
     recorded
 }
 
-/// Sets the agent up from the memory file `fd`, which memlive initialized.
-unsafe fn setup_fd(fd: c_int) -> bool {
+/// Sets the agent up from the memory file `fd`, which memlive initialized. In a
+/// `running` program, or in one that was just started with the agent.
+unsafe fn setup_fd(fd: c_int, running: bool) -> bool {
     // Look at the header read-only first: most programs that inherited the
     // environment are not recorded.
     let peek = sys_mmap(core::ptr::null_mut(), HEADER_BYTES, libc::PROT_READ, libc::MAP_SHARED, fd, 0);
@@ -451,22 +449,9 @@ unsafe fn setup_fd(fd: c_int) -> bool {
     if ![layout.ring_bytes, layout.small_ring_bytes, layout.fallback_bytes].iter().all(|b| b.is_power_of_two()) {
         return false;
     }
-    let len = layout.total_bytes();
-    let base = sys_mmap(core::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0);
-    if base == libc::MAP_FAILED {
+    if !RINGS.begin(fd, layout, running) {
         return false;
     }
-    // Left out of the program's core dumps: a dump reads every page of a
-    // shared mapping, and would make each page of the rings it reads (132
-    // MiB of them by default), charged to the program's memory, which can
-    // run out mid-dump.
-    sys(libc::SYS_madvise, [base as u64, len as u64, libc::MADV_DONTDUMP as u64, 0, 0, 0]);
-    BASE.store(base as usize, Ordering::Relaxed);
-    SLOTS.store(layout.slots, Ordering::Relaxed);
-    LARGE_RINGS.store(layout.large_rings, Ordering::Relaxed);
-    RING_BYTES.store(layout.ring_bytes, Ordering::Relaxed);
-    SMALL_RING_BYTES.store(layout.small_ring_bytes, Ordering::Relaxed);
-    FALLBACK_BYTES.store(layout.fallback_bytes, Ordering::Relaxed);
     MAX_FRAMES_NOW.store(frames.min(MAX_FRAMES as u32), Ordering::Relaxed);
     SAMPLE_EVERY.store(sample_every.max(1), Ordering::Relaxed);
     DROP_WHEN_FULL.store(flags & FLAG_DROP_WHEN_FULL, Ordering::Relaxed);
@@ -498,8 +483,6 @@ unsafe fn setup_fd(fd: c_int) -> bool {
         libc::pthread_atfork(Some(before_fork), None, Some(after_fork_in_child));
         KEYS_MADE.store(true, Ordering::Relaxed);
     }
-    // A new session: rings the threads claimed before are another file's.
-    SESSION.fetch_add(1, Ordering::Relaxed);
 
     // The cost of reading the clock, to take out of cost measurements.
     let t0 = now();
@@ -525,9 +508,9 @@ unsafe fn setup_fd(fd: c_int) -> bool {
     // hold what the previous program wrote, and the threads that owned
     // them are gone: they go back to memlive, which frees them once read.
     // The rings past the highest ever claimed were never this process's:
-    // they are not read, so that their pages stay unmade.
+    // they are not read, so that the pages of their headers stay unmade.
     for i in 0..h.slots_used.load(Ordering::Acquire).min(layout.slots) {
-        let r = ring_header(i);
+        let r = RINGS.ring(i);
         if r.pid.load(Ordering::Relaxed) == pid && r.state.load(Ordering::Acquire) == RING_OWNED {
             r.state.store(RING_RETIRED, Ordering::Release);
         }
@@ -593,10 +576,10 @@ unsafe fn write_now(t: &ThreadState, rec: &mut Local) {
 unsafe fn note_first_record(t: &ThreadState) {
     let index = match t.ring.get() {
         NO_RING_YET => return,
-        FALLBACK => SLOTS.load(Ordering::Relaxed),
+        FALLBACK => RINGS.slots(),
         ring => ring - 1,
     };
-    FIRST_RECORD_END.store(ring_header(index).head.load(Ordering::Relaxed), Ordering::Relaxed);
+    FIRST_RECORD_END.store(RINGS.ring(index).head.load(Ordering::Relaxed), Ordering::Relaxed);
     FIRST_RECORD_TID.store(t.tid.get(), Ordering::Relaxed);
     FIRST_RECORD_PID.store(PID.load(Ordering::Relaxed), Ordering::Relaxed);
     FIRST_RECORD_RING.store(index, Ordering::Release);
@@ -748,14 +731,13 @@ extern "C" fn thread_exit(value: *mut c_void) {
     }
     // A ring claimed in an earlier session (the agent was attached again
     // since, to other rings) is not this one's to give back.
-    let current = THREAD
-        .try_with(|t| t.session.get() == SESSION.load(Ordering::Relaxed) && t.ring.get() as usize == index)
-        .unwrap_or(false);
+    let current =
+        THREAD.try_with(|t| t.session.get() == RINGS.session() && t.ring.get() as usize == index).unwrap_or(false);
     if !current {
         return;
     }
     // SAFETY: the value was set from a valid ring index plus one.
-    let ring = unsafe { ring_header(index as u32 - 1) };
+    let ring = unsafe { RINGS.ring(index as u32 - 1) };
     // A ring two writers wrote stays stopped.
     let _ = ring.state.compare_exchange(RING_OWNED, RING_RETIRED, Ordering::Release, Ordering::Relaxed);
     after_writing();
@@ -764,54 +746,43 @@ extern "C" fn thread_exit(value: *mut c_void) {
 
 // ----- rings -----------------------------------------------------------------
 
-/// Where the rings lie, as memlive set them out.
-#[inline(always)]
-fn layout() -> Layout {
-    Layout {
-        slots: SLOTS.load(Ordering::Relaxed),
-        large_rings: LARGE_RINGS.load(Ordering::Relaxed),
-        ring_bytes: RING_BYTES.load(Ordering::Relaxed),
-        small_ring_bytes: SMALL_RING_BYTES.load(Ordering::Relaxed),
-        fallback_bytes: FALLBACK_BYTES.load(Ordering::Relaxed),
-    }
-}
-
-/// Ring `index`; the fallback ring is `index == SLOTS`, right after the others.
-unsafe fn ring_header(index: u32) -> &'static RingHeader {
-    &*((BASE.load(Ordering::Relaxed) + layout().offset(index)) as *const RingHeader)
-}
-
-unsafe fn ring_data(index: u32) -> *mut u8 {
-    (BASE.load(Ordering::Relaxed) + layout().offset(index) + RING_HEADER_BYTES) as *mut u8
-}
-
-/// Claims a free ring for the calling thread: the first free one from the
-/// header's hint. Each ring looked at costs a read of its header, on a page of
-/// its own, so that a thread that starts while thousands of others hold rings
-/// would read thousands of pages looking from the first ring.
-unsafe fn claim(tid: u32) -> u32 {
+/// Gives the calling thread a ring: the first free one from the header's hint,
+/// so that a thread that starts while thousands of others hold rings does not
+/// look at all of theirs first. The thread uses the fallback ring if none is
+/// free, or if the program cannot map the data of the one that is: it has
+/// reached a limit on its addresses, say.
+unsafe fn claim(t: &ThreadState) {
     let _errno = KeepErrno::new();
-    let slots = SLOTS.load(Ordering::Relaxed);
+    t.session.set(RINGS.session());
+    t.tail_seen.set(0);
+    t.ring.set(FALLBACK);
+    let slots = RINGS.slots();
     let hint = &header().free_hint;
     let from = hint.load(Ordering::Relaxed).min(slots);
     for i in (from..slots).chain(0..from) {
-        let r = ring_header(i);
+        let r = RINGS.ring(i);
         if r.state.load(Ordering::Relaxed) == RING_FREE
             && r.state.compare_exchange(RING_FREE, RING_OWNED, Ordering::Acquire, Ordering::Relaxed).is_ok()
         {
+            let Some(data) = RINGS.data(i) else {
+                r.state.store(RING_FREE, Ordering::Release);
+                return;
+            };
             // Past this ring, unless memlive freed one below meanwhile, or
             // another thread moved it.
             let _ = hint.compare_exchange(from, i + 1, Ordering::Relaxed, Ordering::Relaxed);
-            r.tid.store(tid, Ordering::Relaxed);
+            r.tid.store(t.tid.get(), Ordering::Relaxed);
             r.pid.store(PID.load(Ordering::Relaxed), Ordering::Relaxed);
             header().slots_used.fetch_max(i + 1, Ordering::Relaxed);
             // Have the ring given back when the thread exits. Keys below 32
             // live inside glibc's thread descriptor: this does not allocate.
             libc::pthread_setspecific(KEY.load(Ordering::Relaxed), (i as usize + 1) as *const c_void);
-            return i + 1;
+            t.data.set(data);
+            t.size.set(RINGS.size(i));
+            t.ring.set(i + 1);
+            return;
         }
     }
-    FALLBACK
 }
 
 /// A record and its stack, laid out as it is written; a name or a label
@@ -826,8 +797,9 @@ struct Local {
 
 const _: () = assert!(size_of::<Local>() == 648);
 
-/// Copies `rec` into ring `index` (size `size`), waiting for room or
-/// dropping it according to the policy. Returns how long it waited.
+/// Copies `rec` into ring `r` of session `session`, whose data is the `size`
+/// bytes at `data`, waiting for room or dropping it according to the policy.
+/// Returns how long it waited.
 ///
 /// A record that waited is stamped again when it is written. What it
 /// reports reaches other threads only when the call returns: a block
@@ -843,8 +815,14 @@ const _: () = assert!(size_of::<Local>() == 648);
 ///
 /// `tail_seen` is the writer's copy of the ring's tail, for a ring only
 /// its thread writes; the fallback ring, shared, reads the tail each time.
-unsafe fn write(index: u32, size: u32, rec: &mut Local, tail_seen: Option<&Cell<u64>>) -> u64 {
-    let r = ring_header(index);
+unsafe fn write(
+    r: &RingHeader,
+    data: *mut u8,
+    size: u32,
+    session: u32,
+    rec: &mut Local,
+    tail_seen: Option<&Cell<u64>>,
+) -> u64 {
     let len = rec.h.len as u64;
     let size = size as u64;
     let head = r.head.load(Ordering::Relaxed);
@@ -856,7 +834,7 @@ unsafe fn write(index: u32, size: u32, rec: &mut Local, tail_seen: Option<&Cell<
         if used < size / 2 && used + len >= size / 2 {
             wake_reader();
         }
-        publish(r, index, size, head, len, rec);
+        publish(r, data, size, head, len, rec);
         return 0;
     }
     loop {
@@ -882,6 +860,11 @@ unsafe fn write(index: u32, size: u32, rec: &mut Local, tail_seen: Option<&Cell<
         let beat = header().heartbeat_ns.load(Ordering::Relaxed);
         let t = now();
         let still = beat_still_ns(beat, t);
+        // memlive left and attached again meanwhile: this ring is another
+        // thread's by now, and never has room for a head of the old one.
+        if RINGS.session() != session {
+            return if waited_since != 0 { t - waited_since } else { 0 };
+        }
         if DROP_WHEN_FULL.load(Ordering::Relaxed) != 0
             || still >= MEMLIVE_THERE_NS
             || STATE.load(Ordering::Relaxed) != ACTIVE
@@ -919,7 +902,7 @@ unsafe fn write(index: u32, size: u32, rec: &mut Local, tail_seen: Option<&Cell<
     if waited != 0 {
         r.blocked_ns.fetch_add(waited, Ordering::Relaxed);
     }
-    publish(r, index, size, head, len, rec);
+    publish(r, data, size, head, len, rec);
     waited
 }
 
@@ -927,8 +910,7 @@ unsafe fn write(index: u32, size: u32, rec: &mut Local, tail_seen: Option<&Cell<
 /// and then moves the head past it, which hands it to the reader; and wakes
 /// the reader if it sleeps until a record comes.
 #[inline(always)]
-unsafe fn publish(r: &RingHeader, index: u32, size: u64, head: u64, len: u64, rec: &Local) {
-    let data = ring_data(index);
+unsafe fn publish(r: &RingHeader, data: *mut u8, size: u64, head: u64, len: u64, rec: &Local) {
     let at = (head & (size - 1)) as usize;
     let first = (len as usize).min(size as usize - at);
     let src = rec as *const Local as *const u8;
@@ -1007,12 +989,17 @@ unsafe fn thread_gone(tid: u32) -> bool {
 /// checks whether the holder still exists, and takes the lock over if not.
 unsafe fn write_fallback(rec: &mut Local, wait_for_lock: bool) -> u64 {
     let lock = &header().fallback_lock;
-    let slots = SLOTS.load(Ordering::Relaxed);
+    let session = RINGS.session();
+    let r = RINGS.ring(RINGS.slots());
+    let Some(data) = RINGS.data(RINGS.slots()) else {
+        r.lost.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    };
     let me = rec.h.tid.max(1);
     let mut spins = 0u32;
     while let Err(holder) = lock.compare_exchange_weak(0, me, Ordering::Acquire, Ordering::Relaxed) {
         if !wait_for_lock {
-            ring_header(slots).lost.fetch_add(1, Ordering::Relaxed);
+            r.lost.fetch_add(1, Ordering::Relaxed);
             return 0;
         }
         spins = spins.wrapping_add(1);
@@ -1030,7 +1017,7 @@ unsafe fn write_fallback(rec: &mut Local, wait_for_lock: bool) -> u64 {
             core::hint::spin_loop();
         }
     }
-    let waited = write(slots, FALLBACK_BYTES.load(Ordering::Relaxed), rec, None);
+    let waited = write(r, data, RINGS.size(RINGS.slots()), session, rec, None);
     lock.store(0, Ordering::Release);
     waited
 }
@@ -1180,40 +1167,35 @@ impl Call<'_> {
         let t = self.t;
         rec.h.tid = t.tid.get();
         rec.h.pid = PID.load(Ordering::Relaxed);
-        let mut ring = t.ring.get();
-        let session = SESSION.load(Ordering::Relaxed);
+        let ring = t.ring.get();
+        let session = RINGS.session();
         if ring == NO_RING_YET || t.session.get() != session {
-            ring = claim(rec.h.tid);
-            t.ring.set(ring);
-            t.session.set(session);
-            t.tail_seen.set(0);
+            claim(t);
         } else if ring != FALLBACK {
-            let r = ring_header(ring - 1);
+            let r = RINGS.ring(ring - 1);
             if r.head.load(Ordering::Relaxed) != t.head_seen.get() || r.state.load(Ordering::Relaxed) != RING_OWNED {
                 if !another_writer(t, ring - 1) {
                     t.busy.set(false);
                     after_writing();
                     return;
                 }
-                ring = t.ring.get();
                 rec.h.tid = t.tid.get();
                 rec.h.pid = PID.load(Ordering::Relaxed);
             }
         }
-        let index = if ring == FALLBACK { SLOTS.load(Ordering::Relaxed) } else { ring - 1 };
-        let waited = if ring == FALLBACK {
-            write_fallback(rec, true)
-        } else {
-            write(index, layout().size(index), rec, Some(&t.tail_seen))
-        };
-        let r = ring_header(index);
-        if ring == FALLBACK {
+        let (r, waited) = if t.ring.get() == FALLBACK {
+            let r = RINGS.ring(RINGS.slots());
+            let waited = write_fallback(rec, true);
             r.calls.fetch_add(1, Ordering::Relaxed);
+            (r, waited)
         } else {
+            let r = RINGS.ring(t.ring.get() - 1);
+            let waited = write(r, t.data.get(), t.size.get(), session, rec, Some(&t.tail_seen));
             // Only this thread writes its ring's counter: no locked add.
             r.calls.store(r.calls.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
             t.head_seen.set(r.head.load(Ordering::Relaxed));
-        }
+            (r, waited)
+        };
         if self.sample_start != 0 {
             // memlive's heartbeat is looked at as calls are measured (one in
             // `sample_every`), read before the clock (see check_heartbeat).
@@ -1298,15 +1280,14 @@ fn beat_still_ns(beat: u64, now: u64) -> u64 {
 /// whether the call is still recorded.
 #[cold]
 unsafe fn another_writer(t: &ThreadState, index: u32) -> bool {
-    ring_header(index).state.store(RING_BROKEN, Ordering::Release);
+    RINGS.ring(index).state.store(RING_BROKEN, Ordering::Release);
     if libc::getpid() as u32 != PID.load(Ordering::Relaxed) {
         t.fork_ns.set(0);
         after_fork_in_child();
         t.busy.set(true);
         return STATE.load(Ordering::Acquire) == ACTIVE && t.ring.get() != NO_RING_YET;
     }
-    t.ring.set(claim(t.tid.get()));
-    t.tail_seen.set(0);
+    claim(t);
     true
 }
 
@@ -1329,6 +1310,7 @@ unsafe fn record_nested(mut rec: Local) {
     rec.h.nframes = 0;
     rec.h.len = RECORD_HEADER_BYTES as u16;
     write_fallback(&mut rec, false);
+    RINGS.ring(RINGS.slots()).calls.fetch_add(1, Ordering::Relaxed);
     after_writing();
 }
 
@@ -1475,13 +1457,11 @@ unsafe fn free_from(fp: usize, ptr: *mut c_void) {
     })
 }
 
-/// Records the free of `ptr` (with the C library's chunk header, or 0),
-/// before the block is released: until then no other thread can be given
-/// its address, so the free is in its ring before that thread's allocation
-/// is in another.
-/// Records a free of `ptr` (whose chunk header is `chunk`), called by the
-/// function whose frame pointer is `fp`: with its call stack when asked to
-/// (FLAG_FREE_STACKS).
+/// Records the free of `ptr`, called by the function whose frame pointer is
+/// `fp`: with its call stack when asked to (FLAG_FREE_STACKS). `chunk` is the
+/// C library's header before the block, or 0. The record is written before the
+/// block is released: until then no other thread can be given its address, so
+/// the free is in its ring before that thread's allocation is in another.
 unsafe fn record_free(t: &ThreadState, fp: usize, ptr: *mut c_void, chunk: u64) {
     let Some(call) = begin(t) else {
         let mut rec = new_record(kind::FREE, 0, [ptr as u64, chunk, 0]);
@@ -1673,8 +1653,8 @@ fn changes_mappings(k: u32) -> bool {
 /// `brk` goes through `__sbrk`, which keeps the C library's record of the
 /// break up to date. `dlclose` too, or on its first call if it was not
 /// found then.
-const REAL_NAMES: [&core::ffi::CStr; 8] =
-    [c"mmap", c"munmap", c"mprotect", c"pkey_mprotect", c"mremap", c"madvise", c"brk", c"dlclose"];
+const REAL_NAMES: [&core::ffi::CStr; 9] =
+    [c"mmap", c"munmap", c"mprotect", c"pkey_mprotect", c"mremap", c"madvise", c"brk", c"dlclose", c"mlockall"];
 const MMAP: usize = 0;
 const MUNMAP: usize = 1;
 const MPROTECT: usize = 2;
@@ -1683,7 +1663,8 @@ const MREMAP: usize = 4;
 const MADVISE: usize = 5;
 const BRK: usize = 6;
 const DLCLOSE: usize = 7;
-static REAL: [AtomicUsize; 8] = [const { AtomicUsize::new(0) }; 8];
+const MLOCKALL: usize = 8;
+static REAL: [AtomicUsize; REAL_NAMES.len()] = [const { AtomicUsize::new(0) }; REAL_NAMES.len()];
 
 unsafe fn find_real_functions() {
     for (i, name) in REAL_NAMES.iter().enumerate() {
@@ -1745,6 +1726,7 @@ type ProtectFn = unsafe extern "C" fn(*mut c_void, usize, c_int) -> c_int;
 type PkeyProtectFn = unsafe extern "C" fn(*mut c_void, usize, c_int, c_int) -> c_int;
 type MremapFn = unsafe extern "C" fn(*mut c_void, usize, usize, c_int, ...) -> *mut c_void;
 type BrkFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+type LockFn = unsafe extern "C" fn(c_int) -> c_int;
 
 #[inline(always)]
 unsafe fn mmap_impl(
@@ -1952,7 +1934,24 @@ pub unsafe extern "C" fn sbrk(increment: libc::intptr_t) -> *mut c_void {
     old
 }
 
-// ----- loaded into a running program -------------------
+/// mlockall: with its own memory, the program locks what the agent has mapped
+/// of the rings. The agent unlocks that again (see module `rings`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mlockall(flags: c_int) -> c_int {
+    let r = match real(MLOCKALL) {
+        // SAFETY: the C library's mlockall has this signature.
+        Some(f) => core::mem::transmute::<usize, LockFn>(f)(flags),
+        None => sys(libc::SYS_mlockall, [flags as u64, 0, 0, 0, 0, 0]) as c_int,
+    };
+    if r == 0 && flags & libc::MCL_CURRENT != 0 && RINGS.mapped() {
+        let _errno = KeepErrno::new();
+        RINGS.unlock();
+        // The kernel has made the rings' pages, which an agent that has stopped
+        // had given back.
+        released_meanwhile();
+    }
+    r
+}
 
 // ----- libraries closed ----------------------------------------------------------
 
@@ -1962,7 +1961,7 @@ pub unsafe extern "C" fn sbrk(increment: libc::intptr_t) -> *mut c_void {
 /// when the agent is loaded (or now, if a library closed earlier); loaded
 /// into a running program, the agent takes the program's slots of dlclose
 /// too (module `got`), and passes the calls on to what they were bound to
-/// ([`look_up_dlclose_in_program`]).
+/// ([`look_up_in_program`]).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dlclose(handle: *mut c_void) -> c_int {
     let next = match real(DLCLOSE) {
@@ -1985,45 +1984,52 @@ pub unsafe extern "C" fn dlclose(handle: *mut c_void) -> c_int {
 }
 
 /// Loaded into a running program, the agent passes the program's calls of
-/// dlclose on to the definition they were bound to, found as
+/// dlclose and mlockall on to the definitions they were bound to, found as
 /// `next::look_up_in_program` finds the malloc family's. `RTLD_NEXT` from a
-/// library opened late would give the C library's dlclose, past a library that
-/// interposes it, whose own bookkeeping would then miss every call the program
+/// library opened late would give the C library's, past a library that
+/// interposes one, whose own bookkeeping would then miss every call the program
 /// made through the agent. Called before the program's calls can reach the
 /// agent, and before it points any symbol at itself.
-unsafe fn look_up_dlclose_in_program() {
-    let f = got::definition(c"dlclose");
-    if f != 0 {
-        REAL[DLCLOSE].store(f, Ordering::Release);
+unsafe fn look_up_in_program() {
+    for i in [DLCLOSE, MLOCKALL] {
+        let f = got::definition(REAL_NAMES[i]);
+        if f != 0 {
+            REAL[i].store(f, Ordering::Release);
+        }
     }
 }
+
+// ----- loaded into a running program -------------------
 
 /// memlive, as root, loaded the agent into the running program and calls
 /// this from one of its threads: the agent is set up from the memory file
 /// of its rings, which the program made and memlive initialized, and the
 /// program's global offset tables are pointed at it. `told` says where that
 /// file is, and the library, for the programs that this one executes, as
-/// [`environment::place`] reads it. Returns how many slots were written, -1 if
-/// the agent could not start, or -2 if it runs for another memlive.
+/// [`environment::place`] reads it. `now` is the time by memlive's clock. Returns
+/// how many slots were written, -1 if the agent could not start, -2 if it runs for
+/// another memlive, or -3 if another thread is just stopping it.
 ///
 /// The library may have been loaded before, by a memlive that detached
 /// or died since: it stays in the program, and `dlopen` of the path it was opened
 /// by gives it back, stopped (`INERT`). It starts anew then, a new session to
-/// the new rings.
+/// the new rings. It can also not have stopped yet: it finds out that memlive is
+/// gone at the program's next call, and the program made none ([`stop_if_left`]).
 ///
 /// It may also be the one that the program was started with. Every call of the
 /// program's allocator arrives here then, and the functions that the agent stands
 /// in for are the ones it knows from the start. Only the slots of functions that a
 /// preloaded agent does not define, exec's among them, are to be written.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn memlive_agent_attach(told: *const c_char) -> c_int {
+pub unsafe extern "C" fn memlive_agent_attach(told: *const c_char, now: u64) -> c_int {
+    stop_if_left(now);
     // Loaded with dlopen, the agent found no descriptor in the
     // environment and stayed off; or it stopped, in an earlier session.
     if STATE.compare_exchange(OFF, STARTING, Ordering::Acquire, Ordering::Relaxed).is_err()
         && STATE.compare_exchange(UNINIT, STARTING, Ordering::Acquire, Ordering::Relaxed).is_err()
         && STATE.compare_exchange(INERT, STARTING, Ordering::Acquire, Ordering::Relaxed).is_err()
     {
-        return -2;
+        return if STATE.load(Ordering::Acquire) == STOPPING { -3 } else { -2 };
     }
     let (start, end) = got::loader_code();
     LOADER_START.store(start, Ordering::Relaxed);
@@ -2032,9 +2038,9 @@ pub unsafe extern "C" fn memlive_agent_attach(told: *const c_char) -> c_int {
     if !preloaded {
         next::look_up_in_program();
         cxx::look_up_in_program();
-        look_up_dlclose_in_program();
+        look_up_in_program();
     }
-    let ok = environment::attached(told).is_some_and(|place| setup_fd(place.inherited));
+    let ok = environment::attached(told).is_some_and(|place| setup_fd(place.inherited, true));
     STATE.store(if ok { ACTIVE } else { OFF }, Ordering::Release);
     if !ok {
         environment::forget_kept();
@@ -2050,6 +2056,20 @@ pub unsafe extern "C" fn memlive_agent_attach(told: *const c_char) -> c_int {
         stop(false);
     }
     slots as c_int
+}
+
+/// Stops the agent if it records for a memlive that is gone, by the time `now` of
+/// the memlive that attaches. The heartbeat is a time of the same clock.
+unsafe fn stop_if_left(now: u64) {
+    if STATE.load(Ordering::Acquire) != ACTIVE {
+        return;
+    }
+    let h = header();
+    if h.detached.load(Ordering::Relaxed) != 0 {
+        stop(false);
+    } else if exit::memlive_ended() || now.saturating_sub(h.heartbeat_ns.load(Ordering::Relaxed)) > SILENT_NS {
+        stop(true);
+    }
 }
 
 /// memlive detaches: the program's slots get their old values back, and no
@@ -2088,76 +2108,37 @@ unsafe fn stop(silent: bool) -> usize {
     if silent {
         summarize();
     }
+    let session = RINGS.session();
     STATE.store(INERT, Ordering::Release);
-    release();
+    RINGS.release(session);
     restored
 }
 
 /// Leaves in the header, for a memlive that comes back, what goes with the
-/// rings' pages: the records written and never read, and the rings' counts
-/// of records dropped for want of room; then says that the agent stopped by
-/// itself. A call in progress in another thread at this moment may add a
+/// rings' pages: how many records were written and never read, and the rings'
+/// counts of records dropped for want of room; then says that the agent stopped
+/// by itself. A call in progress in another thread at this moment may add a
 /// record that is not counted (at most one per thread).
 #[cold]
 unsafe fn summarize() {
     let h = header();
-    let slots = SLOTS.load(Ordering::Relaxed);
+    let slots = RINGS.slots();
     let used = h.slots_used.load(Ordering::Acquire).min(slots);
     let (mut unread, mut lost) = (0u64, 0u64);
     for i in (0..used).chain(core::iter::once(slots)) {
-        let r = ring_header(i);
+        let r = RINGS.ring(i);
         if i < slots && r.state.load(Ordering::Acquire) == RING_FREE {
             continue;
         }
-        lost += r.lost.load(Ordering::Relaxed);
-        unread += unread_records(i, r);
+        let dropped = r.lost.load(Ordering::Relaxed);
+        let written = r.calls.load(Ordering::Relaxed).saturating_sub(dropped);
+        lost += dropped;
+        unread += written.saturating_sub(r.read.load(Ordering::Relaxed));
     }
     h.stopped_ns.store(now(), Ordering::Relaxed);
     h.unread.store(unread, Ordering::Relaxed);
     h.ring_lost.store(lost, Ordering::Relaxed);
     let _ = h.detached.compare_exchange(0, SILENT, Ordering::Release, Ordering::Relaxed);
-}
-
-/// How many records ring `i` holds that memlive has not read: from its tail
-/// to its head, by their lengths. A record's length, its first two bytes,
-/// never wraps: records are multiples of 8 bytes, in rings whose size is a
-/// power of two.
-unsafe fn unread_records(i: u32, r: &RingHeader) -> u64 {
-    let size = layout().size(i) as u64;
-    let head = r.head.load(Ordering::Acquire);
-    let mut at = r.tail.load(Ordering::Acquire);
-    if head < at || head - at > size {
-        return 0;
-    }
-    let data = ring_data(i);
-    let mut n = 0;
-    while at < head {
-        let len = core::ptr::read_unaligned(data.add((at & (size - 1)) as usize) as *const u16) as u64;
-        if len < RECORD_HEADER_BYTES as u64 || !len.is_multiple_of(8) {
-            break;
-        }
-        at += len;
-        n += 1;
-    }
-    n
-}
-
-/// Gives the pages of the shared memory back. Those of the rings are
-/// punched out of the file, for every process that maps it; the first page,
-/// with the header, which keeps the stop word and the summary for an
-/// memlive that comes back, is only dropped from this process's mapping.
-/// The mapping itself stays: a thread still inside a call may write into
-/// it, and then gives back what that brought back (see [`after_writing`]).
-#[cold]
-unsafe fn release() {
-    let page = libc::sysconf(libc::_SC_PAGESIZE).max(4096) as usize;
-    let base = BASE.load(Ordering::Relaxed);
-    let len = layout().total_bytes();
-    // The system calls themselves: the C library's madvise is the agent's.
-    if len > page {
-        sys(libc::SYS_madvise, [(base + page) as u64, (len - page) as u64, libc::MADV_REMOVE as u64, 0, 0, 0]);
-    }
-    sys(libc::SYS_madvise, [base as u64, page as u64, libc::MADV_DONTNEED as u64, 0, 0, 0]);
 }
 
 /// After a call's last access to the shared memory: if the agent stopped
@@ -2179,8 +2160,11 @@ fn after_writing() {
 #[cold]
 unsafe fn released_meanwhile() {
     let _errno = KeepErrno::new();
+    // The session first: if memlive attaches from here on, it is over.
+    let session = RINGS.session();
+    core::sync::atomic::fence(Ordering::SeqCst);
     if STATE.load(Ordering::Acquire) == INERT {
-        release();
+        RINGS.release(session);
     }
 }
 
@@ -2195,7 +2179,7 @@ fn recording() -> bool {
 /// with the program's own functions, untraced, and memlive reports a rise as a
 /// loss. Called from `got` while the memory is mapped.
 pub(crate) fn set_skipped_slots(n: u32) {
-    if BASE.load(Ordering::Relaxed) != 0 {
+    if RINGS.mapped() {
         header().skipped_slots.store(n, Ordering::Relaxed);
     }
 }
@@ -2205,7 +2189,7 @@ pub(crate) fn set_skipped_slots(n: u32) {
 /// they keep: calls through them are not traced, and memlive warns of a
 /// rise. Called from `got` while the memory is mapped.
 pub(crate) fn set_foreign_slots(n: u32) {
-    if BASE.load(Ordering::Relaxed) != 0 {
+    if RINGS.mapped() {
         header().foreign_slots.store(n, Ordering::Relaxed);
     }
 }

@@ -517,7 +517,8 @@ const STAND_IN: &str = "MLV_INJECT_STAND_IN";
 /// said ("failed ERROR"), and the stand-in then waits to be killed, as
 /// memlive goes on after a load that failed. `MLV_INJECT_DEADLINE_MS` sets
 /// how long an injected call may run before it is left to finish by itself
-/// (ten seconds otherwise). Does nothing otherwise.
+/// (ten seconds otherwise). With "+scan" it would copy the program's memory at
+/// its exit, as memlive does. Does nothing otherwise.
 #[test]
 fn stand_in_for_memlive() {
     let Ok(what) = std::env::var(STAND_IN) else { return };
@@ -527,6 +528,10 @@ fn stand_in_for_memlive() {
         None => (mode, false),
     };
     let (mode, stay) = match mode.strip_suffix("+stay") {
+        Some(mode) => (mode, true),
+        None => (mode, false),
+    };
+    let (mode, exit_scan) = match mode.strip_suffix("+scan") {
         Some(mode) => (mode, true),
         None => (mode, false),
     };
@@ -544,7 +549,7 @@ fn stand_in_for_memlive() {
         if let Some(ms) = std::env::var("MLV_INJECT_DEADLINE_MS").ok().and_then(|v| v.parse().ok()) {
             mlv_proc::inject::call_deadline(Duration::from_millis(ms));
         }
-        let loaded = Agent::inject(pid, &AgentConfig::default());
+        let loaded = Agent::inject(pid, &AgentConfig { exit_scan, ..AgentConfig::default() });
         if stay && let Err(e) = &loaded {
             println!("failed {e:#}");
             loop {
@@ -635,9 +640,9 @@ fn pair_ns(lines: &Receiver<String>, n: usize) -> f64 {
 }
 
 /// What the agent's rings hold in process `pid`: the resident size of their
-/// mappings there, in kB (smaps), and the bytes their memory files hold
-/// (the files' blocks, through `map_files`, as root).
-fn rings_held(pid: u32) -> (u64, u64) {
+/// mappings there, in kB (smaps), the bytes their memory files hold (the
+/// files' blocks, through `map_files`, as root), and how many files they are.
+fn rings_held(pid: u32) -> (u64, u64, u64) {
     use std::os::unix::fs::MetadataExt;
     let smaps = std::fs::read_to_string(format!("/proc/{pid}/smaps")).expect("reading smaps");
     let (mut rss, mut files) = (0, std::collections::HashMap::new());
@@ -652,7 +657,7 @@ fn rings_held(pid: u32) -> (u64, u64) {
         let m = std::fs::metadata(format!("/proc/{pid}/map_files/{range}")).expect("the mapped file");
         files.insert(m.ino(), m.blocks() * 512);
     }
-    (rss, files.values().sum())
+    (rss, files.values().sum(), files.len() as u64)
 }
 
 /// Whether process `pid` runs (neither gone nor a zombie). The stat file is
@@ -732,12 +737,7 @@ fn kill_and_wait(helper: &mut Reap, pid: u32, page: u64) -> f64 {
     helper.0.wait().unwrap();
     let killed = Instant::now();
     loop {
-        let (rss, bytes) = rings_held(pid);
-        let files = std::fs::read_to_string(format!("/proc/{pid}/maps"))
-            .unwrap()
-            .lines()
-            .filter(|l| l.contains("memlive-agent-rings"))
-            .count() as u64;
+        let (rss, bytes, files) = rings_held(pid);
         if rss == 0 && bytes <= files * page {
             return killed.elapsed().as_secs_f64();
         }
@@ -747,6 +747,112 @@ fn kill_and_wait(helper: &mut Reap, pid: u32, page: u64) -> f64 {
         );
         assert!(runs(pid), "the program ended");
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The bytes of addresses that process `pid` has mapped.
+fn addresses_of(pid: u32) -> u64 {
+    let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).expect("reading statm");
+    statm.split(' ').next().unwrap().parse::<u64>().unwrap() * 4096
+}
+
+/// memlive attaches to a program that lives long many times. The program gives up
+/// addresses for the rings once: they stay mapped when memlive leaves, since a
+/// thread can still be about to write there.
+#[test]
+fn a_program_gives_up_addresses_for_one_session() {
+    if !able() {
+        return;
+    }
+    let Some(exe) = build("churn", CHURN) else {
+        return skip(Need::Gcc, "gcc could not build the program");
+    };
+    let (child, _stdin, lines) = spawn(Command::new(&exe));
+    let pid = child.0.id();
+    let _ = pair_ns(&lines, 1);
+    let mut sizes = vec![addresses_of(pid)];
+    for session in 0..8 {
+        let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent");
+        let (tx, rx) = mlv_core::pipeline();
+        let reader = agent.start(pid, tx, mlv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
+        let events = std::thread::spawn(move || rx.into_iter().map(|m| allocs_in(&m)).sum::<usize>());
+        let _ = pair_ns(&lines, 1);
+        drop(reader);
+        let recorded = events.join().unwrap();
+        assert!(recorded > 1000, "{recorded} allocations recorded in session {session}");
+        assert!(runs(pid), "the program ended");
+        sizes.push(addresses_of(pid));
+    }
+    let mib: Vec<u64> = sizes.iter().map(|s| s >> 20).collect();
+    eprintln!("MiB of addresses before the first session and after each: {mib:?}");
+    assert!(sizes[1] < sizes[0] + (32 << 20), "{mib:?}");
+    assert!(sizes[8] < sizes[1] + (1 << 20), "{mib:?}");
+}
+
+/// The allocations in a message.
+fn allocs_in(m: &Message) -> usize {
+    match m {
+        Message::Events(events) => events.iter().filter(|e| matches!(e.body, Body::Alloc { .. })).count(),
+        _ => 0,
+    }
+}
+
+/// Allocates a block at each line of its input, and rests in between.
+const AT_REST: &str = r#"
+#include <stdio.h>
+#include <stdlib.h>
+int main(void) {
+    char line[16];
+    puts("ready");
+    fflush(stdout);
+    while (fgets(line, sizeof line, stdin)) {
+        void *volatile p = malloc(100);
+        free(p);
+        puts("allocated");
+        fflush(stdout);
+    }
+    return 0;
+}
+"#;
+
+/// The agent finds out at the program's next call that memlive was killed. A
+/// program at rest makes none, and another memlive attaches to it all the same: at
+/// once if the first would have copied the program's memory at its exit, whose
+/// end the kernel tells then, and else when its heartbeat has stood still for
+/// five seconds.
+#[test]
+fn memlive_attaches_to_a_program_after_one_that_was_killed() {
+    if !able() {
+        return;
+    }
+    let Some(exe) = build("at-rest", AT_REST) else {
+        return skip(Need::Gcc, "gcc could not build the program");
+    };
+    for (mode, wait) in [("inject+scan", 0), ("inject", 6)] {
+        let (child, mut stdin, lines) = spawn(Command::new(&exe));
+        let pid = child.0.id();
+        assert_eq!(next_line(&lines), "ready");
+        let (helper, said) = stand_in(&format!("{mode} {pid}"));
+        wait_for(&said, "ready");
+        stdin.write_all(b"\n").unwrap();
+        assert_eq!(next_line(&lines), "allocated");
+        drop(helper);
+        let load = || Agent::inject(pid, &AgentConfig::default());
+        if wait != 0 {
+            let why = load().err().map(|e| format!("{e:#}")).expect("the other memlive may still be there");
+            assert!(why.contains("another memlive traces the program"), "{why}");
+            std::thread::sleep(Duration::from_secs(wait));
+        }
+        let agent = load().unwrap_or_else(|e| panic!("{mode}: loading the agent: {e:#}"));
+        let (tx, rx) = mlv_core::pipeline();
+        let reader = agent.start(pid, tx, mlv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
+        stdin.write_all(b"\n").unwrap();
+        assert_eq!(next_line(&lines), "allocated");
+        std::thread::sleep(Duration::from_millis(200));
+        let events = std::thread::spawn(move || rx.into_iter().map(|m| allocs_in(&m)).sum::<usize>());
+        drop(reader);
+        assert!(events.join().unwrap() > 0, "{mode}: the second memlive records nothing");
+        assert!(runs(pid), "the program ended");
     }
 }
 
@@ -2125,8 +2231,8 @@ fn rings_left_out_of_dumps(smaps: &str) -> (bool, usize) {
 /// The rings are left out of core dumps, in the program and in memlive
 /// (`MADV_DONTDUMP`, which `/proc/PID/smaps` shows as `dd`): a dump takes a
 /// shared memory file for anonymous shared memory, which it dumps by
-/// default, and makes every page of it that it reads, and the rings are
-/// 132 MiB, mostly never touched.
+/// default, and makes every page of it that it reads. Most pages of the
+/// rings are never touched otherwise.
 #[test]
 fn the_rings_are_left_out_of_core_dumps() {
     if !able() {

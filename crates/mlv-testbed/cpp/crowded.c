@@ -41,7 +41,7 @@ static const char *where(void) {
     struct header *h = (struct header *)base;
     const char *found = "fallback";
     for (uint32_t i = 0; i < h->slots; i++) {
-        struct ring *r = ring_at(base, layout_of(h), i);
+        struct ring *r = ring_at(base, i);
         if (__atomic_load_n(&r->pid, __ATOMIC_RELAXED) == (uint32_t)getpid() &&
             __atomic_load_n(&r->state, __ATOMIC_ACQUIRE) == RING_OWNED)
             found = "own";

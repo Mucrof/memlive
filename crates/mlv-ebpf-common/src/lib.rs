@@ -552,12 +552,13 @@ mod user {
 /// launched program with LD_PRELOAD) and memlive.
 ///
 /// memlive creates a memory file (memfd) and tells the program where it is
-/// ([`Place`](agent::Place)). The file holds a [`Header`](agent::Header),
-/// then [`Header::slots`](agent::Header::slots) per-thread rings, then one
-/// shared fallback ring. Each ring is a [`RingHeader`](agent::RingHeader)
-/// followed by its bytes. The first rings are large and the others small
-/// ([`Layout`](agent::Layout)): a program's first threads get room for bursts,
-/// and thousands of threads still fit in a few hundred MiB.
+/// ([`Place`](agent::Place)). The file holds a [`Header`](agent::Header), the
+/// header of each ring ([`RingHeader`](agent::RingHeader)), and then the bytes
+/// of the rings ([`Layout`](agent::Layout)): the shared fallback ring's, and
+/// those of [`Header::slots`](agent::Header::slots) per-thread rings. The first
+/// rings are large and the others small: a program's first threads get room for
+/// bursts, and thousands of threads still fit in a few hundred MiB. The program
+/// maps the bytes of a ring only once a thread takes it.
 ///
 /// A thread claims a ring of its own on its first allocator call and gives
 /// it back when it exits. Only that thread writes into the ring and only
@@ -607,7 +608,10 @@ pub mod agent {
     /// - 17: the places where a program asks, at its exit, for its memory to
     ///   be copied ([`ExitPlace`]), and the thread of memlive's it waits for
     ///   there ([`Header::keeper`]).
-    pub const VERSION: u32 = 17;
+    /// - 18: the rings' headers side by side, and their data after all of them,
+    ///   so that a program maps only the data that it uses ([`Layout`]); and
+    ///   how many records the reader has read ([`RingHeader::read`]).
+    pub const VERSION: u32 = 18;
 
     /// Environment variable that tells the agent where the memory file is: a
     /// [`Place`], a colon, and the agent's library as LD_PRELOAD names it.
@@ -909,8 +913,8 @@ pub mod agent {
     /// Room for the registers a call keeps, on either machine.
     pub const EXIT_REGISTERS: usize = 12;
 
-    /// The control block of a ring, followed by its data. Fields written by
-    /// the reader and by the writer are on separate cache lines.
+    /// The control block of a ring. Fields written by the reader and by the
+    /// writer are on separate cache lines.
     #[repr(C, align(64))]
     pub struct RingHeader {
         /// Bytes written so far (writer).
@@ -918,7 +922,8 @@ pub mod agent {
         pub state: AtomicU32,
         /// The thread that owns the ring.
         pub tid: AtomicU32,
-        /// Allocator calls made by the owning threads.
+        /// Allocator calls made by the owning threads. Each wrote a record, or
+        /// is counted in `lost`.
         pub calls: AtomicU64,
         /// Records that could not be written (full ring with the drop policy).
         pub lost: AtomicU64,
@@ -946,7 +951,11 @@ pub mod agent {
         /// tail moves before a record is handled, since handling it can read
         /// other rings.
         pub handled: AtomicU64,
-        pub _reader_pad: [u32; 10],
+        /// Records read so far (reader). An agent that stops by itself tells from
+        /// it how many were never read: it cannot count those in the ring, whose
+        /// data another process may have mapped, and not this one.
+        pub read: AtomicU64,
+        pub _reader_pad: [u32; 8],
     }
 
     /// Size of [`Header`], rounded up so that rings start on a cache line.
@@ -991,8 +1000,13 @@ pub mod agent {
     pub const RECORD_HEADER_BYTES: usize = core::mem::size_of::<RecordHeader>();
 
     /// Where the rings lie in the memory file, and what each holds: the
-    /// header's sizes, as memlive set them. Ring `slots` is the fallback ring,
-    /// after the others.
+    /// header's sizes, as memlive set them. Ring `slots` is the fallback ring.
+    ///
+    /// The rings' headers follow the file's own, side by side. A program maps
+    /// them all. Their data follows, first the fallback ring's, then that of the
+    /// large rings and of the small ones. A program maps it in chunks, each when
+    /// one of its threads gets a ring there: there are rings for thousands of
+    /// threads, and most programs have a few.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Layout {
         /// Per-thread rings.
@@ -1005,13 +1019,27 @@ pub mod agent {
         pub fallback_bytes: u32,
     }
 
+    /// The largest page of memory a machine may have. The data begins, and is
+    /// mapped, at multiples of it.
+    const LARGEST_PAGE: usize = 64 << 10;
+
+    /// Most chunks that the data is mapped in.
+    pub const MOST_CHUNKS: usize = 512;
+
     impl Layout {
-        /// Where ring `i` starts: its [`RingHeader`], then its data.
-        pub const fn offset(&self, i: u32) -> usize {
-            let large = if i < self.large_rings { i } else { self.large_rings };
-            HEADER_BYTES
-                + large as usize * (RING_HEADER_BYTES + self.ring_bytes as usize)
-                + (i - large) as usize * (RING_HEADER_BYTES + self.small_ring_bytes as usize)
+        /// Where the [`RingHeader`] of ring `i` is, in every layout.
+        pub const fn header(i: u32) -> usize {
+            HEADER_BYTES + i as usize * RING_HEADER_BYTES
+        }
+
+        /// Where the data of the rings begins, and their headers have ended.
+        pub const fn data_start(&self) -> usize {
+            Layout::header(self.slots + 1).next_multiple_of(LARGEST_PAGE)
+        }
+
+        /// Where the data of ring `i` begins.
+        pub const fn data(&self, i: u32) -> usize {
+            self.data_start() + if i == self.slots { 0 } else { self.after_data_start(i) }
         }
 
         /// Bytes of data in ring `i`.
@@ -1025,9 +1053,41 @@ pub mod agent {
             }
         }
 
-        /// Size of the whole memory file.
+        /// Where the data of per-thread ring `i` begins, after
+        /// [`Layout::data_start`]: at a multiple of its size, so that no ring
+        /// lies in two chunks.
+        const fn after_data_start(&self, i: u32) -> usize {
+            let large = if i < self.large_rings { i } else { self.large_rings } as usize;
+            let first = (self.fallback_bytes as usize).next_multiple_of(self.ring_bytes as usize);
+            let end = first + large * self.ring_bytes as usize;
+            if i < self.large_rings {
+                return end;
+            }
+            let small = self.small_ring_bytes as usize;
+            end.next_multiple_of(small) + (i as usize - large) * small
+        }
+
+        /// Bytes of data that a program maps at once: a power of two, as large as
+        /// the largest ring at least.
+        pub const fn chunk_bytes(&self) -> usize {
+            let sizes = [self.fallback_bytes, self.ring_bytes, self.small_ring_bytes];
+            let mut chunk = LARGEST_PAGE;
+            let mut i = 0;
+            while i < sizes.len() {
+                if sizes[i] as usize > chunk {
+                    chunk = sizes[i] as usize;
+                }
+                i += 1;
+            }
+            while self.after_data_start(self.slots) > chunk * MOST_CHUNKS {
+                chunk *= 2;
+            }
+            chunk
+        }
+
+        /// Size of the whole memory file, whose last chunk is a whole one.
         pub const fn total_bytes(&self) -> usize {
-            self.offset(self.slots) + RING_HEADER_BYTES + self.fallback_bytes as usize
+            self.data_start() + self.after_data_start(self.slots).next_multiple_of(self.chunk_bytes())
         }
     }
 

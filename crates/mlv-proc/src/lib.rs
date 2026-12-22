@@ -20,6 +20,7 @@ pub mod inject;
 #[cfg(target_arch = "x86_64")]
 mod interrupted;
 pub mod launch;
+pub mod limits;
 pub mod mapped;
 pub mod memory;
 pub mod pagemap;

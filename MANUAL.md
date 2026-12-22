@@ -799,6 +799,14 @@ when no such shell runs any more. If memlive cannot write to these places, progr
 agent through an open file that they inherit. That fails in programs that Python starts, for
 example, because Python closes such files.
 
+**The memory of the agent.** The agent writes its records into memory that it shares with
+memlive. The program has this memory too, so its RSS is a little larger than without memlive:
+by up to 1 MiB for each of the first 128 threads that allocate, and by up to 64 KiB for every
+other thread. If the program has little memory left, because of a limit (`ulimit -v`, or the
+limit of a container) or because the machine is full, memlive makes these buffers smaller.
+All of them together then take at most 40% of what is left. The program uses the addresses of
+the buffers again when you attach to it another time.
+
 **When you attach as root**, memlive loads the agent into the running program. On our busy
 C++ test program, this costs about 0.21 µs per call. If the program executes another
 program, that one starts with the agent too. Programs where the agent doesn't work are

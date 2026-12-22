@@ -36,10 +36,11 @@ use mlv_core::{Body, Collector, Event, Layer, Layers, Loss, Message, Source};
 use mlv_ebpf_common::agent::{
     ASAN_OPTION, DETACHED, ENV, FLAG_DROP_WHEN_FULL, FLAG_FOLLOW_FORKS, FLAG_FREE_STACKS, FLAG_TRACE_MAPPINGS,
     FLAG_UNWIND, HEADER_BYTES, Header, Layout, MAGIC, MAX_FRAMES, Place, RECORD_HEADER_BYTES, RING_BROKEN, RING_FREE,
-    RING_HEADER_BYTES, RING_RETIRED, RecordHeader, RingHeader, SILENT, SILENT_NS, VERSION,
+    RING_RETIRED, RecordHeader, RingHeader, SILENT, SILENT_NS, VERSION,
 };
 use mlv_ebpf_common::{Record, kind};
 use mlv_proc::inject::{Arg, Thread, copy_fd};
+use mlv_proc::limits;
 
 use crate::grace::Grace;
 use crate::keeper::{Keeper, Places};
@@ -122,6 +123,26 @@ impl Default for AgentConfig {
     }
 }
 
+impl AgentConfig {
+    /// With smaller rings, if the program can have only `room` more bytes. They
+    /// are the program's memory, and those that its threads have written once stay
+    /// so. The large rings together take an eighth of it at most, and all the
+    /// others a quarter.
+    fn within(&self, room: u64) -> AgentConfig {
+        let part = |of: u64, most: u32, least: u32| {
+            let bytes = (room / of).clamp(least.min(most).into(), most.into());
+            // The power of two up to there.
+            1 << bytes.max(1).ilog2()
+        };
+        AgentConfig {
+            ring_bytes: part(1 << 10, self.ring_bytes, 16 << 10),
+            small_ring_bytes: part(1 << 14, self.small_ring_bytes, 4 << 10),
+            fallback_bytes: part(1 << 8, self.fallback_bytes, 16 << 10),
+            ..self.clone()
+        }
+    }
+}
+
 /// The shared memory, mapped into memlive. The program can write all of it:
 /// what memlive reads there never sizes or places a copy, whose bounds come
 /// from memlive's own configuration, kept here.
@@ -163,7 +184,7 @@ impl Shared {
     fn ring(&self, i: u32) -> &RingHeader {
         assert!(i <= self.slots(), "a ring of the memory file");
         // SAFETY: i <= slots, so the ring header lies inside the mapping.
-        unsafe { &*(self.ptr.add(self.layout.offset(i)) as *const RingHeader) }
+        unsafe { &*(self.ptr.add(Layout::header(i)) as *const RingHeader) }
     }
 
     /// The size of ring `i`'s data (the fallback ring is `i == slots`).
@@ -182,7 +203,7 @@ impl Shared {
         // of two of at least MIN_RING_BYTES, more than a record); the writer
         // does not touch bytes between tail and head.
         unsafe {
-            let data = self.ptr.add(self.layout.offset(i) + RING_HEADER_BYTES);
+            let data = self.ptr.add(self.layout.data(i));
             std::ptr::copy_nonoverlapping(data.add(at), out.as_mut_ptr(), first);
             // Most reads do not wrap: no call for an empty piece.
             if first < out.len() {
@@ -265,6 +286,22 @@ pub struct Agent {
     pin: Option<Arc<mlv_proc::target::Pin>>,
 }
 
+/// A thread of the program is stopping the agent there, for a memlive that is
+/// gone. It takes milliseconds.
+#[derive(Debug)]
+struct StillStopping;
+
+impl std::fmt::Display for StillStopping {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the program is still stopping the agent of an earlier memlive (try again in a moment)")
+    }
+}
+
+impl std::error::Error for StillStopping {}
+
+/// How long memlive waits for that, on a busy machine.
+const STOPS_WITHIN: Duration = Duration::from_secs(2);
+
 /// Where the program finds the agent's library.
 enum Library {
     /// On disk (module `library`).
@@ -326,6 +363,8 @@ fn not_made(e: std::io::Error, len: usize) -> anyhow::Error {
 impl Agent {
     pub fn create(cfg: &AgentConfig) -> Result<Agent> {
         check_built_in()?;
+        // The program will have memlive's own limits.
+        let cfg = &cfg.within(limits::room(std::process::id()));
         let [inherited, number] = mlv_proc::launch::high_numbers();
         let library = match Library::on_disk() {
             Some(library) => library,
@@ -425,13 +464,23 @@ impl Agent {
     /// for the load, which lets go of every one as it ends (see
     /// `mlv_proc::inject`).
     pub fn inject(pid: u32, cfg: &AgentConfig) -> Result<Agent> {
-        mlv_proc::inject::on_tracer_thread(|| Agent::load_into(pid, cfg))?
+        let from = Instant::now();
+        loop {
+            let agent = mlv_proc::inject::on_tracer_thread(|| Agent::load_into(pid, cfg))?;
+            let stopping = agent.as_ref().is_err_and(|e| e.is::<StillStopping>());
+            if !stopping || from.elapsed() > STOPS_WITHIN {
+                return agent;
+            }
+            // The thread that stops it goes on now.
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Loads the agent into running process `pid` (see [`Agent::inject`]),
     /// on the thread made for it.
     fn load_into(pid: u32, cfg: &AgentConfig) -> Result<Agent> {
         check_built_in()?;
+        let cfg = &cfg.within(limits::room(pid).min(limits::room(std::process::id())));
         if defines_malloc(pid) {
             bail!("{OWN_MALLOC}");
         }
@@ -961,8 +1010,14 @@ fn load(
         bail!("the agent loaded into the program has no entry point");
     }
     let told = [agent.told().as_bytes(), b"\0"].concat();
-    match thread.call(entry, &[Arg::Bytes(&told)])? as i64 as i32 {
-        -2 => bail!("another memlive traces the program with its agent already"),
+    let now = Arg::Int(mlv_proc::clock::monotonic_ns());
+    match thread.call(entry, &[Arg::Bytes(&told), now])? as i64 as i32 {
+        -2 => bail!(
+            "another memlive traces the program with its agent already. (If that memlive was just killed, try again \
+             in {} seconds)",
+            SILENT_NS / 1_000_000_000
+        ),
+        -3 => return Err(StillStopping.into()),
         ..0 => bail!("the agent did not start in the program"),
         // The agent has stopped again, its descriptors left to the caller
         // to close.
@@ -1322,6 +1377,11 @@ fn wake_writer(r: &RingHeader) {
         // mapping; waking no one is harmless.
         unsafe { libc::syscall(libc::SYS_futex, r.waiting.as_ptr(), libc::FUTEX_WAKE, i32::MAX) };
     }
+}
+
+/// Counts `n` records of ring `r` as read. Only the reader writes the counter.
+fn count_read(r: &RingHeader, n: u64) {
+    r.read.store(r.read.load(Ordering::Relaxed).wrapping_add(n), Ordering::Relaxed);
 }
 
 /// Whether ring `i` (not the fallback ring) was stopped by the agent for
@@ -2053,7 +2113,8 @@ impl Reader {
         if let Some(p) = self.procs.get_mut(&r.pid.load(Ordering::Relaxed)) {
             p.retired.add_ring(r);
         }
-        for c in [&r.calls, &r.lost, &r.sampled, &r.sampled_ns, &r.blocked_ns, &r.head, &r.tail, &r.handled] {
+        let counts = [&r.calls, &r.lost, &r.sampled, &r.sampled_ns, &r.blocked_ns, &r.read];
+        for c in counts.into_iter().chain([&r.head, &r.tail, &r.handled]) {
             c.store(0, Ordering::Relaxed);
         }
         r.tid.store(0, Ordering::Relaxed);
@@ -2132,6 +2193,7 @@ impl Reader {
             // The record is consumed before it is translated: translating
             // may read other rings (see `adopt` and `image`).
             r.tail.store(tail + len as u64, Ordering::Release);
+            count_read(r, 1);
             for (k, f) in stack[..frames].iter_mut().enumerate() {
                 let at = RECORD_HEADER_BYTES + k * 8;
                 *f = u64::from_ne_bytes(raw[at..at + 8].try_into().expect("8 bytes"));
@@ -2186,6 +2248,7 @@ impl Reader {
             }
         }
         r.tail.store(head, Ordering::Release);
+        count_read(r, lost);
         r.handled.store(head, Ordering::Release);
         wake_writer(r);
         self.lose(r.pid.load(Ordering::Relaxed), Loss::AgentBroken, lost.max(1));
@@ -2820,6 +2883,28 @@ pub fn self_test() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A program in a container of 256 MiB, or one that can have no more
+    /// addresses than that, keeps most of them.
+    #[test]
+    fn rings_leave_a_program_its_memory() {
+        let most = AgentConfig::default();
+        let sizes = |room: u64| {
+            let c = most.within(room);
+            [c.ring_bytes, c.small_ring_bytes, c.fallback_bytes]
+        };
+        assert_eq!(sizes(u64::MAX), [most.ring_bytes, most.small_ring_bytes, most.fallback_bytes]);
+        assert_eq!(sizes(256 << 20), [256 << 10, 16 << 10, 1 << 20]);
+        assert_eq!(sizes(0), [16 << 10, 4 << 10, 16 << 10]);
+        for room in [64 << 20, 100 << 20, 700 << 20, 1 << 30] {
+            let [large, small, fallback] = sizes(room).map(u64::from);
+            let (large_rings, slots) = (u64::from(most.large_rings), u64::from(most.slots));
+            let all = large * large_rings + small * (slots - large_rings) + fallback;
+            assert!(all < room * 2 / 5, "{all} of {room}");
+        }
+        let least = AgentConfig { ring_bytes: 4096, small_ring_bytes: 1024, ..most.clone() }.within(0);
+        assert_eq!((least.ring_bytes, least.small_ring_bytes), (4096, 1024), "never larger than asked for");
+    }
 
     /// Readings of mappings at programs' starts take a tenth of the reader's
     /// time at most: a tenth of a second at once, then as much as a tenth of
