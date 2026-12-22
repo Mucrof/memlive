@@ -294,8 +294,11 @@ fn heap_image(l: &Layout, seed: u64, scattered: bool) -> Image {
         }
         free.extend(unsorted);
     }
-    for (i, &(head, _)) in cache.iter().enumerate() {
+    for (i, &(head, holds)) in cache.iter().enumerate() {
         mem.put_u64(tc + 16 + l.tcache_entries as u64 + 8 * i as u64, head);
+        // Out of 7, as malloc's parameters say.
+        let counter = if l.counts_free_slots { 7 - holds } else { holds };
+        mem.put(tc + 16 + 2 * i as u64, &(counter as u16).to_le_bytes());
     }
     par(&mem, l, data + 0x1000, b);
     // The blocks mapped on their own now, and the most there were.

@@ -27,12 +27,15 @@ pub struct Layout {
     pub(super) state_next: usize,
     /// Where the fast bins are (glibc before 2.43).
     pub(super) state_fastbins: Option<usize>,
-    /// The thread's cache structure: `uint16_t num_slots[BINS]` then the
-    /// list heads, in a chunk of `tcache_struct_chunk` bytes.
+    /// The thread's cache structure: a counter of two bytes for each list, then
+    /// the list heads, in a chunk of `tcache_struct_chunk` bytes.
     pub(super) tcache_bins: usize,
     pub(super) tcache_entries: usize,
     pub(super) tcache_struct_bytes: usize,
     pub(super) tcache_struct_chunk: u64,
+    /// The counters say how many more blocks each list takes (glibc 2.42 and
+    /// later), not how many it holds.
+    pub(super) counts_free_slots: bool,
     /// List links are masked (glibc 2.32 and later).
     pub(super) safe_linking: bool,
     /// The key that marks a cached chunk is the address of its thread's
@@ -64,6 +67,7 @@ pub(super) const GLIBC_2_43: Layout = Layout {
     tcache_entries: 152,
     tcache_struct_bytes: 760,
     tcache_struct_chunk: 0x300,
+    counts_free_slots: true,
     safe_linking: true,
     key_is_struct: false,
     par_size: 144,
@@ -85,6 +89,7 @@ pub(super) const GLIBC_2_35: Layout = Layout {
     tcache_entries: 128,
     tcache_struct_bytes: 640,
     tcache_struct_chunk: 0x290,
+    counts_free_slots: false,
     safe_linking: true,
     key_is_struct: false,
     par_size: 136,
@@ -99,6 +104,7 @@ const GLIBC_2_42: Layout = Layout {
     tcache_entries: GLIBC_2_43.tcache_entries,
     tcache_struct_bytes: GLIBC_2_43.tcache_struct_bytes,
     tcache_struct_chunk: GLIBC_2_43.tcache_struct_chunk,
+    counts_free_slots: true,
     ..GLIBC_2_35
 };
 

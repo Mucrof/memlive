@@ -8,7 +8,7 @@ use mlv_core::vma::Vma;
 use mlv_core::walk::{BinTally, Chunk, DOES_NOT_FIT, HeapWalk, WalkedArena, WalkedCache};
 
 use crate::heapwalk::arenas::{
-    Arenas, anonymous_areas, brk_heap, is_main, read_cache, struct_sized, tcache_bin, tls_offsets, tls_words,
+    Arenas, CacheList, anonymous_areas, brk_heap, is_main, read_cache, struct_sized, tcache_bin, tls_offsets, tls_words,
 };
 use crate::heapwalk::chunks::{
     ChunkSet, Chunks, End, FAST, FINGERPRINT_AT, Raw, SURE, Seg, chunk_end, fingerprint, next_part, segment_below,
@@ -497,7 +497,7 @@ pub(super) fn walk_arenas(
     let arena_of: HashMap<u64, usize> = out.arenas.iter().enumerate().map(|(i, a)| (a.state, i)).collect();
     let ([struct_at, state_at], looked, unreadable) =
         tls_offsets(w, maps, threads, [&names_struct, &|v| arena_of.contains_key(&v)]);
-    let mut structs: HashMap<u64, Vec<(usize, u64)>> = HashMap::new();
+    let mut structs: HashMap<u64, Vec<CacheList>> = HashMap::new();
     let mut owner: HashMap<u64, u32> = HashMap::new();
     let mut keys: HashMap<u64, u32> = HashMap::new();
     let mut key_reads = 0;
@@ -584,16 +584,27 @@ pub(super) fn walk_arenas(
     // Which cache each cached chunk is in: follow the masked chains, whose
     // links lead from block to block.
     let mut cached_by: HashMap<u64, u32> = HashMap::new();
+    // The chunks in a cache, first those that its lists tell: where a list is as
+    // long as the cache says, and each chunk of the list's size, glibc takes
+    // them all for free, whatever the program wrote over the key in them.
+    let mut cached = ChunkSet::new(raws.len());
     for (block, heads) in &structs {
         let tid = owner.get(block).copied().unwrap_or(0);
-        for &(_, head) in heads {
-            let mut e = head;
+        for list in heads {
+            let (mut e, mut sound, mut along) = (list.first, true, Vec::new());
             while let Some(c) = lists.chunk(w, e.wrapping_sub(CHUNK_HDR), true) {
                 // A chunk met before: only a damaged heap has a loop.
                 if w.budget.late() || cached_by.insert(c.addr, tid).is_some() {
                     break;
                 }
                 e = lists.unmasked(&c);
+                sound &= c.size.is_some_and(|size| tcache_bin(size, l.tcache_bins) == Some(list.bin));
+                along.push(c);
+            }
+            if sound && e == 0 && list.holds(&l, par.as_ref()) == Some(along.len() as u64) {
+                for i in along.iter().filter_map(|c| c.read) {
+                    cached.insert(i);
+                }
             }
         }
     }
@@ -642,7 +653,6 @@ pub(super) fn walk_arenas(
     let (mut unknown_kept, mut unread_kept) = (0, 0);
     // Heap by heap, in the order read, so that the heaps classified in time
     // are the first chunks read, kept, and the others left out.
-    let mut keyed = ChunkSet::new(raws.len());
     let mut classified = 0;
     // A word near the last one read again comes through the window, which
     // then holds those after it; one far from it is read alone, 8 bytes
@@ -656,7 +666,7 @@ pub(super) fn walk_arenas(
                     break 'segs;
                 }
                 let r = &raws[i];
-                if r.top() || !r.in_use() {
+                if r.top() || !r.in_use() || cached.contains(i) {
                     continue;
                 }
                 let print = r.fingerprint();
@@ -670,7 +680,7 @@ pub(super) fn walk_arenas(
                 });
                 match word {
                     Some(Some(k)) if is_key(k) => {
-                        keyed.insert(i);
+                        cached.insert(i);
                     }
                     Some(None) if could_be_cached(i, r) => {
                         unknown.insert(i);
@@ -719,7 +729,7 @@ pub(super) fn walk_arenas(
     // most.
     let mut listed = Met::new(raws.len());
     let mut joined: Option<u64> = None;
-    let mut list = |c: &Listed| {
+    let mut once = |c: &Listed| {
         let first = listed.insert(c);
         if !first {
             joined.get_or_insert(c.addr);
@@ -733,7 +743,7 @@ pub(super) fn walk_arenas(
             while p != s.bin_self(i) && !w.budget.late() {
                 // A list that leads into a part not walked is cut there, unless
                 // that is the rest of a damaged heap.
-                let Some(c) = lists.chunk(w, p, false).filter(&mut list) else { break };
+                let Some(c) = lists.chunk(w, p, false).filter(&mut once) else { break };
                 c.count_in(&mut tally);
                 p = c.link;
             }
@@ -745,7 +755,7 @@ pub(super) fn walk_arenas(
             let mut tally = BinTally::new(j as u16);
             let mut p = head;
             while !w.budget.late()
-                && let Some(c) = lists.chunk(w, p, true).filter(&mut list)
+                && let Some(c) = lists.chunk(w, p, true).filter(&mut once)
             {
                 c.count_in(&mut tally);
                 p = lists.unmasked(&c);
@@ -763,11 +773,11 @@ pub(super) fn walk_arenas(
             continue;
         }
         let mut bins = Vec::new();
-        for &(i, head) in heads {
-            let mut tally = BinTally::new(i as u16);
-            let mut e = head;
+        for list in heads {
+            let mut tally = BinTally::new(list.bin as u16);
+            let mut e = list.first;
             while !w.budget.late()
-                && let Some(c) = lists.chunk(w, e.wrapping_sub(CHUNK_HDR), true).filter(&mut list)
+                && let Some(c) = lists.chunk(w, e.wrapping_sub(CHUNK_HDR), true).filter(&mut once)
             {
                 c.count_in(&mut tally);
                 e = lists.unmasked(&c);
@@ -823,7 +833,7 @@ pub(super) fn walk_arenas(
     out.regions.sort_unstable();
     let keep = segs.get(classified).map_or(raws.len(), |s| s.chunks.start);
     let structs = structs.into_keys().collect();
-    Unfinished { walk: out, damaged, raws, keep, keyed, unknown, mapped, l, structs, owner, cached_by }
+    Unfinished { walk: out, damaged, raws, keep, cached, unknown, mapped, l, structs, owner, cached_by }
 }
 
 /// How many chunks a walk reads at most to follow glibc's lists through memory
@@ -929,10 +939,10 @@ impl Met {
 /// Whether the caches' links are masked (safe-linking), as their chains
 /// say: each list's first chunk links to a cached chunk, or ends the list,
 /// either way or the other. `None` when no chain tells.
-fn masked_links(structs: &HashMap<u64, Vec<(usize, u64)>>, by_addr: &Chunks) -> Option<bool> {
+fn masked_links(structs: &HashMap<u64, Vec<CacheList>>, by_addr: &Chunks) -> Option<bool> {
     let (mut masked, mut plain) = (0u32, 0u32);
     let cached = |e: u64| by_addr.get(e.wrapping_sub(CHUNK_HDR)).is_some_and(|c| c.in_use());
-    for &(_, e) in structs.values().flatten() {
+    for &CacheList { first: e, .. } in structs.values().flatten() {
         let Some(c) = by_addr.get(e.wrapping_sub(CHUNK_HDR)) else { continue };
         let link = c.link;
         masked += (link == e >> 12 || cached((e >> 12) ^ link)) as u32;

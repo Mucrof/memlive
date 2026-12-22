@@ -38,9 +38,11 @@
  * in the order they were made.
  *
  * Prints "block ADDRESS USABLE" for every block still held (as
- * malloc_usable_size says), then "ready", and waits for lines on its
- * input: "trim" calls malloc_trim(0) and prints "trim RSS_BEFORE
- * RSS_AFTER", the program's resident anonymous bytes before and after
+ * malloc_usable_size says), "freed ADDRESS" for one that is in the main
+ * thread's cache, but that it went on writing to after it freed it, then
+ * "ready", and waits for lines on its input: "trim" calls malloc_trim(0) and
+ * prints "trim RSS_BEFORE RSS_AFTER", the program's resident anonymous bytes
+ * before and after
  * (from /proc/self/statm, read without malloc: resident less shared, so
  * that the pages of malloc_trim's own code, which the call may bring in,
  * do not count); "corrupt" damages the heap, in the main arena and in the
@@ -378,6 +380,12 @@ int main(int argc, char **argv) {
         perror("mapping blocks");
         return 1;
     }
+    /* The first word of a freed block leads on to the next one: only what
+     * follows is written over. */
+    char *volatile late = malloc(700);
+    free(late);
+    memset(late + 8, 7, 692);
+    printf("freed %p\n", (void *)late);
     if (first)
         printf("block %p %zu\n", first, malloc_usable_size(first));
     if (most)

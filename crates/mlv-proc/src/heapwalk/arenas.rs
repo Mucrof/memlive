@@ -132,9 +132,31 @@ pub(super) fn struct_sized(size: u64, l: &Layout) -> bool {
     size == l.tcache_struct_chunk || size == l.tcache_struct_chunk + CHUNK_HDR
 }
 
-/// The list heads of a thread's cache with their bins, and how often each
-/// key was found in their chunks.
-type Heads = (Vec<(usize, u64)>, HashMap<u64, u32>);
+/// A list of free blocks in a thread's cache that is not empty.
+pub(super) struct CacheList {
+    /// Which of the cache's lists.
+    pub(super) bin: usize,
+    /// Its first block.
+    pub(super) first: u64,
+    /// The cache's counter for it: how many blocks it holds or, from glibc 2.42,
+    /// how many more it takes.
+    counter: u16,
+}
+
+impl CacheList {
+    /// How many blocks it holds, as the cache says: `None` where `par`, needed
+    /// from glibc 2.42, is not known.
+    pub(super) fn holds(&self, l: &Layout, par: Option<&MallocParams>) -> Option<u64> {
+        match l.counts_free_slots {
+            true => par?.tcache_count.checked_sub(self.counter as u64),
+            false => Some(self.counter as u64),
+        }
+    }
+}
+
+/// The lists of a thread's cache, and how often each key was found in their
+/// first chunks.
+type Heads = (Vec<CacheList>, HashMap<u64, u32>);
 
 /// Key words read at most in a walk, from the chunks its caches list first
 /// (see [`read_cache`]): one key marks every cached chunk (glibc 2.34 on),
@@ -148,13 +170,12 @@ const KEY_READS: u32 = 256;
 /// memory read, `walked`); each of its list heads that lies in the memory
 /// read starts a chunk of its bin's size that looks in use. A head
 /// elsewhere is kept as it is: its chunks are not in the walk, but its key
-/// word is read all the same. Returns the list heads with their bins, and
-/// how often each key was found, read at [`KEY_READS`] heads at most across
-/// the walk (`key_reads`); `None` when no chunk of a structure's size is
-/// there, outside the memory read (the C library's own empty structure,
-/// which a thread names while caches are turned off); and why, when a
-/// structure there cannot be taken. Each head counts as a unit of the
-/// walk's work.
+/// word is read all the same. Returns the lists, and how often each key was
+/// found, read at [`KEY_READS`] heads at most across the walk (`key_reads`);
+/// `None` when no chunk of a structure's size is there, outside the memory
+/// read (the C library's own empty structure, which a thread names while
+/// caches are turned off); and why, when a structure there cannot be taken.
+/// Each head counts as a unit of the walk's work.
 pub(super) fn read_cache(
     w: &mut Window,
     block: u64,
@@ -177,7 +198,7 @@ pub(super) fn read_cache(
     if !in_walk && !struct_sized(word(&b, 0) & !SIZE_BITS, l) {
         return Ok(None);
     }
-    let mut heads = Vec::new();
+    let mut lists = Vec::new();
     let mut keys: HashMap<u64, u32> = HashMap::new();
     for i in 0..l.tcache_bins {
         let e = word(&b, 8 + l.tcache_entries + 8 * i);
@@ -203,9 +224,11 @@ pub(super) fn read_cache(
                 *keys.entry(key).or_default() += 1;
             }
         }
-        heads.push((i, e));
+        // The counters, two bytes each, come before the lists.
+        let counter = u16::from_le_bytes([b[8 + 2 * i], b[9 + 2 * i]]);
+        lists.push(CacheList { bin: i, first: e, counter });
     }
-    Ok(Some((heads, keys)))
+    Ok(Some((lists, keys)))
 }
 
 /// Whether the static thread-local blocks lie below the thread pointer, as

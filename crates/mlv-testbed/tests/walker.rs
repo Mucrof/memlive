@@ -4,8 +4,9 @@
 //! mappings instead, or the program moved the break itself), and in blocks
 //! mapped on their own between memory that the program mapped. In each, every
 //! block the program says it holds must be a chunk in use with the usable size
-//! malloc_usable_size gave, no part may be left out, and every cached chunk's
-//! thread must be known. The program is the test's child, so no root is needed.
+//! malloc_usable_size gave, no part may be left out, every cached chunk's thread
+//! must be known, and a block the program wrote to after it freed it must still
+//! be a cached one. The program is the test's child, so no root is needed.
 //! Needs gcc, and glibc's static library for the static program; without them
 //! the tests say they skip.
 
@@ -16,12 +17,13 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use mlv_core::walk::{ChunkState, HeapWalk};
 use mlv_testkit::{built, built_part};
 
-/// The program, running: its output after "ready", and the blocks it said
-/// it holds (address, usable size).
+/// The program, running: its output after "ready", the blocks it said it holds
+/// (address, usable size), and the one it wrote to after it freed it.
 struct Running {
     child: Child,
     out: BufReader<ChildStdout>,
     blocks: BTreeMap<u64, u64>,
+    freed: u64,
 }
 
 impl Drop for Running {
@@ -43,27 +45,29 @@ fn launch(program: &str, args: &[&str], tunables: &str) -> Running {
         .spawn()
         .expect("starting heap-cases");
     let mut out = BufReader::new(child.stdout.take().expect("piped"));
-    let mut blocks = BTreeMap::new();
+    let (mut blocks, mut freed) = (BTreeMap::new(), 0);
+    let address = |word: &str| u64::from_str_radix(word.trim_start_matches("0x"), 16).expect("an address");
     let mut line = String::new();
     loop {
         line.clear();
         assert!(out.read_line(&mut line).expect("reading heap-cases") > 0, "heap-cases ended before it was ready");
         match line.split_whitespace().collect::<Vec<_>>().as_slice() {
             ["block", addr, usable] => {
-                let addr = u64::from_str_radix(addr.trim_start_matches("0x"), 16).expect("an address");
-                blocks.insert(addr, usable.parse().expect("a size"));
+                blocks.insert(address(addr), usable.parse().expect("a size"));
             }
+            ["freed", addr] => freed = address(addr),
             ["ready"] => break,
             _ => {}
         }
     }
-    Running { child, out, blocks }
+    Running { child, out, blocks, freed }
 }
 
 /// Every block held is a chunk in use of its usable size, and so is every block
-/// mapped on its own; nothing was left out, malloc's parameters were found, and
-/// every cache has its thread.
-fn check(walk: &HeapWalk, blocks: &BTreeMap<u64, u64>) {
+/// mapped on its own; nothing was left out, malloc's parameters were found,
+/// every cache has its thread, and the block freed is in one.
+fn check(walk: &HeapWalk, running: &Running) {
+    let blocks = &running.blocks;
     assert!(walk.skipped.is_empty(), "parts not walked: {:?}", walk.skipped);
     assert!(walk.params.is_some(), "malloc's parameters were not found");
     let chunks: BTreeMap<u64, (u64, ChunkState)> =
@@ -74,6 +78,8 @@ fn check(walk: &HeapWalk, blocks: &BTreeMap<u64, u64>) {
             other => panic!("the block at {addr:#x} ({usable} bytes) is {other:?} in the walk"),
         }
     }
+    let state = chunks.get(&running.freed).map(|c| c.1);
+    assert!(matches!(state, Some(ChunkState::Tcache { .. })), "the block freed: {state:?}");
     let mapped = walk.chunks.iter().filter(|c| c.state == ChunkState::Mapped);
     let not_held: Vec<_> = mapped.filter(|c| !blocks.contains_key(&c.block())).collect();
     assert!(not_held.is_empty(), "freed blocks mapped on their own that count as in use: {not_held:x?}");
@@ -104,7 +110,7 @@ fn walk_tuned(program: &str, args: &[&str], tunables: &str) -> HeapWalk {
         mlv_proc::clock::monotonic_ns,
     )
     .expect("walking the heap");
-    check(&walk, &running.blocks);
+    check(&walk, &running);
     assert_eq!(walk.arenas.len(), 3, "the main arena and two thread arenas");
     walk
 }
@@ -178,7 +184,7 @@ fn trim_case(program: &str) {
         mlv_proc::clock::monotonic_ns,
     )
     .expect("walking the heap");
-    check(&walk, &running.blocks);
+    check(&walk, &running);
     assert!(walk.arenas.iter().all(|a| a.trim_known), "residency of the ranges not read");
     let estimate: u64 = walk.arenas.iter().map(|a| a.trim_resident()).sum();
     for a in &walk.arenas {

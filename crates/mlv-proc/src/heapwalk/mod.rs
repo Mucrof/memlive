@@ -657,11 +657,11 @@ struct Unfinished {
     /// The chunks of the arenas' heaps, as read, a heap's after the
     /// other's: in address order but for the parts of a main arena that is
     /// not contiguous, and those of heaps that overlap. The first `keep`
-    /// are those of the heaps classified in time; `keyed` says which of
-    /// them hold the tcache key.
+    /// are those of the heaps classified in time; `cached` says which of
+    /// them are in a thread's cache.
     raws: Vec<Raw>,
     keep: usize,
-    keyed: ChunkSet,
+    cached: ChunkSet,
     /// Chunks whose state the walk could not tell (see `walk_arenas`): left
     /// out of its result, with their memory, which stays unknown.
     unknown: ChunkSet,
@@ -684,7 +684,7 @@ impl Unfinished {
             damaged: HashSet::new(),
             raws: Vec::new(),
             keep: 0,
-            keyed: ChunkSet::new(0),
+            cached: ChunkSet::new(0),
             unknown: ChunkSet::new(0),
             mapped: Vec::new(),
             l,
@@ -697,7 +697,7 @@ impl Unfinished {
     /// The walk's result: every chunk kept, with its state, in address
     /// order.
     fn finish(self) -> HeapWalk {
-        let Unfinished { mut walk, mut raws, keep, keyed, unknown, mapped, l, structs, owner, cached_by, .. } = self;
+        let Unfinished { mut walk, mut raws, keep, cached, unknown, mapped, l, structs, owner, cached_by, .. } = self;
         raws.truncate(keep);
         // The memory of the chunks left unknown, runs of them joined.
         let mut holes: Vec<(u64, u64)> = Vec::new();
@@ -723,7 +723,7 @@ impl Unfinished {
                     ChunkState::Binned
                 } else if struct_sized(r.size(), &l) && (owner.contains_key(&block) || structs.contains(&block)) {
                     ChunkState::TcacheStruct { tid: owner.get(&block).copied().unwrap_or(0) }
-                } else if keyed.contains(i) {
+                } else if cached.contains(i) {
                     ChunkState::Tcache { tid: cached_by.get(&r.addr).copied().unwrap_or(0) }
                 } else {
                     ChunkState::InUse

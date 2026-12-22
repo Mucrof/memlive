@@ -94,6 +94,40 @@ fn a_cache_can_hold_blocks_mapped_on_their_own() {
     assert_eq!((tally.count, tally.bytes), (2, 2 * size));
 }
 
+/// A program can write to a block after it freed it, over the key that marks it
+/// as cached. The cache's list still leads to it, and glibc will hand it out
+/// again: it is cached. That goes for a list as long as the cache says. In one
+/// that is not, something is damaged, and only the key tells.
+#[test]
+fn a_cached_block_that_was_written_to_is_still_cached() {
+    for l in image_layouts() {
+        for seed in 1..=4 {
+            let img = heap_image(&l, seed, false);
+            let mut made = img.chunks.clone();
+            made.sort_unstable_by_key(|c| c.0);
+            let is_cached = |c: &(u64, ChunkState)| matches!(c.1, ChunkState::Tcache { .. });
+            let written: Vec<u64> = made.iter().filter(|c| is_cached(c)).map(|c| c.0).step_by(2).collect();
+            for (i, at) in written.iter().enumerate() {
+                img.mem.put_u64(at + 24, 0x4141_4141_0000_0000 + i as u64);
+            }
+            let walked = || {
+                let glibc = Glibc::with_layout("libc.so.6", l);
+                let walk = walk(&img.mem, &img.maps, &img.threads, &glibc, false, far()).unwrap().unwrap();
+                assert!(walk.skipped.is_empty(), "{l:?}: {:?}", walk.skipped);
+                walk.chunks.iter().map(|c| (c.addr, c.state)).collect::<Vec<_>>()
+            };
+            assert_eq!(walked(), made, "{l:?}, seed {seed}");
+            let list = |at: u64| tcache_bin(img.mem.get_u64(at + 8) & !SIZE_BITS, l.tcache_bins);
+            let odd = list(written[0]);
+            img.mem.put(image_cache(&img, &l) + 2 * odd.unwrap() as u64, &100u16.to_le_bytes());
+            for c in made.iter_mut().filter(|c| written.contains(&c.0) && list(c.0) == odd) {
+                c.1 = ChunkState::InUse;
+            }
+            assert_eq!(walked(), made, "{l:?}, seed {seed}, one counter wrong");
+        }
+    }
+}
+
 /// A thread's cache that cannot be read (here its first list starts at a
 /// chunk of another list's size), when no other cache gives the key that
 /// marks cached chunks, leaves every chunk that looks in use and that it
@@ -216,8 +250,9 @@ impl MemoryReader for Failing {
 }
 
 /// A cached chunk whose second word, which says it is cached, cannot be
-/// read again is left unknown, its memory with it, which the walk says.
-/// Without this, it would be taken for a block in use.
+/// read again is left unknown where its list does not tell either, its memory
+/// with it, which the walk says. Without this, it would be taken for a block in
+/// use.
 #[test]
 fn a_chunk_whose_key_cannot_be_read_again_is_left_unknown() {
     let img = heap_image(&L, 2, false);
@@ -228,6 +263,9 @@ fn a_chunk_whose_key_cannot_be_read_again_is_left_unknown() {
         .find(|c| (b..e).contains(&c.0) && matches!(c.1, ChunkState::Tcache { .. }))
         .expect("a cached chunk in the main arena")
         .0;
+    // The cache says another length of its list.
+    let list = tcache_bin(img.mem.get_u64(cached + 8) & !SIZE_BITS, L.tcache_bins).unwrap();
+    img.mem.put(image_cache(&img, &L) + 2 * list as u64, &100u16.to_le_bytes());
     let tp = img.threads[0].tp;
     let mem = Failing { mem: img.mem, at: cached + CHUNK_HDR + 8, tp, armed: std::cell::Cell::new(false) };
     let glibc = Glibc::with_layout("libc.so.6", L);
