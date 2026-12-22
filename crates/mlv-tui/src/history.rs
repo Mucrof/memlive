@@ -711,7 +711,9 @@ pub struct TimelineSummary {
 /// - 3: the prefixes the site rule added (`--site-skip`), which named the
 ///   site series, before the timeline.
 /// - 4: the rule itself, which gives a stack another site than before where it
-///   knows more functions of libraries, or fewer.
+///   knows more functions of libraries, or fewer; and the series of the blocks
+///   without a call stack under the name that the screen has for them, "(no call
+///   stack)".
 const SUMMARY_VERSION: u32 = 4;
 
 /// A summary as stored: the prefixes the site rule added, then the
@@ -1057,6 +1059,60 @@ struct Timeline
   origin: option u64
 ";
         assert_eq!((SUMMARY_VERSION, form.text().as_str()), (4, of_version_4));
+    }
+
+    /// The names that a stored summary has for sites, by which a replay finds
+    /// their curves. If this fails, a site has another name than in the
+    /// summaries written before, and a replay of those shows no curve for it:
+    /// raise `SUMMARY_VERSION`, and write the new names down.
+    #[test]
+    fn the_names_of_sites_are_those_of_a_summary_s_version() {
+        use mlv_core::walk::{Chunk, ChunkState, HeapWalk};
+        let mut model = Model::default();
+        model.set_site_rule(SiteRule::builtin());
+        let mut apply = |body| model.apply(Event::new(MS, Source::Agent, body));
+        apply(Body::HeapTraced { from_start: false });
+        // Blocks from before, and glibc's own.
+        let chunk = |addr, size, state| Chunk { addr, size, state };
+        let caches = ChunkState::TcacheStruct { tid: 7 };
+        apply(Body::HeapWalk(Arc::new(HeapWalk {
+            regions: vec![(0x1000, 0x1300)],
+            chunks: vec![chunk(0x1000, 0x290, caches), chunk(0x1290, 0x70, ChunkState::InUse)],
+            ..HeapWalk::default()
+        })));
+        apply(Body::Alloc { addr: 0x2000, size: 64, stack: 0 });
+        let stacks: [&[&str]; 5] = [
+            &["malloc", "make_node(int)", "main"],
+            &[
+                "operator new(unsigned long)",
+                "std::vector<int, std::allocator<int> >::reserve(unsigned long)",
+                "Arena::grow()",
+            ],
+            &["__rust_alloc", "alloc::raw_vec::RawVec<T,A>::grow_one", "demo::load::{{closure}}"],
+            &["calloc", "0x7f0000001234", "main"],
+            &["malloc", "operator new(unsigned long)"],
+        ];
+        for (id, names) in (1u32..).zip(stacks) {
+            let at = 0x10_0000 * u64::from(id);
+            apply(Body::Stack { id, frames: (0..names.len() as u64).map(|i| at + i).collect(), cut: false });
+            apply(Body::StackNames { id, names: names.iter().map(|&n| n.into()).collect() });
+            apply(Body::Alloc { addr: at, size: 64, stack: id });
+        }
+        apply(Body::PoolAlloc { pool: "frames".into(), addr: 0x9100, size: 64, stack: 1 });
+        let mut names: Vec<String> = Sample::of(&model, MS).sites.into_iter().map(|(name, _)| name).collect();
+        names.sort();
+        let of_version_4 = [
+            "(allocated before tracing)",
+            "(glibc's per-thread caches)",
+            "(no call stack)",
+            "0x7f0000001234",
+            "Arena::grow()",
+            "demo::load::{{closure}}",
+            "make_node(int)",
+            "operator new(unsigned long)",
+            "pool: frames",
+        ];
+        assert_eq!((SUMMARY_VERSION, names), (4, of_version_4.map(String::from).to_vec()));
     }
 
     /// A summary is used only if it decodes within what reading it may
