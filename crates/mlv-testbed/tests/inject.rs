@@ -158,16 +158,17 @@ fn phases(
     }
 }
 
-/// The program's descriptors of the agent's memory files.
-fn agent_files(pid: u32) -> usize {
-    let Ok(dir) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { return 0 };
+/// The program's descriptors of the agent's files, by their numbers.
+fn agent_files(pid: u32) -> Vec<i32> {
+    let Ok(dir) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { return Vec::new() };
     dir.flatten()
-        .filter_map(|e| std::fs::read_link(e.path()).ok())
-        .filter(|t| {
-            let t = t.to_string_lossy();
-            t.contains("memlive-agent-rings") || t.contains("libmlv_agent.so")
+        .filter(|e| {
+            let leads_to = std::fs::read_link(e.path()).unwrap_or_default();
+            let leads_to = leads_to.to_string_lossy();
+            leads_to.contains("memlive-agent-rings") || leads_to.contains("libmlv_agent.so")
         })
-        .count()
+        .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        .collect()
 }
 
 /// Loads the agent into the testbed built on `name`'s malloc after its
@@ -189,7 +190,10 @@ fn check(name: &str, program: &str) {
     let started = Instant::now();
     let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent into the program");
     eprintln!("{name}: the agent was loaded in {:?}", started.elapsed());
-    assert_eq!(agent_files(pid), 2, "{name}: the program keeps the agent's two memory files while attached");
+    // The programs that it executes find the rings through it. The number is one
+    // that the program itself does not get to.
+    let kept = agent_files(pid);
+    assert!(matches!(kept[..], [fd] if fd > 1000), "{name}: descriptors of the agent's files: {kept:?}");
     let (tx, rx) = mlv_core::pipeline();
     let reader = agent.start(pid, tx, mlv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
     let mut p = Pipeline::new();
@@ -205,7 +209,7 @@ fn check(name: &str, program: &str) {
     // Detached while it waits, the program closes the agent's files, goes
     // on with its own malloc, frees its blocks and ends normally.
     drop(reader);
-    assert_eq!(agent_files(pid), 0, "{name}: the agent's files are open after detaching");
+    assert_eq!(agent_files(pid), [0; 0], "{name}: the agent's files are open after detaching");
     writeln!(stdin).unwrap();
     drop(stdin);
     let status = child.0.wait().expect("waiting for the program");
@@ -1643,11 +1647,8 @@ int main(int argc, char **argv) {
 
 /// An agent that could take over no slot of the program (all sealed) is stopped
 /// before memlive gives up on it, so that a later load starts it anew. Left
-/// started, its memory files' descriptors closed by memlive under it, it would
-/// close them again when it stopped, whatever files the program had opened with
-/// those numbers since, and every later load would find it started and fail.
-/// Here the program then opens a library with slots of its own, and the second
-/// load traces its allocations.
+/// started, it would make every later load fail. Here the program then opens a
+/// library with slots of its own, and the second load traces its allocations.
 #[test]
 fn an_agent_that_takes_no_slot_leaves_the_program_as_it_was() {
     if !able() {

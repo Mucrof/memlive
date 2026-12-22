@@ -47,6 +47,7 @@ use mlv_ebpf_common::arch::native::strip_signature;
 use mlv_ebpf_common::{func, kind};
 
 mod cxx;
+mod environment;
 mod exit;
 mod got;
 mod next;
@@ -394,38 +395,28 @@ fn start() -> bool {
     ok
 }
 
-/// The descriptor from the environment, parsed without allocating.
-unsafe fn env_fd() -> Option<c_int> {
-    let name = c"MEMLIVE_AGENT_FD";
-    let v = libc::getenv(name.as_ptr());
-    if v.is_null() {
-        return None;
-    }
-    let mut fd: c_int = 0;
-    let mut p = v as *const u8;
-    if *p == 0 {
-        return None;
-    }
-    while *p != 0 {
-        let d = (*p).wrapping_sub(b'0');
-        if d > 9 || fd > 1 << 20 {
-            return None;
-        }
-        fd = fd * 10 + d as c_int;
-        p = p.add(1);
-    }
-    Some(fd)
-}
-
+/// Sets the agent up as memlive says in the environment. A program that is not
+/// recorded is left as it is without memlive.
 unsafe fn setup() -> bool {
-    let Some(fd) = env_fd() else { return false };
-    setup_fd(fd)
+    let Some((place, _)) = environment::place() else { return false };
+    let recorded = match environment::open(&place) {
+        Some(fd) => {
+            let recorded = setup_fd(fd);
+            environment::settle(&place, fd, recorded);
+            recorded
+        }
+        None => false,
+    };
+    if !recorded {
+        environment::leave();
+    }
+    recorded
 }
 
 /// Sets the agent up from the memory file `fd`, which memlive initialized.
 unsafe fn setup_fd(fd: c_int) -> bool {
-    // Look at the header read-only first: the descriptor may not be ours in
-    // a process that merely inherited the environment.
+    // Look at the header read-only first: most programs that inherited the
+    // environment are not recorded.
     let peek = sys_mmap(core::ptr::null_mut(), HEADER_BYTES, libc::PROT_READ, libc::MAP_SHARED, fd, 0);
     if peek == libc::MAP_FAILED {
         return false;
@@ -451,11 +442,9 @@ unsafe fn setup_fd(fd: c_int) -> bool {
         return false;
     }
     let pid = libc::getpid() as u32;
+    // A descendant of the launched program, which inherited its environment:
+    // it is not watched.
     if pid != target && flags & FLAG_FOLLOW_FORKS == 0 {
-        // A descendant of the launched program, which inherited its
-        // environment and descriptors: it is not watched. Close the
-        // descriptor, which is known to be memlive's memory file.
-        libc::close(fd);
         return false;
     }
     if ![layout.ring_bytes, layout.small_ring_bytes, layout.fallback_bytes].iter().all(|b| b.is_power_of_two()) {
@@ -2010,46 +1999,53 @@ unsafe fn look_up_dlclose_in_program() {
 
 /// memlive, as root, loaded the agent into the running program and calls
 /// this from one of its threads: the agent is set up from the memory file
-/// of its rings, `fd`, which the program made and memlive initialized, and
-/// the program's global offset tables are pointed at it; `lib_fd` is the
-/// program's descriptor of the agent's library, which a program it
-/// executes preloads. Returns how many slots were written, or -1 if the
-/// agent could not start (or had already).
+/// of its rings, which the program made and memlive initialized, and the
+/// program's global offset tables are pointed at it. `told` says where that
+/// file is, and the library, for the programs that this one executes, as
+/// [`environment::place`] reads it. Returns how many slots were written, -1 if
+/// the agent could not start, or -2 if it runs for another memlive.
 ///
 /// The library may have been loaded before, by a memlive that detached
-/// or died since: it stays in the program, and `dlopen` of a path it was opened
+/// or died since: it stays in the program, and `dlopen` of the path it was opened
 /// by gives it back, stopped (`INERT`). It starts anew then, a new session to
 /// the new rings.
+///
+/// It may also be the one that the program was started with. Every call of the
+/// program's allocator arrives here then, and the functions that the agent stands
+/// in for are the ones it knows from the start. Only the slots of functions that a
+/// preloaded agent does not define, exec's among them, are to be written.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn memlive_agent_attach(fd: c_int, lib_fd: c_int) -> c_int {
+pub unsafe extern "C" fn memlive_agent_attach(told: *const c_char) -> c_int {
     // Loaded with dlopen, the agent found no descriptor in the
     // environment and stayed off; or it stopped, in an earlier session.
     if STATE.compare_exchange(OFF, STARTING, Ordering::Acquire, Ordering::Relaxed).is_err()
         && STATE.compare_exchange(UNINIT, STARTING, Ordering::Acquire, Ordering::Relaxed).is_err()
         && STATE.compare_exchange(INERT, STARTING, Ordering::Acquire, Ordering::Relaxed).is_err()
     {
-        return -1;
+        return -2;
     }
     let (start, end) = got::loader_code();
     LOADER_START.store(start, Ordering::Relaxed);
     LOADER_END.store(end, Ordering::Relaxed);
-    next::look_up_in_program();
-    cxx::look_up_in_program();
-    look_up_dlclose_in_program();
-    let ok = setup_fd(fd);
+    let preloaded = got::preloaded();
+    if !preloaded {
+        next::look_up_in_program();
+        cxx::look_up_in_program();
+        look_up_dlclose_in_program();
+    }
+    let ok = environment::attached(told).is_some_and(|place| setup_fd(place.inherited));
     STATE.store(if ok { ACTIVE } else { OFF }, Ordering::Release);
     if !ok {
+        environment::forget_kept();
         return -1;
     }
-    let slots = got::attach(fd, lib_fd);
+    let slots = got::attach() + preloaded as usize;
     if slots == 0 {
         // No slot taken (all sealed, say): memlive gives the load up and
-        // closes the memory files, so the agent stops now, without their
-        // descriptors. Left started, libraries opened later would bind to it;
-        // when it stopped by itself it would close the descriptors' numbers
-        // again, whatever files the program had opened under them since; and
-        // every later load would find it started and fail.
-        got::forget_files();
+        // closes the memory files, so the agent stops now, and leaves their
+        // descriptors alone. Left started, libraries opened later would bind to
+        // it, and every later load would find it started and fail.
+        environment::forget_kept();
         stop(false);
     }
     slots as c_int
@@ -2087,6 +2083,7 @@ unsafe fn stop(silent: bool) -> usize {
         return 0;
     }
     let restored = if got::attached() { got::detach() } else { 0 };
+    environment::close_kept();
     if silent {
         summarize();
     }

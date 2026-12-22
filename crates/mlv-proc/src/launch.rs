@@ -38,6 +38,36 @@ pub fn raise_open_files_limit() {
     }
 }
 
+/// Numbers for `N` descriptors that a program inherits without knowing of them:
+/// the highest that its limit on open files allows, and that are free in
+/// memlive. Programs get the lowest free numbers for their own files, and
+/// scripts name descriptors from 3 on. Past 1023 the kernel's table of a
+/// process's descriptors would be large, and copied at each fork.
+pub fn high_numbers<const N: usize>() -> [RawFd; N] {
+    let limit = STARTING_NOFILE.get().copied().unwrap_or_else(|| {
+        // SAFETY: rlimit is plain data, which getrlimit fills.
+        let mut lim: libc::rlimit = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out-parameter. Should it fail, the numbers are low.
+        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) };
+        lim
+    });
+    let mut number = high_number(limit.rlim_cur);
+    std::array::from_fn(|_| {
+        // SAFETY: only asks whether the descriptor is open.
+        while number > 3 && unsafe { libc::fcntl(number, libc::F_GETFD) } >= 0 {
+            number -= 1;
+        }
+        number -= 1;
+        number + 1
+    })
+}
+
+/// The highest of these numbers for a program whose limit on open files is
+/// `limit`.
+pub fn high_number(limit: u64) -> RawFd {
+    limit.clamp(16, 1024) as RawFd - 1
+}
+
 /// The command that starts `program` with `args`.
 ///
 /// The terminal belongs to the viewer's interface, so the child cannot use
@@ -111,9 +141,10 @@ fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
-/// Forks `cmd` and holds the child before `execve`. `inherit` are
-/// close-on-exec descriptors the program must nevertheless inherit.
-pub fn spawn_held(mut cmd: Command, inherit: Vec<RawFd>) -> Result<Held> {
+/// Forks `cmd` and holds the child before `execve`. `inherit` are descriptors
+/// of memlive's that the program inherits, each with the number that it has
+/// there (see [`high_numbers`]).
+pub fn spawn_held(mut cmd: Command, inherit: Vec<(RawFd, RawFd)>) -> Result<Held> {
     let (pid_r, pid_w) = pipe().context("cannot create a pipe")?;
     let (hold_r, hold_w) = pipe().context("cannot create a pipe")?;
     let (pid_w_raw, hold_r_raw) = (pid_w.as_raw_fd(), hold_r.as_raw_fd());
@@ -126,10 +157,8 @@ pub fn spawn_held(mut cmd: Command, inherit: Vec<RawFd>) -> Result<Held> {
             // keep the hold pipe open itself and never see it closed.
             libc::close(pid_r_raw);
             libc::close(hold_w_raw);
-            for &fd in &inherit {
-                if libc::fcntl(fd, libc::F_SETFD, 0) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
+            for &(fd, number) in &inherit {
+                pass_on(fd, number)?;
             }
             let pid = libc::getpid() as u32;
             libc::write(pid_w_raw, (&pid as *const u32).cast(), 4);
@@ -157,6 +186,20 @@ pub fn spawn_held(mut cmd: Command, inherit: Vec<RawFd>) -> Result<Held> {
         return Err(err.context("cannot start the program"));
     }
     Ok(Held { pid: u32::from_ne_bytes(buf), release: hold_w, spawner })
+}
+
+/// Gives descriptor `fd` of this process the number `number` too, where it stays
+/// open as the process executes a program. For a child between fork and exec.
+pub fn pass_on(fd: RawFd, number: RawFd) -> io::Result<()> {
+    // SAFETY: async-signal-safe calls. The copy that dup2 makes is not
+    // close-on-exec; a descriptor copied to itself stays as it is.
+    let passed = unsafe {
+        match fd == number {
+            true => libc::fcntl(fd, libc::F_SETFD, 0),
+            false => libc::dup2(fd, number),
+        }
+    };
+    if passed < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
 impl Held {

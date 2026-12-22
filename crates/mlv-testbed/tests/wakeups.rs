@@ -140,7 +140,7 @@ fn run_with_agent<T: Send + 'static>(beside: impl FnOnce(&'static Header) -> T +
     let held = mlv_proc::launch::spawn_held(cmd, agent.fds()).expect("forking the program");
     let pid = held.pid();
     agent.set_target(pid);
-    let header = header(agent.fds()[0]);
+    let header = header(agent.fds()[0].0);
     let (tx, rx) = mlv_core::pipeline();
     let _reader = agent.start(pid, tx, mlv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
     let beside = std::thread::spawn(move || beside(header));

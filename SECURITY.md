@@ -111,6 +111,7 @@ sudo. So memlive treats it as data from the program:
 - if a record is inconsistent, it is counted as lost;
 - nobody can change the size of the memory files;
 - memlive checks the file descriptors that it copies when it attaches;
+- the agent checks that a file is memlive's before it writes to it;
 - memlive only follows a child process if the kernel confirms that it is a child
   of the program.
 
@@ -190,6 +191,20 @@ the names of functions and files, but removes home directories from paths.
 **What memlive accepts:** only ELF files with the right build ID. A server could still
 send wrong names and lines for that build ID, so only use servers that you would also
 use with your debugger. memlive reads downloaded debug files as carefully as all others.
+
+## The agent's library
+
+Programs that memlive traces load the agent, a small library, from a file in
+`~/.cache/memlive`, or in `/run/memlive` if memlive runs as root. Whoever can change this
+file can run code in those programs. So memlive only uses the file under these conditions:
+
+- the directory and the file belong to the user who runs memlive (root for
+  `/run/memlive`), and nobody else can write to them;
+- the file has exactly the contents that memlive carries inside itself. memlive checks this
+  each time, and writes the file again if it differs.
+
+A program of the same user could still change the file after this check. But such a program
+can already change the files that your shell runs when it starts.
 
 ## What memlive writes as root
 

@@ -1,10 +1,12 @@
 //! The collector side of the preload agent.
 //!
-//! For `memlive run`, memlive creates two memory files before starting the
-//! program: one holding the agent library (crate `mlv-agent`, embedded in
-//! memlive at build time), which the program loads through LD_PRELOAD, and
-//! one holding the rings the agent writes its records into (layout in
-//! `mlv_ebpf_common::agent`). The program inherits both descriptors.
+//! For `memlive run`, the program loads the agent library (crate `mlv-agent`,
+//! embedded in memlive at build time) through LD_PRELOAD, from a copy that
+//! memlive keeps on disk (module `library`). memlive creates a memory file for
+//! the rings that the agent writes its records into (layout in
+//! `mlv_ebpf_common::agent`). The program inherits a descriptor of it, and an
+//! environment variable tells the agent where to find it
+//! ([`Place`]).
 //!
 //! A reader thread here empties the rings every millisecond or so and turns
 //! the records into the same events the eBPF programs produce (allocations,
@@ -20,6 +22,7 @@ use std::ffi::{CStr, OsString};
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
@@ -31,11 +34,12 @@ use mlv_core::heap::FastMap;
 use mlv_core::leaks::ExitScan;
 use mlv_core::{Body, Collector, Event, Layer, Layers, Loss, Message, Source};
 use mlv_ebpf_common::agent::{
-    ASAN_OPTION, DETACHED, ENV_FD, FLAG_DROP_WHEN_FULL, FLAG_FOLLOW_FORKS, FLAG_FREE_STACKS, FLAG_TRACE_MAPPINGS,
-    FLAG_UNWIND, HEADER_BYTES, Header, Layout, MAGIC, MAX_FRAMES, RECORD_HEADER_BYTES, RING_BROKEN, RING_FREE,
+    ASAN_OPTION, DETACHED, ENV, FLAG_DROP_WHEN_FULL, FLAG_FOLLOW_FORKS, FLAG_FREE_STACKS, FLAG_TRACE_MAPPINGS,
+    FLAG_UNWIND, HEADER_BYTES, Header, Layout, MAGIC, MAX_FRAMES, Place, RECORD_HEADER_BYTES, RING_BROKEN, RING_FREE,
     RING_HEADER_BYTES, RING_RETIRED, RecordHeader, RingHeader, SILENT, SILENT_NS, VERSION,
 };
 use mlv_ebpf_common::{Record, kind};
+use mlv_proc::inject::{Arg, Thread, copy_fd};
 
 use crate::grace::Grace;
 use crate::keeper::{Keeper, Places};
@@ -52,6 +56,10 @@ static LIBRARY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libmlv_agent.s
 /// Whether this build contains the agent.
 pub fn built_in() -> bool {
     !LIBRARY.is_empty()
+}
+
+fn check_built_in() -> Result<()> {
+    if built_in() { Ok(()) } else { bail!("this memlive was built without the agent") }
 }
 
 #[derive(Clone, Debug)]
@@ -224,8 +232,8 @@ fn check_empty_memfd(fd: &OwnedFd, what: &str) -> Result<()> {
 /// Seals memory file `fd`, of `len` bytes, against shrinking and growing,
 /// and against more seals: the program holds a descriptor of it, and a file
 /// shrunk under memlive's mapping would kill memlive with SIGBUS at its next
-/// read there.
-fn seal(fd: &OwnedFd, len: u64, what: &str) -> Result<()> {
+/// read there. Returns what the kernel says of the file.
+fn seal(fd: &OwnedFd, len: u64, what: &str) -> Result<libc::stat> {
     // SAFETY: plain calls on a descriptor we own; results checked.
     unsafe {
         let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
@@ -238,21 +246,60 @@ fn seal(fd: &OwnedFd, len: u64, what: &str) -> Result<()> {
         if libc::fstat(fd.as_raw_fd(), &mut st) != 0 || st.st_size as u64 != len {
             bail!("{what} changed size while memlive prepared it");
         }
+        Ok(st)
     }
-    Ok(())
 }
 
 /// The agent, prepared for a program that is about to start, or loaded
 /// into one that runs (see [`Agent::inject`]).
 pub struct Agent {
     rings: OwnedFd,
-    library: OwnedFd,
+    /// Where the program finds them.
+    place: Place,
+    library: Library,
     shared: Arc<Shared>,
     injected: Option<Injected>,
     /// See [`AgentConfig::exit_scan`].
     exit_scan: bool,
     /// The program, pinned when collection started (see [`Agent::with_pin`]).
     pin: Option<Arc<mlv_proc::target::Pin>>,
+}
+
+/// Where the program finds the agent's library.
+enum Library {
+    /// On disk (module `library`).
+    At(PathBuf),
+    /// In a memory file, of which the program has a descriptor by this number.
+    Inherited(OwnedFd, RawFd),
+}
+
+impl Library {
+    /// The library on disk, or the one that MEMLIVE_AGENT_LIBRARY names, for
+    /// working on the agent.
+    fn on_disk() -> Option<Library> {
+        let named = std::env::var_os("MEMLIVE_AGENT_LIBRARY").filter(|p| !p.is_empty());
+        named.map(PathBuf::from).or_else(|| crate::library::path(LIBRARY)).map(Library::At)
+    }
+
+    /// Writes the library into the empty memory file `file`, which the program
+    /// has under `number`.
+    fn in_memory(file: OwnedFd, number: RawFd) -> Result<Library> {
+        check_empty_memfd(&file, "the memory file for the agent's library")?;
+        std::fs::File::from(file.try_clone()?)
+            .write_all(LIBRARY)
+            .map_err(|e| not_made(e, LIBRARY.len()))
+            .context("cannot write the agent library")?;
+        seal(&file, LIBRARY.len() as u64, "the agent's library")?;
+        Ok(Library::Inherited(file, number))
+    }
+
+    /// The path by which the program opens it.
+    fn path(&self) -> PathBuf {
+        match self {
+            Library::At(path) => path.clone(),
+            Library::Inherited(_, number) => format!("/proc/self/fd/{number}").into(),
+        }
+    }
 }
 
 /// An agent loaded into a running program: what detaching it calls there.
@@ -278,15 +325,19 @@ fn not_made(e: std::io::Error, len: usize) -> anyhow::Error {
 
 impl Agent {
     pub fn create(cfg: &AgentConfig) -> Result<Agent> {
-        Agent::in_files(cfg, memfd(c"memlive-agent-rings")?, memfd(c"libmlv_agent.so")?)
+        check_built_in()?;
+        let [inherited, number] = mlv_proc::launch::high_numbers();
+        let library = match Library::on_disk() {
+            Some(library) => library,
+            None => Library::in_memory(memfd(c"libmlv_agent.so")?, number)?,
+        };
+        Agent::with_rings(cfg, memfd(c"memlive-agent-rings")?, inherited, library)
     }
 
-    /// As [`Agent::create`], with memory files made elsewhere: by the
-    /// program the agent is loaded into (see [`Agent::inject`]).
-    fn in_files(cfg: &AgentConfig, rings: OwnedFd, library: OwnedFd) -> Result<Agent> {
-        if !built_in() {
-            bail!("this memlive was built without the agent");
-        }
+    /// As [`Agent::create`], with the memory file for the rings made elsewhere:
+    /// by the program the agent is loaded into (see [`Agent::inject`]), which has
+    /// it under the number `inherited`.
+    fn with_rings(cfg: &AgentConfig, rings: OwnedFd, inherited: RawFd, library: Library) -> Result<Agent> {
         let sizes = [cfg.ring_bytes, cfg.small_ring_bytes, cfg.fallback_bytes];
         if sizes.iter().any(|&b| !b.is_power_of_two() || b < MIN_RING_BYTES) {
             bail!("ring sizes must be powers of two of {MIN_RING_BYTES} bytes or more");
@@ -299,19 +350,20 @@ impl Agent {
             fallback_bytes: cfg.fallback_bytes,
         };
         check_empty_memfd(&rings, "the memory file for the agent's rings")?;
-        check_empty_memfd(&library, "the memory file for the agent's library")?;
-        std::fs::File::from(library.try_clone()?)
-            .write_all(LIBRARY)
-            .map_err(|e| not_made(e, layout.total_bytes()))
-            .context("cannot write the agent library")?;
-        seal(&library, LIBRARY.len() as u64, "the agent's library")?;
         let len = layout.total_bytes();
         // SAFETY: plain calls on our own descriptor; results are checked.
         if unsafe { libc::ftruncate(rings.as_raw_fd(), len as libc::off_t) } != 0 {
             return Err(not_made(std::io::Error::last_os_error(), len))
                 .context("cannot set the size of the agent's rings");
         }
-        seal(&rings, len as u64, "the agent's rings")?;
+        let file = seal(&rings, len as u64, "the agent's rings")?;
+        let place = Place {
+            dev: file.st_dev,
+            ino: file.st_ino,
+            inherited,
+            pid: std::process::id() as i32,
+            fd: rings.as_raw_fd(),
+        };
         // SAFETY: a plain call on our own descriptor; the result is checked.
         let ptr = unsafe {
             libc::mmap(
@@ -353,16 +405,15 @@ impl Agent {
         }
         const _: () = assert!(HEADER_BYTES >= size_of::<Header>());
         let exit_scan = cfg.exit_scan;
-        Ok(Agent { rings, library, shared: Arc::new(shared), injected: None, exit_scan, pin: None })
+        Ok(Agent { rings, place, library, shared: Arc::new(shared), injected: None, exit_scan, pin: None })
     }
 
     /// Loads the agent into running process `pid`, as root: one of its threads,
-    /// stopped at a safe point (see `mlv_proc::inject`), makes two memory
-    /// files, whose descriptors memlive copies to write the library into one
-    /// and lay the rings out in the other; then opens the library and calls its
-    /// entry point, which points the program's global offset tables at it. The
-    /// rings are read with [`Agent::start`] as for a launched program; dropping
-    /// the reader detaches the agent.
+    /// stopped at a safe point (see `mlv_proc::inject`), makes a memory file,
+    /// whose descriptor memlive copies to lay the rings out in it; then opens the
+    /// library and calls its entry point, which points the program's global offset
+    /// tables at it. The rings are read with [`Agent::start`] as for a launched
+    /// program; dropping the reader detaches the agent.
     ///
     /// Each call into the program returns into a parking stub, which gives
     /// the thread back to the program, its own state put back, even if
@@ -380,7 +431,7 @@ impl Agent {
     /// Loads the agent into running process `pid` (see [`Agent::inject`]),
     /// on the thread made for it.
     fn load_into(pid: u32, cfg: &AgentConfig) -> Result<Agent> {
-        use mlv_proc::inject::Arg;
+        check_built_in()?;
         if defines_malloc(pid) {
             bail!("{OWN_MALLOC}");
         }
@@ -402,7 +453,17 @@ impl Agent {
                     .context("cannot find the code of rt_sigreturn in the program")?,
             },
         };
-        let (memfd_create, close) = (need("memfd_create")?, need("close")?);
+        let mut files = Files {
+            memfd_create: need("memfd_create")?,
+            fcntl: need("fcntl")?,
+            close: need("close")?,
+            from: mlv_proc::launch::high_number(open_files_limit(pid)) - 7,
+            made: Vec::new(),
+        };
+        // The program sees the library on disk if it has that file, too. Its file
+        // system can be slow, or its own work: it is looked at while the program
+        // runs.
+        let on_disk = Library::on_disk().filter(|l| crate::library::seen_by(pid, &l.path()));
         let avoid = avoided_code(pid, &c)?;
         let mut thread = safe_thread(pid, &avoid)?;
         // The chosen thread, stopped, can no longer put itself under a
@@ -413,40 +474,20 @@ impl Agent {
             bail!("{why}{SECCOMP_REFUSED}");
         }
         thread.prepare(&calls.code).context("cannot prepare a thread of the program for calls")?;
-        // Not closed on exec: a program the target executes preloads the
-        // agent from them. Sealed once sized.
-        let sealing = libc::MFD_ALLOW_SEALING as u64;
-        let lib_fd = thread.call(memfd_create, &[Arg::Bytes(b"libmlv_agent.so\0"), Arg::Int(sealing)])? as i32;
-        let rings_fd = thread.call(memfd_create, &[Arg::Bytes(b"memlive-agent-rings\0"), Arg::Int(sealing)])? as i32;
-        let loaded = if lib_fd < 0 || rings_fd < 0 {
-            Err(anyhow::anyhow!("the program could not make memory files"))
-        } else {
-            load(&mut thread, pid, cfg, (lib_fd, rings_fd), &calls)
-        };
+        let loaded = load(&mut thread, pid, cfg, &mut files, &calls, on_disk);
         if loaded.is_err() {
             // The memory files go with the failed load.
-            for fd in [lib_fd, rings_fd].into_iter().filter(|&fd| fd >= 0) {
-                let _ = thread.call(close, &[Arg::Int(fd as u64)]);
-            }
+            files.close(&mut thread);
         }
         loaded
     }
 
-    /// Environment variables for the program: the library in LD_PRELOAD
-    /// (before any the user set) and the rings' descriptor. The library is
-    /// named through /proc/self/fd, which in the program is its inherited
-    /// copy of the descriptor. And [`ASAN_OPTION`], after the options of the
-    /// user's.
-    ///
-    /// For working on the agent, MEMLIVE_AGENT_LIBRARY names a library file
-    /// to use instead: profilers can read its symbols, which they cannot
-    /// from a memory file.
+    /// Environment variables for the program: the library in LD_PRELOAD, before
+    /// any the user set, where the rings are, and [`ASAN_OPTION`], after the
+    /// options of the user's.
     pub fn env(&self) -> Vec<(&'static str, OsString)> {
         let theirs = |name| std::env::var_os(name).filter(|v| !v.as_bytes().trim_ascii().is_empty());
-        let mut preload = match theirs("MEMLIVE_AGENT_LIBRARY") {
-            Some(path) => path,
-            None => format!("/proc/self/fd/{}", self.library.as_raw_fd()).into(),
-        };
+        let mut preload = self.library.path().into_os_string();
         if let Some(user) = theirs("LD_PRELOAD") {
             preload.push(":");
             preload.push(user);
@@ -456,14 +497,24 @@ impl Agent {
             options.push(":");
         }
         options.push(ASAN_OPTION);
-        let rings = self.rings.as_raw_fd().to_string();
-        vec![("LD_PRELOAD", preload), (ENV_FD, rings.into()), ("ASAN_OPTIONS", options)]
+        vec![("LD_PRELOAD", preload), (ENV, self.told()), ("ASAN_OPTIONS", options)]
     }
 
-    /// Descriptors the program must inherit (they are close-on-exec in
-    /// memlive).
-    pub fn fds(&self) -> Vec<RawFd> {
-        vec![self.rings.as_raw_fd(), self.library.as_raw_fd()]
+    /// What the agent is told in [`ENV`].
+    fn told(&self) -> OsString {
+        let mut told = OsString::from(format!("{}:", self.place));
+        told.push(self.library.path());
+        told
+    }
+
+    /// Descriptors of memlive's that the program must inherit, each with its
+    /// number there. The first is that of the rings.
+    pub fn fds(&self) -> Vec<(RawFd, RawFd)> {
+        let mut fds = vec![(self.rings.as_raw_fd(), self.place.inherited)];
+        if let Library::Inherited(file, number) = &self.library {
+            fds.push((file.as_raw_fd(), *number));
+        }
+        fds
     }
 
     /// Has the agent report the program's calls that change its address
@@ -800,37 +851,118 @@ struct LoadCalls {
     code: mlv_proc::inject::Code,
 }
 
-/// With `thread` stopped in process `pid`, which made the memory files
-/// `fds` (the library's, the rings'): lays the rings out, opens the
-/// library and calls its entry point.
+impl LoadCalls {
+    /// Has the program open the library at `path`; its handle.
+    fn open(&self, thread: &mut Thread, path: &Path) -> Result<u64> {
+        let path = [path.as_os_str().as_bytes(), b"\0"].concat();
+        let how = (libc::RTLD_NOW | libc::RTLD_LOCAL) as u64;
+        let handle = thread.call(self.dlopen, &[Arg::Bytes(&path), Arg::Int(how)])?;
+        if handle == 0 {
+            // The program would find the message at its next call of dlerror.
+            let why = thread.call(self.dlerror, &[])?;
+            bail!("the program could not open the agent: {}", thread.read_string(why, 512));
+        }
+        Ok(handle)
+    }
+
+    /// Has the program open the agent's library: the one `on_disk` that it sees,
+    /// if it may load code from there, or else one in a memory file that it makes.
+    fn open_library(
+        &self,
+        thread: &mut Thread,
+        pid: u32,
+        files: &mut Files,
+        on_disk: Option<Library>,
+    ) -> Result<(Library, u64)> {
+        if let Some(library) = on_disk
+            && let Ok(handle) = self.open(thread, &library.path())
+        {
+            return Ok((library, handle));
+        }
+        let number = files.make(thread, c"libmlv_agent.so")?;
+        let library = Library::in_memory(copy_fd(pid, thread.tid(), number)?, number)?;
+        // The calling thread's directory, not the process's: once the main
+        // thread has exited while others run on, the process's holds no
+        // descriptors.
+        let handle = self.open(thread, format!("/proc/thread-self/fd/{number}").as_ref())?;
+        Ok((library, handle))
+    }
+}
+
+/// The memory files that a running program makes for the agent.
+struct Files {
+    memfd_create: u64,
+    fcntl: u64,
+    close: u64,
+    /// The lowest number that a descriptor of one gets, if one from there on is
+    /// free (see `mlv_proc::launch::high_numbers`).
+    from: RawFd,
+    /// The descriptors that are open.
+    made: Vec<RawFd>,
+}
+
+impl Files {
+    /// Has the program make a memory file, to be sealed once it is sized; its
+    /// number there. It closes as the program executes another, unless the agent
+    /// passes it on.
+    fn make(&mut self, thread: &mut Thread, name: &CStr) -> Result<RawFd> {
+        let int = |n: RawFd| Arg::Int(n as i64 as u64);
+        let flags = (libc::MFD_ALLOW_SEALING | libc::MFD_CLOEXEC) as RawFd;
+        let low = thread.call(self.memfd_create, &[Arg::Bytes(name.to_bytes_with_nul()), int(flags)])? as RawFd;
+        if low < 0 {
+            bail!("the program could not make a memory file");
+        }
+        self.made.push(low);
+        let high = thread.call(self.fcntl, &[int(low), int(libc::F_DUPFD_CLOEXEC), int(self.from)])? as RawFd;
+        if high < 0 {
+            return Ok(low);
+        }
+        thread.call(self.close, &[int(low)])?;
+        self.made.pop();
+        self.made.push(high);
+        Ok(high)
+    }
+
+    /// Closes those that are open.
+    fn close(&mut self, thread: &mut Thread) {
+        for fd in self.made.drain(..) {
+            let _ = thread.call(self.close, &[Arg::Int(fd as u64)]);
+        }
+    }
+}
+
+/// The limit on open files of process `pid`.
+fn open_files_limit(pid: u32) -> u64 {
+    // SAFETY: rlimit is plain data, which prlimit fills.
+    let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out-pointer, and no limit to set.
+    let known = unsafe { libc::prlimit(pid as i32, libc::RLIMIT_NOFILE, std::ptr::null(), &mut limit) } == 0;
+    if known { limit.rlim_cur } else { 1024 }
+}
+
+/// With `thread` stopped in process `pid`: has the program make the memory file
+/// for the rings, lays them out, opens the library and calls its entry point.
+/// `on_disk` is the library that the program sees on disk, if it does.
 fn load(
-    thread: &mut mlv_proc::inject::Thread,
+    thread: &mut Thread,
     pid: u32,
     cfg: &AgentConfig,
-    (lib_fd, rings_fd): (i32, i32),
+    files: &mut Files,
     calls: &LoadCalls,
+    on_disk: Option<Library>,
 ) -> Result<Agent> {
-    use mlv_proc::inject::{Arg, copy_fd};
-    let tid = thread.tid();
-    let mut agent = Agent::in_files(cfg, copy_fd(pid, tid, rings_fd)?, copy_fd(pid, tid, lib_fd)?)?;
+    let (library, handle) = calls.open_library(thread, pid, files, on_disk)?;
+    let inherited = files.make(thread, c"memlive-agent-rings")?;
+    let mut agent = Agent::with_rings(cfg, copy_fd(pid, thread.tid(), inherited)?, inherited, library)?;
     agent.set_target(pid);
-    // The calling thread's directory, not the process's: once the main
-    // thread has exited while others run on, the process's holds no
-    // descriptors.
-    let path = format!("/proc/thread-self/fd/{lib_fd}\0");
-    let open = (libc::RTLD_NOW | libc::RTLD_LOCAL) as u64;
-    let handle = thread.call(calls.dlopen, &[Arg::Bytes(path.as_bytes()), Arg::Int(open)])?;
-    if handle == 0 {
-        let why = thread.call(calls.dlerror, &[])?;
-        bail!("the program could not open the agent: {}", thread.read_string(why, 512));
-    }
     let entry = thread.call(calls.dlsym, &[Arg::Int(handle), Arg::Bytes(b"memlive_agent_attach\0")])?;
     let detach = thread.call(calls.dlsym, &[Arg::Int(handle), Arg::Bytes(b"memlive_agent_detach\0")])?;
     if entry == 0 || detach == 0 {
         bail!("the agent loaded into the program has no entry point");
     }
-    let slots = thread.call(entry, &[Arg::Int(rings_fd as u64), Arg::Int(lib_fd as u64)])? as i64 as i32;
-    match slots {
+    let told = [agent.told().as_bytes(), b"\0"].concat();
+    match thread.call(entry, &[Arg::Bytes(&told)])? as i64 as i32 {
+        -2 => bail!("another memlive traces the program with its agent already"),
         ..0 => bail!("the agent did not start in the program"),
         // The agent has stopped again, its descriptors left to the caller
         // to close.
@@ -1106,7 +1238,7 @@ pub struct AgentReader {
     keeper: Option<Keeper>,
     shared: Arc<Shared>,
     rings: OwnedFd,
-    _library: OwnedFd,
+    _library: Library,
     injected: Option<Injected>,
     /// Stops after the reader, which holds its sender.
     _symbols: Symbols,
@@ -2650,18 +2782,14 @@ pub fn self_test() -> Result<String> {
         .find(|p| std::path::Path::new(p).exists())
         .context("there is no `true` program to test the agent with")?;
     let mut cmd = std::process::Command::new(program);
-    for (k, v) in agent.env() {
-        cmd.env(k, v);
-    }
+    cmd.envs(agent.env());
     let fds = agent.fds();
     // SAFETY: only async-signal-safe calls between fork and exec.
     unsafe {
         use std::os::unix::process::CommandExt;
         cmd.pre_exec(move || {
-            for &fd in &fds {
-                if libc::fcntl(fd, libc::F_SETFD, 0) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
+            for &(fd, number) in &fds {
+                mlv_proc::launch::pass_on(fd, number)?;
             }
             // The agent only records in the process it was prepared for.
             let pid = libc::getpid() as u32;
@@ -2670,7 +2798,7 @@ pub fn self_test() -> Result<String> {
                 HEADER_BYTES,
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_SHARED,
-                fds[0],
+                fds[0].0,
                 0,
             );
             if header != libc::MAP_FAILED {

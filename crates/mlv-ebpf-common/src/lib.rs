@@ -551,8 +551,8 @@ mod user {
 /// The shared memory between the preload agent (`mlv-agent`, loaded into a
 /// launched program with LD_PRELOAD) and memlive.
 ///
-/// memlive creates a memory file (memfd) and passes its descriptor to the
-/// program, which inherits it. The file holds a [`Header`](agent::Header),
+/// memlive creates a memory file (memfd) and tells the program where it is
+/// ([`Place`](agent::Place)). The file holds a [`Header`](agent::Header),
 /// then [`Header::slots`](agent::Header::slots) per-thread rings, then one
 /// shared fallback ring. Each ring is a [`RingHeader`](agent::RingHeader)
 /// followed by its bytes. The first rings are large and the others small
@@ -609,8 +609,55 @@ pub mod agent {
     ///   there ([`Header::keeper`]).
     pub const VERSION: u32 = 17;
 
-    /// Environment variable that gives the agent the memory file's descriptor.
-    pub const ENV_FD: &str = "MEMLIVE_AGENT_FD";
+    /// Environment variable that tells the agent where the memory file is: a
+    /// [`Place`], a colon, and the agent's library as LD_PRELOAD names it.
+    pub const ENV: &str = "MEMLIVE_AGENT";
+
+    /// Where a program finds the memory file.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Place {
+        /// Which file it is: its device and its inode. Any other file under the
+        /// numbers below is the program's own, or another process's.
+        pub dev: u64,
+        pub ino: u64,
+        /// The number under which the program inherits a descriptor of it.
+        pub inherited: i32,
+        /// memlive's process, and the number of its own descriptor there.
+        pub pid: i32,
+        pub fd: i32,
+    }
+
+    impl Place {
+        /// Reads a place, as its `Display` writes it, and the colon after it.
+        /// Returns what follows as well.
+        pub fn read(text: &[u8]) -> Option<(Place, &[u8])> {
+            let mut numbers = [0u64; 5];
+            let mut rest = text;
+            for n in &mut numbers {
+                let mut digits = 0;
+                loop {
+                    let (&c, after) = rest.split_first()?;
+                    rest = after;
+                    match c {
+                        b'0'..=b'9' => *n = n.checked_mul(10)?.checked_add((c - b'0') as u64)?,
+                        b':' if digits > 0 => break,
+                        _ => return None,
+                    }
+                    digits += 1;
+                }
+            }
+            let [dev, ino, inherited, pid, fd] = numbers;
+            let number = |n: u64| i32::try_from(n).ok();
+            Some((Place { dev, ino, inherited: number(inherited)?, pid: number(pid)?, fd: number(fd)? }, rest))
+        }
+    }
+
+    impl core::fmt::Display for Place {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            let Place { dev, ino, inherited, pid, fd } = self;
+            write!(f, "{dev}:{ino}:{inherited}:{pid}:{fd}")
+        }
+    }
 
     /// Option for AddressSanitizer, in ASAN_OPTIONS. The runtime that it links
     /// into a program ends that program if another library was loaded first, as

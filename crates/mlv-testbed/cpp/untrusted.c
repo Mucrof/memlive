@@ -10,20 +10,18 @@
  *   untrusted dlmopen
  *   untrusted stop
  *
- * `rings` damages the preload agent's shared memory. It allocates and frees
- * blocks until it finds the agent's rings, printing "waiting" first: the
- * descriptor named in MEMLIVE_AGENT_FD (it was launched with the agent),
- * or else the memory file "memlive-agent-rings" among its descriptors (the
- * agent was loaded into it), with a ring its thread owns. Then it maps the
- * rings and writes bad sizes and garbage into their header (rings of 7
- * and 0 bytes, four billion of them); bytes that are no record into its
- * thread's ring and into the fallback ring, past their heads; and into a
- * free ring a head far past its tail, as if its thread had exited. Fifty
- * times, a millisecond apart, it asks for a copy of its memory as a program
- * does at its exit, at every place there is for that, with a stack pointer
- * and registers that point nowhere; then it writes garbage into the word
- * held by the thread of memlive's that makes the copies. It tries to shrink
- * the memory file to nothing and to grow it to twice its size, printing
+ * `rings` damages the preload agent's shared memory. It prints "waiting",
+ * then allocates and frees blocks until it finds the agent's rings (rings.h
+ * says how) and in them one that its thread owns. Then it maps the rings
+ * and writes bad sizes and garbage into their header (rings of 7 and 0
+ * bytes, four billion of them); bytes that are no record into its thread's
+ * ring and into the fallback ring, past their heads; and into a free ring a
+ * head far past its tail, as if its thread had exited. Fifty times, a
+ * millisecond apart, it asks for a copy of its memory as a program does at
+ * its exit, at every place there is for that, with a stack pointer and
+ * registers that point nowhere; then it writes garbage into the word held
+ * by the thread of memlive's that makes the copies. It tries to shrink the
+ * memory file to nothing and to grow it to twice its size, printing
  * "truncate 0: RESULT" and "truncate twice: RESULT" (strerror's text, or
  * "done"); then allocates and frees ten blocks of 12345 bytes, which the
  * test looks for, prints "done", and waits for its input to close.
@@ -89,7 +87,6 @@
  *
  * cc -O2 -fno-omit-frame-pointer untrusted.c -o untrusted -ldl */
 #define _GNU_SOURCE
-#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -109,43 +106,8 @@
 #include <time.h>
 #include <unistd.h>
 
-/* The layout of mlv_ebpf_common::agent. */
-struct exit_place {
-    uint32_t pid, state, tid, pad;
-    uint64_t sp, regs[12], pad2;
-};
-struct header {
-    uint64_t magic;
-    uint32_t version, slots, ring_bytes, fallback_bytes, target_pid, flags, max_frames, sample_every;
-    uint32_t detached, images;
-    uint64_t clock_ns;
-    uint32_t slots_used, fallback_lock, wake;
-    uint64_t heartbeat_ns;
-    uint64_t stopped_ns, unread, ring_lost;
-    uint32_t skipped_slots, foreign_slots;
-    uint32_t large_rings, small_ring_bytes, free_hint;
-    uint32_t keeper, exit_wake, exit_pad;
-    struct exit_place exits[16];
-};
-_Static_assert(offsetof(struct header, skipped_slots) == 104, "the agent's header");
-/* The header takes whole cache lines. */
-#define HEADER_BYTES 2240
-_Static_assert((sizeof(struct header) + 63) / 64 * 64 == HEADER_BYTES, "the agent's header");
-/* mlv_ebpf_common::agent::SILENT, in `detached`: the agent stopped by itself. */
-#define SILENT 2
-/* mlv_ebpf_common::agent::EXIT_ASKED: a process waits to be copied. */
-#define EXIT_ASKED 1
-struct ring {
-    uint64_t head;
-    uint32_t state, tid;
-    uint64_t calls, lost, sampled, sampled_ns, blocked_ns;
-    uint32_t pid, writer_pad;
-    uint64_t tail;
-    uint64_t reader_pad[7];
-};
-_Static_assert(sizeof(struct ring) == 128, "the agent's ring header");
-#define RING_OWNED 1
-#define RING_RETIRED 2
+#include "rings.h"
+
 /* mlv_ebpf_common::agent::RecordHeader, and the kinds of records forged. */
 struct record {
     uint16_t len;
@@ -170,23 +132,6 @@ _Static_assert(sizeof(struct record) == 64, "the agent's record header");
  * squared bounds the reading. */
 #define TAKEN 256
 
-/* The sizes of the rings, as memlive set them out. */
-struct layout {
-    uint32_t slots, large_rings, ring_bytes, small_ring_bytes, fallback_bytes;
-};
-
-static struct layout layout_of(const struct header *h) {
-    return (struct layout){h->slots, h->large_rings, h->ring_bytes, h->small_ring_bytes, h->fallback_bytes};
-}
-
-/* Where ring `i` starts: the large rings first, then the small ones; ring
- * `slots` is the fallback ring. */
-static struct ring *ring_at(char *base, struct layout l, uint32_t i) {
-    uint64_t large = i < l.large_rings ? i : l.large_rings;
-    return (struct ring *)(base + HEADER_BYTES + large * (sizeof(struct ring) + l.ring_bytes) +
-                           (i - large) * (sizeof(struct ring) + l.small_ring_bytes));
-}
-
 /* What ring `i` holds. */
 static uint32_t size_of_ring(struct layout l, uint32_t i) {
     return i == l.slots ? l.fallback_bytes : i < l.large_rings ? l.ring_bytes : l.small_ring_bytes;
@@ -208,31 +153,6 @@ static void churn(size_t size) {
         memset(p, 1, size);
     __asm__ volatile("" : : "r"(p) : "memory");
     free(p);
-}
-
-/* The descriptor of the agent's rings: from the environment, or the
- * memory file of that name; -1 if there is none yet. */
-static int rings_fd(void) {
-    const char *env = getenv("MEMLIVE_AGENT_FD");
-    if (env)
-        return atoi(env);
-    DIR *d = opendir("/proc/self/fd");
-    if (!d)
-        return -1;
-    int found = -1;
-    struct dirent *e;
-    char path[300], link[256];
-    while ((e = readdir(d)) != NULL) {
-        snprintf(path, sizeof path, "/proc/self/fd/%s", e->d_name);
-        ssize_t n = readlink(path, link, sizeof link - 1);
-        if (n > 0) {
-            link[n] = 0;
-            if (strncmp(link, "/memfd:memlive-agent-rings", 26) == 0)
-                found = atoi(e->d_name);
-        }
-    }
-    closedir(d);
-    return found;
 }
 
 /* The agent's rings, mapped, and the ring of this thread, and its index. */
@@ -261,7 +181,7 @@ static struct rings find_rings(void) {
         }
         churn(100);
         nanosleep(&pause, NULL);
-        if (fd < 0 && (fd = rings_fd()) >= 0) {
+        if (fd < 0 && (fd = open_rings()) >= 0) {
             struct stat st;
             if (fstat(fd, &st) != 0 || st.st_size < HEADER_BYTES) {
                 fd = -1;

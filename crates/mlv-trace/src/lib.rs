@@ -31,6 +31,7 @@ pub mod inspect;
 mod keeper;
 pub mod lastwords;
 mod later;
+mod library;
 mod mapped_array;
 mod readable;
 mod ring;

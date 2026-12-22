@@ -115,11 +115,11 @@ pub fn is_mapping_call(name: &str) -> bool {
 }
 
 /// Whether `path` is the C library, the dynamic loader or memlive's own
-/// preload agent (a memory file, `/memfd:libmlv_agent.so`), whose code
-/// makes system calls on behalf of the program: their frames in a call
-/// stack are the means, not the reason. The internal functions of a
-/// stripped C library have no names, so they are recognized by the file
-/// they are in.
+/// preload agent (`libmlv_agent.so.<hash>`, or a memory file named
+/// `/memfd:libmlv_agent.so`), whose code makes system calls on behalf of the
+/// program: their frames in a call stack are the means, not the reason. The
+/// internal functions of a stripped C library have no names, so they are
+/// recognized by the file they are in.
 pub fn is_system_library(path: &str) -> bool {
     let file = path.rsplit(['/', ':']).next().unwrap_or(path);
     ["libc.so", "libc-", "ld-linux", "ld-musl", "ld.so", "libpthread", "libmlv_agent"]

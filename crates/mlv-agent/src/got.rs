@@ -61,8 +61,7 @@
 use core::ffi::{CStr, c_char, c_int, c_void};
 use core::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
-use mlv_ebpf_common::agent::ASAN_OPTION;
-
+use crate::environment::{self, Argv, Room};
 use crate::object;
 
 /// The functions taken over besides the C++ operators, by name.
@@ -134,10 +133,6 @@ fn each_name(mut f: impl FnMut(&[u8])) {
 
 /// Whether the agent is attached: the wrappers take over only then.
 static ATTACHED: AtomicU32 = AtomicU32::new(0);
-/// The memory files the program made for the agent: its rings and its
-/// library, open while attached (an exec needs them), closed on detaching.
-static RINGS_FD: AtomicI32 = AtomicI32::new(-1);
-static LIB_FD: AtomicI32 = AtomicI32::new(-1);
 
 /// Symbols whose value the agent wrote: where, the old value, and the
 /// protection of their page.
@@ -217,20 +212,33 @@ unsafe fn wait_for_loading() {
     libc::dladdr(wait_for_loading as unsafe fn() as *const c_void, &mut info);
 }
 
+/// Whether the program was started with the agent, rather than given it while it
+/// ran. The loader lists its objects in the order in which it loaded them, and
+/// itself among those that the program was started with.
+pub unsafe fn preloaded() -> bool {
+    unsafe extern "C" fn visit(info: *mut libc::dl_phdr_info, _: usize, data: *mut c_void) -> c_int {
+        let own = is_own(&*info);
+        *(data as *mut bool) = own;
+        (own || is_loader((*info).dlpi_name)) as c_int
+    }
+    let mut own = false;
+    object::each(visit, &raw mut own as *mut c_void);
+    own
+}
+
 /// Whether the program's slots point at the agent.
 pub fn attached() -> bool {
     ATTACHED.load(Ordering::Acquire) != 0
 }
 
 /// Points the program's slots and symbols at the agent; the number of
-/// slots written. `rings_fd` and `lib_fd` are the program's descriptors of
-/// the agent's memory files.
-pub unsafe fn attach(rings_fd: c_int, lib_fd: c_int) -> usize {
+/// slots written. A function that is the agent's in the program already, which
+/// was started with it, needs none.
+pub unsafe fn attach() -> usize {
     for (i, name) in NAMES.iter().enumerate() {
-        REAL[i].store(definition(name), Ordering::Relaxed);
+        let theirs = definition(name);
+        REAL[i].store(if theirs == ours(i) { 0 } else { theirs }, Ordering::Relaxed);
     }
-    RINGS_FD.store(rings_fd, Ordering::Relaxed);
-    LIB_FD.store(lib_fd, Ordering::Relaxed);
     ATTACHED.store(1, Ordering::Release);
     SKIPPED_SYMS.store(0, Ordering::Relaxed);
     let n = patch();
@@ -243,16 +251,8 @@ pub unsafe fn attach(rings_fd: c_int, lib_fd: c_int) -> usize {
     n
 }
 
-/// Forgets the memory files' descriptors, which memlive closes itself: an
-/// agent that took no slot stops without closing them (see
-/// `memlive_agent_attach`).
-pub fn forget_files() {
-    RINGS_FD.store(-1, Ordering::Relaxed);
-    LIB_FD.store(-1, Ordering::Relaxed);
-}
-
 /// Writes the old values back: the symbols, then every slot that points at
-/// the agent; closes the memory files. The number of slots restored.
+/// the agent. The number of slots restored.
 pub unsafe fn detach() -> usize {
     let mut restored = 0usize;
     // Only slots and symbols that hold the agent's address are written,
@@ -270,12 +270,6 @@ pub unsafe fn detach() -> usize {
         }
         SYMS.store(0, Ordering::Relaxed);
         object::each(restore_object, &mut restored as *mut usize as *mut c_void);
-        for fd in [&RINGS_FD, &LIB_FD] {
-            let f = fd.swap(-1, Ordering::Relaxed);
-            if f >= 0 {
-                libc::close(f);
-            }
-        }
     });
     restored
 }
@@ -324,120 +318,8 @@ unsafe extern "C" fn dlopen_hook(name: *const c_char, flags: c_int) -> *mut c_vo
 
 // ----- exec ---------------------------------------------------------------------
 
-type Argv = *const *const c_char;
-
 unsafe extern "C" {
     static environ: Argv;
-}
-
-/// Most entries of an environment passed on with the agent's variables; a
-/// larger one is passed on as it is (the program executed then runs
-/// without the agent, and memlive says so).
-const MAX_ENV: usize = 1024;
-/// Room for the three variables, with what the program has in them itself.
-const MAX_TEXT: usize = 2048;
-
-/// `envp` with `LD_PRELOAD` naming the agent's library first and
-/// `MEMLIVE_AGENT_FD` its rings, and with [`ASAN_OPTION`] among the program's
-/// `ASAN_OPTIONS`, built in `out` and `text`, on the caller's stack: an exec may
-/// come from a child of vfork, which must not allocate.
-unsafe fn with_agent(envp: Argv, out: &mut [*const c_char; MAX_ENV + 4], text: &mut [u8; MAX_TEXT]) -> Argv {
-    let (rings, lib) = (RINGS_FD.load(Ordering::Relaxed), LIB_FD.load(Ordering::Relaxed));
-    if envp.is_null() || rings < 0 || lib < 0 {
-        return envp;
-    }
-    let mut n = 0;
-    let (mut theirs, mut options): (&[u8], &[u8]) = (b"", b"");
-    let mut i = 0;
-    loop {
-        let e = *envp.add(i);
-        if e.is_null() {
-            break;
-        }
-        i += 1;
-        let entry = CStr::from_ptr(e).to_bytes();
-        if let Some(v) = entry.strip_prefix(b"LD_PRELOAD=") {
-            theirs = v;
-            continue;
-        }
-        if let Some(v) = entry.strip_prefix(b"ASAN_OPTIONS=") {
-            options = v;
-            continue;
-        }
-        if entry.starts_with(b"MEMLIVE_AGENT_FD=") {
-            continue;
-        }
-        if n == MAX_ENV {
-            return envp;
-        }
-        out[n] = e;
-        n += 1;
-    }
-    let (fd, asan, end) = {
-        let mut w = Writer { buf: text, at: 0 };
-        w.bytes(b"LD_PRELOAD=/proc/self/fd/");
-        w.number(lib as u64);
-        if !theirs.is_empty() {
-            w.bytes(b":");
-            w.bytes(theirs);
-        }
-        w.bytes(b"\0");
-        let fd = w.at;
-        w.bytes(b"MEMLIVE_AGENT_FD=");
-        w.number(rings as u64);
-        w.bytes(b"\0");
-        let asan = w.at;
-        w.bytes(b"ASAN_OPTIONS=");
-        if !options.is_empty() {
-            w.bytes(options);
-            w.bytes(b":");
-        }
-        w.bytes(ASAN_OPTION.as_bytes());
-        w.bytes(b"\0");
-        (fd, asan, w.at)
-    };
-    if end > MAX_TEXT {
-        return envp;
-    }
-    out[n] = text.as_ptr().cast();
-    out[n + 1] = text.as_ptr().add(fd).cast();
-    out[n + 2] = text.as_ptr().add(asan).cast();
-    out[n + 3] = core::ptr::null();
-    out.as_ptr()
-}
-
-/// Bytes written into a buffer, past whose end nothing is written (`at`
-/// then tells that it was too small).
-struct Writer<'a> {
-    buf: &'a mut [u8; MAX_TEXT],
-    at: usize,
-}
-
-impl Writer<'_> {
-    fn bytes(&mut self, b: &[u8]) {
-        for &c in b {
-            if self.at < MAX_TEXT {
-                self.buf[self.at] = c;
-            }
-            self.at += 1;
-        }
-    }
-
-    fn number(&mut self, mut v: u64) {
-        let mut digits = [0u8; 20];
-        let mut n = 0;
-        loop {
-            digits[n] = b'0' + (v % 10) as u8;
-            n += 1;
-            v /= 10;
-            if v == 0 {
-                break;
-            }
-        }
-        for k in (0..n).rev() {
-            self.bytes(&[digits[k]]);
-        }
-    }
 }
 
 /// Whether an exec should carry the agent: attached, recording, and
@@ -453,10 +335,10 @@ unsafe extern "C" fn execve_hook(path: *const c_char, argv: Argv, envp: Argv) ->
     if !carrying() {
         return real(path, argv, envp);
     }
-    let mut out = [core::ptr::null(); MAX_ENV + 4];
-    let mut text = [0u8; MAX_TEXT];
-    let env = with_agent(envp, &mut out, &mut text);
-    real(path, argv, env)
+    let mut room = Room::new();
+    let failed = real(path, argv, environment::with_agent(envp, &mut room));
+    environment::exec_failed();
+    failed
 }
 
 unsafe extern "C" fn execv_hook(path: *const c_char, argv: Argv) -> c_int {
@@ -470,10 +352,10 @@ unsafe extern "C" fn execvpe_hook(file: *const c_char, argv: Argv, envp: Argv) -
     if !carrying() {
         return real(file, argv, envp);
     }
-    let mut out = [core::ptr::null(); MAX_ENV + 4];
-    let mut text = [0u8; MAX_TEXT];
-    let env = with_agent(envp, &mut out, &mut text);
-    real(file, argv, env)
+    let mut room = Room::new();
+    let failed = real(file, argv, environment::with_agent(envp, &mut room));
+    environment::exec_failed();
+    failed
 }
 
 unsafe extern "C" fn execvp_hook(file: *const c_char, argv: Argv) -> c_int {

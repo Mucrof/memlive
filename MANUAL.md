@@ -791,6 +791,14 @@ Some words in this table:
   when it starts the program). It records every allocation from inside the program.
 - **pagemap** is the file of the kernel that says which pages are in RAM.
 
+**The file of the agent.** Programs load the agent from a file that memlive keeps in
+`~/.cache/memlive`, or in `/run/memlive` if you run memlive as root. The file stays there
+when memlive ends, because a shell that you started with memlive still names it to every
+program that it starts. Those programs then run without the agent. You can delete the file
+when no such shell runs any more. If memlive cannot write to these places, programs load the
+agent through an open file that they inherit. That fails in programs that Python starts, for
+example, because Python closes such files.
+
 **When you attach as root**, memlive loads the agent into the running program. On our busy
 C++ test program, this costs about 0.21 µs per call. If the program executes another
 program, that one starts with the agent too. Programs where the agent doesn't work are

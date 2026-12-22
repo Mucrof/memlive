@@ -163,6 +163,8 @@ impl Files {
     fn shell(&self, cmd: &mut Command, script: &str, program: &[&str]) {
         cmd.args(["/bin/sh", "-c", script, "sh"])
             .args(program)
+            // build.rs has this one, and cargo sets it for the tests that it runs.
+            .env_remove("MEMLIVE_COMMIT")
             .env("OUTPUT", &self.output)
             .env("ERRORS", &self.errors)
             .env("STATUS", &self.status);
@@ -353,6 +355,320 @@ fn a_python_program_ends_in_an_exception() {
     let did = same(&dir, &EVERY_WAY, &["python3", &script]);
     assert_eq!((did.output.as_str(), did.status), ("{'a': [1, 2]}\n", 1));
     assert!(did.errors.ends_with("KeyError: 'b'\n"), "{}", did.errors);
+}
+
+// ----- what a program inherits ---------------------------------------------------
+
+/// Says which descriptors a program inherits. Programs of root's keep one of
+/// memlive's, under a high number: they can start programs of another user, who
+/// finds memlive in no other way.
+const LISTS: &str = r#"
+own=cat
+[ "$(id -u)" = 0 ] && own='grep -v memlive-agent-rings'
+ls -l /proc/self/fd | $own | sed -n 's/.* \([0-9]*\) -> .*/\1/p' | tr '\n' ' '
+echo
+"#;
+
+/// A shell script that says what else a process has from the one that started it:
+/// its environment, its limits, how it handles signals. The three variables with
+/// which memlive speaks to its agent are left out.
+const INHERITS: &str = r#"
+grep -E '^(Umask|Seccomp|NoNewPrivs|Sig(Blk|Ign|Cgt)|Cpus_allowed|Groups|Uid|Gid|Cap)' /proc/self/status
+cat /proc/self/limits /proc/self/oom_score_adj
+echo "nice $(nice)"
+env | grep -vE '^(OUTPUT|ERRORS|STATUS|LD_PRELOAD|MEMLIVE_AGENT|ASAN_OPTIONS|TERM|MEMLIVE_GRAPHICS|_)=' | sort
+"#;
+
+/// Reads its environment, and what else the kernel tells a program, as Go's
+/// runtime does: from the end of its arguments on. Names the variables with which
+/// memlive speaks to its agent.
+const LIKE_GO: &str = r#"
+#include <link.h>
+#include <stdio.h>
+#include <string.h>
+int main(int argc, char **argv) {
+    static const char *const memlives[] = {"LD_PRELOAD=", "MEMLIVE_AGENT=", "ASAN_OPTIONS="};
+    char **e = argv + argc + 1;
+    for (; *e; e++)
+        for (int i = 0; i < 3; i++)
+            if (!strncmp(*e, memlives[i], strlen(memlives[i]))) puts(*e);
+    ElfW(auxv_t) *a = (ElfW(auxv_t) *)(e + 1);
+    while (a->a_type != AT_NULL && a->a_type != AT_PAGESZ) a++;
+    printf("a page has %lu bytes\n", a->a_type == AT_PAGESZ ? (unsigned long)a->a_un.a_val : 0);
+}
+"#;
+
+/// A program starts with what it starts with alone. And a program that the
+/// traced one starts, and that memlive does not follow, sees nothing of memlive
+/// in its environment.
+#[test]
+fn a_program_inherits_what_it_does_alone() {
+    let dir = Dir::new("inherits");
+    let script = dir.file("inherits.sh", &[LISTS, INHERITS].concat());
+    let did = same(&dir, &EVERY_WAY, &["/bin/sh", &script]);
+    assert!(did.output.contains("Max open files") && did.output.contains("PATH="), "{did:?}");
+    let script = r#"env | grep -E 'LD_PRELOAD|MEMLIVE|ASAN'; echo "$?""#;
+    let did = same(&dir, &[How::Child], &["/bin/sh", "-c", script]);
+    assert_eq!(did.output, "1\n");
+    let program = dir.file("like_go.c", LIKE_GO);
+    if !dir.build("gcc", &["-O2", "-o", "like_go", &program]) {
+        return skip_part(Need::Gcc, "gcc could not build the test program");
+    }
+    let did = same(&dir, &[How::Child], &[&dir.path("like_go")]);
+    assert!(did.output.starts_with("a page has "), "{did:?}");
+}
+
+/// A user can have an LD_PRELOAD and options for AddressSanitizer of their own.
+/// memlive adds to both, and takes only that out again.
+#[test]
+fn a_program_keeps_the_users_own_preloaded_libraries() {
+    let dir = Dir::new("preloaded");
+    let files = Files::new(&dir);
+    let mut cmd = Command::new(MEMLIVE);
+    cmd.env("LD_PRELOAD", "libm.so.6:libdl.so.2").env("ASAN_OPTIONS", "detect_leaks=0");
+    let script = "env | grep -E 'LD_PRELOAD|MEMLIVE|ASAN' | sort";
+    files.shell(cmd.arg("record").arg("-o").arg(&files.recording).arg("--"), CHILD, &["/bin/sh", "-c", script]);
+    let memlive = cmd.stdin(Stdio::null()).output().expect("starting memlive");
+    let said = String::from_utf8_lossy(&memlive.stderr);
+    assert!(said.contains("agent (malloc"), "the agent is not in the program:\n{said}");
+    let did = files.did(files.status().unwrap());
+    assert_eq!(did.output, "ASAN_OPTIONS=detect_leaks=0\nLD_PRELOAD=libm.so.6:libdl.so.2\n", "{did:?}");
+}
+
+/// A script with a file and a pipe of its own under the numbers 3 and 4, as
+/// scripts have them for a lock or a log. The programs that it starts inherit
+/// them.
+const DESCRIPTORS: &str = r#"
+exec 3<>"$0.lock"
+mkfifo "$0.pipe"
+exec 4<>"$0.pipe"
+echo locked >&3
+cat "$0.lock"
+rm "$0.pipe"
+"#;
+
+/// The numbers of a script's descriptors are its own. A program that took one of
+/// them for memlive's file would read the wrong file, or wait for the pipe.
+#[test]
+fn a_script_names_its_descriptors() {
+    let dir = Dir::new("descriptors");
+    let script = dir.file("descriptors.sh", &[DESCRIPTORS, LISTS].concat());
+    let did = same(&dir, &EVERY_WAY, &["/bin/sh", &script]);
+    assert!(did.output.starts_with("locked\n0 1 2 3 4 "), "{did:?}");
+}
+
+/// Python closes every descriptor in the programs that it starts. They find the
+/// agent all the same, and nothing complains on their error output, which Python
+/// reads.
+const SUBPROCESS: &str = r#"
+import subprocess, sys
+print("ready", flush=True)
+sys.stdin.readline()
+print(subprocess.run(["sh", "-c", "ls /; echo problem >&2; exit 3"], capture_output=True))
+print(subprocess.run(["true"], close_fds=False, capture_output=True))
+"#;
+
+#[test]
+fn python_starts_programs() {
+    let dir = Dir::new("subprocess");
+    if !dir.build("python3", &["-c", ""]) {
+        return skip(Need::Python3, "there is no python3 here");
+    }
+    let script = dir.file("starts.py", SUBPROCESS);
+    let did = same(&dir, &EVERY_WAY, &["python3", &script]);
+    assert!(did.output.contains(r"stderr=b'problem\n'") && did.errors.is_empty(), "{did:?}");
+    same_attached(&dir, &["python3", &script]);
+    // Executed by an attached program, it gets the agent from there.
+    same_attached(&dir, &["/bin/sh", "-c", r#"exec python3 "$0""#, &script]);
+}
+
+/// A shell runs on after memlive was killed, and names the agent to every program
+/// that it starts. They run as if memlive had never been there.
+#[test]
+fn a_shell_outlives_memlive() {
+    let dir = Dir::new("outlives");
+    let files = Files::new(&dir);
+    let script = r#"
+        exec >"$OUTPUT" 2>"$ERRORS"
+        kill -KILL $PPID
+        while [ -d "/proc/$PPID" ]; do sleep 0.01; done
+        /bin/echo one
+        sh -c 'env | grep -E "LD_PRELOAD|MEMLIVE|ASAN"; echo "$?"'
+        echo done >"$STATUS"
+    "#;
+    let mut cmd = Command::new(MEMLIVE);
+    files.shell(cmd.arg("record").arg("-o").arg(&files.recording).arg("--"), script, &[]);
+    let ended = Reap(cmd.stdin(Stdio::null()).stderr(Stdio::null()).spawn().expect("starting memlive")).wait("memlive");
+    assert_eq!(ended.signal(), Some(libc::SIGKILL));
+    until("the shell is done", || fs::read_to_string(&files.status).is_ok_and(|s| s == "done\n"));
+    let did = files.did(0);
+    assert_eq!((did.output.as_str(), did.errors.as_str()), ("one\n1\n", ""));
+}
+
+/// Two programs, one started by the other, and what each writes.
+const STARTS: &str = r#"echo one; sh -c 'echo two; exit 3'"#;
+
+/// Without a place for the agent's file, as for a user without a home directory,
+/// programs load it through a descriptor that they inherit. Nothing else changes
+/// for them.
+#[test]
+fn a_user_without_a_home_directory() {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        return skip(Need::User, "for root the file is in /run (run the test binary without sudo)");
+    }
+    let dir = Dir::new("homeless");
+    let program = ["/bin/sh", "-c", STARTS];
+    let alone = alone(&dir, &program);
+    let files = Files::new(&dir);
+    let mut cmd = Command::new(MEMLIVE);
+    for name in ["HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR"] {
+        cmd.env_remove(name);
+    }
+    files.shell(cmd.arg("record").arg("-o").arg(&files.recording).arg("--"), EXEC, &program);
+    let memlive = cmd.stdin(Stdio::null()).output().expect("starting memlive");
+    let said = String::from_utf8_lossy(&memlive.stderr);
+    assert!(memlive.status.success() && said.contains("agent (malloc"), "the agent is not in the program:\n{said}");
+    assert_eq!(files.did(ended_with(&said)), alone, "{said}");
+}
+
+/// A program in a container has files of its own, and does not find memlive's.
+/// memlive attaches to it all the same, and to the programs that it executes. It
+/// opens nothing that the container has in place of its file: with a pipe there,
+/// memlive would wait for ever, and hold the program up.
+#[test]
+fn a_program_that_does_not_see_the_agents_file() {
+    let dir = Dir::new("container");
+    let pipes = r#"mkdir /run/memlive; for n in $names; do mkfifo "/run/memlive/$n"; done"#;
+    for theirs in ["", pipes] {
+        let script = format!(
+            r#"names=$(ls /run/memlive 2> /dev/null); mount -t tmpfs none /run; {theirs}
+            echo ready; read -r _; exec /bin/sh -c "$0""#
+        );
+        same_attached(&dir, &["unshare", "--mount", "/bin/sh", "-c", &script, STARTS]);
+    }
+}
+
+/// A program that lets any process trace it, says its number, and ends once the
+/// file that its argument names is there.
+const TRACEABLE: &str = r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/prctl.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+    free(malloc(100));
+    printf("%d\n", getpid());
+    fflush(stdout);
+    while (access(argv[1], F_OK) != 0) usleep(10000);
+    return 0;
+}
+"#;
+
+/// gdb looks at a program that memlive records, and at a core file of it. It opens
+/// each library by the path that the program loaded it from. If that were the path
+/// of a descriptor, gdb would open one of its own, wait there for ever, and keep
+/// the program stopped.
+#[test]
+fn gdb_looks_at_a_recorded_program() {
+    let dir = Dir::new("gdb");
+    let source = dir.file("traceable.c", TRACEABLE);
+    if !dir.build("gcc", &["-O1", "-g", "-o", "traceable", &source]) {
+        return skip(Need::Gcc, "gcc could not build the program");
+    }
+    let gdb = |args: &[&str]| {
+        let path = dir.path("gdb.said");
+        let said = fs::File::create(&path).unwrap();
+        // No configuration of the user's, and no server asked for debug files.
+        let mut cmd = Command::new("gdb");
+        cmd.args(["-batch", "-nx", "-iex", "set debuginfod enabled off"]).args(args);
+        cmd.stdin(Stdio::null()).stdout(said.try_clone().unwrap()).stderr(said);
+        Reap(cmd.spawn().ok()?).wait("gdb");
+        Some(fs::read_to_string(path).unwrap())
+    };
+    if gdb(&["--version"]).is_none() {
+        return skip(Need::Gdb, "there is no gdb here");
+    }
+    let (program, end, core) = (dir.path("traceable"), dir.path("end"), dir.path("core"));
+    let files = Files::new(&dir);
+    let mut cmd = Command::new(MEMLIVE);
+    files.shell(cmd.arg("record").arg("-o").arg(&files.recording).arg("--"), EXEC, &[&program, &end]);
+    let mut memlive = Reap(cmd.stdin(Stdio::null()).stderr(Stdio::null()).spawn().expect("starting memlive"));
+    until("the program runs", || files.did(0).output.ends_with('\n'));
+    let pid = files.did(0).output.trim().to_string();
+    let save = format!("generate-core-file {core}");
+    let running = gdb(&["-p", &pid, "-ex", "bt", "-ex", &save]).unwrap();
+    fs::write(&end, "").unwrap();
+    assert!(memlive.wait("memlive").success());
+    let saved = gdb(&[&program, &core, "-ex", "bt"]).unwrap();
+    for said in [running, saved] {
+        assert!(said.contains(" main (argc="), "gdb does not show where the program is:\n{said}");
+    }
+}
+
+/// A program that takes every descriptor number up to its limit for a file of its
+/// own, and later counts those that no longer lead to it.
+const TAKES_NUMBERS: &str = r#"
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    int most = sysconf(_SC_OPEN_MAX), lost = 0;
+    if (most > 4096) most = 4096;
+    puts("ready");
+    fflush(stdout);
+    getchar();
+    int file = open(argv[0], O_RDONLY);
+    struct stat own, st;
+    fstat(file, &own);
+    for (int fd = 3; fd < most; fd++) dup2(file, fd);
+    free(malloc(100));
+    puts("taken");
+    fflush(stdout);
+    getchar();
+    free(malloc(100));
+    for (int fd = 3; fd < most; fd++) lost += fstat(fd, &st) != 0 || st.st_ino != own.st_ino;
+    printf("%d\n", lost);
+    return argc == 1 ? 0 : 1;
+}
+"#;
+
+/// memlive closes only what it opened in a program. A number that the program has
+/// taken for a file of its own since stays open when memlive leaves.
+#[test]
+fn memlive_leaves_the_descriptors_of_a_program_alone() {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        return skip(Need::Root, "memlive attaches to a running program as root (run the test binary with sudo)");
+    }
+    let dir = Dir::new("numbers");
+    let source = dir.file("numbers.c", TAKES_NUMBERS);
+    if !dir.build("gcc", &["-O1", "-o", "numbers", &source]) {
+        return skip(Need::Gcc, "gcc could not build the program");
+    }
+    let files = Files::new(&dir);
+    let mut cmd = Command::new("/usr/bin/env");
+    files.shell(&mut cmd, WITH_INPUT, &[&dir.path("numbers")]);
+    let mut running = Reap(cmd.stdin(Stdio::piped()).spawn().unwrap());
+    let mut input = running.0.stdin.take().unwrap();
+    let says = |what: &str| files.did(0).output.ends_with(what);
+    until("the program is ready", || says("ready\n"));
+    let said = files.recording.with_extension("said");
+    let mut cmd = Command::new(MEMLIVE);
+    cmd.args(["record", "-p", &running.0.id().to_string(), "-o"]).arg(&files.recording);
+    let mut memlive = Reap(cmd.stdin(Stdio::null()).stderr(fs::File::create(&said).unwrap()).spawn().unwrap());
+    until("memlive records", || fs::read_to_string(&said).unwrap().contains("Press Ctrl-C"));
+    input.write_all(b"\n").unwrap();
+    until("the program has taken every number", || says("taken\n"));
+    // SAFETY: a signal to the test's own child, which it has not reaped.
+    unsafe { libc::kill(memlive.0.id() as i32, libc::SIGINT) };
+    memlive.wait("memlive");
+    input.write_all(b"\n").unwrap();
+    assert!(running.wait("the program").success());
+    assert!(says("taken\n0\n"), "descriptors lost: {}", files.did(0).output);
 }
 
 // ----- sanitizers ----------------------------------------------------------------

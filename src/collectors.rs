@@ -620,9 +620,7 @@ pub(super) fn prepare_launch(
     };
     let mut inherit = Vec::new();
     if let Some(a) = &agent {
-        for (k, v) in a.env() {
-            cmd.env(k, v);
-        }
+        cmd.envs(a.env());
         inherit = a.fds();
     }
     let held =
