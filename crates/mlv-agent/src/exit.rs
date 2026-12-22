@@ -28,16 +28,17 @@
 //! takes the stack from there up, and the registers as that function had
 //! them.
 
-use core::ffi::{c_char, c_int, c_void};
+use core::ffi::{c_char, c_int};
 use core::sync::atomic::Ordering;
 
-use gimli::{CfaRule, Register, RegisterRule};
 use mlv_ebpf_common::agent::{
     EXIT_ASKED, EXIT_LEFT, EXIT_READY, EXIT_REGISTERS, EXIT_TAKEN, EXIT_WAIT_NS, ExitPlace, Header,
 };
 use mlv_ebpf_common::arch::native;
 
-use crate::{ACTIVE, MEMLIVE_THERE_NS, PID, STATE, after_writing, beat_still_ns, header, now, unwind};
+use crate::cfi::{self, Saved};
+use crate::object::{self, Object};
+use crate::{ACTIVE, MEMLIVE_THERE_NS, PID, STATE, after_writing, beat_still_ns, header, now};
 
 unsafe extern "C" {
     /// Defined by the C library alone: its address tells the C library from
@@ -155,16 +156,6 @@ struct Frame {
     at: Caller,
 }
 
-/// What [`dl_iterate_phdr`](libc::dl_iterate_phdr) is asked for an address:
-/// the start of the object that holds it, and the frame of the caller of the
-/// function there.
-struct Step<'a> {
-    at: u64,
-    from: Option<&'a Frame>,
-    object: Option<u64>,
-    to: Next,
-}
-
 /// What lies above a frame.
 enum Next {
     Frame(Frame),
@@ -191,6 +182,7 @@ const MOST_FRAME: u64 = 1 << 20;
 /// `None` if the walk does not get there.
 #[inline(never)]
 unsafe fn caller_of_exit() -> Option<Caller> {
+    let object_of = |at| object::at(at).map(|o| o.start);
     let agent = object_of(caller_of_exit as *const () as u64);
     let libc = object_of(gnu_get_libc_version as *const () as u64);
     let mut loader = None;
@@ -199,15 +191,13 @@ unsafe fn caller_of_exit() -> Option<Caller> {
     for _ in 0..EXIT_FRAMES {
         // A return address is the instruction after the call, which may
         // belong to the next function: the call itself is one byte earlier.
-        let mut s = Step { at: frame.pc - u64::from(returned), from: Some(&frame), object: None, to: Next::Unknown };
-        crate::object::each(each_object, &mut s as *mut Step as *mut c_void);
-        let exits = s.object.is_some()
-            && (s.object == agent || s.object == libc || *loader.get_or_insert(s.object) == s.object);
-        let to = s.to;
-        if !exits {
+        let at = frame.pc - u64::from(returned);
+        let Some(object) = object::at(at) else { return Some(frame.at) };
+        let start = Some(object.start);
+        if start != agent && start != libc && *loader.get_or_insert(start) != start {
             return Some(frame.at);
         }
-        frame = match to {
+        frame = match above(&frame, at, &object) {
             Next::Frame(f) => f,
             Next::End => return Some(Caller { sp: frame.at.sp, regs: [0; SAVED.len()] }),
             Next::Unknown => return None,
@@ -217,50 +207,20 @@ unsafe fn caller_of_exit() -> Option<Caller> {
     None
 }
 
-/// The start of the loaded object that holds `at`.
-unsafe fn object_of(at: u64) -> Option<u64> {
-    let mut s = Step { at, from: None, object: None, to: Next::Unknown };
-    crate::object::each(each_object, &mut s as *mut Step as *mut c_void);
-    s.object
-}
-
-unsafe extern "C" fn each_object(info: *mut libc::dl_phdr_info, _: usize, data: *mut c_void) -> c_int {
-    let s = &mut *(data as *mut Step);
-    let info = &*info;
-    if info.dlpi_phdr.is_null() {
-        return 0;
+/// The frame of the caller of the function at `at`, whose frame is `from`, by its
+/// call frame information in `object`.
+unsafe fn above(from: &Frame, at: u64, object: &Object) -> Next {
+    let mut registers = [native::DWARF_RETURN_ADDRESS; 1 + SAVED.len()];
+    registers[1..].copy_from_slice(&SAVED);
+    let frame = object.frames.and_then(|frames| cfi::frame_at(at, frames.header, frames.end, &registers));
+    let Some(cfi::Frame { row, signal }) = frame else { return Next::Unknown };
+    if signal {
+        return Next::End;
     }
-    let base = info.dlpi_addr;
-    let phdrs = core::slice::from_raw_parts(info.dlpi_phdr, info.dlpi_phnum as usize);
-    let span = |p: &libc::Elf64_Phdr| base.wrapping_add(p.p_vaddr)..base.wrapping_add(p.p_vaddr + p.p_memsz);
-    if !phdrs.iter().any(|p| p.p_type == libc::PT_LOAD && span(p).contains(&s.at)) {
-        return 0;
-    }
-    s.object = Some(base);
-    if let Some(from) = s.from {
-        s.to = unwind::with_row(s.at, base, phdrs, |row, ra, signal| match signal {
-            true => Next::End,
-            false => above(from, row.cfa(), |r| row.register(r), ra),
-        })
-        .unwrap_or(Next::Unknown);
-    }
-    1
-}
-
-/// The frame of the caller of the function whose frame is `from`, by the
-/// rules of its call frame information: `cfa` for where the caller's stack
-/// pointer was, and `rule` for where each register was saved, the return
-/// address `ra` among them.
-unsafe fn above(
-    from: &Frame,
-    cfa: &CfaRule<usize>,
-    rule: impl Fn(Register) -> Option<RegisterRule<usize>>,
-    ra: Register,
-) -> Next {
-    let CfaRule::RegisterAndOffset { register, offset } = *cfa else { return Next::Unknown };
-    let base = match SAVED.iter().position(|&r| Register(r) == register) {
+    let Some((register, offset)) = row.cfa else { return Next::Unknown };
+    let base = match SAVED.iter().position(|&r| r == register) {
         Some(i) => from.at.regs[i],
-        None if register == unwind::SP => from.at.sp,
+        None if register == native::DWARF_STACK_POINTER => from.at.sp,
         None => return Next::Unknown,
     };
     let cfa = base.wrapping_add_signed(offset);
@@ -273,25 +233,25 @@ unsafe fn above(
         let at = cfa.wrapping_add_signed(offset);
         (at >= from.at.sp && at < cfa && at & 7 == 0).then(|| unsafe { *(at as *const u64) })
     };
-    let pc = match rule(ra) {
-        Some(RegisterRule::Offset(o)) => saved(o),
-        None | Some(RegisterRule::Undefined) => return Next::End,
-        _ => None,
+    let pc = match row.saved[0] {
+        Saved::At(offset) => saved(offset),
+        Saved::Unsaid | Saved::Undefined => return Next::End,
+        Saved::Same | Saved::Elsewhere => None,
     };
     let Some(pc) = pc.map(native::strip_signature) else { return Next::Unknown };
     if pc == 0 {
         return Next::End;
     }
     let mut regs = from.at.regs;
-    for (r, &n) in regs.iter_mut().zip(&SAVED) {
-        match rule(Register(n)) {
-            None | Some(RegisterRule::SameValue) => {}
-            Some(RegisterRule::Offset(o)) => match saved(o) {
-                Some(v) => *r = v,
+    for (register, &at) in regs.iter_mut().zip(&row.saved[1..]) {
+        *register = match at {
+            Saved::Unsaid | Saved::Same => continue,
+            Saved::At(offset) => match saved(offset) {
+                Some(v) => v,
                 None => return Next::Unknown,
             },
-            _ => return Next::Unknown,
-        }
+            Saved::Undefined | Saved::Elsewhere => return Next::Unknown,
+        };
     }
     Next::Frame(Frame { pc, at: Caller { sp: cfa, regs } })
 }

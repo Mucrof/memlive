@@ -46,6 +46,7 @@ use mlv_ebpf_common::agent::{
 use mlv_ebpf_common::arch::native::strip_signature;
 use mlv_ebpf_common::{func, kind};
 
+mod cfi;
 mod cxx;
 mod environment;
 mod exit;

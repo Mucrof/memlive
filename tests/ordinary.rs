@@ -773,6 +773,69 @@ fn a_program_allocates_on_stacks_that_it_made() {
     same_attached(&dir, &[&dir.path("stacks")]);
 }
 
+/// A thread with the smallest stack that there is. It goes down until about 4 KiB
+/// of it are left, and allocates there, in functions that have not done so before.
+const SMALL_STACK: &str = r#"
+#define _GNU_SOURCE
+#include <limits.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+static char *lowest;
+#define ALLOCATES(n)                                                   \
+    __attribute__((noinline)) static void *allocates##n(size_t size) { \
+        void *volatile p = realloc(malloc(size), 2 * size);            \
+        free(calloc(n + 1, size));                                     \
+        return p;                                                      \
+    }
+ALLOCATES(0) ALLOCATES(1) ALLOCATES(2) ALLOCATES(3)
+__attribute__((noinline)) static void down(void) {
+    volatile char here[64];
+    here[0] = 0;
+    if (&here[0] - lowest > 4096 + 128) down();
+    else {
+        void *(*all[])(size_t) = {allocates0, allocates1, allocates2, allocates3};
+        for (int i = 0; i < 4; i++) free(all[i](100));
+    }
+    here[1] = here[0];
+}
+static void *run(void *arg) {
+    pthread_attr_t a;
+    size_t size;
+    pthread_getattr_np(pthread_self(), &a);
+    pthread_attr_getstack(&a, (void **)&lowest, &size);
+    pthread_attr_destroy(&a);
+    down();
+    return arg;
+}
+int main(void) {
+    puts("ready");
+    fflush(stdout);
+    getchar();
+    pthread_attr_t a;
+    pthread_t t;
+    pthread_attr_init(&a);
+    pthread_attr_setstacksize(&a, PTHREAD_STACK_MIN);
+    if (pthread_create(&t, &a, run, NULL) != 0) return 1;
+    pthread_join(t, NULL);
+    puts("done");
+    return 0;
+}
+"#;
+
+/// The agent works on the stack of the program's thread. There may be little of it.
+#[test]
+fn a_program_allocates_on_a_small_stack() {
+    let dir = Dir::new("small");
+    let source = dir.file("small.c", SMALL_STACK);
+    if !dir.build("gcc", &["-O1", "-pthread", "-o", "small", &source]) {
+        return skip(Need::Gcc, "gcc could not build the program");
+    }
+    let did = same(&dir, &EVERY_WAY, &[&dir.path("small")]);
+    assert_eq!((did.output.as_str(), did.status), ("ready\ndone\n", 0));
+    same_attached(&dir, &[&dir.path("small")]);
+}
+
 /// A program that allocates, and has nothing special about it.
 const ALLOCATES: &str = r#"
 #include <stdio.h>
@@ -809,6 +872,78 @@ fn a_program_with_a_limit_of_the_size_of_files() {
     let memlive = Command::new("/bin/sh").args(["-c", script, MEMLIVE, &dir.path("limited")]).output().unwrap();
     let said = String::from_utf8_lossy(&memlive.stderr);
     assert!(!memlive.status.success() && said.contains("ulimit -f"), "{said}");
+}
+
+// ----- the loader's locks --------------------------------------------------------
+
+/// A thread that holds a lock of the dynamic loader's, and waits for another one
+/// that allocates: in a callback of `dl_iterate_phdr`, and while a library is
+/// opened, whose constructor calls back.
+const LOCKS: &str = r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <link.h>
+#include <pthread.h>
+#include <semaphore.h>
+#include <stdio.h>
+#include <stdlib.h>
+static sem_t held, allocated;
+static void *allocates(void *arg) {
+    for (int i = 0; i < 2; i++) {
+        sem_wait(&held);
+        void *volatile p = i ? calloc(1, 100) : malloc(100);
+        free(p);
+        sem_post(&allocated);
+    }
+    return arg;
+}
+void wait_for_the_other(void) {
+    sem_post(&held);
+    sem_wait(&allocated);
+}
+static int visit(struct dl_phdr_info *info, size_t size, void *data) {
+    wait_for_the_other();
+    return 1;
+}
+int main(int argc, char **argv) {
+    pthread_t t;
+    sem_init(&held, 0, 0);
+    sem_init(&allocated, 0, 0);
+    puts("ready");
+    fflush(stdout);
+    getchar();
+    pthread_create(&t, NULL, allocates, NULL);
+    dl_iterate_phdr(visit, NULL);
+    void *library = dlopen(argv[1], RTLD_NOW);
+    if (!library) puts(dlerror());
+    pthread_join(t, NULL);
+    puts("done");
+    return 0;
+}
+"#;
+
+const CONSTRUCTOR: &str = "void wait_for_the_other(void);\n\
+                           __attribute__((constructor)) static void opened(void) { wait_for_the_other(); }\n";
+
+/// malloc takes no lock of the dynamic loader's, and neither does the agent as it
+/// walks the stack of a call.
+#[test]
+fn a_thread_allocates_while_another_holds_the_loaders_locks() {
+    // SAFETY: looks a function of the C library up by its name.
+    if unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"_dl_find_object".as_ptr()) }.is_null() {
+        return skip(Need::Platform, "this C library cannot name the library of an address without a lock");
+    }
+    let dir = Dir::new("locks");
+    let (source, library) = (dir.file("locks.c", LOCKS), dir.file("constructor.c", CONSTRUCTOR));
+    if !dir.build("gcc", &["-O1", "-pthread", "-rdynamic", "-o", "locks", &source])
+        || !dir.build("gcc", &["-shared", "-fPIC", "-o", "constructor.so", &library])
+    {
+        return skip(Need::Gcc, "gcc could not build the program");
+    }
+    let program = [&dir.path("locks")[..], &dir.path("constructor.so")];
+    let did = same(&dir, &EVERY_WAY, &program);
+    assert_eq!((did.output.as_str(), did.status), ("ready\ndone\n", 0));
+    same_attached(&dir, &program);
 }
 
 // ----- waits ---------------------------------------------------------------------

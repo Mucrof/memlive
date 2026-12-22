@@ -21,13 +21,12 @@
 //!
 //! # Cost
 //!
-//! Finding a function's rule takes a few microseconds: the loaded object
-//! that holds the address (`dl_iterate_phdr`), its binary search table
-//! (`.eh_frame_hdr`), the function's entry, and the instructions that build
-//! its rules. So rules are kept in a table shared by the program's threads,
-//! keyed by return address. The same few hundred return addresses come back
-//! on every stack, so after the first calls a frame costs a lookup in that
-//! table and two reads of the stack.
+//! Finding a function's rule takes about a microsecond: the loaded object that
+//! holds the address (module `object`), then the function's entry and the
+//! instructions that build its rules (module `cfi`). So rules are kept in a
+//! table shared by the program's threads, keyed by return address. The same few
+//! hundred return addresses come back on every stack, so after the first calls a
+//! frame costs a lookup in that table and two reads of the stack.
 //!
 //! # What is followed
 //!
@@ -46,9 +45,13 @@
 //!
 //! A library closed and another loaded where it was would make the rules
 //! kept for its addresses wrong. The agent forgets them all when the program
-//! calls `dlclose`, and when the dynamic loader's counts of the objects it
-//! loaded and unloaded have changed since the last rule found. The latter
-//! also catches the libraries the C library closes itself.
+//! calls `dlclose`. The C library closes some libraries itself, for conversions
+//! between character sets. So the table also keeps which object the rules of
+//! each part of the address space were found in ([`check_object`]): a rule to be
+//! found there in another object makes it forget them too.
+//!
+//! Code made at run time can go, and a library be loaded there. That no object
+//! holds an address is therefore asked again each time, where asking is quick.
 //!
 //! # Safety
 //!
@@ -56,26 +59,25 @@
 //! as the stack can be read (module `reach`), as for the walk by frame
 //! pointers: a wrong rule gives wrong frames, never a bad memory access.
 //!
-//! Nothing here allocates or takes a lock, apart from `dl_iterate_phdr`'s lock
-//! on a rule not yet known. The C runtime's own unwinder takes it in the same
-//! way, and the rule is read under it, so that its object stays loaded.
+//! Nothing here allocates or waits (with a C library older than glibc 2.35, a
+//! rule not yet known takes a lock of the loader's). An object stays loaded while
+//! its rules are read: one of its functions is on the stack, and will be returned
+//! to.
 
-use core::ffi::{c_int, c_void};
+use core::ffi::c_int;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use gimli::{
-    BaseAddresses, CfaRule, EhFrame, EhFrameHdr, NativeEndian, Pointer, ReaderOffset, Register, RegisterRule,
-    UnwindContext, UnwindContextStorage, UnwindSection, UnwindTableRow,
-};
 use mlv_ebpf_common::agent::MAX_FRAMES;
 use mlv_ebpf_common::arch::native;
 
+use crate::cfi::{self, Row, Saved};
+use crate::object::{self, Object};
 use crate::reach::{OwnStack, Reach};
 
 /// The stack pointer and the frame pointer in the machine's call frame
 /// information.
-pub(crate) const SP: Register = Register(native::DWARF_STACK_POINTER);
-const FP: Register = Register(native::DWARF_FRAME_POINTER);
+const SP: u16 = native::DWARF_STACK_POINTER;
+const FP: u16 = native::DWARF_FRAME_POINTER;
 
 /// How a function keeps its frame at one of its instructions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,18 +162,19 @@ const CLAIMED: u64 = 1;
 struct Entry {
     /// The address with the generation in its top byte, 0 when empty.
     key: AtomicU64,
-    rule: AtomicU64,
+    /// The rule there ([`Rule::pack`]), or which object ([`check_object`]).
+    word: AtomicU64,
 }
 
 /// The table, in memory of the program's own (0: not made).
 static TABLE: AtomicUsize = AtomicUsize::new(0);
 /// Bumped when a library is closed: rules found before then may describe
-/// code that is no longer at their addresses. Keys carry it.
+/// code that is no longer at their addresses. Keys carry it, but for the
+/// value [`OBJECT`].
 static GENERATION: AtomicU64 = AtomicU64::new(0);
-/// The objects the dynamic loader had loaded plus those it had unloaded
-/// when the latest rule was found (0 before the first): a change means
-/// forgetting.
-static LOADS: AtomicU64 = AtomicU64::new(0);
+/// In place of a generation in the keys of entries that say which object is at
+/// an address, not a rule.
+const OBJECT: u64 = 0xff;
 
 /// Makes the table: a private mapping of a memory file named after the
 /// agent, so that memlive counts it as its own, not the program's (as it
@@ -226,27 +229,14 @@ fn slot(key: u64) -> usize {
     (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - BITS)) as usize
 }
 
-#[cfg(test)]
-fn cached(table: &[Entry], key: u64) -> Option<Rule> {
-    let mut i = slot(key);
-    for _ in 0..PROBES {
-        let e = &table[i];
-        match e.key.load(Ordering::Acquire) {
-            0 => return None,
-            k if k == key => return Rule::unpack(e.rule.load(Ordering::Relaxed)),
-            _ => i = (i + 1) % ENTRIES,
-        }
-    }
-    None
-}
-
-fn keep(table: &[Entry], key: u64, rule: Rule) {
+/// Puts a word into the table, if there is room and none for `key` yet.
+fn keep(table: &[Entry], key: u64, word: u64) {
     let mut i = slot(key);
     for _ in 0..PROBES {
         let e = &table[i];
         match e.key.load(Ordering::Relaxed) {
             0 if e.key.compare_exchange(0, CLAIMED, Ordering::Acquire, Ordering::Relaxed).is_ok() => {
-                e.rule.store(rule.pack(), Ordering::Relaxed);
+                e.word.store(word, Ordering::Relaxed);
                 e.key.store(key, Ordering::Release);
                 return;
             }
@@ -257,11 +247,11 @@ fn keep(table: &[Entry], key: u64, rule: Rule) {
 }
 
 /// Forgets every rule: called after a library was closed, since another
-/// may be loaded at its addresses, and after one was opened, which may lie
-/// where code made at run time was. An entry being written meanwhile keeps
-/// the old generation in its key, which no lookup asks for any more.
+/// may be loaded at its addresses. An entry being written meanwhile keeps the
+/// old generation in its key, which no lookup asks for any more.
 pub(crate) fn forget() {
-    GENERATION.fetch_add(1, Ordering::AcqRel);
+    let next = |g: u64| Some((g + 1) % OBJECT);
+    let _ = GENERATION.try_update(Ordering::AcqRel, Ordering::Relaxed, next);
     if let Some(table) = entries() {
         for e in table {
             e.key.store(0, Ordering::Relaxed);
@@ -269,25 +259,35 @@ pub(crate) fn forget() {
     }
 }
 
-/// The rule at `at`, as the table's word: from the table, or found and
-/// kept.
+/// The table's word for `key`, if it is there.
 #[inline(always)]
-unsafe fn rule_word(table: &[Entry], at: u64, generation: u64) -> u64 {
-    let key = at & ((1 << 56) - 1) | generation << 56;
+fn word(table: &[Entry], key: u64) -> Option<u64> {
     let mut i = slot(key);
     for _ in 0..PROBES {
         // SAFETY: `i` is masked to the table's length.
         let e = unsafe { table.get_unchecked(i) };
-        let k = e.key.load(Ordering::Acquire);
-        if k == key {
-            return e.rule.load(Ordering::Relaxed);
+        match e.key.load(Ordering::Acquire) {
+            k if k == key => return Some(e.word.load(Ordering::Relaxed)),
+            0 => return None,
+            _ => i = (i + 1) & (ENTRIES - 1),
         }
-        if k == 0 {
-            break;
-        }
-        i = (i + 1) & (ENTRIES - 1);
     }
-    found(table, at)
+    None
+}
+
+/// The key of the address `at` in a generation.
+fn key(at: u64, generation: u64) -> u64 {
+    at & ((1 << 56) - 1) | generation << 56
+}
+
+/// The rule at `at`, as the table's word: from the table, or found and
+/// kept.
+#[inline(always)]
+unsafe fn rule_word(table: &[Entry], at: u64, generation: u64) -> u64 {
+    match word(table, key(at, generation)) {
+        Some(v) => v,
+        None => found(table, at),
+    }
 }
 
 /// A rule not in the table yet: found and kept, under the generation that
@@ -295,132 +295,84 @@ unsafe fn rule_word(table: &[Entry], at: u64, generation: u64) -> u64 {
 #[cold]
 #[inline(never)]
 unsafe fn found(table: &[Entry], at: u64) -> u64 {
-    let r = find(at);
-    keep(table, at & ((1 << 56) - 1) | GENERATION.load(Ordering::Acquire) << 56, r);
-    r.pack()
+    let object = object::at(at);
+    let rule = match &object {
+        Some(o) => rule_in(at, o),
+        None => Rule::Outside,
+    };
+    if let Some(o) = &object {
+        check_object(table, at, o);
+    }
+    if object.is_some() || !object::is_quick() {
+        keep(table, key(at, GENERATION.load(Ordering::Acquire)), rule.pack());
+    }
+    rule.pack()
 }
 
 // ----- finding a rule ----------------------------------------------------------
 
-/// Room for the register rules of one row: the few a function saves, on
-/// either machine (gimli's own default holds 192, on the heap).
-pub(crate) struct Store;
+/// The part of the address space for which one entry says which object is there:
+/// the smallest page that a machine has. Objects are mapped in whole pages, but
+/// two small ones often lie within a few pages of each other. Were a part any
+/// larger, a stack through both would have each lookup in one forget the rules
+/// of the other, at every allocation.
+const PART: u64 = 1 << 12;
 
-impl<T: ReaderOffset> UnwindContextStorage<T> for Store {
-    type Rules = [(Register, RegisterRule<T>); 32];
-    type Stack = [UnwindTableRow<T, Self>; 2];
-}
-
-/// What `dl_iterate_phdr` finds for an address: the rule there, read while
-/// the loader's lock keeps the object that holds it loaded (`Outside` if
-/// none does), and the objects loaded plus those unloaded so far.
-struct Search {
-    at: u64,
-    rule: Rule,
-    loads: u64,
-}
-
-unsafe extern "C" fn each_object(info: *mut libc::dl_phdr_info, size: usize, data: *mut c_void) -> c_int {
-    let s = &mut *(data as *mut Search);
-    let info = &*info;
-    // glibc counts them in fields after those every C library fills.
-    if size >= core::mem::offset_of!(libc::dl_phdr_info, dlpi_subs) + 8 {
-        s.loads = info.dlpi_adds.wrapping_add(info.dlpi_subs);
+/// Forgets every rule if those of the addresses around `at` were found in another
+/// object than `object`, which is there now.
+fn check_object(table: &[Entry], at: u64, object: &Object) {
+    let around = key(at & !(PART - 1), OBJECT);
+    let now = identity(object);
+    match word(table, around) {
+        Some(then) if then == now => return,
+        Some(_) => forget(),
+        None => {}
     }
-    if info.dlpi_phdr.is_null() {
-        return 0;
-    }
-    let base = info.dlpi_addr;
-    let phdrs = core::slice::from_raw_parts(info.dlpi_phdr, info.dlpi_phnum as usize);
-    let span = |p: &libc::Elf64_Phdr| base.wrapping_add(p.p_vaddr)..base.wrapping_add(p.p_vaddr + p.p_memsz);
-    if !phdrs.iter().any(|p| p.p_type == libc::PT_LOAD && span(p).contains(&s.at)) {
-        return 0;
-    }
-    s.rule = rule_in(s.at, base, phdrs);
-    1
+    keep(table, around, now);
 }
 
-/// Finds the rule at the address `at`.
-unsafe fn find(at: u64) -> Rule {
-    let mut s = Search { at, rule: Rule::Outside, loads: 0 };
-    crate::object::each(each_object, &mut s as *mut Search as *mut c_void);
-    // The first rule found has nothing to forget: emptying the table then
-    // would only touch all its pages.
-    let before = LOADS.swap(s.loads, Ordering::Relaxed);
-    if before != 0 && before != s.loads {
-        forget();
+/// A number that tells `object` from others.
+fn identity(object: &Object) -> u64 {
+    [object.start, object.end, object.frames.map_or(0, |frames| frames.header), object.kept_at]
+        .iter()
+        .fold(0, |h: u64, &v| (h.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95))
+}
+
+/// The rule at the address `at` from the call frame information of `object`,
+/// which holds it.
+unsafe fn rule_in(at: u64, object: &Object) -> Rule {
+    let Some(frames) = object.frames else { return Rule::Unknown };
+    match cfi::frame_at(at, frames.header, frames.end, &[native::DWARF_RETURN_ADDRESS, FP]) {
+        Some(frame) if frame.signal => Rule::End,
+        Some(frame) => rule_of(&frame.row),
+        None => Rule::Unknown,
     }
-    s.rule
-}
-
-/// The rule at the address `at` from the call frame information of the
-/// loaded object at `base` whose program headers are `phdrs`, which holds
-/// it.
-unsafe fn rule_in(at: u64, base: u64, phdrs: &[libc::Elf64_Phdr]) -> Rule {
-    with_row(at, base, phdrs, |row, ra_register, signal| if signal { Rule::End } else { convert(row, ra_register) })
-        .unwrap_or(Rule::Unknown)
-}
-
-/// What `f` makes of the row of call frame information at the address `at`,
-/// of the register that holds the return address there, and of whether the
-/// code is a signal's trampoline. The row is that of the loaded object at
-/// `base` whose program headers are `phdrs`, which holds the address; `None`
-/// if it has none there.
-pub(crate) unsafe fn with_row<T>(
-    at: u64,
-    base: u64,
-    phdrs: &[libc::Elf64_Phdr],
-    f: impl FnOnce(&UnwindTableRow<usize, Store>, Register, bool) -> T,
-) -> Option<T> {
-    let hdr = phdrs.iter().find(|p| p.p_type == libc::PT_GNU_EH_FRAME && p.p_memsz != 0)?;
-    let hdr_at = base.wrapping_add(hdr.p_vaddr);
-    // SAFETY: the segment is loaded, hence mapped and readable, for as long
-    // as the object is; the slices bound every read gimli makes.
-    let hdr_bytes = core::slice::from_raw_parts(hdr_at as *const u8, hdr.p_memsz as usize);
-    let bases = BaseAddresses::default().set_eh_frame_hdr(hdr_at);
-    let hdr = EhFrameHdr::new(hdr_bytes, NativeEndian).parse(&bases, 8).ok()?;
-    let Pointer::Direct(eh_at) = hdr.eh_frame_ptr() else { return None };
-    // `.eh_frame` up to the end of the segment that holds it: its own length
-    // is not recorded anywhere loaded, and reads go only where the binary
-    // search table points.
-    let span = |p: &libc::Elf64_Phdr| base.wrapping_add(p.p_vaddr)..base.wrapping_add(p.p_vaddr + p.p_memsz);
-    let end = phdrs.iter().filter(|p| p.p_type == libc::PT_LOAD).map(span).find(|r| r.contains(&eh_at))?;
-    let eh_bytes = core::slice::from_raw_parts(eh_at as *const u8, (end.end - eh_at) as usize);
-    #[allow(unused_mut)]
-    let mut eh_frame = EhFrame::new(eh_bytes, NativeEndian);
-    // Code signed with pointer authentication marks it in its call frame
-    // information with an instruction of the machine's own.
-    #[cfg(target_arch = "aarch64")]
-    eh_frame.set_vendor(gimli::Vendor::AArch64);
-    let bases = bases.set_eh_frame(eh_at);
-    let fde = hdr.table()?.fde_for_address(&eh_frame, &bases, at, EhFrame::cie_from_offset).ok()?;
-    let mut ctx = UnwindContext::<usize, Store>::new_in();
-    let row = fde.unwind_info_for_address(&eh_frame, &bases, &mut ctx, at).ok()?;
-    Some(f(row, fde.cie().return_address_register(), fde.cie().is_signal_trampoline()))
 }
 
 /// The rule of a row of call frame information, if this walk follows it.
-fn convert<S: UnwindContextStorage<usize>>(row: &UnwindTableRow<usize, S>, ra_register: Register) -> Rule {
-    let (from_fp, cfa) = match *row.cfa() {
-        CfaRule::RegisterAndOffset { register, offset } if register == SP => (false, offset),
-        CfaRule::RegisterAndOffset { register, offset } if register == FP => (true, offset),
+fn rule_of(row: &Row<2>) -> Rule {
+    let (from_fp, cfa) = match row.cfa {
+        Some((SP, offset)) => (false, offset),
+        Some((FP, offset)) => (true, offset),
         _ => return Rule::Unknown,
     };
-    let Ok(cfa) = i32::try_from(cfa) else { return Rule::Unknown };
+    let [ra, fp] = row.saved;
     // A return address that is not saved is undefined (the outermost
     // frame) or, on aarch64, still in the link register, which only the
     // innermost frame can do: either way nothing above can be found.
-    let ra = match row.register(ra_register) {
-        Some(RegisterRule::Offset(o)) => o,
-        None | Some(RegisterRule::Undefined) => return Rule::End,
-        _ => return Rule::Unknown,
+    let ra = match ra {
+        Saved::At(offset) => offset,
+        Saved::Unsaid | Saved::Undefined => return Rule::End,
+        Saved::Same | Saved::Elsewhere => return Rule::Unknown,
     };
-    let fp = match row.register(FP) {
-        Some(RegisterRule::Offset(o)) => Some(o),
-        None | Some(RegisterRule::SameValue) => None,
-        _ => return Rule::Unknown,
+    let fp = match fp {
+        Saved::At(offset) => Some(offset),
+        Saved::Unsaid | Saved::Same => None,
+        Saved::Undefined | Saved::Elsewhere => return Rule::Unknown,
     };
-    let (Ok(ra), Ok(fp)) = (i32::try_from(ra), fp.map(i32::try_from).transpose()) else { return Rule::Unknown };
+    let (Ok(cfa), Ok(ra), Ok(fp)) = (cfa.try_into(), ra.try_into(), fp.map(i32::try_from).transpose()) else {
+        return Rule::Unknown;
+    };
     let rule = Rule::Frame { from_fp, cfa, ra, fp };
     // The table holds what fits in a word, as most frames do.
     if Rule::unpack(rule.pack()) == Some(rule) { rule } else { Rule::Unknown }
@@ -598,26 +550,48 @@ mod tests {
         assert_eq!(Rule::unpack(0), None);
     }
 
+    fn a_table() -> Vec<Entry> {
+        (0..ENTRIES).map(|_| Entry { key: AtomicU64::new(0), word: AtomicU64::new(0) }).collect()
+    }
+
     #[test]
-    fn the_table_keeps_rules_by_address_and_generation() {
-        let table: Vec<Entry> =
-            (0..ENTRIES).map(|_| Entry { key: AtomicU64::new(0), rule: AtomicU64::new(0) }).collect();
-        let r = Rule::Frame { from_fp: false, cfa: 24, ra: -8, fp: None };
-        let key = |at: u64, generation: u64| at | generation << 56;
-        assert_eq!(cached(&table, key(0x1234, 0)), None);
-        keep(&table, key(0x1234, 0), r);
-        assert_eq!(cached(&table, key(0x1234, 0)), Some(r));
-        assert_eq!(cached(&table, key(0x1234, 1)), None, "another generation");
+    fn the_table_keeps_words_by_address_and_generation() {
+        let table = a_table();
+        assert_eq!(word(&table, key(0x1234, 0)), None);
+        keep(&table, key(0x1234, 0), 7);
+        assert_eq!(word(&table, key(0x1234, 0)), Some(7));
+        assert_eq!(word(&table, key(0x1234, 1)), None, "another generation");
         // Addresses that share a slot take the next ones.
         let crowd: Vec<u64> =
             (1..1 << 20).map(|a| a * 16).filter(|&a| slot(a) == slot(key(0x1234, 0))).take(4).collect();
         for &a in &crowd {
-            keep(&table, a, Rule::End);
+            keep(&table, a, a + 1);
         }
         for &a in &crowd {
-            assert_eq!(cached(&table, a), Some(Rule::End));
+            assert_eq!(word(&table, a), Some(a + 1));
         }
-        assert_eq!(cached(&table, key(0x1234, 0)), Some(r));
+        assert_eq!(word(&table, key(0x1234, 0)), Some(7));
+    }
+
+    /// Rules found in one object are not used for another that is loaded in its
+    /// place, though no `dlclose` was seen. Objects elsewhere change nothing,
+    /// however close to each other they are.
+    #[test]
+    fn another_object_in_the_place_of_one_is_noticed() {
+        let table = a_table();
+        let generation = || GENERATION.load(Ordering::Relaxed);
+        let frames = Some(object::Frames { header: 0x17_0000, end: 0x18_0000 });
+        let library = Object { start: 0x10_0000, end: 0x18_0000, frames, kept_at: 0x5000 };
+        let before = generation();
+        for at in [0x10_0010, 0x10_0020, 0x12_0000] {
+            check_object(&table, at, &library);
+        }
+        for start in [0x20_0000, 0x20_5000, 0x20_0000, 0x20_5000] {
+            check_object(&table, start + 0x1010, &Object { start, end: start + 0x5000, kept_at: start, ..library });
+        }
+        assert_eq!(generation(), before);
+        check_object(&table, 0x10_0010, &Object { kept_at: 0x6000, ..library });
+        assert_eq!(generation(), before + 1);
     }
 
     /// Return addresses into `outer`, `middle` and `inner` in that order,
@@ -647,7 +621,10 @@ mod tests {
     #[test]
     fn a_walk_finds_its_callers_in_order() {
         // SAFETY: makes the table once for this test process.
-        assert!(unsafe { init() });
+        unsafe {
+            object::init();
+            assert!(init());
+        }
         let mut out = [0u64; MAX_FRAMES];
         let n = outer(&mut out);
         assert!(n >= 3, "frames found: {:x?}", &out[..n]);

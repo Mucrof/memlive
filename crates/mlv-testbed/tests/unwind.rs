@@ -290,18 +290,26 @@ std::string *kept = new std::string(64, 'x');
 
 #[test]
 fn stacks_of_code_without_frame_pointers_are_whole() {
-    check_unwinding("gcc", "chain.c", PROGRAM);
+    check_unwinding("gcc", "chain.c", PROGRAM, &[]);
+}
+
+/// A program linked for huge pages has gaps between its segments. The dynamic
+/// loader then tells the agent of the segment with the code alone, and the call
+/// frame information lies in another.
+#[test]
+fn stacks_of_a_program_with_gaps_between_its_segments_are_whole() {
+    check_unwinding("gcc", "gaps.c", PROGRAM, &["-Wl,-z,separate-code", "-Wl,-z,max-page-size=0x200000"]);
 }
 
 #[test]
 fn stacks_of_a_cxx_program_without_frame_pointers_are_whole() {
-    check_unwinding("g++", "chain.cpp", &format!("{CXX_PART}{PROGRAM}"));
+    check_unwinding("g++", "chain.cpp", &format!("{CXX_PART}{PROGRAM}"), &[]);
 }
 
-/// Builds `source` with `compiler`, without frame pointers, and checks the
-/// stacks of its allocations through leaf, middle and outer, up to main,
+/// Builds `source` with `compiler` and `flags`, without frame pointers, and checks
+/// the stacks of its allocations through leaf, middle and outer, up to main,
 /// with the call frame information and by frame pointers alone.
-fn check_unwinding(compiler: &str, file: &str, source: &str) {
+fn check_unwinding(compiler: &str, file: &str, source: &str, flags: &[&str]) {
     if !mlv_trace::agent::built_in() {
         return skip(Need::Agent, "memlive was built without the preload agent");
     }
@@ -309,7 +317,8 @@ fn check_unwinding(compiler: &str, file: &str, source: &str) {
     std::fs::create_dir_all(&dir).unwrap();
     let (src, exe) = (dir.join(file), dir.join("chain"));
     std::fs::write(&src, source).unwrap();
-    let built = Command::new(compiler).args(["-O2", "-fomit-frame-pointer", "-o"]).arg(&exe).arg(&src).status();
+    let built =
+        Command::new(compiler).args(["-O2", "-fomit-frame-pointer"]).args(flags).arg("-o").args([&exe, &src]).status();
     if !built.is_ok_and(|s| s.success()) {
         let need = if compiler == "g++" { Need::Gxx } else { Need::Gcc };
         return skip(need, format!("{compiler} could not build the program"));
