@@ -882,15 +882,22 @@ pub(crate) mod tests {
                     "executes another" => wait("sh executes sleep", &|| state("S") && read_exe(pid) != sh),
                     _ => {}
                 }
+                // smaps also says how much memory each mapping takes, and that depends on
+                // the other processes that map the file: only the mappings are compared.
+                let mappings = |list: &str| -> Vec<String> {
+                    let starts = |line: &&str| line.split(' ').next().is_some_and(|word| word.contains('-'));
+                    list.lines().filter(starts).map(str::to_string).collect()
+                };
+                let all = mappings(&all);
                 let read = rest_if_whole(&list, start).unwrap().map(into_text);
                 let expected = (then == "runs on").then(|| all.clone());
-                assert_eq!(read, expected, "{file} of a program that {then}");
+                assert_eq!(read.map(|list| mappings(&list)), expected, "{file} of a program that {then}");
                 // Read from here on: what the process maps now.
                 let now = read_list(pid, file).unwrap();
                 match then {
-                    "runs on" => assert_eq!(now, all),
+                    "runs on" => assert_eq!(mappings(&now), all),
                     "exits" => assert_eq!(now, ""),
-                    _ => assert!(now != all && now.contains("[stack]"), "{now}"),
+                    _ => assert!(mappings(&now) != all && now.contains("[stack]"), "{now}"),
                 }
             }
         }
