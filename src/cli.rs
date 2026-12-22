@@ -1059,7 +1059,9 @@ impl PollArgs {
             fallback: None,
             exit: None,
             pin: None,
-            unseen: None,
+            launched: None,
+            unseen_children: false,
+            agent: None,
         })
     }
 }

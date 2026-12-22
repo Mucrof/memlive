@@ -12,6 +12,7 @@
 //! own duty cycle (see [`MAX_DUTY_CYCLE`]) and polls less often than
 //! requested when snapshots are that expensive, telling the user once.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Child;
@@ -21,6 +22,7 @@ use std::sync::mpsc::SyncSender;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use mlv_core::leaks::ExitScan;
 use mlv_core::ledger::{UNSEEN_CHILDREN, UNSEEN_EXEC};
 use mlv_core::{
     Body, Collector, Counters, Event, ExitInfo, Layer, Layers, Message, PendingCall, Source, Vma, VmaSnapshot, VmaUsage,
@@ -52,6 +54,18 @@ pub trait PendingCalls: std::fmt::Debug + Send + Sync {
     /// Those of process `pid`. A call this no longer tells has returned, and
     /// the event that tells what it did is on its way.
     fn pending(&self, pid: u32) -> Vec<PendingCall>;
+}
+
+/// Tells in which programs the agent is (see
+/// `mlv_trace::agent::AgentReader::presence`).
+pub trait AgentPresence: std::fmt::Debug + Send + Sync {
+    /// How often it has started in a program, in any process. A program that was
+    /// executed since this last grew does not have it.
+    fn starts(&self) -> u32;
+    /// Whether it was in process `pid` as that came to its exit. None if the
+    /// agent does not tell. A process that was killed, or that called `_exit`,
+    /// did not come to it.
+    fn came_to_exit(&self, pid: u32) -> Option<bool>;
 }
 
 /// Reads the mappings of process `pid`, and the calls in progress that
@@ -107,21 +121,16 @@ pub struct PollConfig {
     /// starts otherwise. Unused for a program memlive launched, whose pid
     /// no other process gets before the poller has collected its status.
     pub pin: Option<Arc<Pin>>,
-    /// For a program memlive launched whose execs and child processes no
-    /// tracing tells: what to say of them at its end.
-    pub unseen: Option<Unseen>,
-}
-
-/// What came and went between two ticks, the poller alone telling it: as a
-/// program that memlive launched ends, /proc still shows signs of it, until
-/// the poller collects its status.
-#[derive(Clone, Debug)]
-pub struct Unseen {
-    /// The name of the program's file.
-    pub name: Arc<str>,
-    /// Whether to tell that it had child processes: not where the agent
-    /// follows them.
-    pub children: bool,
+    /// The name of the file of a program that memlive launched. The process has
+    /// this name once it runs the program, which no tick may have seen: it can
+    /// have executed another one by the first, or have ended.
+    pub launched: Option<Arc<str>>,
+    /// Whether to say at the end of a launched program that it had child
+    /// processes, if no tick saw one. Not where tracing tells of them.
+    pub unseen_children: bool,
+    /// The agent traces the program's allocations from inside. A program that
+    /// this one executes may not have it, which the poller then says.
+    pub agent: Option<Arc<dyn AgentPresence>>,
 }
 
 /// When the collector that traces the address space fails, the poller takes
@@ -148,7 +157,9 @@ impl Default for PollConfig {
             fallback: None,
             exit: None,
             pin: None,
-            unseen: None,
+            launched: None,
+            unseen_children: false,
+            agent: None,
         }
     }
 }
@@ -222,6 +233,12 @@ struct State {
     remapped: bool,
     /// The program the process runs, as the last tick saw it (see `Image`).
     image: Option<Image>,
+    /// How often the agent had started in a program at the last tick, or 1: its
+    /// first start is in the program that memlive launched, and the first tick
+    /// can come before that.
+    agent_starts: u32,
+    /// A program that this one executed, in which the agent was not seen yet.
+    executed: Option<Executed>,
     counters: Counters,
     last_smaps: Option<Instant>,
     /// The signs before smaps was last read, and when (see `rest`).
@@ -242,6 +259,157 @@ struct State {
 struct Image {
     exe: std::path::PathBuf,
     vdso: Option<u64>,
+}
+
+/// A program executed, when a tick first saw it.
+struct Executed {
+    name: Arc<str>,
+    seen: Instant,
+    /// How often the agent had started in the programs before it.
+    agent_starts: u32,
+}
+
+/// How long the agent may take to start in a program: the program's libraries
+/// are loaded first.
+const AGENT_START: Duration = Duration::from_secs(1);
+
+impl State {
+    /// Looks for the agent in the program that the process executed. What to say
+    /// once it has had the time to start there and has not.
+    fn missing_agent(&mut self, vmas: &[Vma]) -> Option<String> {
+        self.executed.as_ref()?;
+        if vmas.iter().any(Vma::is_the_agents) {
+            self.executed = None;
+            return None;
+        }
+        let executed = self.executed.take_if(|e| e.seen.elapsed() >= AGENT_START)?;
+        Some(untraced(&executed.name, why_no_agent(vmas)))
+    }
+
+    /// What to say of a program whose mappings can no longer be read, if it has
+    /// another name now: it executed one that is set to run as another user, say.
+    fn hidden(&self, pid: u32) -> Option<String> {
+        let (now, before) = (target::read_name(pid), self.threads.get(&pid)?);
+        (self.image.is_some() && !now.is_empty() && now != *before).then(|| {
+            format!(
+                "the program is now called {now}, and memlive may no longer look at it. What memlive shows is from \
+                 before that. To see more, run memlive with sudo"
+            )
+        })
+    }
+
+    /// What to say of the end of program `pid`, which memlive started and which
+    /// had the name `last` then: whether another program ran at its end that the
+    /// agent was not in, or that no tick saw. As events of time `ts`.
+    fn unseen_at_the_end(&self, pid: u32, last: &str, ts: u64, cfg: &PollConfig) -> Vec<Event> {
+        let warning = |text| Event::warning(ts, Collector::Poller, text);
+        // One that started in no program at all tells nothing of this one.
+        let agent = cfg.agent.as_deref().filter(|agent| agent.starts() > 0);
+        let came_to_exit = agent.and_then(|a| a.came_to_exit(pid));
+        let had_it = |since: u32| came_to_exit == Some(true) || agent.is_some_and(|a| a.starts() != since);
+        if let Some(e) = &self.executed {
+            let text = (!had_it(e.agent_starts)).then(|| untraced(&e.name, why_no_agent(&self.vmas)));
+            return text.map(warning).into_iter().collect();
+        }
+        // eBPF tells of every program executed.
+        if agent.is_none() && cfg.always_sync || had_it(self.agent_starts) {
+            return Vec::new();
+        }
+        // A program that memlive starts is memlive's own until it runs.
+        let ran = self.image.as_ref().is_some_and(|image| Some(&image.exe) != own_exe());
+        // The names of many threads are read in turns: the last one read may be
+        // from before an earlier tick.
+        let before = match ran {
+            true => self.threads.get(&pid).filter(|_| self.threads.len() <= THREADS_A_TICK),
+            false => cfg.launched.as_ref(),
+        };
+        let before = before.map(|name| as_the_kernel_keeps(name));
+        let known = |name: &str| !name.is_empty() && !name.contains('\u{fffd}');
+        let Some(before) = before.filter(|before| *before != last && known(before) && known(last)) else {
+            return Vec::new();
+        };
+        // A program can give itself another name, too.
+        let missed = match agent {
+            Some(_) => format!("which the agent did not start in: the heap that memlive shows is that of {before}"),
+            None => format!("which ended before memlive could look at it: what memlive shows is what {before} did"),
+        };
+        let mut events = vec![warning(format!(
+            "when the program ended, its name was {last}, not {before}, so {UNSEEN_EXEC}, {missed}"
+        ))];
+        if came_to_exit == Some(false) {
+            // Or the program would be said to have left out its exit handlers.
+            let why = format!("the program that ended was probably {last}, which the agent did not start in");
+            events.push(Event::new(ts, Source::Launcher, Body::ExitScan(Arc::new(ExitScan::nothing(why)))));
+        }
+        events
+    }
+}
+
+/// Whether the first program that a tick sees of a launched process, `name` with
+/// the mappings `vmas`, is not the launched one, but one which that executed
+/// before. The agent starts in the launched one, and had started `agent_starts`
+/// times before the mappings were read: it is in them, or that program is gone.
+fn is_the_next_already(name: &str, vmas: &[Vma], agent_starts: u32, cfg: &PollConfig) -> bool {
+    let renamed = cfg.launched.as_ref().is_some_and(|launched| as_the_kernel_keeps(launched) != name);
+    renamed && agent_starts > 0 && !vmas.iter().any(Vma::is_the_agents)
+}
+
+/// The name of a process that runs the program `name`: the first 15 bytes.
+fn as_the_kernel_keeps(name: &str) -> Cow<'_, str> {
+    String::from_utf8_lossy(&name.as_bytes()[..name.len().min(15)])
+}
+
+/// Says that the allocations of the program `name` are not traced, and why.
+fn untraced(name: &str, why: &str) -> String {
+    format!("the program executed {name}. The agent did not start in it{why}, so its allocations are not traced")
+}
+
+/// Why the agent cannot be in a program with the mappings `vmas`, as far as they
+/// tell it.
+fn why_no_agent(vmas: &[Vma]) -> &'static str {
+    let mut files = vmas.iter().filter_map(|v| v.name.as_deref()?.rsplit('/').next()).map(str::as_bytes);
+    match files.find(|file| crate::mapped::is_libc(file)) {
+        Some(libc) if crate::mapped::is_musl(libc) => ", because it uses the C library musl",
+        Some(_) => "",
+        None => ", because it is statically linked",
+    }
+}
+
+/// The mappings of a process, all of one program.
+struct Reading {
+    /// When reading them began, and how often the agent had started then.
+    started: u64,
+    agent_starts: u32,
+    /// The program, and the process's name then. None if it is not known.
+    image: Option<(Image, Arc<str>)>,
+    maps: anyhow::Result<MapsRead>,
+    /// See [`read_maps_and_calls`].
+    calls: Vec<PendingCall>,
+}
+
+/// How often the mappings are read again of a process that executes a program
+/// each time meanwhile.
+const READ_AGAIN: u32 = 5;
+
+/// Reads the mappings of process `pid`. Those read while it executes a program
+/// can mix the two: taken for what the program before did to its memory, they
+/// would have all its blocks freed. They are read again then. None if the process
+/// goes on executing programs.
+fn read_program(pid: u32, cfg: &PollConfig) -> Option<Reading> {
+    (0..READ_AGAIN).find_map(|_| {
+        let started = monotonic_ns();
+        let agent_starts = cfg.agent.as_ref().map_or(0, |agent| agent.starts());
+        let exe = target::read_exe(pid);
+        let name = target::read_name(pid);
+        let (maps, calls) = read_maps_and_calls(pid, cfg.pending.as_deref());
+        let image = match &maps {
+            Ok(MapsRead::Live(vmas)) => Image::of(pid, vmas),
+            _ => None,
+        };
+        let whole = image.is_none() || exe == image.as_ref().map(|image| image.exe.clone());
+        let image = image.map(|image| (image, name));
+        whole.then(|| Reading { started, agent_starts, image, maps, calls })
+    })
 }
 
 /// memlive's own executable.
@@ -280,51 +448,46 @@ fn exit_info(status: std::process::ExitStatus, exit: Option<&ExitWatch>) -> Exit
 /// ignores SIGCHLD as they end) and `wait` has nothing to give, as of a
 /// process memlive attached to (see [`attached_end`]). Not while the heap
 /// walker holds its threads stopped (see `stop`).
-fn launched_end(c: &mut Child, exit: Option<&ExitWatch>, ts: u64) -> Option<(Event, Option<String>)> {
-    let waited = {
+fn launched_end(c: &mut Child, exit: Option<&ExitWatch>, ts: u64) -> Option<LaunchedEnd> {
+    let (waited, (name, had_children)) = {
         let _lock = crate::stop::wait_lock();
-        c.try_wait()
+        if !has_ended(c.id()) {
+            return None;
+        }
+        // Read before `wait` lets go of the process, and of all this with it.
+        let left = (target::read_name(c.id()), crate::exit::waited_for_children(c.id()));
+        (c.try_wait(), left)
     };
     let (info, warning) = match waited {
         Ok(Some(status)) => (exit_info(status, exit), None),
         Err(e) if e.raw_os_error() == Some(libc::ECHILD) => attached_end(c.id(), exit),
         _ => return None,
     };
-    Some((Event::new(ts, Source::Launcher, Body::Exit(info)), warning))
+    Some(LaunchedEnd { exit: Event::new(ts, Source::Launcher, Body::Exit(info)), warning, name, had_children })
 }
 
-/// Whether the launched program `pid` has ended and its status waits for
-/// [`launched_end`] to collect it, while /proc still shows the process.
-fn status_waits(pid: u32) -> bool {
-    let _lock = crate::stop::wait_lock();
-    // SAFETY: a siginfo_t is plain data, and all zeroes is a valid one.
+/// The end of a program that memlive started.
+struct LaunchedEnd {
+    exit: Event,
+    /// Why memlive does not know how it ended, if it does not.
+    warning: Option<String>,
+    /// The name it had then, empty if it could not be read.
+    name: Arc<str>,
+    /// It had child processes, and waited for one at least.
+    had_children: bool,
+}
+
+/// Whether child process `pid` has ended, which leaves its status for `wait`.
+/// True as well if there is nothing to wait for.
+fn has_ended(pid: u32) -> bool {
+    // SAFETY: siginfo_t is plain data, for which zeroes are valid.
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
-    // SAFETY: writes to `info` alone; WNOWAIT leaves the status there.
-    let asked = unsafe { libc::waitid(libc::P_PID, pid, &mut info, options) };
-    asked == 0 && matches!(info.si_code, libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED)
-}
-
-/// What came and went between two ticks, as /proc still tells it of the
-/// launched program `pid`, which has ended (see [`Unseen`]).
-fn unseen_until_the_end(pid: u32, unseen: &Unseen, st: &State) -> Vec<String> {
-    let mut said = Vec::new();
-    // Until it executes the program, a launched process runs memlive's own
-    // file. The names of many threads are read in turns: the last one read may
-    // be from before an earlier tick.
-    let ours = st.image.as_ref().is_some_and(|image| Some(&image.exe) == own_exe());
-    let last = st.threads.get(&pid).filter(|_| !ours).unwrap_or(&unseen.name);
-    // The kernel keeps the first 15 bytes.
-    let last = String::from_utf8_lossy(&last.as_bytes()[..last.len().min(15)]);
-    let name = target::read_name(pid);
-    let unsure = name.is_empty() || name.contains('\u{fffd}') || last.contains('\u{fffd}');
-    if name[..] != last && !unsure && st.threads.len() <= THREADS_A_TICK {
-        said.push(format!("when the program ended, its name was {name}, not {last}, so {UNSEEN_EXEC}"));
-    }
-    if unseen.children && !st.any_child && crate::exit::waited_for_children(pid) {
-        said.push(UNSEEN_CHILDREN.into());
-    }
-    said
+    let how = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    // SAFETY: a plain call that fills `info`.
+    let r = unsafe { libc::waitid(libc::P_PID, pid, &mut info, how) };
+    // A thread stopped by a tracer is told here too, as another code; and
+    // nothing is told of a process that runs.
+    r != 0 || matches!(info.si_code, libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED)
 }
 
 /// How a process ended whose status `wait` does not give memlive (one it
@@ -341,14 +504,14 @@ fn attached_end(pid: u32, exit: Option<&ExitWatch>) -> (ExitInfo, Option<String>
 /// The end of a process memlive attached to, as a tick.
 fn attached_exit(pid: u32, ts: u64, cfg: &PollConfig) -> Tick {
     let (info, warning) = attached_end(pid, cfg.exit.as_deref());
-    Tick::Exited(Event::new(ts, Source::ProcPoll, Body::Exit(info)), warning.into_iter().collect())
+    Tick::Exited(end_events(Event::new(ts, Source::ProcPoll, Body::Exit(info)), warning))
 }
 
-/// The events that tell the end: the warnings that say why how it ended is
-/// unknown, and what the poller missed, kept as its own; then the end itself.
-fn end_events(exit: Event, warnings: impl IntoIterator<Item = String>) -> Vec<Event> {
+/// The events that tell the end: what memlive does not know of it, kept as the
+/// poller's, then the end itself.
+fn end_events(exit: Event, warning: Option<String>) -> Vec<Event> {
     let mut events: Vec<Event> =
-        warnings.into_iter().map(|w| Event::warning(exit.ts_ns, Collector::Poller, w)).collect();
+        warning.into_iter().map(|w| Event::warning(exit.ts_ns, Collector::Poller, w)).collect();
     events.push(exit);
     events
 }
@@ -429,7 +592,7 @@ fn watch_for_end(
 fn ended(pid: u32, pin: Option<&Pin>, exit: Option<&ExitWatch>, child: &mut Option<Child>) -> Option<Vec<Event>> {
     let ts = monotonic_ns();
     match child.as_mut() {
-        Some(c) => launched_end(c, exit, ts).map(|(exit, warning)| end_events(exit, warning)),
+        Some(c) => launched_end(c, exit, ts).map(|end| end_events(end.exit, end.warning)),
         None => gone(pid, pin).then(|| {
             let (info, warning) = attached_end(pid, exit);
             end_events(Event::new(ts, Source::ProcPoll, Body::Exit(info)), warning)
@@ -457,7 +620,7 @@ fn poll(
     stop: &Pause,
     mut end: Option<&Pin>,
 ) -> bool {
-    let mut st = State::default();
+    let mut st = State { agent_starts: 1, ..State::default() };
     loop {
         if stop.stopped() {
             break false;
@@ -483,8 +646,8 @@ fn poll(
                     break false;
                 }
             }
-            Tick::Exited(event, warnings) => {
-                let _ = tx.send(Message::Events(end_events(event, warnings)));
+            Tick::Exited(end) => {
+                let _ = tx.send(Message::Events(end));
                 break true;
             }
         }
@@ -657,23 +820,23 @@ fn read_children(pid: u32, tids: &[u32], st: &mut State, events: &mut Vec<Event>
 
 enum Tick {
     Continue(Vec<Event>, Option<String>),
-    /// The process ended: its exit, and the warnings to give first.
-    Exited(Event, Vec<String>),
+    /// The process ended: the events that tell it (see [`end_events`]).
+    Exited(Vec<Event>),
 }
 
 fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -> Tick {
     let ts = monotonic_ns();
-    let ev = |body| Event::new(ts, Source::ProcPoll, body);
-
     // In launch mode the child is ours: `wait` tells how it ended, or its
     // pin once another reaped it.
-    if let Some(c) = child.as_mut() {
-        let unseen = cfg.unseen.as_ref().filter(|_| status_waits(pid));
-        let mut said = unseen.map(|u| unseen_until_the_end(pid, u, st)).unwrap_or_default();
-        if let Some((exit, warning)) = launched_end(c, cfg.exit.as_deref(), ts) {
-            said.extend(warning);
-            return Tick::Exited(exit, said);
+    if let Some(c) = child.as_mut()
+        && let Some(end) = launched_end(c, cfg.exit.as_deref(), ts)
+    {
+        let mut events = st.unseen_at_the_end(pid, &end.name, ts, cfg);
+        if cfg.unseen_children && end.had_children && !st.any_child {
+            events.push(Event::warning(ts, Collector::Poller, UNSEEN_CHILDREN));
         }
+        events.extend(end_events(end.exit, end.warning));
+        return Tick::Exited(events);
     }
     // A process memlive did not start that has ended: its pid may name
     // another process already, whose /proc files are not to be read as its.
@@ -689,14 +852,10 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
     // while the files are read moves it after (see `State::threads_due`).
     let cpu = target::cpu_time(pid);
     let mut remapped = false;
-    // The executable before the maps are read: if it differs after, the
-    // program executed another meanwhile, and the snapshot mixes the two
-    // (the old program's memory, the new one's executable). Such a
-    // snapshot is not compared: the next one is whole. Compared, it
-    // reported the exec twice, once for the executable and once more for
-    // the new memory the next snapshot showed.
-    let exe_before = target::read_exe(pid);
-    let (maps, calls) = read_maps_and_calls(pid, cfg.pending.as_deref());
+    let Some(Reading { started: ts, agent_starts, image, maps, calls }) = read_program(pid, cfg) else {
+        return Tick::Continue(events, None);
+    };
+    let ev = |body| Event::new(ts, Source::ProcPoll, body);
     match maps {
         Ok(MapsRead::Live(vmas)) => {
             // The snapshot goes out whole; the reconciler, which knows the
@@ -705,15 +864,25 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
             // because changes in between may or may not be in it.
             // A new program: an epoch, stamped before the snapshot that shows
             // its memory.
-            if let Some(now) = Image::of(pid, &vmas).filter(|now| exe_before.as_ref() == Some(&now.exe)) {
+            if let Some((now, name)) = image {
                 // A program memlive launched runs memlive's own executable
                 // until it executes the program: that exec is its start.
-                let launch = st.image.as_ref().is_some_and(|before| Some(&before.exe) == own_exe());
-                if !launch && st.image.as_ref().is_some_and(|before| before.replaced_by(&now)) {
-                    let name = target::read_text(format!("/proc/{pid}/comm")).unwrap_or_default();
-                    events.push(ev(Body::Exec { name: name.trim_end().into() }));
+                let before = st.image.as_ref().filter(|before| Some(&before.exe) != own_exe());
+                let (executed, agent_starts) = match before {
+                    Some(before) => (before.replaced_by(&now), st.agent_starts),
+                    None => (is_the_next_already(&name, &vmas, agent_starts, cfg), agent_starts),
+                };
+                if executed {
+                    events.push(ev(Body::Exec { name: name.clone() }));
+                    if cfg.agent.is_some() {
+                        st.executed = Some(Executed { name, seen: Instant::now(), agent_starts });
+                    }
                 }
                 st.image = Some(now);
+            }
+            st.agent_starts = agent_starts.max(1);
+            if let Some(missing) = st.missing_agent(&vmas) {
+                events.push(Event::warning(ts, Collector::Poller, missing));
             }
             remapped = vmas != st.vmas;
             st.remapped |= remapped;
@@ -739,7 +908,7 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
         Err(e) => {
             // Report a persistent error once, not ten times a second.
             if !st.warned {
-                warning = Some(format!("{e:#}"));
+                warning = Some(st.hidden(pid).unwrap_or_else(|| format!("{e:#}")));
                 st.warned = true;
             }
             if child.is_none() && gone(pid, pin) {

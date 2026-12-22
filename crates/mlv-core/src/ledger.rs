@@ -582,6 +582,10 @@ pub const UNSEEN_CHILDREN: &str = "the program started other processes, which en
 /// the poller last saw: executing a program gives the process its name.
 pub const UNSEEN_EXEC: &str = "it had probably executed another program";
 
+/// Part of the agent's message that the program had stored pointers to malloc and
+/// the like itself.
+pub const STORED_POINTERS: &str = "The agent does not see calls made through such pointers";
+
 /// A message, kept once however often it came.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Note {

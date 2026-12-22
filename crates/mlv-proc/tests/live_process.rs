@@ -4,8 +4,9 @@ use std::ffi::OsString;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use mlv_core::ledger::{UNSEEN_CHILDREN, UNSEEN_EXEC};
 use mlv_core::{Body, Event, Message, Model, PendingCall, PendingChange, Source};
-use mlv_proc::poller::PendingCalls;
+use mlv_proc::poller::{AgentPresence, PendingCalls};
 use mlv_proc::target::{self, MapsRead};
 use mlv_proc::{PollConfig, Poller, SharedMaps, launch};
 
@@ -799,7 +800,6 @@ fn poller_reports_the_program_a_process_executes() {
 /// neither is said to have done neither.
 #[test]
 fn what_no_tick_saw_is_told_at_a_launched_program_s_end() {
-    use mlv_core::ledger::{UNSEEN_CHILDREN, UNSEEN_EXEC};
     let dir = std::env::temp_dir().join(format!("mlv-unseen-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let said = |go: &str, script: &str, children: bool| {
@@ -808,8 +808,13 @@ fn what_no_tick_saw_is_told_at_a_launched_program_s_end() {
         let child = launch::launch(&OsString::from("sh"), &["-c".into(), script.into()], None).expect("starting sh");
         let pid = child.id();
         // One tick at the start, and the next at the end.
-        let unseen = Some(mlv_proc::poller::Unseen { name: "sh".into(), children });
-        let cfg = PollConfig { interval: Duration::from_secs(60), smaps_interval: None, unseen, ..Default::default() };
+        let cfg = PollConfig {
+            interval: Duration::from_secs(60),
+            smaps_interval: None,
+            launched: Some("sh".into()),
+            unseen_children: children,
+            ..Default::default()
+        };
         let (tx, rx) = mpsc::sync_channel(1 << 16);
         let poller = Poller::spawn(pid, cfg, Some(child), tx);
         let mut seen = Vec::new();
@@ -822,7 +827,10 @@ fn what_no_tick_saw_is_told_at_a_launched_program_s_end() {
             .filter_map(|b| if let Body::Warning { text, .. } = b { Some(text.to_string()) } else { None })
             .collect::<Vec<String>>()
     };
-    let exec = format!("when the program ended, its name was sleep, not sh, so {UNSEEN_EXEC}");
+    let exec = format!(
+        "when the program ended, its name was sleep, not sh, so {UNSEEN_EXEC}, which ended before memlive could look \
+         at it: what memlive shows is what sh did"
+    );
     let both = "sleep 0; exec sleep 0";
     assert_eq!(said("both", both, true), [exec.as_str(), UNSEEN_CHILDREN]);
     assert_eq!(said("followed", both, false), [exec]);
@@ -985,4 +993,212 @@ fn nothing_stops_the_process_given_a_guarded_pid() {
     assert!(all.is_ok(), "{:?}", all.err());
     assert_ne!(next.tracer(), "0");
     drop(all);
+}
+
+/// Everything the poller says of the program `sh -c SCRIPT`, until it has ended.
+fn polled_to_the_end(script: &str, cfg: PollConfig) -> Vec<Event> {
+    let sh = launch::launch(&OsString::from("sh"), &["-c".into(), script.into()], None).expect("starting sh");
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
+    let poller = Poller::spawn(sh.id(), cfg, Some(sh), tx);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut events = Vec::new();
+    while !events.iter().any(|e: &Event| matches!(e.body, Body::Exit(_))) {
+        let Ok(Message::Events(more)) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) else {
+            panic!("the end was not told: {events:?}");
+        };
+        events.extend(more);
+    }
+    drop(poller);
+    events
+}
+
+/// What the poller warned of, except that it looks at the program less often, which
+/// is up to the machine.
+fn warnings(events: &[Event]) -> Vec<&str> {
+    let texts = events.iter().filter_map(|e| match &e.body {
+        Body::Warning { text, .. } => Some(&**text),
+        _ => None,
+    });
+    texts.filter(|text| !text.starts_with("reading /proc takes about ")).collect()
+}
+
+/// An agent that has started in `starts` programs from the moment `since` on, and
+/// may have seen the program come to its exit.
+#[derive(Debug)]
+struct Agent {
+    starts: u32,
+    since: Instant,
+    came_to_exit: Option<bool>,
+}
+
+impl Agent {
+    fn started(starts: u32, after: Duration, came_to_exit: Option<bool>) -> Arc<dyn AgentPresence> {
+        Arc::new(Agent { starts, since: Instant::now() + after, came_to_exit })
+    }
+}
+
+impl AgentPresence for Agent {
+    fn starts(&self) -> u32 {
+        if Instant::now() < self.since { 0 } else { self.starts }
+    }
+
+    fn came_to_exit(&self, _: u32) -> Option<bool> {
+        self.came_to_exit
+    }
+}
+
+/// A program that another executed just before the end is seen by its name alone.
+/// The poller says so, and only as surely as it knows.
+#[test]
+fn a_program_that_no_tick_saw_is_told_at_the_end() {
+    // The agent by its starts, the milliseconds until then, and whether it came to the exit.
+    let said = |script: &str, agent: Option<(u32, u64, Option<bool>)>| {
+        // The first tick sees the shell, and the pidfd tells the end. On a machine that
+        // starts the shell slowly, a tick can see the next program: then another try.
+        let mut tries = (0..20).map(|_| {
+            let agent = agent.map(|(starts, after, came)| Agent::started(starts, Duration::from_millis(after), came));
+            polled_to_the_end(script, PollConfig { interval: Duration::from_millis(200), agent, ..Default::default() })
+        });
+        let events = tries.find(|events| !events.iter().any(|e| matches!(e.body, Body::Exec { .. })));
+        let events = events.expect("a try in which no tick saw the program");
+        let scan = events.iter().find_map(|e| match &e.body {
+            Body::ExitScan(scan) => Some(scan.describe()),
+            _ => None,
+        });
+        (warnings(&events).join("; "), scan.is_some_and(|why| why.contains("was probably true, which the agent")))
+    };
+    // The exec lies in the middle between two ticks.
+    let exec = "sleep 0.5; exec true";
+    let before = format!("when the program ended, its name was true, not sh, so {UNSEEN_EXEC}, which ");
+    let agent = |came_to_exit| Some((1, 0, came_to_exit));
+    // Nor does an agent that never started tell anything of the program.
+    for agent in [None, Some((0, 0, None))] {
+        let (without, scan) = said(exec, agent);
+        assert!(without.starts_with(&format!("{before}ended before memlive could look at it")), "{without}");
+        assert!(!scan);
+    }
+    // The agent can start in the shell after the last tick that saw it.
+    for agent in [agent(Some(false)), Some((1, 450, Some(false)))] {
+        let (absent, scan) = said(exec, agent);
+        assert!(absent.starts_with(&format!("{before}the agent did not start in")), "{absent}");
+        assert!(scan, "why there is no leak scan is not told");
+    }
+    let (unknown, scan) = said(exec, agent(None));
+    assert!(unknown.starts_with(&before), "{unknown}");
+    assert!(!scan);
+    // The agent was in the last program, which only had another name.
+    assert_eq!(said(exec, agent(Some(true))), (String::new(), false));
+    assert_eq!(said("sleep 0.5; exit 3", agent(Some(false))), (String::new(), false), "no other name");
+}
+
+/// A program that the poller sees executed, and in which the agent does not start
+/// within a second or until it ends, is told once.
+#[test]
+fn a_program_without_the_agent_is_told() {
+    // The agent can also start in the shell after the first tick, and the second
+    // see the next program.
+    for (time, interval, after) in [("0.4", 20, 0), ("1.5", 20, 0), ("0.4", 300, 100)] {
+        let agent = Some(Agent::started(1, Duration::from_millis(after), Some(false)));
+        let cfg = PollConfig { interval: Duration::from_millis(interval), agent, ..Default::default() };
+        let events = polled_to_the_end(&format!("sleep 0.2; exec sleep {time}"), cfg);
+        let missing = "the program executed sleep. The agent did not start in it, so its allocations are not traced";
+        assert_eq!(warnings(&events), [missing], "a program of {time} s, looked at every {interval} ms");
+    }
+}
+
+/// A launched program can execute another one before the poller first looks at it.
+/// What the poller finds then is not the program that memlive started.
+#[test]
+fn a_program_executed_before_the_first_look_is_told() {
+    let events = |launched: &str, starts| {
+        let cfg = PollConfig {
+            interval: Duration::from_millis(20),
+            launched: Some(launched.into()),
+            agent: Some(Agent::started(starts, Duration::ZERO, Some(false))),
+            ..Default::default()
+        };
+        polled_to_the_end("sleep 0.4", cfg)
+    };
+    // As if a program `first` had executed the shell.
+    let found = events("first", 1);
+    let execs: Vec<&str> = found
+        .iter()
+        .filter_map(|e| match &e.body {
+            Body::Exec { name } => Some(&**name),
+            _ => None,
+        })
+        .collect();
+    let missing = "the program executed sh. The agent did not start in it, so its allocations are not traced";
+    assert_eq!((execs, warnings(&found)), (vec!["sh"], vec![missing]));
+    // The shell is the program that memlive started, or one that the agent never
+    // started in, whose name says nothing then.
+    for (launched, starts) in [("sh", 1), ("first", 0)] {
+        let found = events(launched, starts);
+        assert!(!found.iter().any(|e| matches!(e.body, Body::Exec { .. })), "{launched}, {starts}: {found:?}");
+    }
+}
+
+/// A program that memlive may no longer look at, as after it executed one that is
+/// set to run as another user, is told with its new name.
+#[test]
+fn a_program_that_hides_is_told() {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        return mlv_testkit::skip(mlv_testkit::Need::User, "root may look at every program");
+    }
+    // PR_SET_NAME, PR_SET_DUMPABLE
+    let hide =
+        "import ctypes, time; time.sleep(0.5); p = ctypes.CDLL(None).prctl; p(15, b'hidden'); p(4, 0); time.sleep(0.5)";
+    let cfg = PollConfig { interval: Duration::from_millis(20), ..Default::default() };
+    let events = polled_to_the_end(&format!("exec python3 -c \"{hide}\""), cfg);
+    let warnings = warnings(&events);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with("the program is now called hidden, and memlive may no longer look"),
+        "{warnings:?}"
+    );
+}
+
+/// A snapshot never mixes the mappings of a program with those of the one that it
+/// executes meanwhile, however often it does.
+#[test]
+fn a_snapshot_is_of_one_program() {
+    let dir = std::env::temp_dir().join(format!("mlv-exec-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (a, b) = (dir.join("a"), dir.join("b"));
+    // Two shells that execute each other.
+    std::fs::write(&a, format!("exec bash {}\n", b.display())).unwrap();
+    std::fs::write(&b, format!("exec dash {}\n", a.display())).unwrap();
+    let child = launch::launch(&OsString::from("dash"), &[a.into_os_string()], None).expect("starting dash");
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
+    let cfg = PollConfig { interval: Duration::from_millis(1), smaps_interval: None, ..Default::default() };
+    let poller = Poller::spawn(child.id(), cfg, Some(child), tx);
+    let started = Instant::now();
+    let (mut program, mut execs, mut snapshots) = (None, 0, 0);
+    // A slow machine takes longer to execute so many programs.
+    while started.elapsed() < Duration::from_secs(if execs > 100 && snapshots > 100 { 3 } else { 60 }) {
+        let Ok(Message::Events(events)) = rx.recv_timeout(Duration::from_secs(10)) else { break };
+        for e in events {
+            match e.body {
+                Body::Exec { name } => (program, execs) = (Some(name), execs + 1),
+                Body::VmaSync(snapshot) => {
+                    let shells = ["dash", "bash"].into_iter().filter(|shell| {
+                        let file = format!("/{shell}");
+                        snapshot.vmas.iter().any(|v| v.name.as_deref().is_some_and(|name| name.ends_with(&file)))
+                    });
+                    let shells: Vec<&str> = shells.collect();
+                    // Early in its start, a program can have no mapping of its own.
+                    if let (Some(program), [first, ..]) = (&program, &shells[..]) {
+                        assert_eq!(shells.len(), 1, "a snapshot of two programs");
+                        assert_eq!(*first, &**program, "after {execs} programs, a snapshot of another one");
+                        snapshots += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    drop(poller);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(execs > 100 && snapshots > 100, "{execs} programs, {snapshots} snapshots");
 }

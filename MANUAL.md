@@ -843,6 +843,13 @@ them.
 When the program executes another program, the timeline gets a mark with the new name, and
 memlive continues with the new program. If a program executes another one within
 milliseconds, before memlive has read its files, some frames stay addresses.
+
+The agent cannot start in every program: not in one that is statically linked, or that
+gets an environment without `LD_PRELOAD`. memlive then shows the mappings of that program,
+and says that its allocations are not traced. Without root, memlive sees another program
+only when it next looks, ten times per second. If the program ends before that, memlive
+only sees its name, and says that the program has probably executed another one.
+
 ## With or without root
 
 | | Without root | As root (sudo) |

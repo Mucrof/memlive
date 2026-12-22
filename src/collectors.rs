@@ -889,7 +889,14 @@ impl Collectors {
                         f.set_streaming();
                     }
                     let streams = family.map(|f| f.clone() as Arc<dyn mlv_trace::Streams>);
-                    agent_reader = Some(agent.with_pin(pin.clone()).start(pid, tx.clone(), monotonic_ns, streams)?);
+                    let reader = agent.with_pin(pin.clone()).start(pid, tx.clone(), monotonic_ns, streams)?;
+                    // The programs that it executes, and its children execute,
+                    // may not have the agent.
+                    cfg.agent = Some(reader.presence());
+                    if let Some(f) = family {
+                        f.set_agent(reader.presence());
+                    }
+                    agent_reader = Some(reader);
                     sources.push(what.to_string());
                 }
                 for note in l.notes.drain(..) {
@@ -900,6 +907,7 @@ impl Collectors {
             None => None,
         });
         if let Some((ebpf, agent)) = fed {
+            cfg.agent = family.filter(|_| agent).and_then(|f| f.agent());
             if ebpf {
                 cfg.interval = RECONCILE_INTERVAL;
                 cfg.always_sync = true;
@@ -1028,11 +1036,11 @@ impl Collectors {
         let pointers = can_stop.then(|| Arc::new(mlv_proc::pointers::ProcessPointers::new(pid).with_pin(pin.clone())));
         // Copies of memory contents stop the threads too.
         let capturer = can_stop.then(|| mlv_proc::capture::Capturer::spawn(pid, pin.clone(), tx.clone(), monotonic_ns));
-        // Without eBPF, only the poller tells the programs that a launched one
-        // executes, and its child processes, unless the agent follows them.
-        if child.0.is_some() && tracer.is_none() {
-            let (name, children) = (target.name.as_str().into(), family.is_none());
-            cfg.unseen = Some(mlv_proc::poller::Unseen { name, children });
+        if child.0.is_some() {
+            cfg.launched = Some(target.name.as_str().into());
+            // Without eBPF, only the poller tells of its child processes, unless
+            // the agent follows them.
+            cfg.unseen_children = tracer.is_none() && family.is_none();
         }
         // The poller owns a launched child: it collects the exit status and
         // terminates the program when dropped.

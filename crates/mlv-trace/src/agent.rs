@@ -34,13 +34,14 @@ use mlv_core::heap::FastMap;
 use mlv_core::leaks::ExitScan;
 use mlv_core::{Body, Collector, Event, Layer, Layers, Loss, Message, Source};
 use mlv_ebpf_common::agent::{
-    ASAN_OPTION, CONFINED_BYTES, DETACHED, ENV, FLAG_DROP_WHEN_FULL, FLAG_FOLLOW_FORKS, FLAG_FREE_STACKS,
+    ASAN_OPTION, CONFINED_BYTES, DETACHED, ENV, EXIT_READY, FLAG_DROP_WHEN_FULL, FLAG_FOLLOW_FORKS, FLAG_FREE_STACKS,
     FLAG_TRACE_MAPPINGS, FLAG_UNWIND, HEADER_BYTES, Header, Layout, LibraryFile, MAGIC, MAX_FRAMES, Place,
     RECORD_HEADER_BYTES, RING_BROKEN, RING_FREE, RING_RETIRED, RecordHeader, RingHeader, SILENT, SILENT_NS, VERSION,
 };
 use mlv_ebpf_common::{Record, kind};
 use mlv_proc::inject::{Arg, Thread, copy_fd};
 use mlv_proc::limits;
+use mlv_proc::poller::AgentPresence;
 
 use crate::grace::Grace;
 use crate::keeper::{Keeper, Places};
@@ -165,6 +166,12 @@ pub(crate) struct Shared {
 // by the single reader thread (ring data), as the protocol prescribes.
 unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
+
+impl std::fmt::Debug for Shared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Shared").field("len", &self.len).finish_non_exhaustive()
+    }
+}
 
 impl Drop for Shared {
     fn drop(&mut self) {
@@ -1409,6 +1416,22 @@ impl AgentReader {
     /// How many program images have started the agent so far.
     pub fn images(&self) -> u32 {
         self.shared.header().images.load(Ordering::Relaxed)
+    }
+
+    /// Tells in which programs the agent is, also once the reader is gone.
+    pub fn presence(&self) -> Arc<dyn AgentPresence> {
+        self.shared.clone()
+    }
+}
+
+impl AgentPresence for Shared {
+    fn starts(&self) -> u32 {
+        self.header().images.load(Ordering::Acquire)
+    }
+
+    fn came_to_exit(&self, pid: u32) -> Option<bool> {
+        let place = self.header().exits.iter().find(|place| place.pid.load(Ordering::Acquire) == pid)?;
+        Some(place.state.load(Ordering::Acquire) != EXIT_READY)
     }
 }
 

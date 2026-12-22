@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 
 use mlv_core::{Message, Source};
 use mlv_proc::exit::start_time;
-use mlv_proc::poller::PendingCalls;
+use mlv_proc::poller::{AgentPresence, PendingCalls};
 use mlv_proc::target;
 
 /// Most streams open at once: as many children as the interface shows
@@ -174,6 +174,8 @@ pub struct Family {
     ebpf_failed: std::sync::OnceLock<Arc<AtomicBool>>,
     /// See [`Family::pending_calls`].
     pending: std::sync::OnceLock<Arc<dyn PendingCalls>>,
+    /// See [`Family::agent`].
+    agent: std::sync::OnceLock<Arc<dyn AgentPresence>>,
 }
 
 impl Family {
@@ -270,6 +272,16 @@ impl Family {
     /// if eBPF traces them.
     pub fn pending_calls(&self) -> Option<Arc<dyn PendingCalls>> {
         self.pending.get().cloned()
+    }
+
+    /// The agent that follows children from their fork tells where it is.
+    pub fn set_agent(&self, agent: Arc<dyn AgentPresence>) {
+        let _ = self.agent.set(agent);
+    }
+
+    /// Who tells in which programs the agent is, if one follows children.
+    pub fn agent(&self) -> Option<Arc<dyn AgentPresence>> {
+        self.agent.get().cloned()
     }
 
     /// Set when the eBPF reader that follows children fails, if one does.
