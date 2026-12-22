@@ -5,6 +5,7 @@
 use mlv_core::text::printable;
 use mlv_proc::doctor::{self, Check, Status};
 use mlv_trace::codefile::Origin;
+use mlv_trace::frameless::Functions;
 
 use crate::collectors::{AttachPath, attach_path};
 use crate::debuginfod::known_servers;
@@ -33,7 +34,7 @@ pub(super) fn target_checks(pid: u32) -> Vec<doctor::Check> {
              per call, and the program is stopped for a moment at the start"
                 .into(),
         ),
-        AttachPath::Uprobes(why) => check(
+        AttachPath::Uprobes { why, .. } => check(
             "allocations, if you attach as root",
             Status::Yes,
             format!("traced with eBPF uprobes, at a few microseconds per call (measured above, as root): {why}"),
@@ -45,21 +46,31 @@ pub(super) fn target_checks(pid: u32) -> Vec<doctor::Check> {
     // Uprobes walk the stack by frame pointers; where the program's code
     // keeps none, they unwind only the window of the stack sent with each
     // allocation (see `mlv_trace::cfi`).
-    if let AttachPath::Uprobes(_) = path {
+    if let AttachPath::Uprobes { started, .. } = path {
         let data = mlv_proc::mapped::open_exe(pid, mlv_proc::mapped::MAX_FILE_BYTES).and_then(|f| f.read());
-        checks.push(match data.map(|d| mlv_trace::frameless::keeps_no_frame_pointers(&d)) {
-            Ok(false) => {
-                check("frame pointers", Status::Yes, "the program has them, so call stacks are complete".into())
+        let (status, detail) = match data.map(|d| mlv_trace::frameless::functions(&d)) {
+            Ok(Functions { framed: 0, frameless: 0 }) => {
+                (Status::Unknown, "memlive cannot tell, because the program's file does not say".into())
             }
-            Ok(true) => check(
-                "frame pointers",
-                Status::No,
-                "the program has none, so call stacks can be cut off: uprobes only find callers within 256 bytes of \
-                 stack above each allocation. `memlive run` finds all of them"
-                    .into(),
-            ),
-            Err(e) => check("frame pointers", Status::Unknown, format!("memlive could not read its file ({e:#})")),
-        });
+            Ok(Functions { frameless: 0, .. }) => {
+                (Status::Yes, "the program has them, so call stacks are complete".into())
+            }
+            Ok(Functions { framed, frameless }) => {
+                let who = if frameless > framed {
+                    "the program has none".to_string()
+                } else {
+                    format!("some of the program's functions ({frameless} of {}) have none", framed + frameless)
+                };
+                let otherwise = if started { ". `memlive run` finds all of them" } else { "" };
+                let detail = format!(
+                    "{who}, so call stacks can be cut off: uprobes only find callers within 256 bytes of stack above \
+                     each allocation{otherwise}"
+                );
+                (Status::No, detail)
+            }
+            Err(e) => (Status::Unknown, format!("memlive could not read its file ({e:#})")),
+        };
+        checks.push(check("frame pointers", status, detail));
     }
     checks
 }

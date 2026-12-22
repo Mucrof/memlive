@@ -1,4 +1,4 @@
-//! Allocator functions that keep no frame pointer.
+//! Functions that keep no frame pointer: an allocator's, and a program's own.
 //!
 //! Stacks are walked through frame pointers: each function's frame holds
 //! its caller's frame pointer and its own return address. A function built
@@ -17,6 +17,13 @@
 //! return address at each of its instructions; the kernel side gets the
 //! table (`FRAMELESS`) and reads that one word at the return, and the
 //! translator puts it after the first frame.
+//!
+//! Of a program's file it counts the functions that keep a frame pointer and
+//! those that do not ([`functions`]). With any that does not, the kernel side
+//! sends a part of the stack with each allocation, and [`crate::cfi`] judges
+//! each function on a stack by itself. How most of a file's functions are
+//! built says little of the ones that allocate: a statically linked program
+//! has the C library's among its own, and may have ten times as many of them.
 
 use anyhow::{Context, Result};
 use gimli::{BaseAddresses, CfaRule, EhFrame, LittleEndian, UnwindContext, UnwindSection};
@@ -108,16 +115,36 @@ pub fn table(data: &[u8]) -> Result<Vec<(u64, u32)>> {
     Ok(out)
 }
 
-/// Whether the code of the ELF file `data` keeps no frame pointers: fewer
-/// than half of its functions with call frame information set one up (the
-/// canonical frame address is the frame pointer plus a constant somewhere
-/// in them). Then stacks walked by frame pointers lose every frame above
-/// the one that called malloc, and follow whatever the program keeps in
-/// the register.
-pub fn keeps_no_frame_pointers(data: &[u8]) -> bool {
-    let Ok(file) = object::File::parse(data) else { return false };
-    let Some(section) = file.section_by_name(".eh_frame") else { return false };
-    let Ok(bytes) = section.data() else { return false };
+/// How the functions of a file keep their frames, by its call frame
+/// information.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Functions {
+    /// Those that keep a frame pointer: the canonical frame address is the
+    /// frame pointer plus a constant somewhere in them.
+    pub framed: u32,
+    /// Those that keep none but move the stack pointer, as a function must
+    /// before it calls another (see [`table`]). A stack walked by frame
+    /// pointers loses the caller of each, and may go on with whatever the
+    /// program keeps in the register.
+    pub frameless: u32,
+}
+
+/// The canonical frame address at a function's first instruction, as a
+/// distance from the stack pointer: on x86-64 the call pushed the return
+/// address.
+const AT_ENTRY: i64 = if cfg!(target_arch = "x86_64") { 8 } else { 0 };
+
+/// Counts the functions of the ELF file `data`: none without call frame
+/// information. Left out are those that call nothing, and code whose frame is
+/// told in other ways than by these two registers: the stubs that lead to
+/// functions of libraries, and some assembler. A part that the compiler put
+/// elsewhere (`operator new(unsigned long) [clone .cold]`) begins with the
+/// frame that its function has made, and counts with that.
+pub fn functions(data: &[u8]) -> Functions {
+    let mut counted = Functions::default();
+    let Ok(file) = object::File::parse(data) else { return counted };
+    let Some(section) = file.section_by_name(".eh_frame") else { return counted };
+    let Ok(bytes) = section.data() else { return counted };
     #[allow(unused_mut)]
     let mut eh_frame = EhFrame::new(bytes, LittleEndian);
     // As in `cfi`: aarch64's own instruction for signed return addresses.
@@ -126,24 +153,32 @@ pub fn keeps_no_frame_pointers(data: &[u8]) -> bool {
     let text = file.section_by_name(".text").map_or(0, |s| s.address());
     let bases = BaseAddresses::default().set_eh_frame(section.address()).set_text(text);
     let mut ctx = Box::new(UnwindContext::new());
-    let (mut functions, mut framed) = (0u32, 0u32);
     let mut entries = eh_frame.entries(&bases);
     while let Ok(Some(entry)) = entries.next() {
         let gimli::CieOrFde::Fde(partial) = entry else { continue };
         let Ok(fde) = partial.parse(EhFrame::cie_from_offset) else { continue };
         let Ok(mut rows) = fde.rows(&eh_frame, &bases, &mut ctx) else { continue };
-        let mut uses_fp = false;
+        let (mut framed, mut moves, mut otherwise) = (false, false, false);
+        // Whether its first instruction is a function's.
+        let mut is_whole = None;
         while let Ok(Some(row)) = rows.next_row() {
-            if let CfaRule::RegisterAndOffset { register, .. } = *row.cfa()
-                && register == crate::cfi::FRAME_POINTER
-            {
-                uses_fp = true;
+            let mut at_entry = false;
+            match *row.cfa() {
+                CfaRule::RegisterAndOffset { register, .. } if register == crate::cfi::FRAME_POINTER => framed = true,
+                CfaRule::RegisterAndOffset { register, offset } if register == crate::cfi::STACK_POINTER => {
+                    at_entry = offset == AT_ENTRY;
+                    moves |= offset > AT_ENTRY;
+                }
+                _ => otherwise = true,
             }
+            is_whole.get_or_insert(at_entry);
         }
-        functions += 1;
-        framed += uses_fp as u32;
+        if is_whole == Some(true) {
+            counted.framed += framed as u32;
+            counted.frameless += (!framed && !otherwise && moves) as u32;
+        }
     }
-    functions > 0 && framed * 2 < functions
+    counted
 }
 
 /// The file offset of the virtual address `vaddr`, through the segment
@@ -185,6 +220,8 @@ pub fn entries<F: Eq>(pid: u32, done: &mut Vec<F>, id: impl Fn(&Mapping) -> F) -
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
     use super::*;
     use mlv_testkit::{Need, skip};
 
@@ -214,8 +251,10 @@ mod tests {
     /// A shared library built from the C source `code` with `flags`; None
     /// without gcc.
     fn build(code: &str, flags: &str) -> Option<Vec<u8>> {
-        let tag = format!("{}-{}-{}", std::process::id(), flags.len(), code.len());
-        let dir = std::env::temp_dir().join(format!("mlv-frameless-{tag}"));
+        // Several tests build the same library at the same time.
+        static BUILDS: AtomicU32 = AtomicU32::new(0);
+        let n = BUILDS.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("mlv-frameless-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).ok()?;
         let src = dir.join("new.c");
         std::fs::write(&src, code).ok()?;
@@ -243,6 +282,34 @@ mod tests {
         // pointer, within the small frame of this function.
         assert!(t.iter().all(|&(_, d)| d % 8 == 0 && d < 64), "{t:?}");
         assert!(table(&with).unwrap().is_empty(), "operator new keeps a frame pointer, yet has entries");
+    }
+
+    /// A file's functions are counted by what each of them does. The stubs
+    /// that lead to other libraries' functions, which every file has, are
+    /// none of them.
+    #[test]
+    fn functions_are_counted_by_how_they_keep_their_frames() {
+        let both = "#include <stdlib.h>\n\
+                    __attribute__((noinline, optimize(\"omit-frame-pointer\"))) void *bare(int n) \
+                    { void *p = malloc(n); if (!p) abort(); return p; }\n\
+                    __attribute__((noinline, optimize(\"no-omit-frame-pointer\"))) void *framed(int n) \
+                    { void *p = malloc(n); if (!p) abort(); return p; }\n\
+                    int calls_nothing(int n) { return n * 3; }\n";
+        let (Some(without), Some(with), Some(both)) = (
+            library("-fomit-frame-pointer"),
+            library("-fno-omit-frame-pointer"),
+            build(both, "-fno-optimize-sibling-calls"),
+        ) else {
+            return skip(Need::Gcc, "gcc could not build the library");
+        };
+        if cfg!(target_arch = "aarch64") {
+            return skip(Need::Platform, "aarch64's compilers describe every frame by the stack pointer");
+        }
+        // Its call to abort lies in a part of its own.
+        assert_eq!(functions(&without), Functions { framed: 0, frameless: 1 });
+        assert_eq!(functions(&with), Functions { framed: 1, frameless: 0 });
+        assert_eq!(functions(&both), Functions { framed: 1, frameless: 1 });
+        assert_eq!(functions(b"no ELF file"), Functions::default());
     }
 
     /// A stub that only jumps on to `operator new` keeps no frame pointer,

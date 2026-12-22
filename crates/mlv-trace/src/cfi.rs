@@ -1,20 +1,23 @@
-//! Unwinding, after the fact, the frames that keep no frame pointer at the
+//! Unwinding, after the fact, the frames that keep no frame pointer near the
 //! top of an allocation's stack.
 //!
-//! The kernel walks stacks through frame pointers. A library built without
-//! them (Fedora's libstdc++) breaks that walk between the code that
-//! allocated and malloc: `operator new` (see [`crate::frameless`]), and also
-//! functions such as std::string's out-of-line constructor, which call it.
-//! When such a library is mapped, the return probe sends, with each
-//! allocation, the stack above the stack pointer and the frame pointer
-//! register (`AllocWindowRecord`). This module unwinds those frames with the
-//! call frame information (`.eh_frame`) of the files mapped there: at each
-//! return address, where the function's return address is relative to the
-//! stack pointer, and where it saved its caller's frame pointer, if it did.
-//! Where the walk reaches a function that keeps a frame pointer, the
-//! kernel's chain takes over, if the frame pointer register still held that
-//! function's frame, which the saved value tells. The registers are the
-//! machine's: rsp and rbp on x86-64, sp and x29 on aarch64, where the
+//! The kernel walks stacks through frame pointers. A function that keeps none
+//! breaks that walk: a library's between the code that allocated and malloc
+//! (in Fedora's libstdc++ `operator new`, see [`crate::frameless`], and also
+//! functions such as std::string's out-of-line constructor, which call it),
+//! or the program's own, whatever the functions of its libraries do. When the
+//! target has such functions, the return probe sends, with each allocation,
+//! the stack above the stack pointer and the frame pointer register
+//! (`AllocWindowRecord`).
+//!
+//! This module unwinds the stack with the call frame information
+//! (`.eh_frame`) of the files mapped there, which tells for each return
+//! address how that very function keeps its frame. One without a frame
+//! pointer has its return address at a distance from the stack pointer, and
+//! may have saved its caller's frame pointer. One that keeps a frame pointer
+//! is where the kernel's chain goes on, as long as the frame pointer register
+//! held that function's frame, which the saved value tells. The registers are
+//! the machine's: rsp and rbp on x86-64, sp and x29 on aarch64, where the
 //! return address is the link register's value that the function saved.
 
 use std::collections::HashMap;
@@ -22,6 +25,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gimli::{BaseAddresses, CfaRule, EhFrame, EhFrameHdr, LittleEndian, RegisterRule, UnwindContext, UnwindSection};
+use mlv_core::heap::FastMap;
+use mlv_ebpf_common::ALLOC_WALK;
 use mlv_ebpf_common::arch::native;
 use mlv_proc::mapped::{self, Mapping};
 use object::{Object, ObjectSection, ObjectSegment};
@@ -57,60 +62,97 @@ pub enum Rule {
     Unknown,
 }
 
-/// The frames of an allocation's stack, from the kernel's walk (`frames`,
-/// the first being the return address into malloc's caller), the stack
-/// above the stack pointer at that return (`window`) and the frame pointer
-/// register then (`bp`), with `rule` telling how each function keeps its
-/// frame. None when the first function keeps a frame pointer, or nothing
-/// could be unwound: the kernel's walk stands.
-pub fn walk(frames: &[u64], window: &[u64], bp: u64, mut rule: impl FnMut(u64) -> Rule) -> Option<Vec<u64>> {
-    let first = *frames.first()?;
-    let word = |pos: i64| -> Option<u64> {
-        if pos < 0 || pos % 8 != 0 {
-            return None;
-        }
-        window.get((pos / 8) as usize).copied()
-    };
-    let mut out = vec![first];
-    let (mut ip, mut sp, mut fp) = (first, 0i64, bp);
-    let mut ended_framed = false;
-    for _ in 0..16 {
-        match rule(ip) {
+/// The stack as malloc returned: what the kernel sent of it.
+#[derive(Clone, Copy, Debug)]
+pub struct Window<'a> {
+    /// The stack pointer, 0 if it is not known.
+    pub sp: u64,
+    /// The frame pointer register.
+    pub fp: u64,
+    /// The stack from the stack pointer on.
+    pub words: &'a [u64],
+}
+
+impl Window<'_> {
+    /// The word of the stack at the address `at`, if the window holds it.
+    fn word(&self, at: u64) -> Option<u64> {
+        let above = at.checked_sub(self.sp).filter(|above| self.sp != 0 && above % 8 == 0)?;
+        self.words.get(usize::try_from(above / 8).ok()?).copied()
+    }
+}
+
+/// The frames of an allocation's stack, innermost first, at most
+/// [`ALLOC_WALK`]: from the kernel's walk by frame pointers (`frames`, the
+/// first being the return address into malloc's caller) and the stack at that
+/// return (`window`), with `rule` telling how each function keeps its frame.
+///
+/// The kernel's walk holds as long as it goes through functions that keep a
+/// frame pointer. At one that keeps none, the register still has the frame of
+/// a function further up, so that this one's caller is missing, or any number
+/// that the program computes with. There the caller is read from the window;
+/// where that does not reach it, the stack ends, since nothing tells what
+/// comes next.
+pub fn walk(frames: &[u64], window: Window<'_>, mut rule: impl FnMut(u64) -> Rule) -> Vec<u64> {
+    let Some(&first) = frames.first() else { return Vec::new() };
+    let mut out = Vec::with_capacity(ALLOC_WALK);
+    out.push(first);
+    // The registers as the function at `ip` has them, as far as they are
+    // known. Offsets come from the program's files: one that overflows makes
+    // them unknown.
+    let (mut ip, mut sp, mut fp) = (first, Some(window.sp), Some(window.fp));
+    // As long as the frame pointer is on the kernel's chain, which return
+    // address of `frames` lies in the frame it points to.
+    let mut link = Some(1);
+    while out.len() < ALLOC_WALK {
+        // Preferred to the window's word, which may be the kernel's own: it
+        // replaces the return address of a function with a probe on its
+        // return, and puts the original into the stacks it walks.
+        let chained = link.and_then(|n: usize| frames.get(n)).copied();
+        let ret = match rule(ip) {
             Rule::Frameless { cfa, ra, fp: saved } => {
-                // The offsets come from the program's files: one that
-                // overflows ends the walk.
-                let Some(cfa) = sp.checked_add(cfa) else { break };
-                if let Some(at) = saved
-                    && let Some(v) = cfa.checked_add(at).and_then(word)
-                {
-                    fp = v;
+                let top = sp.and_then(|sp| sp.checked_add_signed(cfa));
+                let word = |offset: i64| window.word(top?.checked_add_signed(offset)?);
+                let mut ret = word(ra);
+                if let Some(saved) = saved {
+                    let callers = word(saved);
+                    if fp.is_some() && fp == top.and_then(|top| top.checked_add_signed(saved)) {
+                        // The register points to where the caller's is saved:
+                        // it is a frame pointer all the same, as aarch64's
+                        // compilers describe theirs.
+                        ret = chained.or(ret);
+                        link = link.map(|n| n + 1);
+                    } else if callers.is_none() || callers != fp {
+                        // This function computes with the register, so the
+                        // kernel's chain started from no frame.
+                        link = None;
+                    }
+                    fp = callers;
                 }
-                // Beyond the window, the walk stops there.
-                let Some(ret) = cfa.checked_add(ra).and_then(word).map(native::strip_signature).filter(|&r| r != 0)
-                else {
-                    break;
+                sp = top;
+                ret
+            }
+            // Code without call frame information, such as what a program
+            // makes as it runs, is taken to keep a frame pointer where the
+            // chain leads through it.
+            rule @ (Rule::Framed { .. } | Rule::Unknown) => {
+                let cfa = match rule {
+                    Rule::Framed { cfa } => Some(cfa),
+                    _ => None,
                 };
-                out.push(ret);
-                sp = cfa;
-                ip = ret;
+                let framed = fp.filter(|_| cfa.is_some());
+                let ret = chained.or_else(|| window.word(framed?.checked_add(8)?));
+                sp = fp.zip(cfa).and_then(|(fp, cfa)| fp.checked_add_signed(cfa));
+                fp = fp.and_then(|fp| window.word(fp));
+                link = link.map(|n| n + 1);
+                ret
             }
-            Rule::Framed { .. } => {
-                ended_framed = true;
-                break;
-            }
-            Rule::LinkRegister { .. } | Rule::Outermost | Rule::Unknown => break,
-        }
+            Rule::LinkRegister { .. } | Rule::Outermost => None,
+        };
+        let Some(ret) = ret.map(native::strip_signature).filter(|&ret| ret != 0) else { break };
+        out.push(ret);
+        ip = ret;
     }
-    if out.len() == 1 {
-        return None;
-    }
-    // Above, the kernel's chain holds if it started from the frame of the
-    // function reached: the frame pointer the frameless functions left
-    // untouched, or saved for it.
-    if ended_framed && fp == bp {
-        out.extend_from_slice(&frames[1..]);
-    }
-    Some(out)
+    out
 }
 
 /// What a file's call frame information needs, kept for its lookups.
@@ -231,7 +273,7 @@ pub struct Unwinder {
     pid: u32,
     maps: Vec<Mapping>,
     files: HashMap<FileKey, Option<Arc<FileCfi>>>,
-    rules: HashMap<u64, Rule>,
+    rules: FastMap<u64, Rule>,
     refreshed: Option<Instant>,
     /// The process has ended: its mappings are not read again.
     frozen: bool,
@@ -239,7 +281,14 @@ pub struct Unwinder {
 
 impl Unwinder {
     pub fn new(pid: u32) -> Unwinder {
-        Unwinder { pid, maps: Vec::new(), files: HashMap::new(), rules: HashMap::new(), refreshed: None, frozen: false }
+        Unwinder {
+            pid,
+            maps: Vec::new(),
+            files: HashMap::new(),
+            rules: FastMap::default(),
+            refreshed: None,
+            frozen: false,
+        }
     }
 
     /// The process has ended, and its pid may name another process by now: its
@@ -260,11 +309,11 @@ impl Unwinder {
     }
 
     /// As [`walk`], with the rules of this process's files.
-    pub fn walk(&mut self, frames: &[u64], window: &[u64], bp: u64) -> Option<Vec<u64>> {
+    pub fn walk(&mut self, frames: &[u64], window: Window<'_>) -> Vec<u64> {
         if self.refreshed.is_some_and(|t| t.elapsed() >= REFRESH_EVERY) {
             self.refresh();
         }
-        walk(frames, window, bp, |ip| self.rule(ip))
+        walk(frames, window, |ip| self.rule(ip))
     }
 
     /// How the function at `ip` of the process keeps its frame there.
@@ -332,14 +381,25 @@ mod tests {
     /// pointer: its return address 8 bytes up), which was called from
     /// _M_construct at 0x200 (no frame pointer, 24 more bytes, its caller's
     /// frame pointer saved 16 below its canonical frame address), called
-    /// from make_string at 0x300, which keeps a frame pointer.
+    /// from make_string at 0x300, which keeps a frame pointer. At 0x400 and
+    /// 0x500 is code without call frame information, and 0x600 is where the
+    /// program starts.
     fn rules(ip: u64) -> Rule {
         match ip {
             0x100 => Rule::Frameless { cfa: 16, ra: -8, fp: None },
             0x200 => Rule::Frameless { cfa: 32, ra: -8, fp: Some(-16) },
             0x300 => Rule::Framed { cfa: 16 },
+            0x600 => Rule::Outermost,
             _ => Rule::Unknown,
         }
+    }
+
+    /// Where the stack pointer is in these tests.
+    const SP: u64 = 0x7000;
+
+    /// The address of the word `n` above the stack pointer.
+    fn at(n: u64) -> u64 {
+        SP + 8 * n
     }
 
     #[test]
@@ -348,26 +408,68 @@ mod tests {
         // _M_construct, [2..] _M_construct's frame: [4] the saved frame
         // pointer (canonical frame address 16 + 32 = 48, minus 16 = 32),
         // [5] its return into make_string.
-        let window = [7, 0x200, 0, 0, 0xbeef, 0x300, 0];
+        let words = [7, 0x200, 0, 0, 0xbeef, 0x300, 0];
         // The kernel's walk: operator new, then make_string's caller...
         let frames = [0x100, 0x400, 0x500];
-        assert_eq!(walk(&frames, &window, 0xbeef, rules), Some(vec![0x100, 0x200, 0x300, 0x400, 0x500]));
+        let from = |fp| walk(&frames, Window { sp: SP, fp, words: &words }, rules);
+        assert_eq!(from(0xbeef), [0x100, 0x200, 0x300, 0x400, 0x500]);
         // The frame pointer register was not make_string's any more: the
         // kernel's chain started elsewhere, and is left out.
-        assert_eq!(walk(&frames, &window, 0xdead, rules), Some(vec![0x100, 0x200, 0x300]));
+        assert_eq!(from(0xdead), [0x100, 0x200, 0x300]);
     }
 
+    /// Through functions that keep a frame pointer, and code that nothing is
+    /// known of, the kernel's walk holds.
     #[test]
-    fn a_first_function_with_a_frame_pointer_changes_nothing() {
-        assert_eq!(walk(&[0x300, 0x400], &[0; 4], 0, rules), None);
-        assert_eq!(walk(&[0x999], &[0; 4], 0, rules), None);
+    fn a_stack_with_frame_pointers_is_as_the_kernel_walked_it() {
+        let from = |frames: &[u64], fp| walk(frames, Window { sp: SP, fp, words: &[0; 4] }, rules);
+        assert_eq!(from(&[0x300, 0x400, 0x300, 0x500], 0xbeef), [0x300, 0x400, 0x300, 0x500]);
+        assert_eq!(from(&[0x400], 0), [0x400]);
+        assert_eq!(from(&[], 0), [0; 0]);
+        // Nothing called the start of a program, whatever the register held.
+        assert_eq!(from(&[0x300, 0x600, 0x500], 0xbeef), [0x300, 0x600]);
+    }
+
+    /// Of a function without a frame pointer, called through one that keeps
+    /// one: a static program's own, and the C library's that it calls. The
+    /// kernel's walk goes on above it with whatever the register held.
+    #[test]
+    fn a_function_without_a_frame_pointer_is_judged_for_itself() {
+        // [2] the saved register of the function at 0x300, where the register
+        // points, and [3] its return into 0x200, whose frame is [4] to [7],
+        // with the saved register in [6] and its return into 0x300 in [7]:
+        // that one's frame pointer led to [9], and its return address, [10],
+        // leads to the start.
+        let words = [0, 0, 77, 0x200, 0, 0, at(9), 0x300, 0, 0, 0x600];
+        let stack = |words: &[u64]| walk(&[0x300, 0x200, 0x999], Window { sp: SP, fp: at(2), words }, rules);
+        assert_eq!(stack(&words), [0x300, 0x200, 0x300, 0x600]);
+        // As far as the window reaches; never on to what follows in the
+        // kernel's walk, which did not call it.
+        assert_eq!(stack(&words[..8]), [0x300, 0x200, 0x300]);
+        assert_eq!(stack(&words[..4]), [0x300, 0x200]);
+        assert_eq!(stack(&[]), [0x300, 0x200]);
     }
 
     #[test]
     fn a_walk_that_leaves_the_window_keeps_what_it_found() {
         // _M_construct's return address would be beyond these four words.
-        let window = [7, 0x200, 0, 0];
-        assert_eq!(walk(&[0x100, 0x400], &window, 0, rules), Some(vec![0x100, 0x200]));
+        let words = [7, 0x200, 0, 0];
+        assert_eq!(walk(&[0x100, 0x400], Window { sp: SP, fp: 0, words: &words }, rules), [0x100, 0x200]);
+        // Nor is anything read where the stack pointer is not known.
+        assert_eq!(walk(&[0x100, 0x400], Window { sp: 0, fp: 0, words: &words }, rules), [0x100]);
+    }
+
+    /// aarch64's compilers keep a frame pointer and describe the frame by the
+    /// stack pointer: the register then points to where the caller's is saved.
+    #[test]
+    fn a_frame_pointer_described_by_the_stack_pointer_is_followed() {
+        // A frame of six words, the caller's register saved at its bottom
+        // and the return address next to it.
+        let rules = |_| Rule::Frameless { cfa: 48, ra: -40, fp: Some(-48) };
+        let frames = [0x100, 0x200, 0x300, 0x400];
+        // The window holds the first frame alone; the kernel read them all.
+        let words = [at(6), 0x200, 0, 0, 0, 0];
+        assert_eq!(walk(&frames, Window { sp: SP, fp: SP, words: &words }, rules)[..3], [0x100, 0x200, 0x300]);
     }
 
     /// The rules of this process, read from its own files: at a function's

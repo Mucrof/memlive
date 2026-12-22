@@ -1645,6 +1645,7 @@ fn report_allocation(ctx: &RetProbeContext, tid: u32, st: *const AllocState) {
                 bpf_probe_read_kernel(regs.wrapping_add(cfg.pt_regs_bp as usize) as *const u64).unwrap_or(0)
             };
             let sp = stack_pointer(regs);
+            (*w).sp = sp;
             let window = (*w).window.as_mut_ptr().cast();
             if sp == 0 || gen_read_user(window, (8 * WINDOW_WORDS) as u32, sp as *const _) != 0 {
                 (*w).window[0] = 0;

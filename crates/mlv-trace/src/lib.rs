@@ -895,16 +895,16 @@ fn trampoline_page(pid: u32) -> Option<[u64; 2]> {
 /// libraries `pid` maps that keep no frame pointer (see [`frameless`]), for
 /// the files not in `done`; and asks for windows of the stack with each
 /// allocation where frames without frame pointers are to be unwound (see
-/// `cfi`): such a library, or a program built without frame pointers.
-fn fill_frameless(ebpf: &mut Ebpf, pid: u32, done: &mut Vec<FileId>) {
+/// `cfi`): with such a library, or where functions of the program's file, at
+/// `program`, keep none.
+fn fill_frameless(ebpf: &mut Ebpf, pid: u32, program: &str, done: &mut Vec<FileId>) {
     let entries = frameless::entries(pid, done, |m| FileId { dev: m.dev, inode: m.inode });
     // The program's own code, once per executable file.
-    let exe = program_path(pid);
-    let program = FileId::of(&exe).filter(|id| !done.contains(id)).is_some_and(|id| {
+    let program = FileId::of(program).filter(|id| !done.contains(id)).is_some_and(|id| {
         done.push(id);
-        mapped::open_exe(pid, mapped::MAX_FILE_BYTES)
+        mapped::open_in(None, Path::new(program), 0, mapped::MAX_FILE_BYTES)
             .and_then(|f| f.read())
-            .is_ok_and(|data| frameless::keeps_no_frame_pointers(&data))
+            .is_ok_and(|data| frameless::functions(&data).frameless > 0)
     });
     if !entries.is_empty()
         && let Some(Ok(mut map)) = ebpf.map_mut("FRAMELESS").map(HashMap::<_, u64, u32>::try_from)
@@ -918,7 +918,7 @@ fn fill_frameless(ebpf: &mut Ebpf, pid: u32, done: &mut Vec<FileId>) {
     }
     // A C++ library without frame pointers has other such functions
     // between the program and operator new; a program built so has them
-    // all the way up.
+    // all the way up, and a static one below or above the C library's.
     if (!entries.is_empty() || program)
         && let Some(Ok(mut config)) = ebpf.map_mut("CONFIG").map(Array::<_, Config>::try_from)
         && let Ok(mut c) = config.get(&0, 0)
@@ -1546,7 +1546,7 @@ impl Tracer {
             if let Some(w) = sandbox::warning() {
                 let _ = tx.send(Message::warning(mlv_core_clock(), Collector::Ebpf, w));
             }
-            fill_frameless(&mut ebpf, pid, &mut frameless_files);
+            fill_frameless(&mut ebpf, pid, &program, &mut frameless_files);
             if let Some(w) = probe_exceptions(&mut ebpf, pid, &mut unwinder_files, &mut probes) {
                 let _ = tx.send(Message::warning(mlv_core_clock(), Collector::Ebpf, w));
             }
@@ -1965,8 +1965,8 @@ struct Reader {
     /// later (opened by the program, or missed when a launch was resolved)
     /// is probed when it shows up.
     probed_files: Vec<FileId>,
-    /// The C++ libraries whose operators new were looked at for frame
-    /// pointers (see [`frameless`]).
+    /// The C++ libraries and program files whose functions were looked at for
+    /// frame pointers (see [`frameless`]).
     frameless_files: Vec<FileId>,
     /// The unwinding libraries `exception_raised` was put on, and the C++
     /// runtimes `exception_caught` was put on.
@@ -2168,19 +2168,17 @@ impl Reader {
                         }
                         u
                     });
-                    match unwinder.walk(frames, &w.window, w.bp) {
-                        Some(f) => p.translator.translate_alloc_parts(
-                            r.func,
-                            r.tid,
-                            r.entry_ns,
-                            r.ts_ns,
-                            r.args,
-                            r.ret,
-                            &f,
-                            &mut p.batch,
-                        ),
-                        None => p.translator.translate_alloc(r, &mut p.batch),
-                    }
+                    let frames = unwinder.walk(frames, cfi::Window { sp: w.sp, fp: w.bp, words: &w.window });
+                    p.translator.translate_alloc_parts(
+                        r.func,
+                        r.tid,
+                        r.entry_ns,
+                        r.ts_ns,
+                        r.args,
+                        r.ret,
+                        &frames,
+                        &mut p.batch,
+                    );
                 } else if kind == kind::ALLOC && item.len() >= size_of::<AllocRecord>() {
                     let r: AllocRecord = unsafe { std::ptr::read_unaligned(item.as_ptr().cast()) };
                     p.calls.allocs += 1;
@@ -2450,7 +2448,7 @@ impl Reader {
             return;
         }
         self.probe_new_malloc_libraries();
-        fill_frameless(&mut self.ebpf, self.pid, &mut self.frameless_files);
+        fill_frameless(&mut self.ebpf, self.pid, &program_path(self.pid), &mut self.frameless_files);
         if let Some(w) = probe_exceptions(&mut self.ebpf, self.pid, &mut self.unwinder_files, &mut self.probes) {
             let _ = self.tx.send(Message::warning(mlv_core_clock(), Collector::Ebpf, w));
         }

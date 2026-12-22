@@ -239,30 +239,32 @@ pub(super) enum AttachPath {
     /// The preload agent, loaded into the program.
     Agent,
     /// eBPF uprobes on the allocator's functions, for the reason given.
-    Uprobes(String),
+    /// `started`: the agent would trace the program if memlive started it.
+    Uprobes { why: String, started: bool },
     /// Nothing, for the reason given.
     Untraced(String),
 }
 
 pub(super) fn attach_path(pid: u32) -> AttachPath {
     // What the agent cannot trace, uprobes do, where they work.
-    let instead = |why: String| match mlv_trace::uprobes_blocker(pid) {
-        None => AttachPath::Uprobes(why),
+    let instead = |why: String, started: bool| match mlv_trace::uprobes_blocker(pid) {
+        None => AttachPath::Uprobes { why, started },
         Some(no) => AttachPath::Untraced(format!("{why}. memlive cannot use uprobes either: {no}")),
     };
     if let Some(why) = injection_blocker(pid) {
-        return instead(format!("memlive cannot load the agent, because {why}"));
+        return instead(format!("memlive cannot load the agent, because {why}"), false);
     }
     let linked = mlv_trace::linked_allocators(&mlv_proc::target::memory_file(pid, "exe").to_string_lossy());
     if !linked.probed.is_empty() && mlv_trace::unusable().is_none() {
         let (names, it) = (linked.probed.join(" and "), if linked.probed.len() == 1 { "it" } else { "them" });
-        return instead(format!(
+        let why = format!(
             "the program has {names} linked into it (probably by a Rust crate) and calls {it} directly, but the \
              agent only sees calls to malloc"
-        ));
+        );
+        return instead(why, false);
     }
     if let Some(why) = mlv_trace::agent::load_blocker(pid) {
-        return instead(format!("memlive cannot load the agent, because {why}"));
+        return instead(format!("memlive cannot load the agent, because {why}"), true);
     }
     AttachPath::Agent
 }

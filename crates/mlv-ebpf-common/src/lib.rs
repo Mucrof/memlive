@@ -189,13 +189,15 @@ pub const WINDOW_WORDS: usize = 32;
 /// An allocation with the stack above the stack pointer at malloc's return
 /// and the frame pointer register, for the reader to unwind frames that
 /// keep no frame pointer with their call frame information: sent instead of an
-/// [`AllocRecord`] when the target maps a C++ library built without frame
-/// pointers (`Config::stack_window`).
+/// [`AllocRecord`] when functions of the target keep none
+/// (`Config::stack_window`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct AllocWindowRecord {
     pub a: AllocRecord,
     pub bp: u64,
+    /// The stack pointer, 0 if it is not known: where the window starts.
+    pub sp: u64,
     pub window: [u64; WINDOW_WORDS],
 }
 
@@ -469,8 +471,8 @@ pub struct Config {
     /// Offset of the frame pointer in `struct pt_regs`.
     pub pt_regs_bp: u32,
     /// 1: allocation records carry a window of the stack (see
-    /// [`AllocWindowRecord`]), because a C++ library the target maps keeps
-    /// no frame pointers.
+    /// [`AllocWindowRecord`]), because functions of the target keep no frame
+    /// pointer: some of its executable's, or a C++ library's operators new.
     pub stack_window: u32,
     /// Minimum time between two stack-pointer samples of one thread.
     pub sp_interval_ns: u64,

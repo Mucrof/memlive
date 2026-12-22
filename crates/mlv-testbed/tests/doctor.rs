@@ -86,6 +86,13 @@ fn doctor_names_how_attaching_traces_six_programs() {
         cmd.arg("threads");
         let p = Running::new(cmd);
         cannot_take_the_agent(p.pid(), "it is statically linked", "static");
+        // Built without frame pointers, as its own functions are, whatever
+        // the C library's are that make up most of the file. aarch64's
+        // compilers keep them always, and describe frames by neither.
+        if let (_, Some(line)) = answer(p.pid()) {
+            assert!(line.contains(" none, so call stacks can be cut off"), "static: {line}");
+            assert!(!line.contains("memlive run"), "the agent is never in a static program: {line}");
+        }
     }
 
     // A malloc of its own, linked into the executable: tcmalloc.

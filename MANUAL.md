@@ -906,8 +906,9 @@ builds. This costs about 0.1 to 0.25 µs per call. With `--unwind fp` (for `run`
 `serve`), memlive only uses frame pointers. That is a little cheaper, but only exact if every
 function on the stack has one.
 
-**With uprobes**, stacks are read from frame pointers. For code without them, memlive copies a
-part of the stack at each call and unwinds from that copy, as far as it reaches.
+**With uprobes**, stacks are read from frame pointers. If some functions of the program have
+none, memlive copies a part of the stack at each call and finds the callers of these functions
+in that copy. It leaves out the callers that the copy does not reach.
 
 **How deep.** memlive keeps the innermost 16 frames of each stack (8 for the live blocks with
 `--alloc state`). Deeper stacks are cut there and marked: the inspector says "cut at 16", a

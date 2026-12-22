@@ -581,14 +581,22 @@ fn stacks_through_a_library_closed_and_replaced_are_whole() {
 }
 
 /// As root, attached with eBPF: the same chain, waiting to be attached to
-/// before it allocates. The kernel walks frame pointers, which this program
-/// does not keep; its stacks come with a window of the stack that the reader
-/// unwinds with the program's call frame information.
+/// before it allocates, with malloc or, for every other block, through the C
+/// library's strdup. The kernel walks frame pointers, which this program does
+/// not keep, whether or not its C library does; its stacks come with a window
+/// of the stack that the reader unwinds with the call frame information of
+/// each function.
 const WAITING_PROGRAM: &str = r#"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
-__attribute__((noinline)) void *leaf(int n) { void *p = malloc(32 + n); __asm__ volatile("" : : "r"(p) : "memory"); return p; }
+static const char *volatile text = "a text of more than thirty-two bytes, for strdup";
+__attribute__((noinline)) void *leaf(int n) {
+    void *p = n & 2 ? malloc(32 + n) : strdup(text);
+    __asm__ volatile("" : : "r"(p) : "memory");
+    return p;
+}
 __attribute__((noinline)) void *middle(int n) { void *p = leaf(n * 2); __asm__ volatile("" ::: "memory"); return p; }
 __attribute__((noinline)) void *outer(int n) { void *p = middle(n + 1); __asm__ volatile("" ::: "memory"); return p; }
 int main(void) {
@@ -651,16 +659,30 @@ fn as_root_a_stack_deeper_than_the_frames_kept_is_cut_and_says_so() {
 
 #[test]
 fn as_root_stacks_of_code_without_frame_pointers_are_unwound_from_a_window() {
+    unwound_from_a_window("dynamic", &[], Need::Gcc);
+}
+
+/// Most functions of a static program are the C library's, which keep frame
+/// pointers on Ubuntu; the program's own are judged for themselves.
+#[test]
+fn as_root_stacks_of_a_static_program_without_frame_pointers_are_unwound_too() {
+    unwound_from_a_window("static", &["-static"], Need::StaticLibc);
+}
+
+/// Builds the WAITING_PROGRAM with `flags`, which takes `need`, and checks
+/// the stacks that eBPF gives of its allocations, up to outer.
+fn unwound_from_a_window(name: &str, flags: &[&str], need: Need) {
     if !common::is_root() {
         return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
     }
-    let dir = std::env::temp_dir().join(format!("mlv-unwind-root-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("mlv-unwind-root-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let (src, exe) = (dir.join("waiting.c"), dir.join("waiting"));
     std::fs::write(&src, WAITING_PROGRAM).unwrap();
-    let built = Command::new("gcc").args(["-O2", "-fomit-frame-pointer", "-o"]).arg(&exe).arg(&src).status();
+    let mut gcc = Command::new("gcc");
+    let built = gcc.args(["-O2", "-fomit-frame-pointer"]).args(flags).arg("-o").arg(&exe).arg(&src).status();
     if !built.is_ok_and(|s| s.success()) {
-        return skip(Need::Gcc, "gcc could not build the program");
+        return skip(need, "gcc could not build the program");
     }
     let mut child = Command::new(&exe).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     let mut line = String::new();
@@ -687,10 +709,15 @@ fn as_root_stacks_of_code_without_frame_pointers_are_unwound_from_a_window() {
     drop(tracer);
     let within = |a: u64, i: usize| a > f[i] && (i == 2 || a < f[i + 1]) && a < f[i] + 0x100;
     let stacks: Vec<Vec<u64>> = used.iter().filter_map(|s| frames.get(s).cloned()).collect();
-    let through: Vec<&Vec<u64>> = stacks.iter().filter(|s| !s.is_empty() && within(s[0], 0)).collect();
-    assert!(through.len() >= 100, "allocations through leaf seen: {}", through.len());
-    for s in &through {
-        assert!(s.len() >= 3 && within(s[1], 1) && within(s[2], 2), "{s:x?} for {f:x?}");
+    // Its own blocks begin in leaf, strdup's one frame before it.
+    for (what, first) in [("malloc", 0), ("strdup", 1)] {
+        let through: Vec<&Vec<u64>> =
+            stacks.iter().filter(|s| s.iter().position(|&a| within(a, 0)) == Some(first)).collect();
+        assert!(through.len() >= 50, "{} allocations through leaf with {what}: {stacks:x?}", through.len());
+        for s in &through {
+            let s = &s[first..];
+            assert!(s.len() >= 3 && within(s[1], 1) && within(s[2], 2), "{what}: {s:x?} for {f:x?}");
+        }
     }
     std::fs::remove_dir_all(&dir).ok();
 }
