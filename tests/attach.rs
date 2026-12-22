@@ -10,9 +10,10 @@
 //! has exited either way.
 #![cfg(feature = "collect")]
 
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -89,7 +90,12 @@ fn allocating(dir: &Dir) -> Option<Reap> {
 /// Without sudo's variables, so that the recording is root's, in a
 /// directory root made.
 fn record_command(pid: u32, out: &Path, seconds: u32, args: &[&str]) -> Command {
-    let mut cmd = Command::new(MEMLIVE);
+    record_command_of(Path::new(MEMLIVE), pid, out, seconds, args)
+}
+
+/// As [`record_command`], with the memlive at the path `memlive`.
+fn record_command_of(memlive: &Path, pid: u32, out: &Path, seconds: u32, args: &[&str]) -> Command {
+    let mut cmd = Command::new(memlive);
     cmd.args(["record", "-p", &pid.to_string(), "-o"])
         .arg(out)
         .args(["--duration", &format!("{seconds}s")])
@@ -263,6 +269,33 @@ fn lines_of(child: &mut Child) -> mpsc::Receiver<String> {
     rx
 }
 
+/// Waits until `memlive` says that it records. The lines that it prints after
+/// that, and what it printed until then.
+fn recording(memlive: &mut Reap) -> (mpsc::Receiver<String>, String) {
+    let lines = lines_of(&mut memlive.0);
+    let mut printed = String::new();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !printed.contains("recording pid") {
+        match lines.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(line) => printed += &(line + "\n"),
+            Err(_) => panic!("memlive did not start recording:\n{printed}"),
+        }
+    }
+    (lines, printed)
+}
+
+/// Waits until `memlive` ends, for a minute at most.
+fn ended(memlive: &mut Reap) -> ExitStatus {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(status) = memlive.0.try_wait().unwrap() {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "memlive record did not end");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// `record -p` with `args`, once the program has ended and another process
 /// has its pid (as root): the recording ends with the program, and holds
 /// nothing of the other process: no exec, and no map or unmap of its mark,
@@ -284,15 +317,7 @@ fn the_pid_given_away(what: &str, args: &[&str], zombie: bool) {
     }
     let out = dir.0.join("r.mlvr");
     let mut memlive = Reap(record_command(pid, &out, 10, args).spawn().expect("starting memlive"));
-    let lines = lines_of(&mut memlive.0);
-    let mut printed = String::new();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !printed.contains("recording pid") {
-        match lines.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(line) => printed += &(line + "\n"),
-            Err(_) => panic!("memlive did not start recording:\n{printed}"),
-        }
-    }
+    let (lines, mut printed) = recording(&mut memlive);
     // The program ends, if it has not, its parent (the test) reaps it, and
     // another process gets its pid at once.
     if !zombie {
@@ -302,14 +327,7 @@ fn the_pid_given_away(what: &str, args: &[&str], zombie: bool) {
     program.0.wait().unwrap();
     let taker = Taker::take(pid).expect("giving the pid away");
     assert_eq!(taker.0 as u32, pid);
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let status = loop {
-        if let Some(status) = memlive.0.try_wait().unwrap() {
-            break status;
-        }
-        assert!(Instant::now() < deadline, "memlive record did not end:\n{printed}");
-        std::thread::sleep(Duration::from_millis(50));
-    };
+    let status = ended(&mut memlive);
     drop(taker);
     printed.extend(lines.iter().map(|l| l + "\n"));
     assert!(status.success(), "{printed}");
@@ -431,6 +449,62 @@ fn a_root_attach_traces_allocations_with_uprobes_when_asked() {
     assert!(heap.total().allocs > 100, "{} allocations recorded:\n{printed}", heap.total().allocs);
     let method = method(&model);
     assert!(method.starts_with("eBPF + malloc") && !method.contains("agent"), "{method}");
+}
+
+/// Two memlives trace one program with uprobes, and the second leaves the probes of
+/// the first alone, whatever the first is called. The kernel would free probes that
+/// share an event although they are in use, and crash when the program next reached
+/// one. So the test ends before the second memlive starts if there are any.
+#[test]
+fn a_second_memlive_leaves_the_uprobes_of_the_first_alone() {
+    if !able_as_root() {
+        return;
+    }
+    let dir = Dir::new("two");
+    let Some(program) = allocating(&dir) else { return };
+    let pid = program.0.id();
+    let renamed = dir.0.join("renamed");
+    std::fs::copy(MEMLIVE, &renamed).expect("copying memlive");
+    let uprobes = ["--alloc-via", "uprobes"];
+    let out = dir.0.join("first.mlvr");
+    let first = record_command_of(&renamed, pid, &out, 60, &uprobes).spawn();
+    let mut first = Reap(first.expect("starting memlive"));
+    let (lines, mut printed) = recording(&mut first);
+
+    // The event of each of its probes.
+    let group = format!(":memlive_{}_", first.0.id());
+    let probes = || {
+        let text = std::fs::read_to_string("/sys/kernel/tracing/uprobe_events").expect("reading the uprobes");
+        let its = text.lines().filter(|l| l.contains(&group));
+        its.filter_map(|l| Some(l.split(' ').next()?.to_string())).collect::<Vec<_>>()
+    };
+    let before = probes();
+    assert!(!before.is_empty(), "there are no uprobes:\n{printed}");
+    let events: HashSet<&String> = before.iter().collect();
+    assert_eq!(events.len(), before.len(), "some of these probes share an event: {before:#?}");
+
+    let (ok, said) = record(pid, &dir.0.join("second.mlvr"), 1, &uprobes);
+    assert!(ok, "{said}");
+    assert_eq!(probes(), before, "the second memlive removed uprobes of the first:\n{said}");
+    std::thread::sleep(Duration::from_millis(500));
+    let stopped = mlv_proc::clock::monotonic_ns();
+    // SAFETY: a child of the test's own that was not waited for.
+    unsafe { libc::kill(first.0.id() as i32, libc::SIGINT) };
+    let status = ended(&mut first);
+    printed.extend(lines.iter().map(|l| l + "\n"));
+    assert!(status.success(), "{printed}");
+    assert!(probes().is_empty(), "it left uprobes behind:\n{printed}");
+
+    let mut player = mlv_format::Player::new(mlv_format::Reader::open(&out).expect("opening the recording"));
+    let mut last = 0;
+    let allocations = |e: &mlv_core::Event| {
+        if let Body::Alloc { .. } = e.body {
+            last = e.ts_ns;
+        }
+    };
+    player.for_each_event(allocations).expect("reading the recording");
+    let silent = Duration::from_nanos(stopped.saturating_sub(last));
+    assert!(silent < Duration::from_secs(1), "it saw no allocation in its last {silent:?}:\n{printed}");
 }
 
 /// Attached as root without eBPF (`--via poll`), the agent loaded into the

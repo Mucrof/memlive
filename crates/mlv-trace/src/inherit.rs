@@ -37,17 +37,17 @@
 //! threads alone (`inherit_thread`, Linux 5.13): a child would keep the
 //! breakpoints and stop at each of its calls for nothing.
 //!
-//! # Probes that share an event
+//! # One event for each probe
 //!
 //! A tracefs event can hold several probes, which then share its filter,
-//! its perf events and its eBPF programs. The probes of one batch that run
-//! the same program share an event: the nine allocation functions' returns
-//! all run `alloc_return`, and `free` and every operator delete run
-//! `free_entry`. A thread then takes a perf event per program rather than
-//! per function: 13 rather than 21 on glibc. Probes are defined first and
-//! opened as a batch ([`InheritedProbes::open`]): the kernel puts an
-//! event's probes in place as the event is first opened, and a probe added
-//! to an event in use stays out.
+//! its perf events and its eBPF programs. The nine allocation functions'
+//! returns all run `alloc_return`, so with shared events a thread would take
+//! 13 perf events on glibc rather than 21. But the kernel does not refuse to
+//! remove such an event while it is in use: `unregister_trace_uprobe` looks
+//! at that only for the last probe of an event. It frees the others while
+//! they are still in the program. The next call that reaches one crashes the
+//! kernel, with locks taken that every program needs to start. So each probe
+//! has an event of its own, which the kernel keeps while a perf event uses it.
 //!
 //! # Where the eBPF program is attached
 //!
@@ -71,11 +71,14 @@
 //! # Cleaning up
 //!
 //! The tracefs events are named after memlive's process and removed when
-//! the probes are dropped, after the perf events (the kernel keeps an event
-//! while a perf event uses it, and frees the inherited ones with the event
-//! they came from). A memlive that was killed leaves its events behind;
-//! they cost nothing without perf events, and the next one to define probes
-//! removes them.
+//! the probes are dropped, after the perf events (the kernel frees the
+//! inherited ones with the event they came from). A thread that is ending
+//! can hold its perf events a moment longer, so the removal is tried again
+//! for up to a second. A memlive that was killed leaves its events behind.
+//! They cost nothing without perf events, and the next memlive to define
+//! probes removes those whose process does not exist any more. Events of a
+//! process that does are left alone, whatever its name: a memlive can have
+//! been renamed.
 
 use std::collections::HashSet;
 use std::fs::OpenOptions;
@@ -167,21 +170,17 @@ pub struct InheritedProbes {
     attrs: Vec<PerfEventAttr>,
     /// The events of the batch being defined, not opened yet.
     pending: Vec<Pending>,
-    /// How many batches were opened: names the next batch's events.
-    batch: u32,
     /// The threads every event was opened for.
     covered: HashSet<u32>,
     /// The perf events: one per event and thread, and each event's carrier.
     fds: Vec<OwnedFd>,
 }
 
-/// An event being defined: the probes of a batch that run one program.
+/// An event that is defined, but not opened yet.
 struct Pending {
-    /// The program, and whether it runs at the functions' returns.
-    key: (String, bool),
     /// The event's name within the group.
     name: String,
-    /// The program's descriptor.
+    /// The program that its probe runs.
     program: OwnedFd,
 }
 
@@ -202,7 +201,6 @@ impl InheritedProbes {
             events: Vec::new(),
             attrs: Vec::new(),
             pending: Vec::new(),
-            batch: 0,
             covered: Default::default(),
             fds: Vec::new(),
         })
@@ -226,19 +224,13 @@ impl InheritedProbes {
         if path.contains(char::is_whitespace) {
             bail!("tracefs cannot name {path}: it holds a space");
         }
-        let key = (name.to_string(), ret);
-        let known = self.pending.iter().position(|p| p.key == key);
-        let event = match known {
-            Some(i) => self.pending[i].name.clone(),
-            None => format!("b{}_{name}{}", self.batch, if ret { "_r" } else { "" }),
-        };
+        let program = program.try_clone_to_owned().context("cannot keep the program's descriptor")?;
+        // No two probes have the same name: they would share an event.
+        let event = format!("{name}{}_{}", if ret { "_r" } else { "" }, self.events.len());
         let line = format!("{}:{}/{event} {path}:{offset:#x}\n", if ret { 'r' } else { 'p' }, self.group);
         self.write_events(&line).with_context(|| format!("cannot define a uprobe at {path}:{offset:#x} in tracefs"))?;
-        if known.is_none() {
-            let program = program.try_clone_to_owned().context("cannot keep the program's descriptor")?;
-            self.events.push(event.clone());
-            self.pending.push(Pending { key, name: event, program });
-        }
+        self.events.push(event.clone());
+        self.pending.push(Pending { name: event, program });
         Ok(())
     }
 
@@ -298,7 +290,6 @@ impl InheritedProbes {
             self.attrs.push(attr);
         }
         self.covered.extend(tids.iter().copied());
-        self.batch += 1;
         Ok(())
     }
 
@@ -369,34 +360,33 @@ impl Drop for InheritedProbes {
     fn drop(&mut self) {
         // The perf events first: an event in use cannot be removed.
         self.fds.clear();
-        // Removing an event by name removes every probe it holds.
-        for name in &self.events {
-            let line = format!("-:{}/{name}\n", self.group);
-            for _ in 0..20 {
-                match self.write_events(&line) {
-                    Err(e) if e.raw_os_error() == Some(libc::EBUSY) => std::thread::sleep(Duration::from_millis(50)),
-                    _ => break,
-                }
+        let mut left = std::mem::take(&mut self.events);
+        for _ in 0..20 {
+            left.retain(|name| {
+                let removed = self.write_events(&format!("-:{}/{name}\n", self.group));
+                removed.is_err_and(|e| e.raw_os_error() == Some(libc::EBUSY))
+            });
+            if left.is_empty() {
+                break;
             }
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 }
 
-/// Removes the events of memlive processes that no longer run.
+/// Removes the events of memlive processes that do not exist any more. `root` is
+/// where tracefs is mounted.
 fn remove_stale(root: &str) {
-    let Ok(text) = std::fs::read_to_string(format!("{root}/uprobe_events")) else { return };
-    let mut removed = HashSet::new();
+    let events = format!("{root}/uprobe_events");
+    let Ok(text) = std::fs::read_to_string(&events) else { return };
     for line in text.lines() {
-        // `p:memlive_PID_N/EVENT PATH:OFFSET`, a line per probe.
+        // `p:memlive_PID_N/EVENT PATH:OFFSET`.
         let Some((_, event)) = line.split_whitespace().next().and_then(|e| e.split_once(':')) else { continue };
         let Some(pid) = event.strip_prefix("memlive_").and_then(|r| r.split('_').next()?.parse::<u32>().ok()) else {
             continue;
         };
-        let comm = crate::read_text(format!("/proc/{pid}/comm")).unwrap_or_default();
-        if pid == std::process::id() || comm.trim() == "memlive" || !removed.insert(event.to_string()) {
-            continue;
-        }
-        if let Ok(mut f) = OpenOptions::new().append(true).open(format!("{root}/uprobe_events")) {
+        let gone = std::path::Path::new(&format!("/proc/{pid}")).try_exists().is_ok_and(|there| !there);
+        if gone && let Ok(mut f) = OpenOptions::new().append(true).open(&events) {
             let _ = f.write_all(format!("-:{event}\n").as_bytes());
         }
     }
@@ -412,4 +402,36 @@ pub fn threads(pid: u32) -> Vec<u32> {
         tids.push(pid);
     }
     tids
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only a process that does not exist any more has left its events behind. A
+    /// memlive that runs can have any name, as this test has, and the kernel does
+    /// not always refuse to remove what it uses.
+    #[test]
+    fn only_events_of_processes_that_are_gone_are_removed() {
+        let mut ended = std::process::Command::new("true").spawn().unwrap();
+        let mut runs = std::process::Command::new("sleep").arg("100").spawn().unwrap();
+        ended.wait().unwrap();
+        let dir = std::env::temp_dir().join(format!("memlive-test-events-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("uprobe_events");
+        let events = [
+            format!("p:memlive_{}_0/malloc_entry_0 /lib/libc.so.6:0x100", ended.id()),
+            format!("p:memlive_{}_0/malloc_entry_0 /lib/libc.so.6:0x100", runs.id()),
+            format!("p:memlive_{}_0/malloc_entry_0 /lib/libc.so.6:0x100", std::process::id()),
+            "p:probe_libc/malloc /lib/libc.so.6:0x100".to_string(),
+            format!("r:memlive_{}_1/alloc_return_r_4 /lib/libc.so.6:0x100", ended.id()),
+        ];
+        std::fs::write(&file, events.join("\n") + "\n").unwrap();
+        remove_stale(dir.to_str().unwrap());
+        let written = std::fs::read_to_string(&file).unwrap();
+        let removed: Vec<_> = written.lines().skip(events.len()).map(str::to_string).collect();
+        let _ = (runs.kill(), runs.wait(), std::fs::remove_dir_all(&dir));
+        let of = |event: &str| format!("-:memlive_{}_{event}", ended.id());
+        assert_eq!(removed, [of("0/malloc_entry_0"), of("1/alloc_return_r_4")]);
+    }
 }
