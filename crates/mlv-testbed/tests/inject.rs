@@ -141,7 +141,7 @@ fn phases(
             }
         }
         p.feed(vec![snapshot(pid)], false);
-        p.settle(rx, Duration::from_millis(1000));
+        p.settle_agent(rx, Duration::from_millis(300));
         let (sites, threads) = measured(&p.model);
         eprintln!(
             "{name}, phase {phase}: {} live blocks traced, {} events, {} lost, {} frees of unknown blocks",

@@ -138,7 +138,7 @@ fn phases(name: &str, t: &mut Testbed, rx: &Receiver<Message>, snapshots: bool, 
         if snapshots {
             p.feed(vec![common::snapshot(pid)], false);
         }
-        p.settle(rx, Duration::from_millis(1000));
+        p.settle_all(rx, Duration::from_millis(300));
         let heap = p.model.heap();
         let (sites, threads) = measured(&p.model);
         eprintln!(

@@ -124,7 +124,7 @@ fn what_is_free_in_an_arena_is_what_mallocs_records_list_as_free() {
         }
     }
     p.feed(vec![common::snapshot(pid)], false);
-    p.settle(&rx, Duration::from_millis(500));
+    p.settle_agent(&rx, Duration::from_millis(300));
     let (_, walk) = mlv_proc::heapwalk::walk_process(pid, WalkBound::Whole, mlv_proc::clock::monotonic_ns)
         .expect("walking the heap");
     assert!(walk.skipped.is_empty(), "parts not walked: {:?}", walk.skipped);

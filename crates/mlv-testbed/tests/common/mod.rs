@@ -50,6 +50,10 @@ pub struct Pipeline {
     /// Every address-space change and sync that reached the model.
     pub history: Vec<Event>,
     pub events: usize,
+    /// Those of them that are allocations and frees.
+    calls: usize,
+    /// How often the agent said what it cost.
+    reports: usize,
     /// Copies the model at each fork, as the interface does for a child
     /// followed from its fork (see `Model::inherit`).
     pub snapshot_forks: bool,
@@ -73,6 +77,8 @@ impl Pipeline {
             model,
             history: Vec::new(),
             events: 0,
+            calls: 0,
+            reports: 0,
             snapshot_forks: false,
             forks: Vec::new(),
             recording: None,
@@ -118,6 +124,8 @@ impl Pipeline {
 
     pub fn feed(&mut self, events: Vec<Event>, flush: bool) {
         self.events += events.len();
+        self.calls += events.iter().filter(|e| matches!(e.body, Body::Alloc { .. } | Body::Free { .. })).count();
+        self.reports += events.iter().filter(|e| matches!(e.body, Body::TracerCost { .. })).count();
         let mut released = Vec::new();
         self.seq.push_batch(events, monotonic_ns(), &mut released);
         if flush {
@@ -150,6 +158,37 @@ impl Pipeline {
     /// releases everything the sequencer holds. Panics on a tracer warning.
     pub fn settle(&mut self, rx: &Receiver<Message>, time: Duration) {
         self.pump(rx, time);
+        self.feed(Vec::new(), true);
+    }
+
+    /// As [`Pipeline::settle`], for a program that is quiet, but until all has come: no
+    /// allocation or free arrived during a whole `time`, and the stack of each live block
+    /// has its names. A slow machine needs seconds for that.
+    pub fn settle_all(&mut self, rx: &Receiver<Message>, time: Duration) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let before = self.calls;
+            self.pump(rx, time);
+            let heap = self.model.heap();
+            let named = heap.allocations().all(|(_, al)| heap.stack(al.stack).is_none_or(|s| s.is_named()));
+            if (named && self.calls == before) || std::time::Instant::now() > deadline {
+                break;
+            }
+        }
+        self.feed(Vec::new(), true);
+    }
+
+    /// As [`Pipeline::settle_all`], for a program with the agent, and until the agent's next
+    /// report has come. It makes one each second, with the calls that it dropped and its
+    /// cost: without it, a test would find no losses because it looks too early.
+    pub fn settle_agent(&mut self, rx: &Receiver<Message>, time: Duration) {
+        self.settle_all(rx, time);
+        let before = self.reports;
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while self.reports == before {
+            assert!(std::time::Instant::now() < deadline, "the agent made no report");
+            self.pump(rx, Duration::from_millis(50));
+        }
         self.feed(Vec::new(), true);
     }
 

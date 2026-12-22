@@ -134,7 +134,7 @@ fn every_allocation_is_captured_from_the_first_instruction() {
             }
         }
         p.feed(vec![common::snapshot(pid)], false);
-        p.settle(&rx, Duration::from_millis(1000));
+        p.settle_agent(&rx, Duration::from_millis(300));
         let heap = p.model.heap();
         let (sites, threads) = measured(&p.model);
         eprintln!(
