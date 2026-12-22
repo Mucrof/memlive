@@ -30,7 +30,9 @@
 //!
 //! What was decided about a child stays: a stream opened after that would have
 //! no session to take its events. It would fill up, its reader would wait for
-//! room in it for ever, and the program for the reader.
+//! room in it for ever, and the program for the reader. The same goes for the
+//! children of a child that is not followed. Only its events tell of them, and
+//! nobody reads those, so the streams of its children close with its own.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -75,6 +77,8 @@ struct Stream {
     tx: SyncSender<Message>,
     /// The child's events, until the child's session takes them.
     events: Option<Receiver<Message>>,
+    /// The process that started the child, whose own events tell of it.
+    parent: u32,
     /// A fork, whose model starts as its parent's.
     copy: bool,
     /// Who reports the child: eBPF, the agent, or both.
@@ -149,6 +153,12 @@ impl Children {
         self.forget_ended(REMEMBER_FOR);
     }
 
+    /// Those that `parent` started and whose streams no session took.
+    fn untaken_of(&self, parent: u32) -> Vec<u32> {
+        let untaken = self.streams.iter().filter(|(_, s)| s.parent == parent && s.events.is_some());
+        untaken.map(|(&child, _)| child).collect()
+    }
+
     /// Forgets those that have ended and were decided about at least `age` ago,
     /// once there are many.
     fn forget_ended(&mut self, age: Duration) {
@@ -183,16 +193,18 @@ impl Family {
         self.children.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Opens `child`'s stream for a reader of `source`, or gives the one
-    /// already open (the other reader opened it). None without room for it, and
-    /// for a child that was decided about.
-    pub fn open_for(&self, child: u32, copy: bool, source: Source) -> Option<SyncSender<Message>> {
+    /// Opens the stream of `child`, which `parent` started, for a reader of
+    /// `source`, or gives the one already open (the other reader opened it).
+    /// None without room for it, and for a child that was decided about, or whose
+    /// parent was: a reader finds the parent's stream closed only when it next
+    /// sends something there.
+    pub fn open_for(&self, parent: u32, child: u32, copy: bool, source: Source) -> Option<SyncSender<Message>> {
         if self.closed.load(Ordering::Acquire) {
             return None;
         }
         let mut children = self.children();
         if !children.streams.contains_key(&child) {
-            if children.why_not(child).is_some() {
+            if children.why_not(child).is_some() || children.why_not(parent).is_some() {
                 return None;
             }
             if children.streams.len() >= MAX_STREAMS {
@@ -203,7 +215,7 @@ impl Family {
         }
         let s = children.streams.entry(child).or_insert_with(|| {
             let (tx, events) = std::sync::mpsc::sync_channel(STREAM_DEPTH);
-            Stream { tx, events: Some(events), copy, ebpf: false, agent: false }
+            Stream { tx, events: Some(events), parent, copy, ebpf: false, agent: false }
         });
         match source {
             Source::Agent => s.agent = true,
@@ -303,11 +315,16 @@ impl Family {
 
     /// Forgets `child`'s stream, and opens no other for it. If no session took
     /// it, its events go: the readers find it closed when they next send, and
-    /// stop following the child.
+    /// stop following the child. The streams of its own children go with it
+    /// unless a session took them: nobody will hear of those children any more.
     pub fn close(&self, child: u32) {
         let mut children = self.children();
-        children.streams.remove(&child);
-        children.decide(child, Why::Decided);
+        let mut closing = vec![child];
+        while let Some(child) = closing.pop() {
+            children.streams.remove(&child);
+            children.decide(child, Why::Decided);
+            closing.extend(children.untaken_of(child));
+        }
     }
 
     /// The children whose streams no session took yet.
@@ -325,8 +342,8 @@ impl Family {
 }
 
 impl mlv_trace::Streams for Family {
-    fn open(&self, _parent: u32, child: u32, copy: bool, source: Source) -> Option<SyncSender<Message>> {
-        self.open_for(child, copy, source)
+    fn open(&self, parent: u32, child: u32, copy: bool, source: Source) -> Option<SyncSender<Message>> {
+        self.open_for(parent, child, copy, source)
     }
 
     fn opened(&self, source: Source) -> Vec<SyncSender<Message>> {
@@ -362,6 +379,9 @@ mod tests {
         }
     }
 
+    /// The process that started the children here. No process has a pid so large.
+    const TARGET: u32 = u32::MAX;
+
     fn streaming() -> Arc<Family> {
         let family = Arc::new(Family::default());
         family.set_streaming();
@@ -376,7 +396,7 @@ mod tests {
         let (reader, pid) = (family.clone(), child.pid());
         let reports = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
-            reader.open_for(pid, false, Source::Agent).is_some()
+            reader.open_for(TARGET, pid, false, Source::Agent).is_some()
         });
         let Claim::Stream(feed) = family.claim(pid) else { panic!("no stream") };
         assert!(feed.agent && !feed.ebpf && !feed.copy);
@@ -391,16 +411,37 @@ mod tests {
         let (family, child) = (streaming(), Running::new());
         assert!(family.followable(child.pid()));
         assert!(matches!(family.claim(child.pid()), Claim::Alone));
-        assert!(family.open_for(child.pid(), false, Source::Agent).is_none());
+        assert!(family.open_for(TARGET, child.pid(), false, Source::Agent).is_none());
         assert!(family.untaken().is_empty());
         // Nor does one that the interface declined before the agent started,
         // even once it has ended: a reader can be that far behind.
         let mut other = Running::new();
         family.close(other.pid());
-        assert!(family.open_for(other.pid(), false, Source::Agent).is_none());
+        assert!(family.open_for(TARGET, other.pid(), false, Source::Agent).is_none());
         other.0.kill().unwrap();
         other.0.wait().unwrap();
-        assert!(family.open_for(other.pid(), false, Source::Agent).is_none());
+        assert!(family.open_for(TARGET, other.pid(), false, Source::Agent).is_none());
+    }
+
+    /// Only a child's events tell of its own children. Once nobody reads those,
+    /// no session will take the streams of its children, and none more is opened.
+    #[test]
+    fn the_children_of_a_child_not_followed_have_no_streams() {
+        let family = streaming();
+        let [child, second, third, taken, later] = std::array::from_fn(|_| Running::new());
+        let open = |parent: u32, c: &Running| family.open_for(parent, c.pid(), true, Source::Agent);
+        assert!(open(TARGET, &child).is_some() && open(TARGET, &taken).is_some());
+        let stream = open(child.pid(), &second).expect("its parent has a stream");
+        assert!(open(second.pid(), &third).is_some());
+        let Claim::Stream(feed) = family.claim(taken.pid()) else { panic!("no stream") };
+        family.close(child.pid());
+        assert!(family.untaken().is_empty());
+        // Its reader finds it closed, rather than full for ever.
+        assert!(stream.send(Message::Events(Vec::new())).is_err());
+        assert!(open(child.pid(), &later).is_none(), "nobody reads its parent's events");
+        // A child that is followed has its events, and its children theirs.
+        assert!(feed.tx.send(Message::Events(Vec::new())).is_ok());
+        assert!(open(taken.pid(), &later).is_some());
     }
 
     /// Only a child refused for lack of room is said to be.
@@ -409,7 +450,7 @@ mod tests {
         let family = streaming();
         let children: Vec<Running> = (0..MAX_STREAMS + 2).map(|_| Running::new()).collect();
         let (within, more) = children.split_at(MAX_STREAMS);
-        let open = |c: &Running| family.open_for(c.pid(), false, Source::Agent).is_some();
+        let open = |c: &Running| family.open_for(TARGET, c.pid(), false, Source::Agent).is_some();
         assert!(within.iter().all(open));
         assert!(!open(&more[0]));
         assert!(!family.followable(more[0].pid()));
@@ -441,9 +482,9 @@ mod tests {
         let family = streaming();
         let child = Running::new();
         family.close(child.pid());
-        // No process has a pid so large.
+        // No process has these pids either.
         for gone in 0..10 * REMEMBERED as u32 {
-            family.close(u32::MAX / 2 + gone);
+            family.close(TARGET / 2 + gone);
         }
         let mut children = family.children();
         assert_eq!(children.decided.len(), 10 * REMEMBERED + 1, "a reader may still report them");
