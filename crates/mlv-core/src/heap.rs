@@ -2982,8 +2982,9 @@ impl Heap {
             self.threads.entry(tid).or_default().frees_done += 1;
         }
         // Its thread's last allocation, freed by that thread before it
-        // allocated again.
-        let temporary = self.last_blocks.get(&tid) == Some(&addr);
+        // allocated again. Another thread may have freed that one and been
+        // given its address.
+        let temporary = al.tid == tid && self.last_blocks.get(&tid) == Some(&addr);
         if temporary {
             self.last_blocks.remove(&tid);
         }
@@ -3442,8 +3443,12 @@ mod tests {
         h.alloc(0x1100, 16, 1, 7, 10_000);
         h.alloc(0x1200, 16, 1, 8, 10_500);
         h.free(0x1100, None, 1, 1_000_000);
-        // Thread 2 frees thread 1's latest block: not temporary.
+        // Thread 2 frees thread 1's latest block: not temporary. Nor is its
+        // own next one, at the same address, that thread 1 frees.
         h.free(0x1200, None, 2, 2_000_000);
+        h.alloc(0x1200, 16, 2, 9, 2_100_000);
+        h.free(0x1200, None, 1, 2_200_000);
+        assert_eq!((h.lifetimes()[&9].temporary, h.lifetimes()[&9].count()), (0, 1));
         let l = h.lifetimes()[&7];
         assert_eq!(l.temporary, 1);
         assert_eq!(l.count(), 2);
