@@ -144,21 +144,36 @@ impl MemoryImage {
         }
     }
 
+    /// The words copied of `[start, end)`, those at multiples of 8 that lie in
+    /// it whole: a run of them for each copied range, with the address of the
+    /// first.
+    fn words(&self, start: u64, end: u64) -> impl Iterator<Item = (u64, &[[u8; 8]])> {
+        let first = self.pieces.partition_point(|p| p.1 <= start);
+        self.pieces[first..].iter().take_while(move |p| p.0 < end).filter_map(move |&(from, to, at)| {
+            let (s, e) = (start.max(from).next_multiple_of(8), end.min(to));
+            let at = at + (s.checked_sub(from)?) as usize;
+            let bytes = &self.bytes[at..at + e.checked_sub(s)? as usize];
+            Some((s, bytes.as_chunks::<8>().0))
+        })
+    }
+
     /// Hands `f` each word copied of `[start, end)`, with its address:
     /// those at multiples of 8 that lie in it whole.
     pub fn for_each_word(&self, start: u64, end: u64, mut f: impl FnMut(u64, u64)) {
-        let first = self.pieces.partition_point(|p| p.1 <= start);
-        for &(from, to, at) in self.pieces[first..].iter().take_while(|p| p.0 < end) {
-            let (s, e) = (start.max(from).next_multiple_of(8), end.min(to));
-            if s >= e {
-                continue;
-            }
-            let at = at + (s - from) as usize;
-            let words = &self.bytes[at..at + ((e - s) & !7) as usize];
-            for (i, w) in words.as_chunks::<8>().0.iter().enumerate() {
-                f(s + 8 * i as u64, u64::from_le_bytes(*w));
+        for (at, words) in self.words(start, end) {
+            for (i, w) in words.iter().enumerate() {
+                f(at + 8 * i as u64, u64::from_le_bytes(*w));
             }
         }
+    }
+
+    /// What `f` makes of the first word copied of `[start, end)` that it takes,
+    /// and the address of the word after that.
+    pub fn find_word<T>(&self, start: u64, end: u64, mut f: impl FnMut(u64) -> Option<T>) -> Option<(T, u64)> {
+        self.words(start, end).find_map(|(at, words)| {
+            let mut words = (at + 8..).step_by(8).zip(words);
+            words.find_map(|(after, w)| Some((f(u64::from_le_bytes(*w))?, after)))
+        })
     }
 
     /// The copied ranges, in address order.
@@ -194,5 +209,13 @@ mod tests {
             seen.push(at);
         });
         assert_eq!(seen, [0x1ff8, 0x4000, 0x4008]);
+        // The same words, one after the other.
+        let mut from = 0x1ff1;
+        while let Some((at, after)) = image.find_word(from, 0x4014, Some) {
+            assert_eq!((at, after), (seen.remove(0), at + 8));
+            from = after;
+        }
+        assert!(seen.is_empty(), "{seen:x?}");
+        assert_eq!(image.find_word(0x4000, 0x7000, |w| (w > 0x5000).then_some(())), Some(((), 0x5010)));
     }
 }

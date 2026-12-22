@@ -59,7 +59,7 @@ fn leaks_and_the_pointers_to_a_block_are_found() {
         .collect();
     let scanner = ProcessPointers::new(pid);
     let r = scanner.reachability(&KnownHeap::from(blocks.clone()), None).expect("leak scan");
-    let unreachable: Vec<u64> = r.unreachable.iter().map(|b| b.0).collect();
+    let mut unreachable: Vec<u64> = r.unreachable.iter().map(|b| b.0).collect();
     // What the program keeps is known, the block mapped on its own in one
     // mapping with the memory that points at it.
     assert!(kept.iter().all(|k| blocks.iter().any(|b| b.0 == *k)), "{kept:x?}");
@@ -77,8 +77,15 @@ fn leaks_and_the_pointers_to_a_block_are_found() {
         r.block_bytes,
         r.stopped_ns as f64 / 1e6
     );
+    // One block of the cycle stands for the other.
+    let (lost, others) = unreachable.split_at(r.with_them.len());
+    assert!(lost.contains(&leak) && others.iter().all(|at| cycle.contains(at)), "{lost:x?} lost, then {others:x?}");
+    let mut with_them: Vec<u64> = r.with_them.iter().map(|with_it| with_it.blocks).collect();
+    with_them.sort_unstable();
+    assert_eq!(with_them, [0, 1]);
     let mut expected = vec![leak, cycle[0], cycle[1]];
     expected.sort_unstable();
+    unreachable.sort_unstable();
     assert_eq!(unreachable, expected, "exactly the leaked block and the leaked cycle");
 
     // The head of the list is held by the global, each node by the one

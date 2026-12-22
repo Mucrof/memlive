@@ -9,7 +9,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use mlv_core::leaks::image::{Area, AreaKind, MemoryImage};
-use mlv_core::leaks::{ExitScan, Held, Leaks, Outcome};
+use mlv_core::leaks::{ExitScan, Held, Leaks, Lost, LostFrom, Outcome};
 use mlv_core::{Body, Event, ExitInfo, FrameName, Message, Model, Source};
 use mlv_format::{Header, Origin, Player, Reader, Recorder, WriterConfig};
 use mlv_tui::history::RecordingInfo;
@@ -51,7 +51,8 @@ fn end() -> Vec<Event> {
 fn leaks() -> Leaks {
     let leaked = Held { bytes: 200, blocks: 1 };
     let live = Held { bytes: 300, blocks: 2 };
-    Leaks { leaked, live, stacks: vec![(2, leaked)], complete: true, ..Leaks::default() }
+    let lost = Lost { blocks: leaked, stacks: vec![LostFrom { stack: 2, blocks: leaked, with_them: Held::default() }] };
+    Leaks { leaked, live, stacks: vec![(2, leaked)], complete: true, lost: Some(lost), ..Leaks::default() }
 }
 
 fn found(model: &Model) -> Option<Leaks> {

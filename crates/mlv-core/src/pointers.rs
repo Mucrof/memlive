@@ -9,8 +9,8 @@ use std::time::Duration;
 use mlv_ebpf_common::arch;
 use serde::{Deserialize, Serialize};
 
-use crate::leaks::KnownHeap;
 use crate::leaks::moment::HeapAsker;
+use crate::leaks::{Held, KnownHeap};
 use crate::search::LeftOut;
 
 /// How long a scan may stop the program, its threads stopped and let go
@@ -65,10 +65,14 @@ pub struct Pointers {
 /// The result of a leak scan.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reachability {
-    /// The blocks nothing reachable points at, `[start, end)`, in address
-    /// order: leaked, unless the program hides its pointers (in files,
-    /// XORed, or as offsets).
+    /// The blocks nothing reachable points at, `[start, end)`: leaked, unless
+    /// the program hides its pointers (in files, XORed, or as offsets). Those the
+    /// program lost come first, the ones with the most bytes before the others,
+    /// what leaked with them counted. The rest follows in address order.
     pub unreachable: Vec<(u64, u64)>,
+    /// What leaked with each block that was lost, the first of `unreachable`:
+    /// blocks that only leaked ones lead to (see `leaks::Lost`).
+    pub with_them: Vec<Held>,
     /// Blocks scanned in all, and of those reachable.
     pub blocks: usize,
     pub reachable: usize,

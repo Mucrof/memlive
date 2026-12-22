@@ -245,7 +245,7 @@ fn what_this_build_writes_is_the_newest_version() {
 /// builds that have them alike, so its version is raised with the format's.
 #[test]
 fn a_new_version_is_one_of_the_wire_too() {
-    assert_eq!((VERSION, crate::wire::VERSION), (33, 24), "raise both, and write them here");
+    assert_eq!((VERSION, crate::wire::VERSION), (34, 24), "raise both, and write them here");
 }
 
 /// The newest recording has everything its version can store: a variant or a

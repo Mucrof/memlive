@@ -15,7 +15,7 @@ use std::sync::Arc;
 use mlv_core::contents::{Capture, PageCopy};
 use mlv_core::event::AccessRound;
 use mlv_core::leaks::image::MemoryImage;
-use mlv_core::leaks::{ExitScan, Held, Leaks};
+use mlv_core::leaks::{ExitScan, Held, Leaks, Lost, LostFrom};
 use mlv_core::pages::{PageFlags, PageRun, Sharers};
 use mlv_core::walk::{BinTally, Chunk, ChunkState, HeapWalk, MallocParams, TrimRange, WalkedArena, WalkedCache};
 use mlv_core::{
@@ -357,6 +357,14 @@ pub fn events(version: u32) -> Vec<Event> {
                 inherited: Held { bytes: 405, blocks: 406 },
                 stacks: vec![(2, Held { bytes: 407, blocks: 408 })],
                 complete: true,
+                lost: (version >= 34).then(|| Lost {
+                    blocks: Held { bytes: 409, blocks: 410 },
+                    stacks: vec![LostFrom {
+                        stack: 2,
+                        blocks: Held { bytes: 411, blocks: 412 },
+                        with_them: Held { bytes: 413, blocks: 414 },
+                    }],
+                }),
             }))),
         ),
         (Launcher, Body::Exit(ExitInfo { code: Some(3), ..ExitInfo::default() })),

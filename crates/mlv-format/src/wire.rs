@@ -116,8 +116,9 @@ pub struct Process {
 /// model, and the heap's peak there; version 22, the search for contents of
 /// memory; version 23, where events are missing from a damaged recording, as
 /// events and in the model; version 24, the first viewer's go-ahead over a
-/// socket too ([`go_ahead`]), what a scan for pointers did not search, and leak
-/// scans that go by the blocks the collector knows.
+/// socket too ([`go_ahead`]), what a scan for pointers did not search, leak
+/// scans that go by the blocks the collector knows, and what they and the one at
+/// the exit say of the blocks that were lost.
 /// New fields go into [`Process`], which comes after the version is
 /// checked, not into [`Hello`], whose fields an older or newer viewer must
 /// still decode to find the version.

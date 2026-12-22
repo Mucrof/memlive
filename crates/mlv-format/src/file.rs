@@ -119,11 +119,13 @@ pub(crate) const FOOTER_MAGIC: &[u8; 8] = b"MLVINDEX";
 /// - 33: where events are missing from a recording that was damaged, as events
 ///   and in the model's ledger; and chunk checksums that cover the chunk's
 ///   header too.
+/// - 34: in what the leak scan at the exit found, the blocks that the program
+///   lost and what leaked with them.
 ///
 /// The versions from [`OLDEST`] on are read. A build that cannot read a file
 /// still reads its prefix, and its refusal names the build that wrote the
 /// file.
-pub const VERSION: u32 = 33;
+pub const VERSION: u32 = 34;
 /// The oldest version this build reads. The types stored say at each field
 /// which version it came with, and are told which one they read (see
 /// `mlv_core::stored`, which says how a stored type may change). From this

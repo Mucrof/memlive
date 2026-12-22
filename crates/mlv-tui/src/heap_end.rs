@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use mlv_core::event::signal_name;
 use mlv_core::heap::{StackId, Tally};
-use mlv_core::leaks::{ExitScan, Held, Leaks, Outcome};
+use mlv_core::leaks::{ExitScan, Held, Leaks, Lost, LostFrom, Outcome};
 use mlv_core::text::printable;
 use mlv_core::units::{counted, format_size};
 use mlv_core::{Gap, Layer, Model};
@@ -27,9 +27,10 @@ const MOST_REPLACED: usize = 3;
 
 /// Said once after the reports that give a figure of leaks: what it counts,
 /// and how it can be wrong.
-pub const LEAKED_MEANS: &str = "(\"Leaked\" means that nothing in the program points to the block any more. This is \
-                                not always exact. A number that looks like an address can hide a leak. A pointer \
-                                that is stored in another form, or only in the kernel, can make a block look leaked.)";
+pub const LEAKED_MEANS: &str = "(\"Leaked\" means that the program cannot reach the block any more: nothing points to \
+                                it, or only other leaked blocks do. This is not always exact. A number that looks \
+                                like an address can hide a leak. A pointer that is stored in another form, or only \
+                                in the kernel, can make a block look leaked.)";
 
 /// What a program's heap held at the end of a run.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -74,6 +75,7 @@ impl HeapEnd {
             (None, Ok(found)) => {
                 let live = Held { bytes: total.live_bytes, blocks: total.live_count };
                 end.leaks = Some((found.leaked, live));
+                let lost = leaked_with_others(found);
                 end.lines.push(match (found.leaked.blocks, live.blocks) {
                     (0, 0) if total.allocs == 0 => "no allocations were traced".into(),
                     (0, 0) => "nothing leaked: every block was freed".into(),
@@ -82,8 +84,9 @@ impl HeapEnd {
                         format!("nothing leaked: {} still live, but the program still points to them", live.words())
                     }
                     _ => format!(
-                        "leaked: {} that nothing points to any more, out of {} still live",
+                        "leaked: {}{}, out of {} still live",
                         found.leaked.words(),
+                        if lost.is_none() { " that nothing points to any more" } else { "" },
                         live.words()
                     ),
                 });
@@ -97,6 +100,9 @@ impl HeapEnd {
                                     tracing started"
                             .into(),
                     );
+                }
+                if let Some(lost) = lost {
+                    end.lost(model, lost, found.leaked.blocks);
                 }
                 end.sites(model, &found.stacks);
             }
@@ -177,6 +183,30 @@ impl HeapEnd {
         self.lines.iter().map(String::as_str).filter(|l| !l.starts_with(' '))
     }
 
+    /// What the program `lost` of the blocks that `leaked`, by site: the sites
+    /// that lost the most first, with what leaked with their blocks counted.
+    fn lost(&mut self, model: &Model, lost: &Lost, leaked: u64) {
+        let others = counted(leaked - lost.blocks.blocks, "other block");
+        let lead = if lost.blocks.blocks == 1 { "only this block still leads" } else { "only they still lead" };
+        self.lines.push(format!(
+            "the program lost {} of these blocks ({}); {lead} to the {others}",
+            lost.blocks.blocks,
+            format_size(lost.blocks.bytes)
+        ));
+        let mut sites = lost_by_site(model, lost);
+        let row = |lost: &str, with_it: &str, site: &str| format!("  {lost:>10}  {with_it:>10}  {site}");
+        self.lines.push(row("lost", "with it", "site"));
+        let rest = sites.split_off(sites.len().min(MOST_SITES));
+        for s in &sites {
+            let site = site_in_words(model, s.most.stack);
+            self.lines.push(row(&format_size(s.blocks.bytes), &column(s.with_them), &site));
+        }
+        if !rest.is_empty() {
+            let (blocks, with_them) = (sum(rest.iter().map(|s| s.blocks)), sum(rest.iter().map(|s| s.with_them)));
+            self.lines.push(row(&column(blocks), &column(with_them), &counted(rest.len() as u64, "more site")));
+        }
+    }
+
     /// The table of sites: those of the `leaked` stacks first, then those
     /// with the most live bytes.
     fn sites(&mut self, model: &Model, leaked: &[(StackId, Held)]) {
@@ -207,7 +237,6 @@ impl HeapEnd {
         let mut sites: Vec<(String, Site)> = sites.into_iter().collect();
         sites.sort_by(|(a, x), (b, y)| (Reverse((x.leaked, x.live)), a).cmp(&(Reverse((y.leaked, y.live)), b)));
         let scanned = self.leaks.is_some();
-        let column = |h: Held| if h.blocks == 0 { "-".to_string() } else { format_size(h.bytes) };
         let row = |leaked: &str, live: &str, blocks: &str, site: &str| match scanned {
             true => format!("  {leaked:>10}  {live:>10}  {blocks:>7}  {site}"),
             false => format!("  {live:>10}  {blocks:>7}  {site}"),
@@ -223,14 +252,8 @@ impl HeapEnd {
             ));
         }
         if !rest.is_empty() {
-            let sum = |f: fn(&Site) -> Held| {
-                rest.iter()
-                    .map(|(_, s)| f(s))
-                    .fold(Held::default(), |t, h| Held { bytes: t.bytes + h.bytes, blocks: t.blocks + h.blocks })
-            };
-            let (leaked, live) = (sum(|s| s.leaked), sum(|s| s.live));
-            let n = rest.len();
-            let more = format!("{n} more site{}", if n == 1 { "" } else { "s" });
+            let (leaked, live) = (sum(rest.iter().map(|(_, s)| s.leaked)), sum(rest.iter().map(|(_, s)| s.live)));
+            let more = counted(rest.len() as u64, "more site");
             self.lines.push(row(&column(leaked), &column(live), &live.blocks.to_string(), &more));
         }
     }
@@ -249,6 +272,51 @@ impl HeapEnd {
             ));
         }
     }
+}
+
+/// What the program lost of what `found` says leaked, if other blocks leaked
+/// with it: otherwise it lost all of them.
+pub(crate) fn leaked_with_others(found: &Leaks) -> Option<&Lost> {
+    found.lost.as_ref().filter(|lost| lost.blocks.blocks < found.leaked.blocks)
+}
+
+/// The blocks of a site that the program lost.
+pub(crate) struct LostAt {
+    pub(crate) name: String,
+    pub(crate) blocks: Held,
+    pub(crate) with_them: Held,
+    /// Of its call stacks the one that lost the most.
+    pub(crate) most: LostFrom,
+}
+
+/// What the program lost by site, the sites that lost the most first, what
+/// leaked with their blocks counted.
+pub(crate) fn lost_by_site(model: &Model, lost: &Lost) -> Vec<LostAt> {
+    let mut sites: HashMap<String, LostAt> = HashMap::new();
+    // The call stacks that lost the most come first.
+    for &from in &lost.stacks {
+        let name = site_name(model.heap(), from.stack);
+        let none = || LostAt { name: name.clone(), blocks: Held::default(), with_them: Held::default(), most: from };
+        let site = sites.entry(name.clone()).or_insert_with(none);
+        site.blocks += from.blocks;
+        site.with_them += from.with_them;
+    }
+    let mut sites: Vec<LostAt> = sites.into_values().collect();
+    let in_all = |s: &LostAt| sum([s.blocks, s.with_them].into_iter());
+    sites.sort_by(|a, b| (Reverse(in_all(a)), &a.name).cmp(&(Reverse(in_all(b)), &b.name)));
+    sites
+}
+
+fn sum(held: impl Iterator<Item = Held>) -> Held {
+    held.fold(Held::default(), |mut all, h| {
+        all += h;
+        all
+    })
+}
+
+/// A size in a table of the report.
+fn column(h: Held) -> String {
+    if h.blocks == 0 { "-".to_string() } else { format_size(h.bytes) }
 }
 
 /// `ts` counted from `start`: to the millisecond in the first seconds, since
@@ -425,6 +493,50 @@ peak: 76.2 KiB live at +3.700s; 13 allocations, 0 frees";
         assert_eq!(HeapEnd::of(&model(vec![exit(0)]), S), None);
         let none = model(vec![Body::HeapTraced { from_start: true }, found(&[]), exit(0)]);
         assert_eq!(HeapEnd::of(&none, S).expect("the heap was traced").lines, ["no allocations were traced"]);
+    }
+
+    /// Where leaked blocks lead to others, the ones the program lost are named
+    /// before those that leaked with them, the sites that lost the most first.
+    #[test]
+    fn what_was_lost_is_named_before_what_leaked_with_it() {
+        let mut bodies = vec![Body::HeapTraced { from_start: true }];
+        for (id, function) in [(1, "open_table"), (2, "make_node"), (3, "load_text"), (4, "parse")] {
+            bodies.extend(stack(id, function));
+        }
+        let blocks = [(16, 1), (32, 2), (500, 3), (32, 2), (500, 3), (100, 4), (100, 4)];
+        bodies.extend(blocks.into_iter().zip(1..).map(|((size, stack), i)| alloc(i * 0x1000, size, stack)));
+        let held = |bytes, blocks| Held { bytes, blocks };
+        let mut leaks = Leaks { leaked: held(1180, 6), live: held(1280, 7), complete: true, ..Leaks::default() };
+        leaks.stacks = vec![(3, held(1000, 2)), (4, held(100, 1)), (2, held(64, 2)), (1, held(16, 1))];
+        let from = |stack, blocks, with_them| LostFrom { stack, blocks, with_them };
+        let stacks = vec![from(1, held(16, 1), held(1064, 4)), from(4, held(100, 1), held(0, 0))];
+        leaks.lost = Some(Lost { blocks: held(116, 2), stacks });
+        let report = |leaks: &Leaks| {
+            let scan = Arc::new(ExitScan::copied(Default::default(), 1).with(leaks.clone()));
+            let bodies = bodies.iter().cloned().chain([Body::ExitScan(scan), exit(0)]);
+            HeapEnd::of(&model(bodies.collect()), S).expect("the heap was traced").lines
+        };
+        let expected = "\
+leaked: 1.2 KiB in 6 blocks, out of 1.2 KiB in 7 blocks still live
+the program lost 2 of these blocks (116 B); only they still lead to the 4 other blocks
+        lost     with it  site
+        16 B     1.0 KiB  open_table
+       100 B           -  parse
+      leaked        live   blocks  site
+      1000 B      1000 B        2  load_text
+       100 B       200 B        2  parse
+        64 B        64 B        2  make_node
+        16 B        16 B        1  open_table";
+        assert_eq!(report(&leaks)[..10].join("\n"), expected);
+        // Where nothing leaked with another block, and in a recording that does
+        // not tell, there is only what leaked.
+        let alone =
+            "leaked: 1.2 KiB in 6 blocks that nothing points to any more, out of 1.2 KiB in 7 blocks still live";
+        for lost in [None, Some(Lost { blocks: leaks.leaked, stacks: Vec::new() })] {
+            let lines = report(&Leaks { lost, ..leaks.clone() });
+            assert_eq!(lines[0], alone);
+            assert!(lines[1].ends_with("  site") && lines[2].ends_with("  load_text"), "{lines:?}");
+        }
     }
 
     /// What a forked process got leaked from its parent is said apart.

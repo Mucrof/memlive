@@ -697,6 +697,20 @@ other blocks are still in use. That is normal, because most programs don't free
 everything before they exit. The report also shows the peak, the bad frees, and
 whether any data was lost.
 
+If the program loses a block that points to others, all of them leak. The report then
+names the block that was lost first:
+
+```
+  leaked: 5.8 MiB in 6001 blocks, out of 5.9 MiB in 6010 blocks still live
+  the program lost 1 of these blocks (16 B); only this block still leads to the 6000 other blocks
+          lost     with it  site
+          16 B     5.8 MiB  open_table table.c:31
+```
+
+Here the program lost a table of 16 bytes, and everything in the table leaked with it.
+Start with the first line of this list: it is the mistake that costs the most memory. If
+blocks point to each other in a circle, the oldest one is in the list.
+
 - **How it works.** When the program calls `exit` or returns from `main`, memlive
   stops its threads, copies the memory that the program wrote, and lets it continue.
   Then it searches the copy for leaks. memlive does not save the copy and does not
@@ -779,6 +793,9 @@ stacks, its registers and its heap.
   because there may be more pointers in it.
 - **`R` looks for leaks in the same way as the report [at the end of a
   run](#leaks-at-the-end-of-a-run).** What that report can miss or get wrong, `R` can too.
+- **`R` lists the blocks that the program lost first**, with the memory that leaked with
+  each. After them come the blocks that leaked with another block, because only leaked
+  blocks point to them.
 
 ### Child processes (`-f`)
 

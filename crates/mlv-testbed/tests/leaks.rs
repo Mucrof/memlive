@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::memlive;
-use mlv_core::leaks::{Leaks, Outcome};
+use mlv_core::leaks::{Leaks, Lost, Outcome};
 use mlv_core::units::format_size;
 use mlv_core::{Body, Message, Model, Source};
 use mlv_proc::clock::monotonic_ns;
@@ -171,6 +171,19 @@ impl Run {
         sites
     }
 
+    /// What the program lost by the replay, by site, and what leaked with it.
+    fn lost(&self) -> BTreeMap<String, [(u64, u64); 2]> {
+        let mut sites: BTreeMap<String, [(u64, u64); 2]> = BTreeMap::new();
+        for from in self.found().lost.iter().flat_map(|lost| &lost.stacks) {
+            let site = self.model.heap().stack(from.stack).and_then(|s| s.site()).unwrap_or("?");
+            let of = sites.entry(site.to_string()).or_default();
+            for (t, held) in of.iter_mut().zip([from.blocks, from.with_them]) {
+                *t = (t.0 + held.bytes, t.1 + held.blocks);
+            }
+        }
+        sites
+    }
+
     /// The rows of the report that list a site that leaked: its function and
     /// the leaked bytes as printed.
     fn printed_leaks(&self) -> BTreeMap<String, String> {
@@ -207,6 +220,23 @@ fn what_leaked_is_what_the_program_counted() {
         assert_eq!(run.printed_leaks(), printed, "{how}\n{}", run.printed);
         let found = run.found();
         assert_eq!((found.leaked.bytes, found.leaked.blocks), held(&leaked), "{how}");
+        // Of the list whose head is gone it lost the head, and of the ring one
+        // block, which stands for all: the rest leaked with these two.
+        let with_others = [("leak_list", (40, 1), (360, 9)), ("leak_ring", (48, 1), (96, 2))];
+        let expected: BTreeMap<String, [(u64, u64); 2]> = leaked
+            .iter()
+            .map(|(site, all)| match with_others.iter().find(|w| w.0 == site) {
+                Some(&(_, lost, with_it)) => (site.clone(), [lost, with_it]),
+                None => (site.clone(), [*all, (0, 0)]),
+            })
+            .collect();
+        assert_eq!(run.lost(), expected, "{how}\n{}", run.printed);
+        let (bytes, blocks) = (found.leaked.bytes - 456, found.leaked.blocks - 11);
+        let said = format!(
+            "the program lost {blocks} of these blocks ({}); only they still lead to the 11 other blocks\n",
+            format_size(bytes)
+        );
+        assert!(run.printed.contains(&said), "{how}\n{}", run.printed);
         let kept = held(&run.counted("kept"));
         assert!(found.live.bytes >= held(&leaked).0 + kept.0, "{how}: {found:?}");
         assert!(found.complete, "{how}: every block was traced");
@@ -219,7 +249,7 @@ fn what_leaked_is_what_the_program_counted() {
 fn a_program_that_frees_everything_leaks_nothing() {
     let Some(program) = program() else { return };
     let run = Run::of("freed", program, &[], &["freed"]);
-    assert_eq!(run.found(), &Leaks { complete: true, ..Leaks::default() });
+    assert_eq!(run.found(), &Leaks { complete: true, lost: Some(Lost::default()), ..Leaks::default() });
     assert!(run.printed.contains("nothing leaked: every block was freed"), "{}", run.printed);
 }
 

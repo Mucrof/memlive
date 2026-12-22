@@ -34,8 +34,12 @@
 //! other bits in them) counts as leaked although it is not. `roots` says
 //! which words are left out.
 //!
+//! Most of what leaks hangs on a block that the program lost: `lost` tells
+//! that one from the others.
+//!
 //! [`Body::ExitScan`]: crate::Body::ExitScan
 
+use std::cmp::Reverse;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -44,9 +48,11 @@ use crate::event::{Body, Event};
 use crate::heap::{FastMap, Heap, StackId};
 use crate::leaks::image::{AreaKind, MemoryImage};
 use crate::pointers::Reachability;
+use crate::stored;
 use crate::units::format_size;
 
 pub mod image;
+mod lost;
 pub mod moment;
 mod roots;
 
@@ -132,13 +138,19 @@ pub struct Held {
 
 impl Held {
     fn add(&mut self, bytes: u64) {
-        self.bytes += bytes;
-        self.blocks += 1;
+        *self += Held { bytes, blocks: 1 };
     }
 
     /// "1.5 MiB in 12 blocks".
     pub fn words(&self) -> String {
         format!("{} in {} block{}", format_size(self.bytes), self.blocks, if self.blocks == 1 { "" } else { "s" })
+    }
+}
+
+impl std::ops::AddAssign for Held {
+    fn add_assign(&mut self, more: Held) {
+        self.bytes += more.bytes;
+        self.blocks += more.blocks;
     }
 }
 
@@ -186,6 +198,38 @@ pub struct Leaks {
     /// Whether every block was known. Otherwise blocks memlive does not know
     /// may have leaked too, and what they point at counts as reachable.
     pub complete: bool,
+    /// Which of the leaked blocks the program lost. `None` in a recording of a
+    /// build that did not tell.
+    #[serde(deserialize_with = "stored::since::<34, _, _>")]
+    pub lost: Option<Lost>,
+}
+
+/// The leaked blocks that the program lost, and what leaked with them: the
+/// blocks that only leaked ones lead to (see `lost`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lost {
+    pub blocks: Held,
+    /// By the call stack that allocated them, those that lost the most first,
+    /// with what leaked with them counted, [`MOST_STACKS`] at most.
+    pub stacks: Vec<LostFrom>,
+}
+
+/// The blocks of a call stack that the program lost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LostFrom {
+    pub stack: StackId,
+    pub blocks: Held,
+    /// What leaked with them, wherever it was allocated.
+    pub with_them: Held,
+}
+
+impl LostFrom {
+    /// The blocks lost and those that leaked with them.
+    pub fn in_all(&self) -> Held {
+        let mut all = self.blocks;
+        all += self.with_them;
+        all
+    }
 }
 
 /// The call stacks a scan's result lists at most: a program can leak from as
@@ -199,6 +243,8 @@ pub const MOST_STACKS: usize = 4096;
 pub struct KnownHeap {
     /// The live blocks, `[start, end)`, in address order.
     pub blocks: Vec<(u64, u64)>,
+    /// When each was allocated; empty where nobody knows.
+    born: Vec<u64>,
     /// Where every block is known: `None` for everywhere.
     known: Option<Vec<(u64, u64)>>,
     /// Memory known to be free. It says nothing where the blocks are glibc's,
@@ -225,8 +271,11 @@ impl KnownHeap {
         let mut blocks = Vec::new();
         blocks.reserve_exact(heap.len());
         blocks.extend(heap.allocations().map(|(at, al)| (at, at + al.size)));
+        let mut born = Vec::new();
+        born.reserve_exact(blocks.len());
+        born.extend(heap.allocations().map(|(_, al)| al.born_ns));
         let known = (!heap.all_known()).then(|| heap.known_ranges().collect());
-        KnownHeap { blocks, known, free: Vec::new() }
+        KnownHeap { blocks, born, known, free: Vec::new() }
     }
 
     /// Whether the blocks are glibc's malloc's, by the records in `image`: most
@@ -268,21 +317,39 @@ impl HeapThen {
 
 /// Looks through `image` for the blocks of `heap` that nothing points at.
 pub fn find(image: &MemoryImage, heap: &HeapThen) -> Leaks {
-    let reached = reachable(image, &[], &heap.heap, heap.glibcs).blocks;
+    let blocks = Blocks::of(image, &heap.heap, heap.glibcs);
+    // The blocks that leaked, from here on.
+    let mut leaked = reachable(&blocks, &[], &heap.heap).blocks;
     let mut out = Leaks { complete: heap.complete, ..Leaks::default() };
     let mut by_stack: FastMap<StackId, Held> = FastMap::default();
-    for ((&(start, end), &(stack, inherited)), reached) in heap.heap.blocks.iter().zip(&heap.stacks).zip(reached) {
-        out.live.add(end - start);
-        if !reached && inherited {
-            out.inherited.add(end - start);
+    for (i, (leaked, &(stack, inherited))) in leaked.iter_mut().zip(&heap.stacks).enumerate() {
+        let (size, reached) = (blocks.size(i), *leaked);
+        *leaked = !reached && !inherited;
+        out.live.add(size);
+        if *leaked {
+            out.leaked.add(size);
+            by_stack.entry(stack).or_default().add(size);
         } else if !reached {
-            out.leaked.add(end - start);
-            by_stack.entry(stack).or_default().add(end - start);
+            out.inherited.add(size);
         }
     }
     out.stacks = by_stack.into_iter().collect();
-    out.stacks.sort_unstable_by_key(|&(stack, h)| (std::cmp::Reverse((h.bytes, h.blocks)), stack));
+    out.stacks.sort_unstable_by_key(|&(stack, h)| (Reverse(h), stack));
     out.stacks.truncate(MOST_STACKS);
+    let mut lost = Lost::default();
+    let mut by_stack: FastMap<StackId, LostFrom> = FastMap::default();
+    for (i, with_it) in lost::lost(&blocks, &heap.heap.born, &leaked) {
+        let stack = heap.stacks[i].0;
+        let none = LostFrom { stack, blocks: Held::default(), with_them: Held::default() };
+        let from = by_stack.entry(stack).or_insert(none);
+        from.blocks.add(blocks.size(i));
+        from.with_them += with_it;
+        lost.blocks.add(blocks.size(i));
+    }
+    lost.stacks = by_stack.into_values().collect();
+    lost.stacks.sort_unstable_by_key(|from| (Reverse(from.in_all()), from.stack));
+    lost.stacks.truncate(MOST_STACKS);
+    out.lost = Some(lost);
     out
 }
 
@@ -290,12 +357,20 @@ pub fn find(image: &MemoryImage, heap: &HeapThen) -> Leaks {
 /// reach. `elsewhere` are the words of its other memory that point into the
 /// memory copied: none of that was copied, as it holds none of the blocks.
 pub fn reach(image: &MemoryImage, elsewhere: &[u64], heap: &KnownHeap) -> Reachability {
-    let reached = reachable(image, elsewhere, heap, heap.is_glibcs(image));
-    let blocks = heap.blocks.iter().zip(&reached.blocks);
+    let blocks = Blocks::of(image, heap, heap.is_glibcs(image));
+    let reached = reachable(&blocks, elsewhere, heap);
+    // The blocks that leaked, but for those listed.
+    let mut leaked: Vec<bool> = reached.blocks.iter().map(|reached| !reached).collect();
+    let reachable = leaked.iter().filter(|leaked| !**leaked).count();
+    let mut lost = lost::lost(&blocks, &heap.born, &leaked);
+    lost.sort_unstable_by_key(|&(i, with_it)| (Reverse(blocks.size(i) + with_it.bytes), i));
+    lost.iter().for_each(|&(i, _)| leaked[i] = false);
+    let others = (0..leaked.len()).filter(|&i| leaked[i]);
     Reachability {
-        unreachable: blocks.filter(|(_, reached)| !**reached).map(|(b, _)| *b).collect(),
+        unreachable: lost.iter().map(|l| l.0).chain(others).map(|i| heap.blocks[i]).collect(),
+        with_them: lost.iter().map(|l| l.1).collect(),
         blocks: heap.blocks.len(),
-        reachable: reached.blocks.iter().filter(|reached| **reached).count(),
+        reachable,
         root_bytes: reached.root_bytes,
         block_bytes: reached.block_bytes,
         ..Reachability::default()
@@ -314,14 +389,14 @@ struct Reached {
 
 /// Which of the blocks of `heap` the program can reach: from the registers,
 /// from the words outside blocks that `roots` lets count, and from the words
-/// `elsewhere`, through the words of the blocks reached. `glibcs` says whether
-/// the blocks are glibc's malloc's.
-fn reachable(image: &MemoryImage, elsewhere: &[u64], heap: &KnownHeap, glibcs: bool) -> Reached {
+/// `elsewhere`, through the words of the blocks reached.
+fn reachable(blocks: &Blocks, elsewhere: &[u64], heap: &KnownHeap) -> Reached {
+    let Blocks { image, glibcs, .. } = *blocks;
     let mut out = Reached::default();
-    let mut marks =
-        Marks { blocks: &heap.blocks, reached: vec![false; heap.blocks.len()], todo: Vec::new(), span: (0, 0) };
-    let (Some(first), Some(last)) = (heap.blocks.first(), heap.blocks.last()) else { return out };
-    marks.span = (first.0, last.1.max(last.0 + 1));
+    if heap.blocks.is_empty() {
+        return out;
+    }
+    let mut marks = Marks { blocks, reached: vec![false; heap.blocks.len()], todo: Vec::new() };
     let arenas = if glibcs { roots::joined(roots::arenas(image)) } else { Vec::new() };
     // What is not the program's to follow: malloc's own memory between the
     // blocks, where all of them are known; memory freed; unused stacks.
@@ -356,20 +431,14 @@ fn reachable(image: &MemoryImage, elsewhere: &[u64], heap: &KnownHeap, glibcs: b
             out.root_bytes += e - s;
             let in_records = within(&records, s, e).next().is_some();
             image.for_each_word(s, e, |_, w| {
-                if !(in_records && marks.is_next_chunk(w)) {
+                if !(in_records && blocks.is_next_chunk(w)) {
                     marks.reach(w);
                 }
             });
         });
     }
     while let Some(i) = marks.todo.pop() {
-        let (start, end) = heap.blocks[i];
-        // What malloc gave beyond what was asked for is the program's to use
-        // too, once it has asked how much that is: up to the next block at
-        // most, since the program can have written over what says so.
-        let given = if glibcs { roots::usable_end(image, start, end) } else { None };
-        let next = heap.blocks.get(i + 1).map_or(u64::MAX, |b| b.0);
-        let end = given.map_or(end, |g| g.min(next).max(end));
+        let (start, end) = (blocks.ranges[i].0, blocks.end(i));
         out.block_bytes += end - start;
         image.for_each_word(start, end, |_, w| marks.reach(w));
     }
@@ -379,35 +448,70 @@ fn reachable(image: &MemoryImage, elsewhere: &[u64], heap: &KnownHeap, glibcs: b
 
 /// The blocks reached so far, and those whose words were not followed yet.
 struct Marks<'a> {
-    blocks: &'a [(u64, u64)],
+    blocks: &'a Blocks<'a>,
     reached: Vec<bool>,
     todo: Vec<usize>,
-    /// From the first block to the end of the last.
-    span: (u64, u64),
 }
 
 impl Marks<'_> {
-    /// The block `word` points into, the first byte of one of no bytes
-    /// included.
-    #[inline]
-    fn block(&self, word: u64) -> Option<usize> {
-        // Most words are far from every block.
-        if word < self.span.0 || word >= self.span.1 {
-            return None;
-        }
-        let i = self.blocks.partition_point(|b| b.0 <= word) - 1;
-        let (start, end) = self.blocks[i];
-        (word < end.max(start + 1)).then_some(i)
-    }
-
     #[inline]
     fn reach(&mut self, word: u64) {
-        if let Some(i) = self.block(word)
+        if let Some(i) = self.blocks.at(word)
             && !self.reached[i]
         {
             self.reached[i] = true;
             self.todo.push(i);
         }
+    }
+}
+
+/// The program's blocks, and the copy of its memory that they lie in.
+struct Blocks<'a> {
+    image: &'a MemoryImage,
+    /// `[start, end)`, in address order.
+    ranges: &'a [(u64, u64)],
+    /// From the first block to the end of the last.
+    span: (u64, u64),
+    /// Whether they are glibc's malloc's.
+    glibcs: bool,
+}
+
+impl<'a> Blocks<'a> {
+    fn of(image: &'a MemoryImage, heap: &'a KnownHeap, glibcs: bool) -> Blocks<'a> {
+        let ranges = &heap.blocks[..];
+        let span = match (ranges.first(), ranges.last()) {
+            (Some(first), Some(last)) => (first.0, last.1.max(last.0 + 1)),
+            _ => (0, 0),
+        };
+        Blocks { image, ranges, span, glibcs }
+    }
+
+    fn size(&self, i: usize) -> u64 {
+        self.ranges[i].1 - self.ranges[i].0
+    }
+
+    /// The block `word` points into, the first byte of one of no bytes
+    /// included.
+    #[inline]
+    fn at(&self, word: u64) -> Option<usize> {
+        // Most words are far from every block.
+        if word < self.span.0 || word >= self.span.1 {
+            return None;
+        }
+        let i = self.ranges.partition_point(|b| b.0 <= word) - 1;
+        let (start, end) = self.ranges[i];
+        (word < end.max(start + 1)).then_some(i)
+    }
+
+    /// Where the memory of block `i` ends. What malloc gave beyond what was
+    /// asked for is the program's to use too, once it has asked how much that
+    /// is: up to the next block at most, since the program can have written over
+    /// what says so.
+    fn end(&self, i: usize) -> u64 {
+        let (start, end) = self.ranges[i];
+        let given = if self.glibcs { roots::usable_end(self.image, start, end) } else { None };
+        let next = self.ranges.get(i + 1).map_or(u64::MAX, |b| b.0);
+        given.map_or(end, |g| g.min(next).max(end))
     }
 
     /// Whether `word` is the address of the chunk after a block, as glibc
@@ -416,10 +520,7 @@ impl Marks<'_> {
     /// free chunks hold such addresses, and its pointer to the last chunk is
     /// one: they would keep the block before each from counting as leaked.
     fn is_next_chunk(&self, word: u64) -> bool {
-        self.block(word).is_some_and(|i| {
-            let (start, end) = self.blocks[i];
-            word == start - roots::CHUNK_HEADER + roots::chunk_for(end - start)
-        })
+        self.at(word).is_some_and(|i| word == self.ranges[i].0 - roots::CHUNK_HEADER + roots::chunk_for(self.size(i)))
     }
 }
 
@@ -595,6 +696,56 @@ mod tests {
         let l = p.leaks();
         assert_eq!((l.leaked, l.live), (Held { bytes: 104, blocks: 3 }, Held { bytes: 604, blocks: 8 }));
         assert!(l.complete);
+    }
+
+    /// The blocks that the program lost are told from those that leaked with
+    /// them, each of which counts once. Of blocks that lead to each other the
+    /// oldest counts as lost, wherever it lies. Those that lost the most, all in
+    /// all, come first.
+    #[test]
+    fn the_block_lost_is_told_from_what_leaked_with_it() {
+        let mut p = Program::new(true);
+        // Two nodes that lead to each other, each with a text, in a table made
+        // after them.
+        let nodes = [2, 2].map(|stack| p.malloc(32, stack));
+        for (node, other) in [(nodes[0], nodes[1]), (nodes[1], nodes[0])] {
+            let text = p.malloc(500, 3);
+            p.write(node, other);
+            p.write(node + 8, text + 4);
+        }
+        let table = p.malloc(16, 1);
+        p.write(table, nodes[0]);
+        p.write(table + 8, nodes[1]);
+        let alone = p.malloc(1000, 4);
+        let kept = p.malloc(24, 5);
+        p.write(DATA, kept);
+        // A ring, whose oldest block has the highest address.
+        let ring = [0x6000_0200, 0x6000_0000, 0x6000_0100];
+        for (addr, stack) in ring.into_iter().zip(6..) {
+            p.apply(Body::Alloc { addr, size: 40, stack });
+        }
+        for (i, at) in ring.into_iter().enumerate() {
+            p.write(at + 8, ring[(i + 1) % 3]);
+        }
+        let held = |bytes, blocks| Held { bytes, blocks };
+        let from = |stack, blocks, with_them| LostFrom { stack, blocks, with_them };
+        let l = p.leaks();
+        assert_eq!((l.leaked, l.live), (held(2200, 9), held(2224, 10)));
+        let lost = Lost {
+            blocks: held(1056, 3),
+            stacks: vec![
+                from(1, held(16, 1), held(1064, 4)),
+                from(4, held(1000, 1), held(0, 0)),
+                from(6, held(40, 1), held(80, 2)),
+            ],
+        };
+        assert_eq!(l.lost, Some(lost));
+        // A scan that the user asks for lists them first.
+        let r = reach(&p.image(), &[], &KnownHeap::of(p.model.heap()));
+        assert_eq!(r.with_them, [held(1064, 4), held(0, 0), held(80, 2)]);
+        let listed: Vec<u64> = r.unreachable.iter().map(|b| b.0).collect();
+        assert_eq!(listed[..3], [table, alone, ring[0]]);
+        assert!(listed[3..].is_sorted() && listed.len() == 9 && r.reachable == 1, "{listed:x?}");
     }
 
     /// A scan that the user asks for goes by the same words. Those in a mapping

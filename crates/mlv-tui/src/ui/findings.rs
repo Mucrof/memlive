@@ -84,12 +84,23 @@ pub(super) fn draw_findings(f: &mut Frame, area: Rect, app: &App) {
             (format!(" {what} · {more}{} found · {keys} ", found.hits.len()), lines)
         }
         FindingsState::Done(Found::Leaks(r)) => {
-            let bytes: u64 = r.unreachable.iter().map(|(s, e)| e - s).sum();
+            let bytes = |blocks: &[(u64, u64)]| format_size_short(blocks.iter().map(|(s, e)| e - s).sum());
+            let (lost, others) = r.unreachable.split_at(r.with_them.len().min(r.unreachable.len()));
             let now = app.live().last_ts_ns();
             let lines = r
                 .unreachable
                 .iter()
-                .map(|&(s, e)| {
+                .enumerate()
+                .map(|(i, &(s, e))| {
+                    // What else leaked, where something did.
+                    let with = match r.with_them.get(i) {
+                        _ if others.is_empty() => Span::raw(""),
+                        Some(with_it) if with_it.blocks > 0 => {
+                            Span::raw(format!("+ {:>5} with it  ", format_size_short(with_it.bytes)))
+                        }
+                        Some(_) => Span::raw(" ".repeat(17)),
+                        None => Span::styled(format!("{:<17}", "with another"), dim()),
+                    };
                     let (site, age) = match heap.at(s).filter(|_| app.core.is_none()) {
                         Some((_, al)) => (
                             short_name(&site_name(heap, al.stack)).to_string(),
@@ -99,17 +110,27 @@ pub(super) fn draw_findings(f: &mut Frame, area: Rect, app: &App) {
                     };
                     Line::from(vec![
                         Span::styled(format!("{s:0aw$x} "), Style::new().fg(Color::White)),
-                        Span::raw(format!("{:>7}  {site}  ", format_size_short(e - s))),
+                        Span::raw(format!("{:>7}  ", format_size_short(e - s))),
+                        with,
+                        Span::raw(format!("{site}  ")),
                         Span::styled(age, dim()),
                     ])
                 })
                 .collect();
+            let blocks = counted(r.blocks as u64, "block");
+            let leaked = match others {
+                [] => format!("nothing points to {} of {blocks} ({})", lost.len(), bytes(lost)),
+                _ => format!(
+                    "the program lost {} of {blocks} ({}) · {} leaked with {}",
+                    lost.len(),
+                    bytes(lost),
+                    bytes(others),
+                    if lost.len() == 1 { "it" } else { "them" }
+                ),
+            };
             (
                 format!(
-                    " {what} · nothing points to {} of {} ({}) · searched {} of data and {} of blocks{} · {keys} ",
-                    r.unreachable.len(),
-                    counted(r.blocks as u64, "block"),
-                    format_size_short(bytes),
+                    " {what} · {leaked} · searched {} of data and {} of blocks{} · {keys} ",
                     format_size_short(r.root_bytes),
                     format_size_short(r.block_bytes),
                     match app.core {
@@ -290,6 +311,7 @@ fn biography_line(app: &App, e: &Event, start: u64, end: u64, places: Places) ->
 
 #[cfg(test)]
 mod tests {
+    use mlv_core::leaks::Held;
     use mlv_core::pointers::{Holder, PointerHit, Pointers, Reachability};
     use mlv_core::search::LeftOut;
     use ratatui::Terminal;
@@ -346,12 +368,31 @@ mod tests {
         assert!(rows[1].contains("5000 holds 0x1000"), "{rows:#?}");
 
         // A leak scan's says why a block in the list may be in use, if there is one.
-        let leaks = |unreachable| Reachability { unreachable, blocks: 2, left_out, ..Reachability::default() };
+        let leaks = |unreachable: Vec<(u64, u64)>| {
+            let with_them = vec![Held::default(); unreachable.len()];
+            Reachability { unreachable, with_them, blocks: 2, left_out, ..Reachability::default() }
+        };
         let (rows, _) = drawn(Found::Leaks(leaks(vec![(0x7000, 0x7020)])));
+        assert!(rows[0].contains("leak scan · nothing points to 1 of 2 blocks (32B)"), "{rows:#?}");
         let text = rows[1..].iter().map(|r| r.trim()).collect::<Vec<_>>().join(" ");
         assert!(text.contains("swapped out. If only that memory points to a block, the block is in this"), "{text}");
         let (rows, _) = drawn(Found::Leaks(leaks(Vec::new())));
         assert!(!rows.iter().any(|r| r.contains("did not search")), "{rows:#?}");
+
+        // The blocks that were lost, with what leaked with each, then the rest.
+        let with_them = vec![Held { bytes: 6000, blocks: 2 }, Held::default()];
+        let unreachable = vec![(0x7000, 0x7010), (0x9000, 0x9040), (0x5000, 0x5a00), (0x6000, 0x6d70)];
+        let (rows, _) =
+            drawn(Found::Leaks(Reachability { unreachable, with_them, blocks: 9, ..Reachability::default() }));
+        assert!(rows[0].contains("the program lost 2 of 9 blocks (80B) · 5.9K leaked with them"), "{rows:#?}");
+        let list: Vec<&str> = rows[1..5].iter().map(|r| r.trim().trim_start_matches('0')).collect();
+        let expected = [
+            "7000     16B  +  5.9K with it",
+            "9000     64B",
+            "5000    2.5K  with another",
+            "6000    3.4K  with another",
+        ];
+        assert_eq!(list, expected);
     }
 
     /// A register holding a pointer is named after the machine that ran

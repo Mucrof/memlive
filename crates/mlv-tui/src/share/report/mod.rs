@@ -28,7 +28,9 @@ use mlv_core::units::{counted, format_size};
 use mlv_format::{ChunkKind, Header};
 
 use crate::app::App;
-use crate::heap_end::{HeapEnd, LEAKED_MEANS, from_start, place_in_file, site_in_words};
+use crate::heap_end::{
+    HeapEnd, LEAKED_MEANS, from_start, leaked_with_others, lost_by_site, place_in_file, site_in_words,
+};
 use crate::heapview::{
     SiteRow, SiteSort, callers, error_summary, lifetime_range, location, short_name, site_name, site_paths,
     site_rows_with, temporary_percent,
@@ -253,6 +255,22 @@ fn at_the_end(page: &mut Page, model: &Model, end: &HeapEnd) {
     if let (Some(Outcome::Found(leaks)), Some(_)) = (found, end.leaks)
         && leaks.leaked.blocks > 0
     {
+        if let Some(lost) = leaked_with_others(leaks) {
+            page.raw("<h3>Lost, by allocation site</h3>\n<div class=\"wide\"><table><tr><th class=\"name\">Site and its call paths</th><th>Lost</th><th>Blocks</th><th>Leaked with them</th></tr>\n");
+            let stacks: Vec<(StackId, Held)> = lost.stacks.iter().map(|from| (from.stack, from.blocks)).collect();
+            let mut paths: HashMap<String, Vec<Path>> =
+                by_site(model, &stacks).into_iter().map(|s| (s.name, s.paths)).collect();
+            let sites = lost_by_site(model, lost);
+            for site in sites.iter().take(MOST_SITES) {
+                page.raw("<tr>");
+                site_cell(page, model, &site.name, &paths.remove(&site.name).unwrap_or_default());
+                page.around("<td>", format_size(site.blocks.bytes), "</td>");
+                page.around("<td>", site.blocks.blocks, "</td>");
+                page.around("<td>", format_size(site.with_them.bytes), "</td></tr>\n");
+            }
+            page.raw("</table></div>\n");
+            more(page, sites.get(MOST_SITES..).unwrap_or_default().iter().map(|s| s.blocks));
+        }
         page.raw("<h3>Leaked, by allocation site</h3>\n<div class=\"wide\"><table><tr><th class=\"name\">Site and its call paths</th><th>Leaked</th><th>Share</th><th>Blocks</th></tr>\n");
         let sites = by_site(model, &leaks.stacks);
         for site in sites.iter().take(MOST_SITES) {
