@@ -301,10 +301,12 @@ fn trace(
     let mut held = Vec::new();
     for tid in attached {
         // A thread interrupted that had not been seen stopped may have
-        // stopped since: for which signal, without its registers.
+        // stopped since.
         let signal = match signals.get(&tid) {
             Some(&signal) => Some(signal),
-            None => stop_signal(tid),
+            None => stop_signal(tid).inspect(|_| {
+                read_registers(tid);
+            }),
         };
         // SAFETY: detaching resumes the thread, delivering `signal` if one
         // arrived while it was stopped. One that is not stopped, or has
@@ -565,7 +567,8 @@ pub(crate) fn traced_by(pid: u32, tid: u32) -> Option<u32> {
 }
 
 /// The general registers of a stopped thread, its instruction pointer and
-/// its thread pointer.
+/// its thread pointer. A system call that the stop ended is made again once the
+/// thread goes on (see [`crate::interrupted`]).
 #[cfg(target_arch = "x86_64")]
 fn read_registers(tid: u32) -> ([u64; REGISTER_NAMES.len()], u64, u64) {
     // SAFETY: plain data, filled by the request below.
@@ -574,6 +577,7 @@ fn read_registers(tid: u32) -> ([u64; REGISTER_NAMES.len()], u64, u64) {
     unsafe {
         libc::ptrace(libc::PTRACE_GETREGS, tid as libc::pid_t, 0, &mut regs as *mut libc::user_regs_struct);
     }
+    crate::interrupted::make_again(tid, &mut regs);
     let r = &regs;
     let gprs =
         [r.rax, r.rbx, r.rcx, r.rdx, r.rsi, r.rdi, r.rbp, r.rsp, r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15];
@@ -840,6 +844,104 @@ pub(crate) mod tests {
         // 'D': a wait the kernel lets nothing interrupt but a fatal signal.
         until("the child waits for its own", || thread_state(child.0, child.0) == Some('D'));
         child
+    }
+
+    /// A child that makes a system call, and what the call returned: 0 while it
+    /// is in the call.
+    #[cfg(target_arch = "x86_64")]
+    struct Calling {
+        child: Child,
+        returned: &'static std::sync::atomic::AtomicI64,
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    impl Calling {
+        /// Returns once the child sleeps in system call `nr`. The child has a
+        /// handler for SIGUSR1.
+        fn child(nr: libc::c_long, args: [usize; 6]) -> Calling {
+            extern "C" fn handler(_: libc::c_int) {}
+            // SAFETY: a new page, shared with the child, which is left mapped.
+            // The child makes system calls only, as a child of a process of
+            // several threads may, and never returns.
+            unsafe {
+                let (prot, flags) = (libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED | libc::MAP_ANONYMOUS);
+                let page = libc::mmap(std::ptr::null_mut(), 4096, prot, flags, -1, 0);
+                assert_ne!(page, libc::MAP_FAILED);
+                let returned = &*(page as *const std::sync::atomic::AtomicI64);
+                let pid = libc::fork();
+                assert!(pid >= 0, "fork: {}", io::Error::last_os_error());
+                if pid == 0 {
+                    libc::signal(libc::SIGUSR1, handler as *const () as usize);
+                    let [a, b, c, d, e, f] = args;
+                    let r = match libc::syscall(nr, a, b, c, d, e, f) {
+                        -1 => -i64::from(*libc::__errno_location()),
+                        r => r,
+                    };
+                    returned.store(r, std::sync::atomic::Ordering::SeqCst);
+                    loop {
+                        libc::pause();
+                    }
+                }
+                let child = Child(pid as u32);
+                until("the child waits", || thread_state(child.0, child.0) == Some('S'));
+                Calling { child, returned }
+            }
+        }
+
+        /// Stops the child for a moment, `meanwhile` run while it is stopped, and
+        /// returns what the call has returned a little later.
+        fn stopped(&self, meanwhile: impl Fn()) -> i64 {
+            let stopped = Stopped::all(self.child.0, Duration::from_secs(2)).expect("stopping the child");
+            meanwhile();
+            drop(stopped);
+            std::thread::sleep(Duration::from_millis(20));
+            self.returned.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// The kernel ends some waits with EINTR when their thread is stopped, which
+    /// a program without signal handlers has no reason to expect. They go on
+    /// after a stop as if there had been none.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_wait_goes_on_after_a_stop() {
+        let mut event = [0u8; 16];
+        let set = 1u64 << (libc::SIGUSR2 - 1);
+        // SAFETY: new descriptors, which the test's process closes as it ends.
+        let (epoll, sockets) = unsafe {
+            let mut two = [0; 2];
+            assert_eq!(libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, two.as_mut_ptr()), 0);
+            let limit = libc::timeval { tv_sec: 60, tv_usec: 0 };
+            let (at, len) = ((&raw const limit).cast(), size_of_val(&limit) as libc::socklen_t);
+            assert_eq!(libc::setsockopt(two[0], libc::SOL_SOCKET, libc::SO_RCVTIMEO, at, len), 0);
+            (libc::epoll_create1(libc::EPOLL_CLOEXEC), two)
+        };
+        let to = event.as_mut_ptr() as usize;
+        let calls = [
+            ("epoll_wait", libc::SYS_epoll_wait, [epoll as usize, to, 1, -1isize as usize, 0, 0]),
+            ("epoll_wait for a minute", libc::SYS_epoll_wait, [epoll as usize, to, 1, 60_000, 0, 0]),
+            ("rt_sigtimedwait", libc::SYS_rt_sigtimedwait, [&raw const set as usize, 0, 0, 8, 0, 0]),
+            ("read of a socket with a time limit", libc::SYS_read, [sockets[0] as usize, to, 1, 0, 0, 0]),
+        ];
+        for (what, nr, args) in calls {
+            let calling = Calling::child(nr, args);
+            assert_eq!([(); 2].map(|()| calling.stopped(|| ())), [0; 2], "{what} returned after a stop");
+        }
+    }
+
+    /// A signal with a handler ends such a wait, as it does without memlive, also
+    /// if it comes while the thread is stopped.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_handler_ends_a_wait_after_a_stop() {
+        let mut event = [0u8; 16];
+        // SAFETY: a new descriptor, which the test's process closes as it ends.
+        let epoll = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) } as usize;
+        let calling =
+            Calling::child(libc::SYS_epoll_wait, [epoll, event.as_mut_ptr() as usize, 1, -1isize as usize, 0, 0]);
+        // SAFETY: a signal to the test's own child, which has a handler for it.
+        let signal = || assert_eq!(unsafe { libc::kill(calling.child.0 as libc::pid_t, libc::SIGUSR1) }, 0);
+        assert_eq!(calling.stopped(signal), -i64::from(libc::EINTR));
     }
 
     /// A thread that does not stop in time, here one waiting for its own

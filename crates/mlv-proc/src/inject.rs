@@ -491,7 +491,7 @@ impl Thread {
             _lock: lock,
         };
         thread.wait_stop(limit)?;
-        thread.saved = regs::get(tid).with_context(|| format!("cannot read the registers of thread {tid}"))?;
+        thread.saved = regs::own(tid).with_context(|| format!("cannot read the registers of thread {tid}"))?;
         // Asked again with the thread held: had the process ended before it
         // was stopped, it may be another process's, let go at once as
         // `thread` is dropped.
@@ -680,12 +680,14 @@ impl Thread {
                 Stop::Job => return Err(JobStopped.into()),
                 // A signal on its way to the thread: delivered, as it would
                 // have been without memlive; the thread goes on to the
-                // stop.
-                // SAFETY: the thread is in a ptrace stop.
-                Stop::Signal(signal) => unsafe {
-                    libc::ptrace(libc::PTRACE_CONT, self.tid as libc::pid_t, 0, signal as libc::c_long)
-                },
-            };
+                // stop. The kernel stops a traced thread also for a signal that
+                // the program ignores, and that ends no call without memlive.
+                Stop::Signal(signal) => {
+                    regs::own(self.tid);
+                    // SAFETY: the thread is in a ptrace stop.
+                    unsafe { libc::ptrace(libc::PTRACE_CONT, self.tid as libc::pid_t, 0, signal as libc::c_long) };
+                }
+            }
         }
     }
 
@@ -1137,7 +1139,7 @@ impl Thread {
             if self.interrupt().is_err() {
                 return false;
             }
-            match regs::get(self.tid) {
+            match regs::own(self.tid) {
                 Some(now) if !on_way(regs::pc(&now)) => return true,
                 Some(_) if Instant::now() < deadline => {}
                 _ => return false,
@@ -1168,6 +1170,14 @@ mod regs {
         // SAFETY: the thread is stopped under our ptrace; a valid out-parameter.
         let ok = unsafe { libc::ptrace(libc::PTRACE_GETREGS, tid as libc::pid_t, 0, &mut r as *mut Regs) } == 0;
         ok.then_some(r)
+    }
+
+    /// The registers of a thread stopped in the program's own code. A system
+    /// call that the stop ended is made again once the thread goes on.
+    pub fn own(tid: u32) -> Option<Regs> {
+        let mut r = get(tid)?;
+        crate::interrupted::make_again(tid, &mut r);
+        Some(r)
     }
 
     pub fn set(tid: u32, r: &Regs) -> bool {
@@ -1417,6 +1427,11 @@ mod regs {
             libc::ptrace(libc::PTRACE_GETREGSET, tid as libc::pid_t, libc::NT_PRSTATUS, &mut iov as *mut libc::iovec)
         } == 0;
         ok.then_some(r)
+    }
+
+    /// The registers of a thread stopped in the program's own code.
+    pub fn own(tid: u32) -> Option<Regs> {
+        get(tid)
     }
 
     pub fn set(tid: u32, r: &Regs) -> bool {

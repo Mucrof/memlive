@@ -17,6 +17,8 @@ pub mod exit_copy;
 pub mod heapwalk;
 pub mod idle;
 pub mod inject;
+#[cfg(target_arch = "x86_64")]
+mod interrupted;
 pub mod launch;
 pub mod mapped;
 pub mod memory;

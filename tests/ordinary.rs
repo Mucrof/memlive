@@ -456,6 +456,96 @@ fn a_program_with_a_limit_of_the_size_of_files() {
     assert!(!memlive.status.success() && said.contains("ulimit -f"), "{said}");
 }
 
+// ----- waits ---------------------------------------------------------------------
+
+/// Threads that each wait for something that does not come, in calls that the
+/// kernel ends with EINTR when their thread is stopped. Like many programs
+/// without signal handlers, this one takes that for a failure, and ends.
+#[cfg(target_arch = "x86_64")]
+const WAITS: &str = r#"
+#define _GNU_SOURCE
+#include <errno.h>
+#include <linux/aio_abi.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/time.h>
+#include <unistd.h>
+static struct epoll_event event;
+static char byte;
+static sigset_t set;
+static int a_socket(void) {
+    int two[2];
+    struct timeval limit = {60, 0};
+    socketpair(AF_UNIX, SOCK_STREAM, 0, two);
+    setsockopt(two[0], SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit);
+    return two[0];
+}
+static aio_context_t a_context(void) {
+    aio_context_t c = 0;
+    syscall(SYS_io_setup, 8, &c);
+    return c;
+}
+static struct io_event io;
+#define WAIT(name, call)                                                 \
+    static void *wait_##name(void *arg) {                                \
+        long r = (long)(call);                                           \
+        fprintf(stderr, #name " returned %ld: %s\n", r, strerror(errno)); \
+        _exit(3);                                                        \
+        return arg;                                                      \
+    }
+WAIT(epoll_wait, epoll_wait(epoll_create1(0), &event, 1, -1))
+WAIT(epoll_wait_for_a_minute, epoll_wait(epoll_create1(0), &event, 1, 60000))
+WAIT(epoll_pwait, epoll_pwait(epoll_create1(0), &event, 1, -1, &set))
+WAIT(sigwaitinfo, sigwaitinfo(&set, NULL))
+WAIT(io_getevents, syscall(SYS_io_getevents, a_context(), 1, 1, &io, NULL))
+WAIT(recv, recv(a_socket(), &byte, 1, 0))
+WAIT(read, read(a_socket(), &byte, 1))
+int main(void) {
+    void *(*waits[])(void *) = {wait_epoll_wait, wait_epoll_wait_for_a_minute, wait_epoll_pwait, wait_sigwaitinfo,
+                                wait_io_getevents, wait_recv, wait_read};
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR2);
+    pthread_sigmask(SIG_BLOCK, &set, NULL);
+    for (size_t i = 0; i < sizeof waits / sizeof *waits; i++) {
+        pthread_t t;
+        pthread_create(&t, NULL, waits[i], NULL);
+    }
+    usleep(100000);
+    puts("ready");
+    fflush(stdout);
+    getchar();
+    for (int i = 0; i < 100; i++) {
+        void *volatile p = malloc(100);
+        free(p);
+        usleep(2000);
+    }
+    puts("done");
+    return 0;
+}
+"#;
+
+/// memlive stops the threads of a program when it attaches, and once the program
+/// ends, to look for leaks. Their waits go on afterwards. On aarch64 the kernel
+/// offers no way to have them made again.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn the_waits_of_a_program_go_on() {
+    let dir = Dir::new("waits");
+    let source = dir.file("waits.c", WAITS);
+    if !dir.build("gcc", &["-O1", "-pthread", "-o", "waits", &source]) {
+        return skip(Need::Gcc, "gcc could not build the program");
+    }
+    let did = same(&dir, &EVERY_WAY, &[&dir.path("waits")]);
+    assert_eq!((did.output.as_str(), did.errors.as_str(), did.status), ("ready\ndone\n", "", 0));
+    same_attached(&dir, &[&dir.path("waits")]);
+}
+
 // ----- errno ---------------------------------------------------------------------
 
 /// A program that looks at errno after each call of free, and after each call
