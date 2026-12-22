@@ -343,7 +343,7 @@ unsafe extern "C" fn each_object(info: *mut libc::dl_phdr_info, size: usize, dat
 /// Finds the rule at the address `at`.
 unsafe fn find(at: u64) -> Rule {
     let mut s = Search { at, rule: Rule::Outside, loads: 0 };
-    libc::dl_iterate_phdr(Some(each_object), &mut s as *mut Search as *mut c_void);
+    crate::object::each(each_object, &mut s as *mut Search as *mut c_void);
     // The first rule found has nothing to forget: emptying the table then
     // would only touch all its pages.
     let before = LOADS.swap(s.loads, Ordering::Relaxed);

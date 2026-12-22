@@ -1410,21 +1410,21 @@ fn an_agent_left_behind_in_a_time_namespace_stops_by_itself() {
 const VECTORS: &str = r#"
 #define _GNU_SOURCE
 #include <dlfcn.h>
-#include <link.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <time.h>
-static int (*real_iterate)(int (*)(struct dl_phdr_info *, size_t, void *), void *);
+#include <unistd.h>
+static long (*real_sysconf)(int);
 static volatile unsigned long calls, flag_set;
 /* Exported, it takes the place of the C library's for the agent: the
    agent's calls into the program reach it on the thread they are made in,
    with the direction flag they run with. */
-int dl_iterate_phdr(int (*cb)(struct dl_phdr_info *, size_t, void *), void *data) {
+long sysconf(int name) {
     unsigned long f;
     __asm__ volatile("pushfq\n\tpopq %0" : "=r"(f));
     calls++;
     if (f & 0x400) flag_set++;
-    return real_iterate(cb, data);
+    return real_sysconf(name);
 }
 static uint8_t want[512] __attribute__((aligned(64)));
 static uint8_t seen[512] __attribute__((aligned(64)));
@@ -1505,8 +1505,8 @@ int main(void) {
         printf("no AVX\n");
         return 0;
     }
-    real_iterate = dlsym(RTLD_NEXT, "dl_iterate_phdr");
-    if (!real_iterate) return 1;
+    real_sysconf = dlsym(RTLD_NEXT, "sysconf");
+    if (!real_sysconf) return 1;
     for (int i = 0; i < 512; i++) want[i] = (uint8_t)(0x80 | (i * 37));
     printf("ready\n");
     fflush(stdout);
@@ -1534,10 +1534,10 @@ int main(void) {
 /// those registers and end with `vzeroupper`, which clears the upper half of
 /// every `ymm` register: the signal frame the thread leaves the stub through
 /// puts them back with the flag, not the general registers alone. The agent
-/// calls `dl_iterate_phdr` as it loads and detaches, which the program
-/// exports a function of its own for, which looks at the flag. The program
-/// finds its registers unchanged after the load and after the detach, and
-/// its function was called, never with the flag set.
+/// calls `sysconf` as it loads and detaches. The program exports a function of
+/// its own by that name, which looks at the flag. The program finds its
+/// registers unchanged after the load and after the detach, and its function
+/// was called, never with the flag set.
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn values_in_vector_registers_survive_an_injection() {
@@ -1556,7 +1556,7 @@ fn values_in_vector_registers_survive_an_injection() {
     }
     assert_eq!(first, "ready", "the program could not start");
     // The next `n` reports of the loop that holds the values: the calls of
-    // the program's `dl_iterate_phdr` in the last.
+    // the program's `sysconf` in the last.
     let kept = |n: usize, after: &str| {
         let mut calls = 0;
         for _ in 0..n {
@@ -1566,18 +1566,18 @@ fn values_in_vector_registers_survive_an_injection() {
         }
         calls
     };
-    assert_eq!(kept(1, "before the injection"), 0, "the program's dl_iterate_phdr was called before the agent");
+    assert_eq!(kept(1, "before the injection"), 0, "the program's sysconf was called before the agent");
     let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent");
     let (tx, rx) = mlv_core::pipeline();
     let reader = agent.start(pid, tx, mlv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
     let loaded = kept(2, "when the agent was loaded");
-    assert!(loaded > 0, "the agent did not call the program's dl_iterate_phdr: the flag was not looked at");
+    assert!(loaded > 0, "the agent did not call the program's sysconf: the flag was not looked at");
     // Detaching makes calls in the thread again. No longer read: the
     // reader's last sends fail at once.
     drop(rx);
     drop(reader);
     let detached = kept(2, "when the agent was detached");
-    assert!(detached > loaded, "the detach did not call the program's dl_iterate_phdr");
+    assert!(detached > loaded, "the detach did not call the program's sysconf");
     assert!(runs(pid), "the program ended");
 }
 

@@ -512,7 +512,10 @@ pub(super) fn prepare_launch(
         Some(_) if mlv_trace::defines_malloc(&path.to_string_lossy()) => {
             Some("the program has its own malloc, which the loader uses instead of a preloaded one".into())
         }
-        Some(_) => None,
+        Some(_) => objects
+            .iter()
+            .find_map(|(_, p)| mlv_trace::sanitizer(&p.to_string_lossy()))
+            .map(|name| format!("the program was built with {name}, which does not work with a preloaded library")),
     };
     // Allocators linked into the program, which its code calls directly
     // (Rust's allocator crates): the agent sees none of their calls, so as root

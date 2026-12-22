@@ -16,9 +16,10 @@
 //! reports what the agent costs the program.
 
 use std::collections::HashSet;
-use std::ffi::CStr;
+use std::ffi::{CStr, OsString};
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
@@ -30,9 +31,9 @@ use mlv_core::heap::FastMap;
 use mlv_core::leaks::ExitScan;
 use mlv_core::{Body, Collector, Event, Layer, Layers, Loss, Message, Source};
 use mlv_ebpf_common::agent::{
-    DETACHED, ENV_FD, FLAG_DROP_WHEN_FULL, FLAG_FOLLOW_FORKS, FLAG_FREE_STACKS, FLAG_TRACE_MAPPINGS, FLAG_UNWIND,
-    HEADER_BYTES, Header, Layout, MAGIC, MAX_FRAMES, RECORD_HEADER_BYTES, RING_BROKEN, RING_FREE, RING_HEADER_BYTES,
-    RING_RETIRED, RecordHeader, RingHeader, SILENT, SILENT_NS, VERSION,
+    ASAN_OPTION, DETACHED, ENV_FD, FLAG_DROP_WHEN_FULL, FLAG_FOLLOW_FORKS, FLAG_FREE_STACKS, FLAG_TRACE_MAPPINGS,
+    FLAG_UNWIND, HEADER_BYTES, Header, Layout, MAGIC, MAX_FRAMES, RECORD_HEADER_BYTES, RING_BROKEN, RING_FREE,
+    RING_HEADER_BYTES, RING_RETIRED, RecordHeader, RingHeader, SILENT, SILENT_NS, VERSION,
 };
 use mlv_ebpf_common::{Record, kind};
 
@@ -434,22 +435,29 @@ impl Agent {
     /// Environment variables for the program: the library in LD_PRELOAD
     /// (before any the user set) and the rings' descriptor. The library is
     /// named through /proc/self/fd, which in the program is its inherited
-    /// copy of the descriptor.
+    /// copy of the descriptor. And [`ASAN_OPTION`], after the options of the
+    /// user's.
     ///
     /// For working on the agent, MEMLIVE_AGENT_LIBRARY names a library file
     /// to use instead: profilers can read its symbols, which they cannot
     /// from a memory file.
-    pub fn env(&self) -> Vec<(String, String)> {
-        let mut preload = match std::env::var("MEMLIVE_AGENT_LIBRARY") {
-            Ok(path) if !path.is_empty() => path,
-            _ => format!("/proc/self/fd/{}", self.library.as_raw_fd()),
+    pub fn env(&self) -> Vec<(&'static str, OsString)> {
+        let theirs = |name| std::env::var_os(name).filter(|v| !v.as_bytes().trim_ascii().is_empty());
+        let mut preload = match theirs("MEMLIVE_AGENT_LIBRARY") {
+            Some(path) => path,
+            None => format!("/proc/self/fd/{}", self.library.as_raw_fd()).into(),
         };
-        if let Ok(user) = std::env::var("LD_PRELOAD")
-            && !user.trim().is_empty()
-        {
-            preload = format!("{preload}:{user}");
+        if let Some(user) = theirs("LD_PRELOAD") {
+            preload.push(":");
+            preload.push(user);
         }
-        vec![("LD_PRELOAD".into(), preload), (ENV_FD.into(), self.rings.as_raw_fd().to_string())]
+        let mut options = theirs("ASAN_OPTIONS").unwrap_or_default();
+        if !options.is_empty() {
+            options.push(":");
+        }
+        options.push(ASAN_OPTION);
+        let rings = self.rings.as_raw_fd().to_string();
+        vec![("LD_PRELOAD", preload), (ENV_FD, rings.into()), ("ASAN_OPTIONS", options)]
     }
 
     /// Descriptors the program must inherit (they are close-on-exec in

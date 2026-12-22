@@ -57,6 +57,8 @@ pub fn look_up() -> bool {
     match STATE.compare_exchange(UNKNOWN, LOOKING, Ordering::AcqRel, Ordering::Acquire) {
         Ok(_) => {
             let _errno = crate::KeepErrno::new();
+            // SAFETY: as `dlsym` below, which the loader is not busy for.
+            unsafe { crate::object::init() };
             for (slot, name) in NEXT.iter().zip(NAMES) {
                 // SAFETY: a valid name; RTLD_NEXT from a function of this library.
                 slot.store(unsafe { libc::dlsym(libc::RTLD_NEXT, name.as_ptr()) } as usize, Ordering::Relaxed);
@@ -81,6 +83,8 @@ pub fn look_up() -> bool {
 /// library's even for a program with a malloc of its own. Called before the
 /// program's calls can reach the agent.
 pub fn look_up_in_program() {
+    // SAFETY: the loader is not busy in this thread, which loads the agent.
+    unsafe { crate::object::init() };
     for (slot, name) in NEXT.iter().zip(NAMES) {
         // SAFETY: a valid name, looked up in the program's global scope.
         slot.store(unsafe { crate::got::definition(name) }, Ordering::Relaxed);

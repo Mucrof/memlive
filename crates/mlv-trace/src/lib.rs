@@ -671,6 +671,26 @@ fn holds(mut from: impl std::io::Read, needles: &[&[u8]]) -> std::io::Result<Vec
 pub fn is_malloc_library(path: &str) -> bool {
     let file = path.rsplit('/').next().unwrap_or("");
     ["libjemalloc.so", "libtcmalloc.so", "libtcmalloc_minimal.so", "libmimalloc.so"].iter().any(|l| file.starts_with(l))
+        || sanitizer(path).is_some()
+}
+
+/// The sanitizer whose runtime the library at `path` is, if it is one: the
+/// checks that gcc and clang build into a program with `-fsanitize=`. The
+/// runtime has a malloc of its own, and the program starts it before
+/// everything else, the C library included. AddressSanitizer's ends the program
+/// if another library was loaded before it.
+pub fn sanitizer(path: &str) -> Option<&'static str> {
+    const NAMES: [(&str, &str); 4] = [
+        ("asan", "AddressSanitizer"),
+        ("hwasan", "HWAddressSanitizer"),
+        ("lsan", "LeakSanitizer"),
+        ("tsan", "ThreadSanitizer"),
+    ];
+    let file = path.rsplit('/').next().unwrap_or("");
+    // gcc's is libasan.so.8, clang's libclang_rt.asan-x86_64.so.
+    let name = file.strip_prefix("libclang_rt.").or_else(|| file.strip_prefix("lib"))?;
+    let is = |short: &str| name.strip_prefix(short).is_some_and(|rest| rest.starts_with(['.', '-']));
+    NAMES.iter().find(|(short, _)| is(short)).map(|(_, name)| *name)
 }
 
 /// The C library `pid` uses, as a path that reaches it from our mount
@@ -2721,6 +2741,10 @@ mod tests {
         assert!(is_malloc_library("/usr/lib/x86_64-linux-gnu/libjemalloc.so.2"));
         assert!(is_malloc_library("/usr/lib/libtcmalloc_minimal.so.4"));
         assert!(is_malloc_library("/opt/lib/libmimalloc.so.3.2"));
+        assert_eq!(sanitizer("/usr/lib/x86_64-linux-gnu/libasan.so.8"), Some("AddressSanitizer"));
+        assert_eq!(sanitizer("/usr/lib/clang/21/lib/linux/libclang_rt.tsan-x86_64.so"), Some("ThreadSanitizer"));
+        assert!(is_malloc_library("/usr/lib/x86_64-linux-gnu/liblsan.so.0"));
+        assert_eq!(sanitizer("/usr/lib/x86_64-linux-gnu/libubsan.so.1"), None, "it has no malloc");
         assert!(!is_malloc_library("/usr/lib/x86_64-linux-gnu/libc.so.6"));
         assert!(!is_malloc_library("/usr/lib/libmalloc-helper.so"));
     }

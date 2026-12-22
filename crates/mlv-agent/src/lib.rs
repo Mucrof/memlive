@@ -50,6 +50,7 @@ mod cxx;
 mod exit;
 mod got;
 mod next;
+mod object;
 mod reach;
 mod unwind;
 

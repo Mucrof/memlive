@@ -61,6 +61,10 @@
 use core::ffi::{CStr, c_char, c_int, c_void};
 use core::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
+use mlv_ebpf_common::agent::ASAN_OPTION;
+
+use crate::object;
+
 /// The functions taken over besides the C++ operators, by name.
 const NAMES: [&CStr; 15] = [
     c"malloc",
@@ -165,7 +169,7 @@ unsafe fn locked(f: &mut dyn FnMut(u64)) {
         1
     }
     let mut f = f;
-    libc::dl_iterate_phdr(Some(first), &mut f as *mut &mut dyn FnMut(u64) as *mut c_void);
+    object::each(first, &mut f as *mut &mut dyn FnMut(u64) as *mut c_void);
 }
 
 /// How many times [`settled`] tries before it gives up.
@@ -265,7 +269,7 @@ pub unsafe fn detach() -> usize {
                 write(at as *mut usize, SYM_OLD[k].load(Ordering::Relaxed), Some(SYM_PROT[k].load(Ordering::Relaxed)));
         }
         SYMS.store(0, Ordering::Relaxed);
-        libc::dl_iterate_phdr(Some(restore_object), &mut restored as *mut usize as *mut c_void);
+        object::each(restore_object, &mut restored as *mut usize as *mut c_void);
         for fd in [&RINGS_FD, &LIB_FD] {
             let f = fd.swap(-1, Ordering::Relaxed);
             if f >= 0 {
@@ -282,7 +286,7 @@ unsafe fn patch() -> usize {
     let mut pass = Pass::default();
     settled(&mut || {
         if ATTACHED.load(Ordering::Acquire) != 0 {
-            libc::dl_iterate_phdr(Some(patch_object), &mut pass as *mut Pass as *mut c_void);
+            object::each(patch_object, &mut pass as *mut Pass as *mut c_void);
             // Every object was visited: the slots it left are all those
             // sealed now, and all those bound to another definition.
             SKIPPED_SLOTS.store(pass.skipped, Ordering::Relaxed);
@@ -330,19 +334,20 @@ unsafe extern "C" {
 /// larger one is passed on as it is (the program executed then runs
 /// without the agent, and memlive says so).
 const MAX_ENV: usize = 1024;
-/// Room for the two variables, the program's own LD_PRELOAD included.
+/// Room for the three variables, with what the program has in them itself.
 const MAX_TEXT: usize = 2048;
 
 /// `envp` with `LD_PRELOAD` naming the agent's library first and
-/// `MEMLIVE_AGENT_FD` its rings, built in `out` and `text`, on the caller's
-/// stack: an exec may come from a child of vfork, which must not allocate.
-unsafe fn with_agent(envp: Argv, out: &mut [*const c_char; MAX_ENV + 3], text: &mut [u8; MAX_TEXT]) -> Argv {
+/// `MEMLIVE_AGENT_FD` its rings, and with [`ASAN_OPTION`] among the program's
+/// `ASAN_OPTIONS`, built in `out` and `text`, on the caller's stack: an exec may
+/// come from a child of vfork, which must not allocate.
+unsafe fn with_agent(envp: Argv, out: &mut [*const c_char; MAX_ENV + 4], text: &mut [u8; MAX_TEXT]) -> Argv {
     let (rings, lib) = (RINGS_FD.load(Ordering::Relaxed), LIB_FD.load(Ordering::Relaxed));
     if envp.is_null() || rings < 0 || lib < 0 {
         return envp;
     }
     let mut n = 0;
-    let mut theirs: &[u8] = b"";
+    let (mut theirs, mut options): (&[u8], &[u8]) = (b"", b"");
     let mut i = 0;
     loop {
         let e = *envp.add(i);
@@ -355,6 +360,10 @@ unsafe fn with_agent(envp: Argv, out: &mut [*const c_char; MAX_ENV + 3], text: &
             theirs = v;
             continue;
         }
+        if let Some(v) = entry.strip_prefix(b"ASAN_OPTIONS=") {
+            options = v;
+            continue;
+        }
         if entry.starts_with(b"MEMLIVE_AGENT_FD=") {
             continue;
         }
@@ -364,7 +373,7 @@ unsafe fn with_agent(envp: Argv, out: &mut [*const c_char; MAX_ENV + 3], text: &
         out[n] = e;
         n += 1;
     }
-    let (fd, end) = {
+    let (fd, asan, end) = {
         let mut w = Writer { buf: text, at: 0 };
         w.bytes(b"LD_PRELOAD=/proc/self/fd/");
         w.number(lib as u64);
@@ -377,14 +386,23 @@ unsafe fn with_agent(envp: Argv, out: &mut [*const c_char; MAX_ENV + 3], text: &
         w.bytes(b"MEMLIVE_AGENT_FD=");
         w.number(rings as u64);
         w.bytes(b"\0");
-        (fd, w.at)
+        let asan = w.at;
+        w.bytes(b"ASAN_OPTIONS=");
+        if !options.is_empty() {
+            w.bytes(options);
+            w.bytes(b":");
+        }
+        w.bytes(ASAN_OPTION.as_bytes());
+        w.bytes(b"\0");
+        (fd, asan, w.at)
     };
     if end > MAX_TEXT {
         return envp;
     }
     out[n] = text.as_ptr().cast();
     out[n + 1] = text.as_ptr().add(fd).cast();
-    out[n + 2] = core::ptr::null();
+    out[n + 2] = text.as_ptr().add(asan).cast();
+    out[n + 3] = core::ptr::null();
     out.as_ptr()
 }
 
@@ -435,7 +453,7 @@ unsafe extern "C" fn execve_hook(path: *const c_char, argv: Argv, envp: Argv) ->
     if !carrying() {
         return real(path, argv, envp);
     }
-    let mut out = [core::ptr::null(); MAX_ENV + 3];
+    let mut out = [core::ptr::null(); MAX_ENV + 4];
     let mut text = [0u8; MAX_TEXT];
     let env = with_agent(envp, &mut out, &mut text);
     real(path, argv, env)
@@ -452,7 +470,7 @@ unsafe extern "C" fn execvpe_hook(file: *const c_char, argv: Argv, envp: Argv) -
     if !carrying() {
         return real(file, argv, envp);
     }
-    let mut out = [core::ptr::null(); MAX_ENV + 3];
+    let mut out = [core::ptr::null(); MAX_ENV + 4];
     let mut text = [0u8; MAX_TEXT];
     let env = with_agent(envp, &mut out, &mut text);
     real(file, argv, env)
@@ -539,8 +557,14 @@ unsafe fn dynamic_section(info: &libc::dl_phdr_info) -> Option<Dynamic> {
             _ => {}
         }
     }
+    read_section(base, dynamic?, relocated, relro)
+}
+
+/// Reads the dynamic section at `at` of the object that is loaded at `base`.
+/// `relocated` says whether the addresses in it are absolute already.
+unsafe fn read_section(base: usize, at: usize, relocated: bool, relro: (usize, usize)) -> Option<Dynamic> {
     let mut d = Dynamic { base, symtab: 0, strtab: 0, gnu_hash: 0, jmprel: 0, jmpsz: 0, rela: 0, relasz: 0, relro };
-    let mut e = dynamic? as *const Dyn;
+    let mut e = at as *const Dyn;
     while (*e).d_tag != DT_NULL {
         let v = (*e).d_un as usize;
         let at = if relocated || v == 0 { v } else { base + v };
@@ -643,7 +667,7 @@ unsafe fn bind(name: &[u8]) {
         return;
     }
     let mut want = Wanted { name, ours, real };
-    libc::dl_iterate_phdr(Some(bind_object), &mut want as *mut Wanted as *mut c_void);
+    object::each(bind_object, &mut want as *mut Wanted as *mut c_void);
 }
 
 /// The loaded segment of the object `info` describes that holds the address
@@ -727,6 +751,20 @@ unsafe fn each_symbol(d: &Dynamic, name: &[u8], mut f: impl FnMut(*mut libc::Elf
     }
 }
 
+/// The address of `name` in the library that is loaded at `base`, with its
+/// dynamic section at `section`; 0 if the library does not define it.
+pub(crate) unsafe fn defined_at(base: usize, section: usize, name: &CStr) -> usize {
+    let mut at = 0;
+    if let Some(d) = read_section(base, section, true, (0, 0)).filter(|d| d.gnu_hash != 0) {
+        each_symbol(&d, name.to_bytes(), |sym| {
+            if (*sym).st_shndx != SHN_UNDEF {
+                at = base + (*sym).st_value as usize;
+            }
+        });
+    }
+    at
+}
+
 /// Where the program's calls of `name` end up: the definition the dynamic
 /// loader's lookup in the program finds (`dlsym` with `RTLD_DEFAULT`), or,
 /// when that is an executable's canonical PLT entry, the first other
@@ -777,7 +815,7 @@ unsafe fn defines(addr: usize, name: &[u8]) -> bool {
     let mut look = Look { addr, name, found: false };
     // Called back by `dl_iterate_phdr` already: the loader's lock of its
     // list is recursive, and no other is taken.
-    libc::dl_iterate_phdr(Some(visit), &mut look as *mut Look as *mut c_void);
+    object::each(visit, &mut look as *mut Look as *mut c_void);
     look.found
 }
 
@@ -803,7 +841,7 @@ unsafe fn plt_entry(addr: usize, name: &[u8]) -> bool {
         look.stub as c_int
     }
     let mut look = Look { addr, name, stub: false };
-    libc::dl_iterate_phdr(Some(visit), &mut look as *mut Look as *mut c_void);
+    object::each(visit, &mut look as *mut Look as *mut c_void);
     look.stub
 }
 
@@ -838,7 +876,7 @@ pub(crate) unsafe fn first_definitions<const N: usize>(names: &[&CStr; N]) -> [u
         find.found.iter().all(Option::is_some) as c_int
     }
     let mut find = Find { names, found: [None; N] };
-    libc::dl_iterate_phdr(Some(visit::<N>), &mut find as *mut Find<N> as *mut c_void);
+    object::each(visit::<N>, &mut find as *mut Find<N> as *mut c_void);
     find.found.map(|f| f.unwrap_or(0))
 }
 
@@ -873,7 +911,7 @@ pub(crate) unsafe fn withdraw<const N: usize>(names: &[&CStr; N], which: impl Fn
         1
     }
     let mut own = Own { names, symbols: [core::ptr::null_mut(); N], prot: 0 };
-    libc::dl_iterate_phdr(Some(visit::<N>), &mut own as *mut Own<N> as *mut c_void);
+    object::each(visit::<N>, &mut own as *mut Own<N> as *mut c_void);
     let symbols = || own.symbols.iter().enumerate().filter(|&(i, s)| !s.is_null() && which(i)).map(|(_, &s)| s);
     let (Some(first), Some(last)) = (symbols().min(), symbols().max()) else { return };
     // One change of protection for all of them: the table is a page or two.
@@ -968,7 +1006,7 @@ pub(crate) unsafe fn loader_code() -> (usize, usize) {
         0
     }
     let mut code = (0usize, 0usize);
-    libc::dl_iterate_phdr(Some(visit), &mut code as *mut (usize, usize) as *mut c_void);
+    object::each(visit, &mut code as *mut (usize, usize) as *mut c_void);
     code
 }
 

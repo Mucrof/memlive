@@ -355,6 +355,45 @@ fn a_python_program_ends_in_an_exception() {
     assert!(did.errors.ends_with("KeyError: 'b'\n"), "{}", did.errors);
 }
 
+// ----- sanitizers ----------------------------------------------------------------
+
+/// The checks that gcc builds into a program with `-fsanitize=` come with a
+/// malloc of their own, and AddressSanitizer ends a program that loads another
+/// library first, as a preloaded agent is. memlive starts such a program without
+/// its agent, and says why. As root it traces the allocations all the same. A
+/// program that a shell starts finds the agent in its environment, and runs too.
+#[test]
+fn programs_built_with_a_sanitizer() {
+    let dir = Dir::new("sanitizer");
+    let source = dir.file("allocates.c", ALLOCATES);
+    if !dir.build("gcc", &["-O1", "-o", "allocates", &source]) {
+        return skip(Need::Gcc, "gcc could not build the program");
+    }
+    for sanitizer in ["address", "leak", "thread"] {
+        let (option, name) = (format!("-fsanitize={sanitizer}"), format!("with-{sanitizer}"));
+        if !dir.build("gcc", &["-O1", &option, "-o", &name, &source]) {
+            skip_part(Need::Gcc, format!("gcc could not build the program with {option}"));
+            continue;
+        }
+        let did = same(&dir, &EVERY_WAY, &[&dir.path(&name)]);
+        assert_eq!((did.output.as_str(), did.errors.as_str(), did.status), ("ready\ndone\n", "", 5));
+        // Without a shell in between, whose libraries memlive would look at.
+        let mut cmd = Command::new(MEMLIVE);
+        cmd.args(["record", "-o", &dir.path(&format!("{name}.mlvr")), "--", &dir.path(&name)]);
+        let memlive = cmd.stdin(Stdio::null()).output().unwrap();
+        let said = String::from_utf8_lossy(&memlive.stderr);
+        assert_eq!(ended_with(&said), 5, "{sanitizer}: {said}");
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            // Those of the program's loop, and some that its start and its end make.
+            let frees = said.split_once(" frees").and_then(|(before, _)| before.rsplit(' ').next()?.parse().ok());
+            assert!(frees.is_some_and(|n: u32| (1000..1500).contains(&n)), "{sanitizer}: {said}");
+        } else {
+            assert!(said.contains("allocations are not traced: the program was built with"), "{sanitizer}: {said}");
+        }
+    }
+}
+
 // ----- stacks and limits of the program's own ------------------------------------
 
 /// A program that calls a function on a stack that it made, with a guard page on

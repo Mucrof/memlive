@@ -612,6 +612,12 @@ pub mod agent {
     /// Environment variable that gives the agent the memory file's descriptor.
     pub const ENV_FD: &str = "MEMLIVE_AGENT_FD";
 
+    /// Option for AddressSanitizer, in ASAN_OPTIONS. The runtime that it links
+    /// into a program ends that program if another library was loaded first, as
+    /// the agent is in every program that the target starts. With this option it
+    /// goes on.
+    pub const ASAN_OPTION: &str = "verify_asan_link_order=0";
+
     /// Bit in [`Header::flags`]: when a ring is full, drop the record (and
     /// count it) instead of waiting for memlive to make room.
     pub const FLAG_DROP_WHEN_FULL: u32 = 1;

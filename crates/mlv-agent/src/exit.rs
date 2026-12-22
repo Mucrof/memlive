@@ -200,7 +200,7 @@ unsafe fn caller_of_exit() -> Option<Caller> {
         // A return address is the instruction after the call, which may
         // belong to the next function: the call itself is one byte earlier.
         let mut s = Step { at: frame.pc - u64::from(returned), from: Some(&frame), object: None, to: Next::Unknown };
-        libc::dl_iterate_phdr(Some(each_object), &mut s as *mut Step as *mut c_void);
+        crate::object::each(each_object, &mut s as *mut Step as *mut c_void);
         let exits = s.object.is_some()
             && (s.object == agent || s.object == libc || *loader.get_or_insert(s.object) == s.object);
         let to = s.to;
@@ -220,7 +220,7 @@ unsafe fn caller_of_exit() -> Option<Caller> {
 /// The start of the loaded object that holds `at`.
 unsafe fn object_of(at: u64) -> Option<u64> {
     let mut s = Step { at, from: None, object: None, to: Next::Unknown };
-    libc::dl_iterate_phdr(Some(each_object), &mut s as *mut Step as *mut c_void);
+    crate::object::each(each_object, &mut s as *mut Step as *mut c_void);
     s.object
 }
 

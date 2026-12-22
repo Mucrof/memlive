@@ -802,6 +802,12 @@ program alone that was stopped with SIGSTOP or Ctrl-Z. Loading the agent takes a
 uses one thread of the program. If memlive is killed in the first millisecond of that, the
 thread stays stopped forever. With `--alloc-via uprobes`, memlive stops no thread at all.
 
+**Programs built with a sanitizer** (`-fsanitize=address`, `leak` or `thread`) have a malloc
+of their own, and AddressSanitizer refuses to run if another library was loaded first. So
+memlive starts them without the agent. As root, it traces their allocations with uprobes. If
+such a program is started by the program that you trace, it runs, but its allocations are not
+traced.
+
 Each time memlive stops a program, the system calls that its threads wait in go on afterwards.
 A wait with a time limit, such as `epoll_wait` with a timeout, starts again with all of its
 time. A program that writes a lot of data to a pipe or a socket at once can learn that only a part
