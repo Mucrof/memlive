@@ -77,6 +77,59 @@ fn replay_starts_at_the_end_and_moves_through_time() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// `,` and `.` go from one thing that the program did to the next, past what
+/// memlive measured in between, and say what was undone or done: with the size
+/// that the program asked for, and with names that came after the call stack.
+#[test]
+fn a_step_says_what_the_program_did() {
+    let path = temp("steps");
+    let at = |ms: u64| SEC + ms * 1_000_000;
+    let by = |ms: u64, body| Event { ts_ns: at(ms), tid: 7, src: Source::Agent, body };
+    let measured = |ms: u64| Event::new(at(ms), Source::ProcPoll, Body::Counters(Box::default()));
+    let mapped = |start: u64| Event::new(at(2), Source::ProcPoll, Body::map(vma(start, start + 0x8000)));
+    let events = vec![
+        by(0, Body::HeapTraced { from_start: true }),
+        by(0, Body::ThreadStart { tid: 7, name: "steps".into() }),
+        measured(1),
+        mapped(0x10000),
+        mapped(0x40000),
+        measured(10),
+        by(20, Body::Stack { id: 1, frames: vec![0x11000, 0x12000], cut: false }),
+        by(20, Body::StackNames { id: 1, names: vec!["make_node".into(), "main".into()] }),
+        by(30, Body::Alloc { addr: 0x10100, size: 48, stack: 1 }),
+        measured(40),
+        by(50, Body::Free { addr: 0x10100, size: Some(56), stack: 1 }),
+        measured(60),
+        by(70, Body::ThreadExit { tid: 7 }),
+        measured(80),
+    ];
+    record(&path, &events);
+    let mut app = App::new(TargetSummary::default()).replaying(Player::new(Reader::open(&path).unwrap()));
+    let said = |app: &mut App, c: char| {
+        app.handle_key(key(c));
+        app.status().unwrap_or_default().to_string()
+    };
+    let allocated = "thread 7 (steps) allocated 48 bytes at 0x10100 in make_node";
+    let freed = "thread 7 (steps) freed 48 bytes at 0x10100 in make_node. It was allocated in make_node";
+    assert_eq!(said(&mut app, ','), "before event 13: thread 7 (steps) ended");
+    assert_eq!(said(&mut app, ','), format!("before event 11: {freed}"));
+    assert_eq!(app.view().heap().len(), 1, "the block is live again");
+    assert_eq!(said(&mut app, ','), format!("before event 9: {allocated}"));
+    assert_eq!(app.view().heap().len(), 0);
+    let start = "this is the start of the recording. Nothing is known from before it";
+    assert_eq!(said(&mut app, ','), start);
+    assert_eq!(app.view().vma_count(), 2, "a moment without the program is not shown");
+    assert_eq!(said(&mut app, '.'), format!("after event 9: {allocated}"));
+    assert_eq!(said(&mut app, '.'), format!("after event 11: {freed}"));
+    assert_eq!(app.view().heap().len(), 0);
+    assert_eq!(said(&mut app, '.'), "after event 13: thread 7 (steps) ended");
+    let end = "this is the end of the recording. Nothing happened after it";
+    assert_eq!([said(&mut app, '.'), said(&mut app, '.')], [end, end]);
+    assert_eq!(app.playhead(), at(80));
+    assert_eq!(said(&mut app, '^'), "", "it said so of the moment before");
+    std::fs::remove_file(&path).unwrap();
+}
+
 /// A recording that lacks events says so wherever the replay stands: at their
 /// place in the log, in the header until the next snapshot, which was made with
 /// them, and at the recording's end in what was lost.

@@ -448,7 +448,7 @@ the cells in every row.
 | Key | |
 |---|---|
 | space | pause, or play |
-| `,` `.` | go back or forward by one event |
+| `,` `.` | step back or forward by one event of the program, and say what it was. Steps pass over what memlive itself recorded, such as its measurements |
 | `<` `>` | go back or forward by one second |
 | `(` `)` | play at half or double the speed |
 | `^` `$` | go to the start of the recording, or to its end (in a live session: back to live) |

@@ -2,6 +2,7 @@
 //! recording), the playhead, seeking and speed, marks, the watched cell,
 //! and the keys of the full-screen timeline.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,8 +12,9 @@ use mlv_format::Player;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::app::{App, BIG_STEP, Tab};
+use crate::describe::{code_behind, describe, is_programs, repeats};
 use crate::heap_end::HeapEnd;
-use crate::history::{Mark, Mode, Moment, Sample, Watch, describe};
+use crate::history::{Mark, Mode, Moment, Sample, Watch};
 use crate::timeview::Columns;
 
 impl App {
@@ -189,7 +191,7 @@ impl App {
                 // Before it started, this program shows nothing, and it has to
                 // stay there: the moment is the other one's.
                 if self.playhead() != t {
-                    self.move_player(|p| p.seek_time(t));
+                    self.move_player(|p, _| p.seek_time(t));
                 }
             }
             _ => {}
@@ -289,7 +291,7 @@ impl App {
             // The end of every recording sharing the clock: this one's
             // final state once it ended.
             let end = self.shared_end;
-            self.seek(|p| {
+            self.seek(|p, _| {
                 let last = p.total_events();
                 p.seek_index(last)?;
                 if end > p.playhead() { p.seek_time(end) } else { Ok(()) }
@@ -306,7 +308,7 @@ impl App {
     /// [`Player::first_shown`]).
     pub(super) fn go_start(&mut self) {
         if self.enter_history() {
-            self.seek(|p| p.seek_index(0));
+            self.seek(|p, _| p.seek_index(0));
             self.say_if_forgotten(0);
         }
     }
@@ -329,21 +331,24 @@ impl App {
 
     /// Goes to a moment of this program, as [`App::move_player`] does. Where that
     /// is before the first one that shows the program, that one is shown.
-    fn seek(&mut self, f: impl FnOnce(&mut Player) -> anyhow::Result<()>) -> bool {
-        self.move_player(|p| f(p).and_then(|()| p.skip_blank_start()))
+    fn seek(&mut self, f: impl FnOnce(&mut Player, &Model) -> anyhow::Result<()>) -> bool {
+        // The status line speaks of the moment shown until now.
+        self.clear_status();
+        self.move_player(|p, live| f(p, live).and_then(|()| p.skip_blank_start()))
     }
 
     /// Runs a player operation, on the recording as it is now, and reports
-    /// errors. Returns whether the moment shown was no longer in the recording
+    /// errors. It is given the present too, which has the names of most call
+    /// stacks. Returns whether the moment shown was no longer in the recording
     /// (the rewind buffer keeps its latest part once it reached its size limit),
     /// so that the operation went on from the earliest moment it holds.
-    fn move_player(&mut self, f: impl FnOnce(&mut Player) -> anyhow::Result<()>) -> bool {
+    fn move_player(&mut self, f: impl FnOnce(&mut Player, &Model) -> anyhow::Result<()>) -> bool {
         let Some(p) = self.player.as_mut() else { return false };
         // The moment shown jumps: what changed before it is not known.
         self.flashes.clear();
         p.refresh();
         let forgotten = p.position() < p.earliest_index();
-        let moved = f(p);
+        let moved = f(p, &self.live);
         if !self.replay {
             p.name_stacks_from(self.live.heap().stack_table());
         }
@@ -381,6 +386,8 @@ impl App {
         }
     }
 
+    /// `,` and `.`: the moment before the last event of the program, or after the
+    /// next one, and what that event was.
     pub(super) fn step(&mut self, forward: bool) {
         if !self.enter_history() {
             return;
@@ -388,15 +395,20 @@ impl App {
         if let Mode::History { playing, .. } = &mut self.mode {
             *playing = false;
         }
-        let jumped = self.seek(|p| if forward { p.step_forward().map(|_| ()) } else { p.step_back().map(|_| ()) });
-        let pos = self.player.as_ref().map_or(0, |p| p.position());
-        let last = self.view().event_log().back().map(describe).unwrap_or_default();
-        let note = if jumped {
-            " (the rewind buffer dropped the moment you were at, so this is the oldest one it has)"
-        } else {
-            ""
-        };
-        self.set_status(format!("event {pos}: {last}{note}"));
+        let mut said = String::new();
+        let replay = self.replay;
+        let jumped = self.seek(|p, live| {
+            said = step(p, live, forward, replay)?;
+            Ok(())
+        });
+        if said.is_empty() {
+            // It could not be read, and that is said.
+            return;
+        }
+        if jumped {
+            said.push_str(" (the rewind buffer dropped the moment you were at, so this is the oldest one it has)");
+        }
+        self.set_status(said);
     }
 
     pub(super) fn scrub(&mut self, seconds: f64) {
@@ -404,7 +416,7 @@ impl App {
             return;
         }
         let t = self.playhead().saturating_add_signed((seconds * 1e9) as i64);
-        self.seek(|p| p.seek_time(t));
+        self.seek(|p, _| p.seek_time(t));
         self.say_if_forgotten(t);
     }
 
@@ -455,7 +467,7 @@ impl App {
             return;
         };
         if self.enter_history() {
-            self.seek(|p| p.seek_time(t));
+            self.seek(|p, _| p.seek_time(t));
             self.say_mark(t, &what);
         }
     }
@@ -602,7 +614,7 @@ impl App {
         if let Mode::History { playing, .. } = &mut self.mode {
             *playing = false;
         }
-        self.seek(|p| p.seek_time(t));
+        self.seek(|p, _| p.seek_time(t));
         if let Some(v) = self.time_view.as_mut() {
             v.cursor = None;
         }
@@ -629,16 +641,22 @@ impl App {
         let mut watch = self.watch.take();
         let mut hit = None;
         let mut flashes = self.grid.flashes.then_some(&mut self.flashes);
+        // What an event does to the watched cell is told from the model that it
+        // is about to be applied to: that one still has the block it frees.
+        let (watched, told) = (watch.clone(), RefCell::new(String::new()));
         let before = |model: &Model, e: &Event| {
             if let Some(f) = flashes.as_mut() {
                 f.observe(model, e);
+            }
+            if watched.as_ref().is_some_and(|w| w.touches(e)) {
+                *told.borrow_mut() = describe(e, model, &|stack| code_behind(e, stack, &[&self.live, model]));
             }
         };
         let result = player.advance_to_with(target, before, |model, e| {
             if let Some(w) = watch.as_mut()
                 && w.check(model, e)
             {
-                hit = Some(describe(e));
+                hit = Some(told.take());
                 return true;
             }
             false
@@ -675,4 +693,54 @@ impl App {
         self.name_shown();
         true
     }
+}
+
+/// Moves `player` to before the last event of the program, or to after the next
+/// one (`forward`), and says what that event was. Those that only say what
+/// memlive measured are passed on the way (see [`is_programs`]).
+fn step(player: &mut Player, live: &Model, forward: bool, replay: bool) -> anyhow::Result<String> {
+    let first = player.first_shown()?;
+    let at_end = match (forward, replay) {
+        (true, true) => "this is the end of the recording. Nothing happened after it",
+        (true, false) => "nothing has happened since ($: back to live)",
+        (false, _) if first > 0 && player.earliest_index() == first => {
+            "this is the oldest moment in the rewind buffer. Everything before it was dropped"
+        }
+        (false, _) => "this is the start of the recording. Nothing is known from before it",
+    };
+    if player.snapshots_only() {
+        let moved = if forward { player.step_forward()? } else { player.step_back()? };
+        let (at, of) = player.snapshot().unwrap_or_default();
+        return Ok(if moved { format!("snapshot {at} of {of}") } else { format!("snapshot {at} of {of}: {at_end}") });
+    }
+    let mut from = player.position();
+    loop {
+        let found = match forward {
+            true => player.next_where(from, is_programs)?,
+            false => player.last_where(first, from, is_programs)?,
+        };
+        let Some((at, e)) = found else {
+            let end = if forward { player.total_events() } else { first };
+            player.step_to(end)?;
+            return Ok(at_end.to_string());
+        };
+        player.step_to(at)?;
+        if repeats(&e, player.model()) {
+            from = if forward { at + 1 } else { at };
+            continue;
+        }
+        let what = tell(player, live, at, &e)?;
+        if forward {
+            player.step_to(at + 1)?;
+        }
+        return Ok(format!("{} event {}: {what}", if forward { "after" } else { "before" }, at + 1));
+    }
+}
+
+/// What `e`, the event at index `at`, did. `player` is moved to the moment before
+/// it, whose model knows the most about it (see [`describe`]).
+pub(super) fn tell(player: &mut Player, live: &Model, at: u64, e: &Event) -> anyhow::Result<String> {
+    player.step_to(at)?;
+    let models = [live, player.model()];
+    Ok(describe(e, player.model(), &|stack| code_behind(e, stack, &models)))
 }

@@ -14,8 +14,9 @@ use mlv_core::units::{counted, format_size};
 use mlv_core::walk::{DOES_NOT_FIT, WalkBound};
 use mlv_format::biography::{self, Biography};
 
+use crate::app::playback::tell;
 use crate::app::{App, HEX_ROW_BYTES, Tab};
-use crate::history::{Mode, describe};
+use crate::history::Mode;
 
 /// An address range's biography, being read from the recording or read.
 pub struct BiographyView {
@@ -498,13 +499,14 @@ impl App {
             return;
         }
         let Some(player) = self.player.as_mut() else { return };
-        match player.seek_index(index + 1) {
-            Ok(()) => {
+        let what = player.seek_index(index).and_then(|()| tell(player, &self.live, index, &e));
+        match what.and_then(|what| player.seek_index(index + 1).map(|()| what)) {
+            Ok(what) => {
                 self.mode = Mode::History { playing: false, speed: 1.0 };
                 self.name_shown();
                 self.show_map();
                 let t = self.timeline.rel(e.ts_ns);
-                self.set_status(format!("at +{t:.3}s, just after: {} (5: back to the history)", describe(&e)));
+                self.set_status(format!("at +{t:.3}s, just after: {what} (5: back to the history)"));
             }
             Err(err) => self.set_status(format!("could not read the recording: {err:#}")),
         }

@@ -16,7 +16,7 @@ use std::sync::mpsc::Sender;
 use mlv_core::heap::FastMap;
 use mlv_core::site::SiteRule;
 use mlv_core::stacks::NameId;
-use mlv_core::{Body, Event, Gap, Model, Source};
+use mlv_core::{Body, Event, Model, Source};
 use mlv_format::{Player, RecordingStats};
 
 /// What the interface shows.
@@ -850,26 +850,6 @@ pub fn cell_signature(model: &Model, addr: u64, len: u64) -> u64 {
     h.finish()
 }
 
-/// One-line description of an event, for status messages.
-pub fn describe(e: &Event) -> String {
-    match &e.body {
-        Body::Map { vma: v, .. } => format!("mapped {:#x}-{:#x} {} {}", v.start, v.end, v.perms, v.display_name()),
-        Body::Unmap { start, len, .. } => format!("unmapped {:#x}-{:#x}", start, start.saturating_add(*len)),
-        Body::PageRuns { .. } => "pages were moved into or out of RAM".to_string(),
-        Body::Mark { label } => format!("mark {label}"),
-        Body::Fork { child, name } => format!("started child process {child} ({name})"),
-        Body::Exec { name } => format!("executed {name}"),
-        Body::Alloc { addr, size, .. } => format!("thread {} allocated {size} bytes at {addr:#x}", e.tid),
-        Body::Free { addr, .. } => format!("thread {} freed the block at {addr:#x}", e.tid),
-        Body::Realloc { old, new, size, .. } => {
-            format!("thread {} reallocated {old:#x} to {size} bytes at {new:#x}", e.tid)
-        }
-        Body::ExitScan(scan) => scan.describe(),
-        Body::Gap { events, .. } => format!("{} missing from the recording", Gap::count_of(*events)),
-        other => format!("{other:?}").chars().take(60).collect(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1255,7 +1235,7 @@ struct Timeline
         ] {
             let e = ev(ts, body);
             model.apply(e.clone());
-            assert!(watch.check(&model, &e), "{} changes the cell", describe(&e));
+            assert!(watch.check(&model, &e), "{:?} changes the cell", e.body);
         }
         assert_eq!(watch.hits, 2);
         // A block elsewhere does not.

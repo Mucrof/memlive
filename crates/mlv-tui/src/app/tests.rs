@@ -1151,3 +1151,30 @@ fn keys_that_do_nothing_say_so() {
         assert_eq!(app.status(), None, "{tab:?}: Alt+U may be the terminal's");
     }
 }
+
+/// What changed the watched cell is told as it happens, with what the model knew
+/// of the block just before.
+#[test]
+fn a_change_of_the_watched_cell_is_told_in_a_sentence() {
+    let mut app = app_with(&[(0x400000, 0x480000, "[heap]")]);
+    fixed_grid(&mut app);
+    app.handle_key(key(KeyCode::Char('w')));
+    let by = |ns, body| Event { ts_ns: ns, tid: 7, src: Source::Agent, body };
+    let mut said = |events: Vec<Event>| {
+        app.clear_status();
+        app.ingest(Message::Events(events));
+        app.status().unwrap_or_default().to_string()
+    };
+    said(vec![
+        by(1, Body::HeapTraced { from_start: true }),
+        by(1, Body::ThreadStart { tid: 7, name: "worker".into() }),
+        by(1, Body::StackNames { id: 1, names: vec!["make_node".into()] }),
+    ]);
+    let allocated = "thread 7 (worker) allocated 48 bytes at 0x400010 in make_node";
+    let alloc = |ns, addr| by(ns, Body::Alloc { addr, size: 48, stack: 1 });
+    assert_eq!(said(vec![alloc(2, 0x400010)]), format!("the watched cell changed: {allocated}"));
+    assert_eq!(said(vec![alloc(3, 0x440000)]), "", "another cell");
+    let freed = "thread 7 (worker) freed 48 bytes at 0x400010. It was allocated in make_node";
+    let free = by(4, Body::Free { addr: 0x400010, size: Some(56), stack: mlv_core::heap::NO_STACK });
+    assert_eq!(said(vec![free]), format!("the watched cell changed: {freed}"));
+}

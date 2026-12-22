@@ -43,7 +43,9 @@ pub const SCENARIO: Scenario = Scenario {
             hint: "make_report was using 60 MiB, allocated 1 MiB at a time. Press `,` to step back by one event. The \
                    message above will say what that event was.",
             view: View::Past(Some(Tab::Sites)),
-            ends: Ends::Done(|app| app.status().is_some_and(|s| s.starts_with("event "))),
+            ends: Ends::Done(|app| {
+                app.status().is_some_and(|s| s.starts_with("before event ") || s.starts_with("after event "))
+            }),
         },
         Step {
             hint: "You can keep stepping back to watch the memory shrink. Press `$` to return to the present. The \

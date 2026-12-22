@@ -423,6 +423,38 @@ fn stepping_back_far_lands_on_every_position_exactly() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// A step can pass over events: the one asked for is found from any position, in
+/// both directions, while the model stays where it is, and the step to it lands
+/// where a replay from the start would.
+#[test]
+fn a_step_reaches_the_next_event_that_is_wanted() {
+    let events = session(9_000, 5);
+    let path = temp_path("steps");
+    write(&path, &events);
+    let mut player = Player::new(Reader::open(&path).unwrap());
+    let wanted = |e: &Event| matches!(e.body, Body::Mark { .. });
+    let marks: Vec<u64> = (0..events.len()).filter(|&i| wanted(&events[i])).map(|i| i as u64).collect();
+    assert!(marks.len() > 3, "{marks:?}");
+    for from in [0, 1, 4_001, 8_999, 9_000] {
+        player.seek_index(from).unwrap();
+        let next = player.next_where(from, wanted).unwrap();
+        assert_eq!(next.as_ref().map(|(at, _)| *at), marks.iter().copied().find(|&at| at >= from), "after {from}");
+        assert!(next.is_none_or(|(at, e)| e.ts_ns == events[at as usize].ts_ns));
+        let last = player.last_where(0, from, wanted).unwrap().map(|(at, _)| at);
+        assert_eq!(last, marks.iter().copied().rev().find(|&at| at < from), "before {from}");
+        assert_eq!(player.position(), from, "looking moved the model");
+        assert!(player.last_where(from, from, |_| true).unwrap().is_none(), "nothing lies in between");
+    }
+    // Back far and near, forward, to where it is, and past the end.
+    for to in [8_990, 8_989, 8_000, 3_999, 4_500, 4_500, 0, 20_000] {
+        player.step_to(to).unwrap();
+        let at = to.min(9_000);
+        assert_eq!(player.position(), at);
+        assert_eq!(fingerprint(player.model()), reference(&events, at as usize), "position {at}");
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
 /// The first position with something to show is after the first look at the
 /// program's mappings, all of it. Going there leaves a later position alone.
 #[test]

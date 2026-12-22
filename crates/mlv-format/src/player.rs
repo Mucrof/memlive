@@ -512,7 +512,13 @@ impl Player {
         if self.position() <= self.earliest_index() {
             return Ok(false);
         }
-        let Some(target) = self.position().checked_sub(1) else { return Ok(false) };
+        self.step_back_to(self.position() - 1)?;
+        Ok(true)
+    }
+
+    /// Moves back to position `target`, keeping copies of the model for the
+    /// next steps back (see [`Player::step_back`]).
+    fn step_back_to(&mut self, target: u64) -> Result<()> {
         let mut stepping = self.stepping.take().unwrap_or_default();
         let anchor = stepping.anchor.as_ref().filter(|(m, _, _)| {
             let at = m.events_applied();
@@ -555,7 +561,60 @@ impl Player {
             None => self.time_range().map_or(0, |(t, _)| t),
         };
         self.stepping = Some(stepping);
-        Ok(true)
+        Ok(())
+    }
+
+    /// The index of the first event from index `from` on that is `wanted`, and
+    /// the event. The model stays where it is.
+    pub fn next_where(&mut self, from: u64, wanted: impl Fn(&Event) -> bool) -> Result<Option<(u64, Event)>> {
+        let mut at = from.max(self.earliest_index());
+        while let Some(e) = self.event_ref(at)? {
+            if wanted(e) {
+                return Ok(Some((at, e.clone())));
+            }
+            at += 1;
+        }
+        Ok(None)
+    }
+
+    /// The index of the last event before index `until`, but not before `from`,
+    /// that is `wanted`, and the event. The model stays where it is.
+    pub fn last_where(
+        &mut self,
+        from: u64,
+        until: u64,
+        wanted: impl Fn(&Event) -> bool,
+    ) -> Result<Option<(u64, Event)>> {
+        let from = from.max(self.earliest_index());
+        for at in (from..until).rev() {
+            match self.event_ref(at)? {
+                Some(e) if wanted(e) => return Ok(Some((at, e.clone()))),
+                Some(_) => {}
+                None => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Moves to position `target` in a step, which the next step may go on from:
+    /// back as [`Player::step_back`] does, or forward.
+    pub fn step_to(&mut self, target: u64) -> Result<()> {
+        if target == self.position() {
+            return Ok(());
+        }
+        if target < self.position() {
+            return self.step_back_to(target.max(self.earliest_index()));
+        }
+        self.stepping = None;
+        self.run(u64::MAX, |_, pos| pos >= target, |_, _| {}, |_, _| false)?;
+        Ok(())
+    }
+
+    /// Which snapshot is shown and how many there are, in a recording of
+    /// snapshots only.
+    pub fn snapshot(&self) -> Option<(usize, usize)> {
+        let at = self.keyframes().position(|k| Some(k.offset) == self.base).filter(|_| self.snapshots_only())?;
+        Some((at + 1, self.keyframes.len()))
     }
 
     /// The first position that shows the program's memory. A recording begins a

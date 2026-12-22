@@ -381,7 +381,7 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         Line::raw(""),
         section("Time (memlive records a rewind buffer as it runs; `memlive replay FILE` opens a recording)"),
         key("space", "Pause, to look at the past. Press it again to play from there."),
-        key(",  .", "Step back or forward by one event."),
+        key(",  .", "Step back or forward to the last or next thing that the program did, and say what it was."),
         key("<  >", "Step back or forward by one second."),
         key("(  )", "Play at half or double the speed."),
         key("^  $", "Go to the start of the recording, or to its end. In a live session, $ returns to live."),

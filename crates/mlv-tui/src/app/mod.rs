@@ -32,10 +32,11 @@ use mlv_core::{Body, Event, Message, Model};
 use mlv_format::Player;
 
 use crate::coreview::CoreView;
+use crate::describe::{code_behind, describe};
 use crate::eventfilter::EventFilter;
 use crate::flashes::Flashes;
 use crate::heapview::{self, Baseline, SiteSort, Solo};
-use crate::history::{Mode, RecordingInfo, Sample, Timeline, Watch, describe};
+use crate::history::{Mode, RecordingInfo, Sample, Timeline, Watch};
 use crate::legend::LegendMemory;
 use crate::lists::Lists;
 use crate::palette::{ColorMode, KeyedHues, detect_truecolor};
@@ -854,6 +855,11 @@ impl App {
                     if asked {
                         self.heap_asks.before(e.ts_ns, self.live.heap());
                     }
+                    // A change of the watched cell, told while the model still
+                    // has the block that is freed.
+                    let watched = self.watch.as_ref().filter(|w| self.following() && w.touches(&e));
+                    let change =
+                        watched.map(|_| describe(&e, &self.live, &|stack| code_behind(&e, stack, &[&self.live])));
                     self.live.apply_ref(&e);
                     // What the model draws from a heap walk, the parts it
                     // left out, is said as the warnings that come as
@@ -898,12 +904,11 @@ impl App {
                     // While following the present, a change to the watched
                     // cell is announced; playback of the past stops on it
                     // instead (see `tick`).
-                    if self.following()
+                    if let Some(change) = change
                         && let Some(w) = self.watch.as_mut()
                         && w.check(&self.live, &e)
                     {
-                        let msg = format!("the watched cell changed: {}", describe(&e));
-                        self.set_status(msg);
+                        self.set_status(format!("the watched cell changed: {change}"));
                     }
                 }
                 if names {

@@ -165,7 +165,7 @@ are: unmapped memory, reserved memory, or memory that memlive uses itself.
 | `+` `-`, `0`, `Z` | zoom in and out; show everything; fit the mapping under the cursor |
 | `g` | go to an address, a mapping, a function or a variable |
 | `c` `C`, `o` | color the map by something else (kind, permissions, page state, writes, site, thread, age…); turn shades on or off |
-| space, `,` `.`, `<` `>` | pause; step by one event; step by one second |
+| space, `,` `.`, `<` `>` | pause; step by one event of the program; step by one second |
 | `$`, `m` `'` | back to live; set a mark, go to the next mark |
 | `i` `I` | next or previous heap block in the cell, with the call stack that allocated it |
 | `W`, `R`, `p` | walk the heap; look for leaks; find what points here |
