@@ -6,24 +6,16 @@
 //! mlv-testbed (`tests/leaks.rs`).
 #![cfg(feature = "collect")]
 
-use std::fs::File;
-use std::io::{Read, Write};
-use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use mlv_core::leaks::Outcome;
+use mlv_testkit::terminal::Terminal;
 use mlv_testkit::{Need, skip};
 
 const MEMLIVE: &str = env!("CARGO_BIN_EXE_memlive");
-
-/// Held while a test makes its terminal and starts memlive in it: openpty
-/// makes its descriptors without close-on-exec, and a program another test
-/// starts meanwhile would keep a copy.
-static SPAWNING: Mutex<()> = Mutex::new(());
 
 /// A program that keeps a block and loses three, and ends a little later: by
 /// itself, or with an argument once it gets SIGTERM, which it handles if the
@@ -87,93 +79,21 @@ impl Drop for Dir {
     }
 }
 
-/// memlive in a terminal of its own, ended when dropped.
-struct Session {
-    memlive: Child,
-    terminal: File,
-    seen: String,
+/// memlive in a terminal of its own.
+fn start(args: &[&str]) -> Terminal {
+    let mut cmd = Command::new(MEMLIVE);
+    cmd.env("MEMLIVE_GRAPHICS", "off").env("TERM", "xterm-256color").args(args);
+    Terminal::start(&mut cmd, (160, 40), Duration::from_secs(30))
 }
 
-impl Drop for Session {
-    fn drop(&mut self) {
-        let _ = self.memlive.kill();
-        let _ = self.memlive.wait();
-    }
-}
-
-impl Session {
-    fn start(args: &[&str]) -> Session {
-        let spawning = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
-        let (mut master, mut slave) = (0, 0);
-        let size = libc::winsize { ws_row: 40, ws_col: 160, ws_xpixel: 0, ws_ypixel: 0 };
-        // SAFETY: valid out-pointers; the descriptors are owned below.
-        let (terminal, slave) = unsafe {
-            assert_eq!(libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), &size), 0);
-            libc::fcntl(master, libc::F_SETFL, libc::O_NONBLOCK);
-            libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
-            libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC);
-            (File::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
-        };
-        let mut cmd = Command::new(MEMLIVE);
-        cmd.env("MEMLIVE_GRAPHICS", "off").env("TERM", "xterm-256color").args(args);
-        cmd.stdin(slave.try_clone().unwrap()).stdout(slave.try_clone().unwrap()).stderr(slave);
-        let memlive = cmd.spawn().expect("starting memlive");
-        drop(spawning);
-        Session { memlive, terminal, seen: String::new() }
-    }
-
-    fn read(&mut self) {
-        let mut buf = [0u8; 65536];
-        while let Ok(n) = self.terminal.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-            self.seen.push_str(&String::from_utf8_lossy(&buf[..n]));
-        }
-    }
-
-    /// Reads the terminal until it has shown `text`.
-    fn until(&mut self, text: &str) {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !plain(&self.seen).contains(text) {
-            assert!(Instant::now() < deadline, "never saw {text:?}: {}", plain(&self.seen));
-            std::thread::sleep(Duration::from_millis(20));
-            self.read();
-        }
-    }
-
-    /// Presses `q`, and returns what memlive printed once it had given the
-    /// terminal back.
-    fn quit(mut self) -> String {
-        self.terminal.write_all(b"q").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let status = loop {
-            self.read();
-            if let Some(status) = self.memlive.try_wait().unwrap() {
-                break status;
-            }
-            assert!(Instant::now() < deadline, "memlive did not end");
-            std::thread::sleep(Duration::from_millis(20));
-        };
-        self.read();
-        assert!(status.success(), "{status}: {}", plain(&self.seen));
-        let (_, after) = self.seen.rsplit_once("\x1b[?1049l").expect("the interface gave the terminal back");
-        after.replace('\r', "")
-    }
-}
-
-/// `text` without the escape sequences that move the cursor and color it.
-fn plain(text: &str) -> String {
-    let mut out = String::new();
-    let mut rest = text.chars();
-    while let Some(c) = rest.next() {
-        if c != '\x1b' {
-            out.push(c);
-        } else if rest.next() == Some('[') {
-            let _ = rest.find(|c| ('@'..='~').contains(c));
-        }
-    }
-    out
+/// Presses `q`, and returns what memlive printed once it had given the terminal
+/// back.
+fn quit(mut session: Terminal) -> String {
+    session.write(b"q");
+    session.ends();
+    let written = String::from_utf8_lossy(&session.written);
+    let (_, after) = written.rsplit_once("\x1b[?1049l").expect("the interface gave the terminal back");
+    after.replace('\r', "")
 }
 
 /// The report's lines, from its heading on, with the pid left out.
@@ -222,16 +142,15 @@ fn the_interface_reports_what_leaked_once_the_user_quits() {
     let dir = Dir::new("run");
     let Some(program) = dir.program() else { return };
     let recording = dir.0.join("r.mlvr");
-    let mut session =
-        Session::start(&["run", "--record", recording.to_str().unwrap(), "--", program.to_str().unwrap()]);
-    session.until("2.9 KiB in 3 blocks leaked");
-    session.terminal.write_all(b"3").unwrap();
-    session.until("leaked: scan at the exit");
-    let lines = expect_leaks(&session.quit());
+    let mut session = start(&["run", "--record", recording.to_str().unwrap(), "--", program.to_str().unwrap()]);
+    session.until_text("2.9 KiB in 3 blocks leaked");
+    session.write(b"3");
+    session.until_text("leaked: scan at the exit");
+    let lines = expect_leaks(&quit(session));
     assert_eq!(recorded(&recording), (3000, 3));
-    let mut replay = Session::start(&["replay", recording.to_str().unwrap()]);
-    replay.until("REPLAY");
-    assert_eq!(expect_leaks(&replay.quit()), lines, "the replay says the same");
+    let mut replay = start(&["replay", recording.to_str().unwrap()]);
+    replay.until_text("REPLAY");
+    assert_eq!(expect_leaks(&quit(replay)), lines, "the replay says the same");
 }
 
 /// Quitting ends the program memlive started, and the report says what its
@@ -242,10 +161,10 @@ fn quitting_ends_the_program_and_reports_it() {
     let dir = Dir::new("quit");
     let Some(program) = dir.program() else { return };
     for how in ["handles", "dies"] {
-        let mut session = Session::start(&["run", "--", program.to_str().unwrap(), how]);
-        session.terminal.write_all(b"3").unwrap();
-        session.until("keeps");
-        let printed = session.quit();
+        let mut session = start(&["run", "--", program.to_str().unwrap(), how]);
+        session.write(b"3");
+        session.until_text("keeps");
+        let printed = quit(session);
         if how == "handles" {
             expect_leaks(&printed);
             continue;
@@ -286,8 +205,12 @@ fn a_viewer_reports_what_serve_found() {
         assert!(Instant::now() < deadline, "serve never listened");
         std::thread::sleep(Duration::from_millis(20));
     }
-    let mut viewer = Session::start(&["view", "--record", recording.to_str().unwrap(), socket.to_str().unwrap()]);
-    viewer.until("2.9 KiB in 3 blocks leaked");
-    expect_leaks(&viewer.quit());
+    let mut viewer = start(&["view", "--record", recording.to_str().unwrap(), socket.to_str().unwrap()]);
+    viewer.write(b"3");
+    viewer.until_text("leaked: scan at the exit");
+    // The names of the sites can come later.
+    viewer.until_text("forgets");
+    viewer.until_text("keeps");
+    expect_leaks(&quit(viewer));
     assert_eq!(recorded(&recording), (3000, 3));
 }

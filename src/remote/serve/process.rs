@@ -414,6 +414,10 @@ impl Process {
     /// seen on: its copies and walks are taken out as after its end, and the
     /// viewers are told.
     ///
+    /// What tracing costs, which the tracer tells every second whether or not
+    /// the program still runs, is memlive's own count: it is sent after the
+    /// end too, and never counted as taken out.
+    ///
     /// The names of a stack seen before an end (in `model`, or earlier in
     /// the batch), which the symbolizer gives once it has read the files
     /// mapped, often after the end, are kept: the symbolizer reads by the
@@ -507,6 +511,7 @@ impl Process {
                     false
                 }
                 Body::StackNames { id, .. } if after && why_after == ENDED && named(*id) => true,
+                Body::TracerCost { .. } if after => why_after == ENDED,
                 _ if after => {
                     out.unsent += 1;
                     false
