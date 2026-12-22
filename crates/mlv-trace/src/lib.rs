@@ -75,7 +75,7 @@ use crate::grace::Grace;
 use crate::inherit::InheritedProbes;
 use crate::mapped_array::MappedArray;
 use crate::ring::{Bell, Ring, Waiter};
-use crate::symbols::Symbols;
+use crate::symbols::{Reading, Symbols};
 use crate::translate::{FileInfo, Headers, Translator};
 
 /// Where the events of the target's child processes go when they are
@@ -1633,7 +1633,8 @@ impl Tracer {
         let ebpf_calls = ebpf.take_map("CALLS").context("CALLS map")?;
         let live = HashMap::<_, u64, LiveBlock>::try_from(ebpf.take_map("LIVE").context("LIVE map")?)?;
         // Stacks come with allocations and with changes of the address space.
-        let symbols = Symbols::spawn(pid, cfg.pin.clone(), tx.clone(), mlv_core_clock, Source::Ebpf);
+        let pin = cfg.pin.clone().or_else(|| Pin::new(pid).ok().map(Arc::new));
+        let symbols = Symbols::spawn(pid, pin.clone(), tx.clone(), mlv_core_clock, Source::Ebpf);
         let maps = match mlv_proc::target::read_maps(pid) {
             Ok(MapsRead::Live(vmas)) => vmas,
             _ => Vec::new(),
@@ -1661,8 +1662,8 @@ impl Tracer {
         let fault_streams = streams.clone();
         let follows_forks = streams.is_some();
         let launch_exec = cfg.from_start;
-        let target =
-            Proc { tx: tx.clone(), translator, calls: CallCounts::default(), batch: Vec::new(), symbols: None };
+        let (calls, batch) = (CallCounts::default(), Vec::new());
+        let target = Proc { tx: tx.clone(), pin, translator, calls, batch, symbols: None };
         let exits = exits::Exits::new(cfg.exit.clone());
         let skips = skips::Skips::new(&ebpf);
         let reader = Reader {
@@ -1772,6 +1773,8 @@ impl Drop for Tracer {
 /// so a translator of its own.
 struct Proc {
     tx: SyncSender<Message>,
+    /// None if it was gone already: nothing is read by its pid then.
+    pin: Option<Arc<Pin>>,
     translator: Translator,
     calls: CallCounts,
     /// Its events read so far in this round.
@@ -1803,9 +1806,28 @@ struct Followed {
     unwatch: Vec<u32>,
 }
 
+impl Proc {
+    /// Process `pid` has executed the program that `r` tells of. Its mappings
+    /// are read at once: it can end or execute another program while the
+    /// symbolizer is still busy with the names of the one before.
+    fn started(&mut self, pid: u32, r: &Record) {
+        let reading = Reading::take(pid, self.pin.as_deref());
+        self.translator.program_started(r.ts_ns, translate::exec_identity(&r.args), reading);
+    }
+}
+
 impl Followed {
     fn target(&mut self) -> &mut Proc {
         self.procs.get_mut(&self.pid).expect("the target is always followed")
+    }
+
+    /// Asks the symbolizers for the names of the stacks read, and tells them of
+    /// the programs that started. The kernel side's records come in the order
+    /// they were made, so the stacks go to be named in that order.
+    fn ask_names(&mut self) {
+        for p in self.procs.values_mut() {
+            p.translator.send_names(None);
+        }
     }
 
     /// Sends what each process's batch holds, the target's first, so that
@@ -1814,11 +1836,7 @@ impl Followed {
     /// is gone (its session was closed, or never opened) is no longer
     /// followed.
     fn send(&mut self) -> bool {
-        // The kernel side's records come in the order they were made: the
-        // stacks of each collection go to be named in that order.
-        for p in self.procs.values_mut() {
-            p.translator.send_names(None);
-        }
+        self.ask_names();
         let target = self.target();
         if !target.batch.is_empty() && target.tx.send(Message::Events(std::mem::take(&mut target.batch))).is_err() {
             return false;
@@ -1859,7 +1877,7 @@ impl Followed {
                 self.owners.remove(&r.tgid);
                 self.follow(owner, r.tgid, r.ts_ns, false);
                 if let Some(p) = self.procs.get_mut(&r.tgid) {
-                    p.translator.program_started(r.ts_ns, translate::exec_identity(&a), None);
+                    p.started(r.tgid, r);
                     let name = translate::comm_name([a[2], a[3]]);
                     p.batch.push(Event::new(r.ts_ns, Source::Ebpf, Body::Exec { name }));
                 }
@@ -1870,7 +1888,7 @@ impl Followed {
                 // addresses hold other code.
                 let traced = self.heap_traced;
                 if let Some(p) = self.procs.get_mut(&owner) {
-                    p.translator.program_started(r.ts_ns, translate::exec_identity(&a), None);
+                    p.started(owner, r);
                     if traced {
                         p.batch.push(Event::new(r.ts_ns, Source::Ebpf, Body::HeapTraced { from_start: true }));
                     }
@@ -1881,7 +1899,7 @@ impl Followed {
                 // code too. Its new epoch is marked once the records read
                 // with this one are translated (`after_exec`).
                 if let Some(p) = self.procs.get_mut(&owner) {
-                    p.translator.program_started(r.ts_ns, translate::exec_identity(&a), None);
+                    p.started(owner, r);
                 }
             }
             kind::TASK_EXIT => {
@@ -1906,7 +1924,8 @@ impl Followed {
             self.unwatch(child);
             return;
         };
-        let symbols = Symbols::spawn(child, None, tx.clone(), mlv_core_clock, Source::Ebpf);
+        let pin = Pin::new(child).ok().map(Arc::new);
+        let symbols = Symbols::spawn(child, pin.clone(), tx.clone(), mlv_core_clock, Source::Ebpf);
         let translator = match self.procs.get(&parent) {
             Some(p) if copy => p.translator.fork(ts, Some(symbols.sender()), None, None),
             _ => Translator::new(None, resolve_fd)
@@ -1918,7 +1937,8 @@ impl Followed {
         if !copy && self.heap_traced {
             batch.push(Event::new(ts, Source::Ebpf, Body::HeapTraced { from_start: true }));
         }
-        self.procs.insert(child, Proc { tx, translator, calls: CallCounts::default(), batch, symbols: Some(symbols) });
+        let (calls, symbols) = (CallCounts::default(), Some(symbols));
+        self.procs.insert(child, Proc { tx, pin, translator, calls, batch, symbols });
     }
 
     /// Stops following child `pid`: sends what it has, takes it out of the
@@ -2242,6 +2262,9 @@ impl Reader {
                 }
                 self.stats.records.fetch_add(1, Ordering::Relaxed);
             }
+            // Before anything that takes time: a program that just started can
+            // execute another soon, and its mappings are gone then.
+            self.followed.ask_names();
             for ts in execs {
                 if std::mem::take(&mut self.launch_exec) {
                     let batch = &mut self.target().batch;
@@ -2395,12 +2418,8 @@ impl Reader {
         alive
     }
 
-    /// The target executed a new program. Its allocations are traced from its
-    /// first one, so the heap starts over with nothing unknown, as for a
-    /// launched program; and the C library it maps is compared with the one
-    /// probed, since it may be another. Puts the trampoline page of each
-    /// process followed into `XOL`, for `exception_raised`, once the kernel has
-    /// made it.
+    /// Puts the trampoline page of each process followed into `XOL`, for
+    /// `exception_raised`, once the kernel has made it.
     fn find_trampolines(&mut self) {
         if !self.ebpf.program("exception_raised").is_some_and(|p| p.fd().is_ok()) {
             return;
@@ -2423,6 +2442,10 @@ impl Reader {
         }
     }
 
+    /// The target executed a new program. Its allocations are traced from its
+    /// first one, so the heap starts over with nothing unknown, as for a
+    /// launched program; and the C library it maps is compared with the one
+    /// probed, since it may be another.
     fn after_exec(&mut self, ts: u64) {
         // A new program, a new trampoline page.
         self.trampolines.retain(|&p| p != self.pid);

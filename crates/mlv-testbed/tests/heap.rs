@@ -501,21 +501,22 @@ fn a_program_started_by_another_at_once_starts_an_epoch_of_its_own() {
 }
 
 /// A program started at once by another, with addresses not randomized,
-/// as under a debugger: a first `execs`, once its own stacks are named,
-/// starts a second, which keeps its blocks and starts heap-workers a few
-/// milliseconds after its own start. Each exec record wakes the reader and
-/// says who the program is, so memlive reads the second `execs`'s mappings
-/// while it runs and keeps that reading: the stack of its blocks has its
-/// main named. Its C library's frames are named from a later reading, or
-/// stand as addresses if that reading shows heap-workers, which maps
-/// libstdc++ where `execs` had the C library: never with names of
+/// as under a debugger: a first `execs` starts a second, which keeps its
+/// blocks and starts heap-workers a few milliseconds after its own start.
+/// Each exec record wakes the reader and says who the program is, so memlive
+/// reads the second `execs`'s mappings while it runs and keeps that reading:
+/// the stack of its blocks has its main named. That holds once the first's own
+/// stacks are named, and also while the symbolizer is still busy with them,
+/// which takes some 50 ms. The C library's frames are named from a later
+/// reading, or stand as addresses if that reading shows heap-workers, which
+/// maps libstdc++ where `execs` had the C library: never with names of
 /// heap-workers. A reading taken without that check would name them so,
 /// and one refused for a wrong identity would leave main as an address.
-/// Three launches, since when the reader looks varies.
 #[test]
 fn a_program_started_by_another_at_once_is_named_from_its_own_mappings() {
     use mlv_core::{Body, Message};
     use std::os::unix::process::CommandExt;
+    use std::sync::mpsc::RecvTimeoutError;
     let (Some(execs), Some(heap_workers)) = (built!("MLV_EXECS"), built!("MLV_HEAP_WORKERS")) else { return };
     if !common::is_root() {
         return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
@@ -527,9 +528,9 @@ fn a_program_started_by_another_at_once_is_named_from_its_own_mappings() {
             || ["main", "_start"].contains(&f)
             || f.contains("malloc")
     };
-    for run in 1..=3 {
+    for wait in ["200", "40", "20"] {
         let mut cmd = Command::new(execs);
-        cmd.args(["--wait", "200", execs, heap_workers]).stdin(Stdio::piped()).stdout(Stdio::piped());
+        cmd.args(["--wait", wait, execs, heap_workers]).stdin(Stdio::piped()).stdout(Stdio::piped());
         // SAFETY: personality is a system call, safe between fork and exec,
         // and the closure touches nothing of the parent's.
         unsafe {
@@ -544,18 +545,28 @@ fn a_program_started_by_another_at_once_is_named_from_its_own_mappings() {
         // heap-workers), the blocks of 4243 bytes with theirs, and the names
         // of the stacks.
         let (mut epochs, mut blocks, mut names) = (Vec::new(), Vec::new(), std::collections::HashMap::new());
-        let until = Instant::now() + Duration::from_secs(1);
+        // Read until heap-workers has started, and then for as long as the names
+        // of the second `execs` can take.
+        let mut until = Instant::now() + Duration::from_secs(30);
         while let Some(left) = until.checked_duration_since(Instant::now()) {
-            if let Ok(Message::Events(batch)) = rx.recv_timeout(left) {
-                for e in batch {
-                    match e.body {
-                        Body::Exec { name } => epochs.push((e.ts_ns, name.to_string())),
-                        Body::Alloc { size: 4243, stack, .. } => blocks.push((e.ts_ns, stack)),
-                        Body::StackNames { id, names: n } => {
-                            names.insert(id, n);
+            let batch = match rx.recv_timeout(left) {
+                Ok(Message::Events(batch)) => batch,
+                Ok(_) | Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+            for e in batch {
+                match e.body {
+                    Body::Exec { name } => {
+                        epochs.push((e.ts_ns, name.to_string()));
+                        if epochs.len() == 2 {
+                            until = Instant::now() + Duration::from_secs(2);
                         }
-                        _ => {}
                     }
+                    Body::Alloc { size: 4243, stack, .. } => blocks.push((e.ts_ns, stack)),
+                    Body::StackNames { id, names: n } => {
+                        names.insert(id, n);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -564,19 +575,19 @@ fn a_program_started_by_another_at_once_is_named_from_its_own_mappings() {
         drop(rx);
         drop(tracer);
         let programs: Vec<&str> = epochs.iter().map(|(_, n)| n.as_str()).collect();
-        assert_eq!(programs, ["execs", "heap-workers"], "run {run}: the epochs");
+        assert_eq!(programs, ["execs", "heap-workers"], "after {wait} ms: the epochs");
         let second = epochs[0].0..epochs[1].0;
         let stacks: Vec<_> = blocks.iter().filter(|(ts, _)| second.contains(ts)).map(|(_, s)| *s).collect();
-        assert_eq!(stacks.len(), 100, "run {run}: the blocks of the second execs");
-        let n = names.get(&stacks[0]).unwrap_or_else(|| panic!("run {run}: stack {} was not named", stacks[0]));
-        eprintln!("run {run}: the stack of the second execs' blocks, named {n:?}");
-        assert!(stacks.iter().all(|s| *s == stacks[0]), "run {run}: one stack for the blocks of main");
+        assert_eq!(stacks.len(), 100, "after {wait} ms: the blocks of the second execs");
+        let n = names.get(&stacks[0]).unwrap_or_else(|| panic!("after {wait} ms: stack {} was not named", stacks[0]));
+        eprintln!("after {wait} ms: the stack of the second execs' blocks, named {n:?}");
+        assert!(stacks.iter().all(|s| *s == stacks[0]), "after {wait} ms: one stack for the blocks of main");
         assert_eq!(
             n.first().map(|f| &**f.function()),
             Some("main"),
-            "run {run}: main named from the program's own mappings"
+            "after {wait} ms: main named from the program's own mappings"
         );
-        assert!(n.iter().all(|f| own(f.function())), "run {run}: named from another program's mappings: {n:?}");
+        assert!(n.iter().all(|f| own(f.function())), "after {wait} ms: named from another program's mappings: {n:?}");
     }
 }
 

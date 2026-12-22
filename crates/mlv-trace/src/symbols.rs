@@ -34,11 +34,11 @@
 //!   reading is kept only if it shows the program last started: its
 //!   [`Identity`] (the vDSO's address and the executable) as its start
 //!   said it, or else as the program's first reading showed it.
-//! - The preload agent's reader reads them too, as it takes the record of
-//!   the program's start, and that [`Reading`] comes with the start: a
-//!   program that has ended by the time the symbolizer looks is named from
-//!   it. The agent holds a program at its exit until its reader has taken
-//!   that record.
+//! - The collector's reader reads them too, as it takes the record of the
+//!   program's start, and that [`Reading`] comes with the start: a program
+//!   that is gone by the time the symbolizer looks, which can be busy with the
+//!   names of the one before, is named from it. The agent holds a program at
+//!   its exit until its reader has taken that record.
 //! - A reading that shows another program means that the process has
 //!   executed one, whose start the translator has not passed on yet. The
 //!   stacks of the program before are still to come: they are named from its
