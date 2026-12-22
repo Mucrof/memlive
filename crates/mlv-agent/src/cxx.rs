@@ -4,10 +4,28 @@
 //! whose operators call malloc and free, which the agent records. A malloc
 //! library (jemalloc, mimalloc and the like) defines operators of its own
 //! that do not, so the agent stands in for them too: each operator here is
-//! a trampoline that jumps straight to the next definition when the
-//! program's malloc is the C library's, without a frame of its own (stacks
-//! stay as they were), and otherwise calls [`operator`], which records the
-//! call around the next definition.
+//! a trampoline that calls [`operator`], which records the call around the
+//! next definition.
+//!
+//! # Where the agent does not stand in
+//!
+//! The agent takes its operators out of its symbol table as soon as it knows
+//! the program's malloc ([`look_up`]): all of them when that is the C
+//! library's, and otherwise those that the program has no definition of. The
+//! dynamic loader then passes over the agent. A library that the program opens
+//! later gets the operators that it gets without memlive.
+//!
+//! A C program often has no C++ runtime of its own. The runtime comes with a
+//! plug-in (python3 importing numpy), and only the plug-in can see it. An
+//! operator of the agent's would be found first there, and would have no next
+//! definition to call.
+//!
+//! The loader binds the program itself, and the libraries it is linked with,
+//! before any code of the agent runs. Their calls keep arriving here. When the
+//! program's malloc is the C library's, the trampoline jumps straight to the
+//! next definition, without a frame of its own, so stacks stay as they were.
+//!
+//! # Exceptions
 //!
 //! The agent is built to abort on unwinding, so no C++ exception may cross
 //! a frame of its own. A new that throws is therefore made with the next
@@ -18,11 +36,11 @@
 //! throw.
 
 use core::ffi::{CStr, c_void};
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use mlv_ebpf_common::func;
 
-use crate::{THREAD, active, allocation, next, record_free};
+use crate::{THREAD, active, allocation, free_from, got, next, record_free};
 
 /// The operators, as mangled for x86-64: the eight news, then the twelve
 /// deletes, in the order of the trampolines below.
@@ -50,52 +68,71 @@ pub(crate) const NAMES: [&CStr; 20] = [
 ];
 const NEWS: usize = 8;
 
-/// The next definition of each operator, looked up on its first call.
+/// The next definition of each operator, or 0 where the program has none:
+/// known once [`KNOWN`] is set.
 static NEXT: [AtomicUsize; 20] = [const { AtomicUsize::new(0) }; 20];
 /// The same, for the trampolines to jump to without recording: set where
 /// the program's malloc is the C library's.
 static FORWARD: [AtomicUsize; 20] = [const { AtomicUsize::new(0) }; 20];
+static KNOWN: AtomicBool = AtomicBool::new(false);
 
-fn next_of(i: usize) -> usize {
-    let f = NEXT[i].load(Ordering::Acquire);
-    if f != 0 {
-        return f;
+/// Finds the next definition of every operator, once, and withdraws the
+/// agent's own where the program does without them (see the module's
+/// documentation). `next::look_up` calls it when it knows the program's
+/// malloc. That is at the program's first allocation, or when the agent is
+/// loaded. Opening a library allocates before the library is bound, and so
+/// does starting a thread: no other thread is looking symbols up yet.
+///
+/// The next definition is the first in load order, which is the order in
+/// which the loader bound the objects whose calls arrive here. It is not
+/// asked of `dlsym`, which takes the loader's lock of loading: a thread that
+/// opens a library holds that lock while the library's constructors run, and
+/// a constructor may wait for the thread that calls new.
+pub fn look_up() {
+    if KNOWN.load(Ordering::Acquire) {
+        return;
     }
-    // SAFETY: a valid name; RTLD_NEXT from a function of this library.
-    let f = unsafe { libc::dlsym(libc::RTLD_NEXT, NAMES[i].as_ptr()) } as usize;
-    if f == 0 {
-        // C++ code calling an operator that no C++ runtime defines: it
-        // could not have been loaded without the agent.
-        // SAFETY: ends the process.
-        unsafe { libc::abort() }
-    }
-    NEXT[i].store(f, Ordering::Release);
-    if next::glibc() {
-        FORWARD[i].store(f, Ordering::Release);
-    }
-    f
+    // SAFETY: valid names; reads the symbol tables of the loaded objects,
+    // which the loader's lock of its list keeps loaded meanwhile.
+    know(unsafe { got::first_definitions(&NAMES) });
+    let glibc = next::glibc();
+    // SAFETY: the agent's own symbols, which no other thread is reading yet.
+    unsafe { got::withdraw(&NAMES, |i| glibc || NEXT[i].load(Ordering::Relaxed) == 0) };
 }
 
 /// Loaded into the running program, the next operators are those the program
-/// called until then, from its own lookup (see `next::look_up_in_program`);
-/// those it does not define stay unknown, and no slot of theirs is taken.
+/// called until then, from its own lookup (see `next::look_up_in_program`).
 pub fn look_up_in_program() {
-    for (i, name) in NAMES.iter().enumerate() {
-        // SAFETY: a valid name, looked up in the program's global scope,
-        // past an executable's canonical PLT entries.
-        let f = unsafe { crate::got::definition(name) };
-        NEXT[i].store(f, Ordering::Release);
-        if f != 0 && next::glibc() {
-            FORWARD[i].store(f, Ordering::Release);
-        }
-    }
+    // SAFETY: valid names, looked up in the program's global scope, past an
+    // executable's canonical PLT entries.
+    know(NAMES.map(|name| unsafe { got::definition(name) }));
 }
 
-/// The trampoline standing in for the operator named `name`, and the next
-/// definition of that operator (0 if unknown).
+fn know(definitions: [usize; 20]) {
+    let glibc = next::glibc();
+    for (i, f) in definitions.into_iter().enumerate() {
+        NEXT[i].store(f, Ordering::Relaxed);
+        FORWARD[i].store(if glibc { f } else { 0 }, Ordering::Release);
+    }
+    KNOWN.store(true, Ordering::Release);
+}
+
+/// The next definition of operator `i`, or 0 if the program has none.
+fn next_of(i: usize) -> usize {
+    if !KNOWN.load(Ordering::Acquire) {
+        next::look_up();
+        look_up();
+    }
+    NEXT[i].load(Ordering::Relaxed)
+}
+
+/// The trampoline standing in for the operator named `name`, and the
+/// definition whose slots it takes over in a running program. That is 0, for
+/// none, where the program does not define the operator, and where the
+/// operator calls the C library's malloc, which the agent records.
 pub fn trampoline(name: &[u8]) -> Option<(usize, usize)> {
     let i = NAMES.iter().position(|n| n.to_bytes() == name)?;
-    Some((TRAMPOLINES[i] as usize, NEXT[i].load(Ordering::Acquire)))
+    Some((TRAMPOLINES[i] as usize, if next::glibc() { 0 } else { NEXT[i].load(Ordering::Acquire) }))
 }
 
 /// The form of new `i` that returns null instead of throwing (itself if it
@@ -118,10 +155,41 @@ struct Then {
     jump: usize,
 }
 
+/// Operator `i` where the program defines none: what a C++ runtime's does, a
+/// call of malloc or free. Only a library bound with the program gets here, and
+/// only if it can do without the operator (a weak reference to it). Without a
+/// runtime there is no exception to throw, so a new that must not return null
+/// ends the program when no memory is left.
+unsafe fn without_runtime(i: usize, a0: u64, a1: u64, fp: usize) -> *mut c_void {
+    if i >= NEWS {
+        // SAFETY: the block that the program deletes.
+        unsafe { free_from(fp, a0 as *mut c_void) };
+        return core::ptr::null_mut();
+    }
+    let size = a0 as usize;
+    // SAFETY: an allocation, whose arguments need no checks.
+    let p = unsafe {
+        if i < 4 {
+            allocation(fp, func::MALLOC, [a0, 0, 0], || next::malloc(size))
+        } else {
+            allocation(fp, func::MEMALIGN, [a1, a0, 0], || next::memalign(a1 as usize, size))
+        }
+    };
+    if p.is_null() && nothrow(i) != i {
+        // SAFETY: ends the process.
+        unsafe { libc::abort() }
+    }
+    p
+}
+
 /// Operator `i` with its arguments (as many as it takes), called by its
 /// trampoline, whose frame `fp` is: the stack is walked from there.
 unsafe extern "C" fn operator(i: usize, a0: u64, a1: u64, a2: u64, fp: usize) -> Then {
     let f = next_of(i);
+    if f == 0 {
+        // SAFETY: the operator's own arguments and the trampoline's frame.
+        return Then { ptr: unsafe { without_runtime(i, a0, a1, fp) }, jump: 0 };
+    }
     let forward = Then { ptr: core::ptr::null_mut(), jump: f };
     if next::glibc() || !active() {
         return forward;

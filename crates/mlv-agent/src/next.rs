@@ -62,6 +62,8 @@ pub fn look_up() -> bool {
             }
             GLIBC.store(in_c_library(NEXT[MALLOC].load(Ordering::Relaxed)), Ordering::Relaxed);
             STATE.store(KNOWN, Ordering::Release);
+            // At once, before the program can open a library.
+            crate::cxx::look_up();
             true
         }
         Err(state) => state == KNOWN,

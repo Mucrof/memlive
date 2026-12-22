@@ -1,0 +1,303 @@
+//! Programs do the same under memlive as without it. Each test runs a program
+//! alone and then recorded, and compares what it wrote to its output and to its
+//! error output, and how it ended.
+#![cfg(feature = "collect")]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+use mlv_testkit::terminal::Terminal;
+use mlv_testkit::{Need, skip, skip_part};
+
+const MEMLIVE: &str = env!("CARGO_BIN_EXE_memlive");
+
+/// The longest that a run may take, memlive's start and end included. A program
+/// that waits for ever under memlive fails its test instead of holding it up.
+const LIMIT: Duration = Duration::from_secs(60);
+
+/// A directory of the test's own, removed when dropped. Anyone may write in it:
+/// as root, memlive writes its files as the user who ran sudo.
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(what: &str) -> Dir {
+        let dir = std::env::temp_dir().join(format!("memlive-ordinary-{what}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o1777)).unwrap();
+        Dir(dir)
+    }
+
+    /// The path of the file `name` in it.
+    fn path(&self, name: &str) -> String {
+        self.0.join(name).to_str().expect("a temporary path in UTF-8").to_string()
+    }
+
+    /// Writes the file `name`; its path.
+    fn file(&self, name: &str, text: &str) -> String {
+        let path = self.path(name);
+        fs::write(&path, text).unwrap();
+        path
+    }
+
+    /// Runs a compiler with `args`; whether it built what it was to build.
+    fn build(&self, compiler: &str, args: &[&str]) -> bool {
+        Command::new(compiler).args(args).current_dir(&self.0).status().is_ok_and(|s| s.success())
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A process killed and reaped when dropped.
+struct Reap(Child);
+
+impl Drop for Reap {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Reap {
+    /// Waits for the process to end, for at most [`LIMIT`].
+    fn wait(&mut self, what: &str) -> ExitStatus {
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "{what} still runs after {LIMIT:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// What a program did.
+#[derive(Debug, PartialEq, Eq)]
+struct Did {
+    output: String,
+    errors: String,
+    /// Its exit code, or 128 and the number of the signal that ended it, as a
+    /// shell gives it.
+    status: i32,
+}
+
+/// How memlive has the program.
+#[derive(Clone, Copy, Debug)]
+enum How {
+    /// `memlive record` starts it.
+    Recorded,
+    /// A shell that `memlive record` starts, and that alone is recorded, starts
+    /// it: the program finds the agent in its environment all the same.
+    Child,
+    /// A shell that `memlive run -f` starts, in a terminal, starts it, and
+    /// memlive follows it.
+    Followed,
+}
+
+const EVERY_WAY: [How; 3] = [How::Recorded, How::Child, How::Followed];
+
+/// Runs `program` with its arguments, alone and in each of the ways `how`, and
+/// checks that it does the same each time. What it does alone is returned.
+#[track_caller]
+fn same(dir: &Dir, how: &[How], program: &[&str]) -> Did {
+    let alone = alone(dir, program);
+    for &how in how {
+        let (did, said) = recorded(dir, how, program);
+        assert_eq!(did, alone, "{how:?}, {program:?} (left) does not do what it does alone (right); memlive:\n{said}");
+    }
+    alone
+}
+
+/// The files that a run leaves in its directory.
+struct Files {
+    output: PathBuf,
+    errors: PathBuf,
+    status: PathBuf,
+    recording: PathBuf,
+}
+
+impl Files {
+    fn new(dir: &Dir) -> Files {
+        static RUNS: AtomicU32 = AtomicU32::new(0);
+        let n = RUNS.fetch_add(1, Ordering::Relaxed);
+        let path = |what: &str| dir.0.join(format!("{n}.{what}"));
+        Files { output: path("output"), errors: path("errors"), status: path("status"), recording: path("mlvr") }
+    }
+
+    /// Sets `cmd` to run `script` in a shell, which finds the files by name and
+    /// `program` as its arguments.
+    fn shell(&self, cmd: &mut Command, script: &str, program: &[&str]) {
+        cmd.args(["/bin/sh", "-c", script, "sh"])
+            .args(program)
+            .env("OUTPUT", &self.output)
+            .env("ERRORS", &self.errors)
+            .env("STATUS", &self.status);
+    }
+
+    /// How the program ended, once the shell that started it has written it.
+    fn status(&self) -> Option<i32> {
+        fs::read_to_string(&self.status).ok()?.strip_suffix('\n')?.parse().ok()
+    }
+
+    fn did(&self, status: i32) -> Did {
+        let read = |path: &Path| String::from_utf8_lossy(&fs::read(path).unwrap_or_default()).into_owned();
+        Did { output: read(&self.output), errors: read(&self.errors), status }
+    }
+}
+
+/// The program takes the shell's place, so that memlive's own program is the
+/// one tested.
+const EXEC: &str = r#"exec "$@" >"$OUTPUT" 2>"$ERRORS" </dev/null"#;
+/// The shell starts the program, and writes how it ended.
+const CHILD: &str = r#""$@" >"$OUTPUT" 2>"$ERRORS" </dev/null; echo $? >"$STATUS""#;
+
+fn alone(dir: &Dir, program: &[&str]) -> Did {
+    let files = Files::new(dir);
+    // `env` stands where memlive does.
+    let mut cmd = Command::new("/usr/bin/env");
+    files.shell(&mut cmd, EXEC, program);
+    let status = Reap(cmd.spawn().unwrap()).wait("the program alone");
+    files.did(status.code().unwrap_or_else(|| 128 + status.signal().unwrap()))
+}
+
+/// What `program` did under memlive, and what memlive said.
+fn recorded(dir: &Dir, how: How, program: &[&str]) -> (Did, String) {
+    let files = Files::new(dir);
+    let mut cmd = Command::new(MEMLIVE);
+    let said = match how {
+        How::Recorded | How::Child => {
+            let script = if let How::Recorded = how { EXEC } else { CHILD };
+            files.shell(cmd.arg("record").arg("-o").arg(&files.recording).arg("--"), script, program);
+            let said = files.recording.with_extension("said");
+            cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(fs::File::create(&said).unwrap());
+            let ended = Reap(cmd.spawn().expect("starting memlive")).wait("memlive");
+            let said = fs::read_to_string(&said).unwrap();
+            assert!(ended.success(), "memlive: {ended}\n{said}");
+            said
+        }
+        How::Followed => {
+            files.shell(cmd.args(["run", "-f", "--"]), CHILD, program);
+            cmd.env("TERM", "xterm-256color").env("MEMLIVE_GRAPHICS", "off");
+            let mut memlive = Terminal::start(&mut cmd, (120, 40), LIMIT);
+            memlive.until("the program's end", |_| files.status().is_some());
+            memlive.write(b"q");
+            memlive.ends();
+            memlive.screen.text()
+        }
+    };
+    let status = if let How::Recorded = how { Some(ended_with(&said)) } else { files.status() };
+    (files.did(status.unwrap_or(-1)), said)
+}
+
+/// How memlive says that its program ended, as a [`Did::status`].
+fn ended_with(said: &str) -> i32 {
+    let number = |after: &str, to: &str| {
+        let (_, rest) = said.split_once(after)?;
+        rest.split(to).next()?.trim().parse::<i32>().ok()
+    };
+    number("the program exited with code ", "\n")
+        .or_else(|| {
+            let (_, rest) = said.split_once("the program was killed by ")?;
+            Some(128 + rest.split_once('(')?.1.split(')').next()?.parse::<i32>().ok()?)
+        })
+        .unwrap_or_else(|| panic!("memlive does not say how the program ended:\n{said}"))
+}
+
+// ----- C++ libraries -------------------------------------------------------------
+
+/// A C++ library: it allocates while it is loaded and as it works, with the
+/// forms of new that throw, that return null and that align, throws an
+/// exception of its own, and asks for more memory than there is.
+const LIBRARY: &str = r#"
+#include <new>
+#include <stdexcept>
+#include <string>
+#include <vector>
+struct alignas(64) Wide { char c[64]; };
+static std::string made_at_load(100, 'x');
+extern "C" int work(int n) {
+    size_t total = made_at_load.size();
+    std::vector<std::string> v;
+    for (int i = 0; i < n; i++) v.push_back(std::string(50 + i, 'a'));
+    for (auto &s : v) total += s.size();
+    delete new Wide;
+    delete[] new (std::nothrow) int[10];
+    try { throw std::runtime_error("ours"); } catch (const std::exception &e) { total += std::string(e.what()).size(); }
+    volatile size_t huge = (size_t)1 << 62;
+    try { ::operator delete(::operator new(huge)); } catch (const std::bad_alloc &) { total += 1000; }
+    if (!::operator new(huge, std::nothrow)) total += 2000;
+    return (int)total;
+}
+"#;
+
+/// A C program that opens each of the libraries it is given, twice over, and
+/// closes it again.
+const HOST: &str = r#"
+#include <dlfcn.h>
+#include <stdio.h>
+int main(int argc, char **argv) {
+    for (int i = 0; i < 2 * (argc - 1); i++) {
+        void *h = dlopen(argv[1 + i % (argc - 1)], RTLD_NOW | RTLD_LOCAL);
+        if (!h) { fprintf(stderr, "%s\n", dlerror()); return 2; }
+        printf("%d\n", ((int (*)(int))dlsym(h, "work"))(10));
+        fflush(stdout);
+        dlclose(h);
+    }
+    return 7;
+}
+"#;
+
+/// A C program has no C++ runtime until it opens a library that brings one,
+/// and only that library sees it: the shared runtime, or one of its own. The
+/// agent's own operators new and delete, found first, would have nothing to
+/// call. So it is with python3 and its C++ modules.
+#[test]
+fn a_c_program_opens_cxx_libraries() {
+    let dir = Dir::new("cxx");
+    let (host, library) = (dir.file("host.c", HOST), dir.file("library.cc", LIBRARY));
+    if !dir.build("gcc", &["-O1", "-o", "host", &host]) {
+        return skip(Need::Gcc, "gcc could not build the program");
+    }
+    let shared = ["-O1", "-shared", "-fPIC", &library, "-o"];
+    if !dir.build("g++", &[&shared[..], &["shared.so"]].concat()) {
+        return skip(Need::Gxx, "g++ could not build the library");
+    }
+    let (host, shared_runtime) = (dir.path("host"), dir.path("shared.so"));
+    let did = same(&dir, &EVERY_WAY, &[&host, &shared_runtime]);
+    assert_eq!((did.output.as_str(), did.status), ("3649\n3649\n", 7));
+    // Its own copy of the runtime needs the archive of it, which a
+    // distribution may leave out.
+    let own = ["own.so", "-static-libstdc++", "-static-libgcc"];
+    if !dir.build("g++", &[&shared[..], &own].concat()) {
+        return skip_part(Need::Gxx, "g++ could not build the library with the runtime in it");
+    }
+    let own_runtime = dir.path("own.so");
+    same(&dir, &EVERY_WAY, &[&host, &own_runtime]);
+    same(&dir, &[How::Recorded], &[&host, &own_runtime, &shared_runtime]);
+}
+
+/// An exception that a Python program does not catch ends it with a traceback
+/// and exit code 1. A distribution may have Python load modules of its own at
+/// that moment, C++ ones among them (Ubuntu's crash reporter loads apt_pkg).
+#[test]
+fn a_python_program_ends_in_an_exception() {
+    let dir = Dir::new("python");
+    let program = "import json\nd = json.loads('{\"a\": [1, 2]}')\nprint(d)\nd['b']\n";
+    let script = dir.file("script.py", program);
+    if !Command::new("python3").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        return skip(Need::Python3, "there is no python3");
+    }
+    let did = same(&dir, &EVERY_WAY, &["python3", &script]);
+    assert_eq!((did.output.as_str(), did.status), ("{'a': [1, 2]}\n", 1));
+    assert!(did.errors.ends_with("KeyError: 'b'\n"), "{}", did.errors);
+}

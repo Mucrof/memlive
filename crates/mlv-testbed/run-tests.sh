@@ -33,7 +33,7 @@ top=$(cd "$here/../.." && pwd)
 # tests of a live process.
 root_tests="access allocators annotations contents doctor drift exceptions forks heap inject launch leaks mappings
 names pointers sharing threads unwind untrusted wakeups walk attach capabilities demo environment exit_report exits faults
-loader messages pages printable serve signals view mlv_proc live_process"
+loader messages ordinary pages printable serve signals view mlv_proc live_process"
 
 # Lists the skip lines of FILE, by need, with their counts.
 skipped() {

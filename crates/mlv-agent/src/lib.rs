@@ -1443,6 +1443,12 @@ pub unsafe extern "C" fn pvalloc(size: usize) -> *mut c_void {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn free(ptr: *mut c_void) {
     let fp = frame_pointer();
+    free_from(fp, ptr);
+}
+
+/// `free`, called by the function whose frame pointer is `fp`.
+#[inline(always)]
+unsafe fn free_from(fp: usize, ptr: *mut c_void) {
     if ptr.is_null() || from_loader(fp) || !active() {
         return next::free(ptr);
     }

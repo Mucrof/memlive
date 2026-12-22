@@ -463,7 +463,6 @@ unsafe extern "C" fn execvp_hook(file: *const c_char, argv: Argv) -> c_int {
 
 // ----- the tables -----------------------------------------------------------------
 
-/// The agent's own base address, whose object is left alone.
 /// Whether `info` describes the agent's own object: one of its loaded
 /// segments holds this function. From the program headers alone: `dladdr`,
 /// which would say it, takes the loader's lock of loading, never taken in a
@@ -513,10 +512,12 @@ struct Dynamic {
 /// The dynamic section of the object `info` describes, unless it is the
 /// agent or the dynamic loader, or has none.
 unsafe fn dynamic(info: &libc::dl_phdr_info) -> Option<Dynamic> {
+    if is_own(info) || is_loader(info.dlpi_name) { None } else { dynamic_section(info) }
+}
+
+/// The dynamic section of the object `info` describes, if it has one.
+unsafe fn dynamic_section(info: &libc::dl_phdr_info) -> Option<Dynamic> {
     let base = info.dlpi_addr as usize;
-    if is_own(info) || is_loader(info.dlpi_name) {
-        return None;
-    }
     let phdrs = core::slice::from_raw_parts(info.dlpi_phdr, info.dlpi_phnum as usize);
     let mut dynamic = None;
     // Whether the dynamic loader made the section's addresses absolute in
@@ -644,17 +645,20 @@ unsafe fn bind(name: &[u8]) {
     libc::dl_iterate_phdr(Some(bind_object), &mut want as *mut Wanted as *mut c_void);
 }
 
+/// The loaded segment of the object `info` describes that holds the address
+/// `at`.
+unsafe fn segment(info: &libc::dl_phdr_info, at: usize) -> Option<&libc::Elf64_Phdr> {
+    let base = info.dlpi_addr as usize;
+    core::slice::from_raw_parts(info.dlpi_phdr, info.dlpi_phnum as usize).iter().find(|p| {
+        p.p_type == libc::PT_LOAD && (base + p.p_vaddr as usize..base + (p.p_vaddr + p.p_memsz) as usize).contains(&at)
+    })
+}
+
 unsafe extern "C" fn bind_object(info: *mut libc::dl_phdr_info, _: usize, data: *mut c_void) -> c_int {
     let info = &*info;
     let want = &*(data as *const Wanted);
-    let phdrs = core::slice::from_raw_parts(info.dlpi_phdr, info.dlpi_phnum as usize);
     let base = info.dlpi_addr as usize;
-    let segment = |at: usize| {
-        phdrs.iter().find(|p| {
-            p.p_type == libc::PT_LOAD
-                && (base + p.p_vaddr as usize..base + (p.p_vaddr + p.p_memsz) as usize).contains(&at)
-        })
-    };
+    let segment = |at: usize| segment(info, at);
     // Not the object whose loaded segments hold the definition: the next.
     if segment(want.real).is_none() {
         return 0;
@@ -742,7 +746,7 @@ pub(crate) unsafe fn definition(name: &CStr) -> usize {
     if found == 0 || !plt_entry(found, name.to_bytes()) {
         return found;
     }
-    first_definition(name.to_bytes())
+    first_definitions(&[name])[0]
 }
 
 /// Whether `addr` is a definition of `name` in a loaded object (but the
@@ -802,34 +806,86 @@ unsafe fn plt_entry(addr: usize, name: &[u8]) -> bool {
     look.stub
 }
 
-/// The address of the first definition of `name` among the loaded objects,
-/// in load order, the agent and the dynamic loader aside; 0 if there is
-/// none, or if it is an indirect function (`STT_GNU_IFUNC`), whose address
-/// only its resolver knows: the name is then not taken over.
-unsafe fn first_definition(name: &[u8]) -> usize {
-    struct Find<'a> {
-        name: &'a [u8],
-        found: Option<usize>,
+/// The address of the first definition of each of `names` among the loaded
+/// objects, in load order, the agent and the dynamic loader aside. It is 0 if
+/// there is none, or if it is an indirect function (`STT_GNU_IFUNC`), whose
+/// address only its resolver knows: the name is then not taken over.
+pub(crate) unsafe fn first_definitions<const N: usize>(names: &[&CStr; N]) -> [usize; N] {
+    struct Find<'a, const N: usize> {
+        names: &'a [&'a CStr; N],
+        found: [Option<usize>; N],
     }
-    unsafe extern "C" fn visit(info: *mut libc::dl_phdr_info, _: usize, data: *mut c_void) -> c_int {
-        let find = &mut *(data as *mut Find);
+    unsafe extern "C" fn visit<const N: usize>(info: *mut libc::dl_phdr_info, _: usize, data: *mut c_void) -> c_int {
+        let find = &mut *(data as *mut Find<N>);
         let Some(d) = dynamic(&*info) else { return 0 };
         if d.gnu_hash == 0 {
             return 0;
         }
-        each_symbol(&d, find.name, |sym| {
-            let s = &*sym;
-            // STB_GLOBAL (1) or STB_WEAK (2); STT_GNU_IFUNC is type 10.
-            let binding = s.st_info >> 4;
-            if find.found.is_none() && s.st_shndx != SHN_UNDEF && s.st_value != 0 && (binding == 1 || binding == 2) {
-                find.found = Some(if (s.st_info & 0xf) == 10 { 0 } else { d.base + s.st_value as usize });
+        for (name, found) in find.names.iter().zip(&mut find.found) {
+            if found.is_some() {
+                continue;
             }
-        });
-        find.found.is_some() as c_int
+            each_symbol(&d, name.to_bytes(), |sym| {
+                let s = &*sym;
+                // STB_GLOBAL (1) or STB_WEAK (2); STT_GNU_IFUNC is type 10.
+                let binding = s.st_info >> 4;
+                if found.is_none() && s.st_shndx != SHN_UNDEF && s.st_value != 0 && (binding == 1 || binding == 2) {
+                    *found = Some(if (s.st_info & 0xf) == 10 { 0 } else { d.base + s.st_value as usize });
+                }
+            });
+        }
+        find.found.iter().all(Option::is_some) as c_int
     }
-    let mut find = Find { name, found: None };
-    libc::dl_iterate_phdr(Some(visit), &mut find as *mut Find as *mut c_void);
-    find.found.unwrap_or(0)
+    let mut find = Find { names, found: [None; N] };
+    libc::dl_iterate_phdr(Some(visit::<N>), &mut find as *mut Find<N> as *mut c_void);
+    find.found.map(|f| f.unwrap_or(0))
+}
+
+/// Takes those of the agent's own functions `names` that `which` picks out
+/// of its symbol table. The dynamic loader's lookups pass over the agent from
+/// then on, and find the definition they would find without it, or none. A slot
+/// bound to the agent's function before keeps it.
+///
+/// Nothing changes where the page cannot be made writable. No other thread may
+/// be looking symbols up: it could find the symbol and then read its value as 0.
+pub(crate) unsafe fn withdraw<const N: usize>(names: &[&CStr; N], which: impl Fn(usize) -> bool) {
+    struct Own<'a, const N: usize> {
+        names: &'a [&'a CStr; N],
+        symbols: [*mut libc::Elf64_Sym; N],
+        prot: c_int,
+    }
+    unsafe extern "C" fn visit<const N: usize>(info: *mut libc::dl_phdr_info, _: usize, data: *mut c_void) -> c_int {
+        let info = &*info;
+        if !is_own(info) {
+            return 0;
+        }
+        let own = &mut *(data as *mut Own<N>);
+        if let Some(d) = dynamic_section(info)
+            && d.gnu_hash != 0
+            && let Some(p) = segment(info, d.symtab)
+        {
+            own.prot = prot_of(p.p_flags);
+            for (name, symbol) in own.names.iter().zip(&mut own.symbols) {
+                each_symbol(&d, name.to_bytes(), |sym| *symbol = sym);
+            }
+        }
+        1
+    }
+    let mut own = Own { names, symbols: [core::ptr::null_mut(); N], prot: 0 };
+    libc::dl_iterate_phdr(Some(visit::<N>), &mut own as *mut Own<N> as *mut c_void);
+    let symbols = || own.symbols.iter().enumerate().filter(|&(i, s)| !s.is_null() && which(i)).map(|(_, &s)| s);
+    let (Some(first), Some(last)) = (symbols().min(), symbols().max()) else { return };
+    // One change of protection for all of them: the table is a page or two.
+    let start = first as usize & !(page_size() - 1);
+    let len = last.add(1) as usize - start;
+    if sys_mprotect(start, len, own.prot | libc::PROT_WRITE) != 0 {
+        return;
+    }
+    for symbol in symbols() {
+        core::ptr::write_volatile(&raw mut (*symbol).st_value, 0);
+        core::ptr::write_volatile(&raw mut (*symbol).st_shndx, SHN_UNDEF);
+    }
+    sys_mprotect(start, len, own.prot);
 }
 
 /// An undefined symbol's section index.
@@ -967,8 +1023,7 @@ mod tests {
             assert_ne!(in_c, 0);
             assert!(!plt_entry(found, b"malloc"), "no undefined symbol has the value of malloc");
             assert_eq!(definition(c"malloc"), found);
-            assert_eq!(first_definition(b"malloc"), in_c);
-            assert_eq!(first_definition(b"mlv_agent_no_such_function"), 0);
+            assert_eq!(first_definitions(&[c"mlv_agent_no_such_function", c"malloc"]), [0, in_c]);
             libc::dlclose(c);
         }
     }
