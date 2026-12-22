@@ -181,9 +181,12 @@ impl Pipeline {
 }
 
 /// What a collector said in `batch`, a warning or its failure, which a test
-/// takes for a failure unless it expects it.
+/// takes for a failure unless it expects it. A warning about a mistake in the
+/// kernel that the tests run on is left out.
 pub fn said(batch: &[Event]) -> Option<String> {
+    let of_the_kernel = |text: &str| mlv_trace::sandbox::warning().as_deref() == Some(text);
     batch.iter().find_map(|e| match &e.body {
+        Body::Warning { text, .. } if of_the_kernel(text) => None,
         Body::Warning { text, .. } | Body::Fault { text, .. } => Some(text.to_string()),
         _ => None,
     })

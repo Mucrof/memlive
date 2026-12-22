@@ -441,8 +441,10 @@ fn a_free_repeated_at_once_is_counted() {
     assert_eq!(counts(&wrong).0, 1, "the second free in a row was dropped without a count");
     assert_eq!(counts(&wrong).1, counts(&right).1, "the kernel's second reports of first frees");
     assert!(wrong.ledger().marked().next().is_none(), "a repeat makes no layer wrong");
-    // Only the repeated free is a message: the kernel's report is expected.
-    assert_eq!(wrong.ledger().notes().len(), 1, "{:?}", wrong.ledger().notes());
+    // Only the repeated free is a message: the kernel's report is expected. A
+    // warning about a mistake in the kernel comes on top of it.
+    let of_the_kernel = usize::from(mlv_trace::sandbox::warning().is_some());
+    assert_eq!(wrong.ledger().notes().len(), 1 + of_the_kernel, "{:?}", wrong.ledger().notes());
     assert_eq!(right_replayed.ledger(), right.ledger(), "the replay shows the same counts");
     assert_eq!(wrong_replayed.ledger(), wrong.ledger(), "the replay shows the same counts");
 }

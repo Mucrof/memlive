@@ -1143,7 +1143,7 @@ const SECCOMP_REFUSED: &str = ". memlive never loads the agent into such a progr
 /// a name that is not UTF-8 is no reason to see none. Reading the process's
 /// status alone, as text, would miss one thread's filter, and pass the check on
 /// such a name.
-fn seccomp_blocker(pid: u32) -> Option<String> {
+pub(crate) fn seccomp_blocker(pid: u32) -> Option<String> {
     let tasks = match std::fs::read_dir(format!("/proc/{pid}/task")) {
         Ok(tasks) => tasks,
         Err(e) => return Some(format!("memlive could not list the program's threads ({e})")),

@@ -105,6 +105,9 @@ enum How {
     Followed,
     /// `memlive record -p` attaches to it while it runs (see [`same_attached`]).
     Attached,
+    /// The same, for a program that memlive keeps its agent out of.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    Probed,
 }
 
 const EVERY_WAY: [How; 3] = [How::Recorded, How::Child, How::Followed];
@@ -227,7 +230,7 @@ fn recorded(dir: &Dir, how: How, program: &[&str]) -> (Did, String) {
             memlive.ends();
             memlive.screen.text()
         }
-        How::Attached => {
+        How::Attached | How::Probed => {
             let mut alone = Command::new("/usr/bin/env");
             files.shell(&mut alone, WITH_INPUT, program);
             let mut running = Reap(alone.stdin(Stdio::piped()).spawn().unwrap());
@@ -242,14 +245,15 @@ fn recorded(dir: &Dir, how: How, program: &[&str]) -> (Did, String) {
             let ended = memlive.wait("memlive");
             let said = fs::read_to_string(&said).unwrap();
             assert!(ended.success(), "memlive: {ended}\n{said}");
-            assert!(said.contains("agent (malloc"), "the agent is not in the program:\n{said}");
+            let agent = said.contains("agent (malloc");
+            assert_eq!(agent, matches!(how, How::Attached), "whether the agent is in the program:\n{said}");
             said
         }
     };
     let status = match how {
         How::Recorded => Some(ended_with(&said)),
         How::Child | How::Followed => files.status(),
-        How::Attached => status,
+        How::Attached | How::Probed => status,
     };
     (files.did(status.unwrap_or(-1)), said)
 }
@@ -1136,6 +1140,42 @@ fn a_program_in_a_small_container() {
     same_attached(&dir, &program);
 }
 
+/// A program under a seccomp filter as container runtimes install them: system
+/// calls that the filter does not know (from 335 on) fail with EPERM.
+#[cfg(target_arch = "x86_64")]
+const SANDBOXED: &str = r#"
+#include <errno.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/prctl.h>
+int main(void) {
+    struct sock_filter filter[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 335, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog program = {sizeof filter / sizeof *filter, filter};
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program)) {
+        perror("seccomp");
+        return 1;
+    }
+    puts("ready");
+    fflush(stdout);
+    getchar();
+    for (int i = 0; i < 1000; i++) {
+        void *volatile p = malloc(100);
+        free(p);
+    }
+    puts("done");
+    return 5;
+}
+"#;
+
 /// A program that gives up the system calls it does not need, as servers do before
 /// they talk to anyone, and then starts threads. The kernel ends it if any other
 /// call is made.
@@ -1206,6 +1246,30 @@ fn a_program_that_gives_up_system_calls() {
     let did = same(&dir, &EVERY_WAY, &[&program]);
     assert_eq!((did.output.as_str(), did.errors.as_str(), did.status), ("ready\ndone\n", "", 5));
     same_attached(&dir, &[&program]);
+}
+
+/// The kernel makes a system call of its own in a program as a function with a
+/// probe returns, and some kernels ask the program's filter about it, which ends
+/// the program. memlive puts no probes on it there, and says why.
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn a_program_under_a_seccomp_filter() {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        return skip(Need::Root, "memlive attaches to a running program as root (run the test binary with sudo)");
+    }
+    let dir = Dir::new("sandboxed");
+    let source = dir.file("sandboxed.c", SANDBOXED);
+    if !dir.build("gcc", &["-O1", "-o", "sandboxed", &source]) {
+        return skip(Need::Gcc, "gcc could not build the program");
+    }
+    let program = [dir.path("sandboxed")];
+    let program = [program[0].as_str()];
+    let (did, said) = recorded(&dir, How::Probed, &program);
+    assert_eq!(did, alone(&dir, &program), "memlive:\n{said}");
+    assert_eq!((did.output.as_str(), did.status), ("ready\ndone\n", 5));
+    let refused = said.contains("allocations are not traced: the program runs under a seccomp filter");
+    assert_ne!(refused, allocations(&said) >= 1000, "either traced, or a reason:\n{said}");
 }
 
 /// memlive in a container knows its program by another process ID than the

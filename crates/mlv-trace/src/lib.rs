@@ -35,6 +35,7 @@ mod library;
 mod mapped_array;
 mod readable;
 mod ring;
+pub mod sandbox;
 pub mod skips;
 pub mod symbols;
 pub mod tracefs;
@@ -160,6 +161,24 @@ fn in_a_container() -> bool {
     /// The inode that the kernel gives the first PID namespace.
     const FIRST: u64 = 0xEFFF_FFFC;
     std::fs::metadata("/proc/self/ns/pid").is_ok_and(|namespace| namespace.ino() != FIRST)
+}
+
+/// Why root's uprobes would not trace the allocations of process `pid`, if so.
+/// An ordinary user is not told what only root can try.
+pub fn uprobes_blocker(pid: u32) -> Option<String> {
+    if let Some(why) = unusable() {
+        return Some(why.into());
+    }
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 { probes_blocker(pid) } else { None }
+}
+
+/// Why memlive puts no probes on the functions of `pid`, if it must not.
+fn probes_blocker(pid: u32) -> Option<String> {
+    // A uprobe program on a private stack can crash the kernel (see
+    // `bpf_stack`); the test of this crate keeps that from being built, and
+    // this keeps a build with another compiler from attaching one.
+    bpf_stack::private_stack_risk(OBJECT).or_else(|| sandbox::return_probes_blocker(pid))
 }
 
 /// The programs and where they attach: (program, category, tracepoint, required).
@@ -966,10 +985,7 @@ fn attach_allocator(
     program: Option<&str>,
     probes: &mut ProbeSet,
 ) -> Result<String, String> {
-    // A uprobe program on a private stack can crash the kernel (see
-    // `bpf_stack`); the test of this crate keeps that from being built, and
-    // this keeps a build with another compiler from attaching one.
-    if let Some(why) = bpf_stack::private_stack_risk(OBJECT) {
+    if let Some(why) = probes_blocker(pid) {
         return Err(why);
     }
     let mut sink = Sink::new(probes, pid);
@@ -1028,6 +1044,9 @@ fn probe_program(ebpf: &mut Ebpf, sink: &mut Sink, program: &str, own_malloc: bo
 /// [`probe_program`] for `pid`'s program once it has executed, with
 /// probes as [`attach_allocator`] puts them.
 fn attach_program(ebpf: &mut Ebpf, pid: u32, own_malloc: bool, probes: &mut ProbeSet) -> Result<String, String> {
+    if let Some(why) = probes_blocker(pid) {
+        return Err(why);
+    }
     let mut sink = Sink::new(probes, pid);
     let shown = probe_program(ebpf, &mut sink, &program_path(pid), own_malloc);
     sink.finish(pid)?;
@@ -1497,6 +1516,9 @@ impl Tracer {
         let mut frameless_files = Vec::new();
         let mut unwinder_files = Vec::new();
         if allocator.is_ok() {
+            if let Some(w) = sandbox::warning() {
+                let _ = tx.send(Message::warning(mlv_core_clock(), Collector::Ebpf, w));
+            }
             fill_frameless(&mut ebpf, pid, &mut frameless_files);
             if let Some(w) = probe_exceptions(&mut ebpf, pid, &mut unwinder_files, &mut probes) {
                 let _ = tx.send(Message::warning(mlv_core_clock(), Collector::Ebpf, w));

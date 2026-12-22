@@ -49,6 +49,11 @@ programs. If kernel lockdown is on, it must not block tracing. The kernel also
 needs uprobes, which memlive uses to trace malloc where its agent doesn't work.
 memlive is tested on Linux 6.6, 6.12 and 7.0.
 
+Linux 6.11, 6.12 before 6.12.14 and 6.13 before 6.13.3 have an error: they end a
+program with a seccomp filter, as in a container, if memlive puts uprobes on it.
+memlive tests for this error, and then doesn't trace the allocations of such a
+program.
+
 **Newer kernels can do more.** On Linux 6.7 and later, memlive finds out faster
 which pages are in RAM, and on 6.11 and later it looks up mappings faster. To
 show recent accesses, the kernel needs idle page tracking. To show recent writes,

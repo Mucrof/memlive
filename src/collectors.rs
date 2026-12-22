@@ -247,7 +247,7 @@ pub(super) enum AttachPath {
 
 pub(super) fn attach_path(pid: u32) -> AttachPath {
     // What the agent cannot trace, uprobes do, where they work.
-    let instead = |why: String| match mlv_trace::unusable() {
+    let instead = |why: String| match mlv_trace::uprobes_blocker(pid) {
         None => AttachPath::Uprobes(why),
         Some(no) => AttachPath::Untraced(format!("{why}. memlive cannot use uprobes either: {no}")),
     };

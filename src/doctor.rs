@@ -131,6 +131,9 @@ pub(super) fn ebpf_checks() -> (String, Vec<doctor::Check>) {
         }
         Err(e) => checks.push(check("programs load", Status::No, format!("{e:#}"))),
     }
+    if let Some(warning) = mlv_trace::sandbox::warning() {
+        checks.push(check("sandboxed programs", Status::No, warning));
+    }
     // What tracing allocations will cost a program here, per call.
     match mlv_trace::uprobe_cost() {
         Ok(c) => checks.push(check(

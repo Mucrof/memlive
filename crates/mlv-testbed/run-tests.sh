@@ -29,11 +29,11 @@ here=$(cd "$(dirname "$0")" && pwd)
 top=$(cd "$here/../.." && pwd)
 
 # The tests that need root, or whose behaviour differs as root, by binary:
-# mlv-testbed's, the root package's, and mlv-proc's unit tests and its
-# tests of a live process.
+# mlv-testbed's, the root package's, the unit tests of mlv-proc and mlv-trace,
+# and mlv-proc's tests of a live process.
 root_tests="access allocators annotations contents doctor drift exceptions forks heap inject launch leaks mappings
 names pointers sharing threads unwind untrusted wakeups walk attach capabilities demo environment exit_report exits faults
-loader messages ordinary pages printable serve signals view mlv_proc live_process"
+loader messages ordinary pages printable serve signals view mlv_proc mlv_trace live_process"
 
 # Lists the skip lines of FILE, by need, with their counts.
 skipped() {
@@ -92,7 +92,7 @@ else
     # The test binaries cargo builds, by name, with the directory of their
     # package, from its messages: each test's name (heap), and a library's
     # unit tests by the library's (mlv_proc).
-    list=$(cargo test -p mlv-testbed -p memlive -p mlv-proc --release --no-run --message-format=json |
+    list=$(cargo test -p mlv-testbed -p memlive -p mlv-proc -p mlv-trace --release --no-run --message-format=json |
         python3 -I -c '
 import json, os, sys
 for line in sys.stdin:
