@@ -61,11 +61,17 @@ pub struct Player {
     /// The call stacks as the end of the recording names them, by which those
     /// of every model are named (see [`Player::go_to_named_end`]).
     names: Option<Arc<StackTable>>,
+    /// What [`Player::first_shown`] found.
+    first_shown: Option<u64>,
 }
 
 /// How far before the event stepped back to the model is copied, so that
 /// the next steps back replay at most this many events.
 const ANCHOR_SPAN: u64 = 4096;
+
+/// The mappings are read within this time from where a recording begins. One
+/// without any by then has none to wait for.
+const FIRST_LOOK_NS: u64 = 10_000_000_000;
 
 /// What stepping back keeps between steps.
 #[derive(Default)]
@@ -107,6 +113,7 @@ impl Player {
             base: None,
             capture: None,
             names: None,
+            first_shown: None,
         }
     }
 
@@ -258,38 +265,48 @@ impl Player {
 
     /// The event at recording index `index`, if it exists.
     fn event_at(&mut self, index: u64) -> Result<Option<Event>> {
+        Ok(self.event_ref(index)?.cloned())
+    }
+
+    /// As [`Player::event_at`], without a copy of the event.
+    fn event_ref(&mut self, index: u64) -> Result<Option<&Event>> {
+        self.load(index)?;
+        let Some((_, first, events)) = &self.cached else { return Ok(None) };
+        Ok(index.checked_sub(*first).and_then(|i| events.get(i as usize)))
+    }
+
+    /// Reads the chunk with the event at recording index `index`, unless it is
+    /// the one read last. Without such a chunk, nothing changes.
+    fn load(&mut self, index: u64) -> Result<()> {
         // Events are read in order: most come from the chunk read last.
         if let Some((_, first, events)) = &self.cached
             && index >= *first
             && index < first + events.len() as u64
         {
-            return Ok(events.get((index - first) as usize).cloned());
+            return Ok(());
         }
         // The chunks of events are in the order of their events: the last
         // that starts at or before `index` is the only one that can hold it.
         let i = self.events.partition_point(|&k| self.chunks[k].first_index <= index);
         let found = i.checked_sub(1).map(|i| self.chunks[self.events[i]]);
-        let Some(meta) = found.filter(|c| index < c.first_index + c.count as u64) else { return Ok(None) };
-        if self.cached.as_ref().is_none_or(|(at, _, _)| *at != meta.offset) {
-            let events = match self.reader.read_events(&meta) {
-                Ok(events) => events,
-                // A live recording may have given the chunk back since the
-                // list was taken: it is gone, not damaged.
-                Err(e) => {
-                    self.refresh();
-                    if self.chunks.iter().any(|c| c.offset == meta.offset) {
-                        return Err(e);
-                    }
-                    return Ok(None);
+        let Some(meta) = found.filter(|c| index < c.first_index + c.count as u64) else { return Ok(()) };
+        let events = match self.reader.read_events(&meta) {
+            Ok(events) => events,
+            // A live recording may have given the chunk back since the
+            // list was taken: it is gone, not damaged.
+            Err(e) => {
+                self.refresh();
+                if self.chunks.iter().any(|c| c.offset == meta.offset) {
+                    return Err(e);
                 }
-            };
-            if events.len() != meta.count as usize {
-                bail!("chunk at {} holds {} events instead of {}", meta.offset, events.len(), meta.count);
+                return Ok(());
             }
-            self.cached = Some((meta.offset, meta.first_index, events));
+        };
+        if events.len() != meta.count as usize {
+            bail!("chunk at {} holds {} events instead of {}", meta.offset, events.len(), meta.count);
         }
-        let (_, _, events) = self.cached.as_ref().expect("just cached");
-        Ok(events.get((index - meta.first_index) as usize).cloned())
+        self.cached = Some((meta.offset, meta.first_index, events));
+        Ok(())
     }
 
     /// The best keyframe to start from for reaching a position or time:
@@ -539,6 +556,47 @@ impl Player {
         };
         self.stepping = Some(stepping);
         Ok(true)
+    }
+
+    /// The first position that shows the program's memory. A recording begins a
+    /// little before, with the start of the program or of memlive, while memlive
+    /// still reads which mappings there are. What one look at them found has one
+    /// time, and is shown whole.
+    pub fn first_shown(&mut self) -> Result<u64> {
+        let earliest = self.earliest_index();
+        if let Some(at) = self.first_shown.filter(|at| *at >= earliest) {
+            return Ok(at);
+        }
+        let mut at = earliest;
+        // A keyframe holds the mappings.
+        if self.earliest().is_none() {
+            let Some(begun) = self.event_ref(at)?.map(|e| e.ts_ns) else { return Ok(at) };
+            let mut found = None;
+            while let Some(e) = self.event_ref(at)? {
+                match found {
+                    None if e.ts_ns.saturating_sub(begun) > FIRST_LOOK_NS => break,
+                    None if matches!(e.body, Body::Map { .. }) => found = Some(e.ts_ns),
+                    Some(ts) if e.ts_ns > ts => break,
+                    _ => {}
+                }
+                at += 1;
+            }
+            if found.is_none() {
+                at = earliest;
+            }
+            // More of them may still come.
+            if self.event_ref(at + 1)?.is_none() {
+                return Ok(at);
+            }
+        }
+        self.first_shown = Some(at);
+        Ok(at)
+    }
+
+    /// From a position before [`Player::first_shown`], goes on to that one.
+    pub fn skip_blank_start(&mut self) -> Result<()> {
+        let first = self.first_shown()?;
+        if self.position() < first { self.seek_index(first) } else { Ok(()) }
     }
 
     /// Decodes keyframes, at most `limit` of them evenly spread, and hands

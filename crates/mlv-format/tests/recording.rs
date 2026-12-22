@@ -423,6 +423,40 @@ fn stepping_back_far_lands_on_every_position_exactly() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// The first position with something to show is after the first look at the
+/// program's mappings, all of it. Going there leaves a later position alone.
+#[test]
+fn a_recording_is_shown_from_its_first_mappings() {
+    let mark = |ts, label: &str| Event::new(ts, Source::Launcher, Body::Mark { label: label.into() });
+    let map = |ts, i: u64| {
+        Event::new(ts, Source::ProcPoll, Body::map(vma(BASE + (i << 20), BASE + (i << 20) + 4096, "rw-p")))
+    };
+    let first = |name: &str, events: &[Event]| {
+        let path = temp_path(name);
+        write(&path, events);
+        let mut player = Player::new(Reader::open(&path).unwrap());
+        player.seek_index(0).unwrap();
+        player.skip_blank_start().unwrap();
+        let (at, shown) = (player.first_shown().unwrap(), player.model().vmas().count());
+        assert_eq!(player.position(), at);
+        player.seek_index(events.len() as u64).unwrap();
+        player.skip_blank_start().unwrap();
+        assert_eq!(player.position(), events.len() as u64, "it went back");
+        std::fs::remove_file(&path).unwrap();
+        (at, shown)
+    };
+    let begin = [mark(1, "a"), mark(2, "b")];
+    let look = [map(500, 0), map(500, 1), map(500, 2)];
+    let later = [mark(600, "c"), map(700, 3), mark(800, "d")];
+    assert_eq!(first("shown", &[&begin[..], &look, &later].concat()), (5, 3));
+    // Without any mapping, or with the first one long after the start, there is
+    // nothing to skip to.
+    let without = [&begin[..], &[mark(600, "c")]].concat();
+    assert_eq!(first("shown-none", &without), (0, 0));
+    let late = [&begin[..], &[map(60_000_000_000, 0), mark(60_000_000_001, "c")]].concat();
+    assert_eq!(first("shown-late", &late), (0, 0));
+}
+
 #[test]
 fn seeking_by_time_applies_exactly_the_events_up_to_that_time() {
     let events = session(5_000, 11);

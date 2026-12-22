@@ -64,9 +64,9 @@ fn replay_starts_at_the_end_and_moves_through_time() {
     let rss_read = app.timeline.rss.iter().filter(|e| !e.is_empty()).count();
     assert_eq!(rss_read, 10, "the timeline is built from the whole file");
     app.handle_key(key('^'));
-    assert_eq!(app.view().vma_count(), 0, "start of the recording");
-    // The start is the first event (second 1). Four seconds of playback at
-    // 1x reach second 5, which includes the mapping created exactly then.
+    assert_eq!(app.view().vma_count(), 1, "the start, once memlive had looked at the program");
+    // That is at second 1. Four seconds of playback at 1x reach second 5, which
+    // includes the mapping created exactly then.
     app.handle_key(key(' '));
     for _ in 0..40 {
         app.tick(Duration::from_millis(100));

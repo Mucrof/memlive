@@ -186,8 +186,10 @@ impl App {
                 if let Mode::History { playing, .. } = &mut self.mode {
                     *playing = false;
                 }
+                // Before it started, this program shows nothing, and it has to
+                // stay there: the moment is the other one's.
                 if self.playhead() != t {
-                    self.seek(|p| p.seek_time(t));
+                    self.move_player(|p| p.seek_time(t));
                 }
             }
             _ => {}
@@ -300,6 +302,8 @@ impl App {
         }
     }
 
+    /// `^`: the first moment that shows the program (see
+    /// [`Player::first_shown`]).
     pub(super) fn go_start(&mut self) {
         if self.enter_history() {
             self.seek(|p| p.seek_index(0));
@@ -323,11 +327,17 @@ impl App {
         }
     }
 
-    /// Runs a player operation, on the recording as it is now, and reports
-    /// errors. Returns whether the moment shown was no longer in it (the
-    /// rewind buffer keeps its latest part once it reached its size limit),
-    /// so that the operation went on from the earliest moment it holds.
+    /// Goes to a moment of this program, as [`App::move_player`] does. Where that
+    /// is before the first one that shows the program, that one is shown.
     fn seek(&mut self, f: impl FnOnce(&mut Player) -> anyhow::Result<()>) -> bool {
+        self.move_player(|p| f(p).and_then(|()| p.skip_blank_start()))
+    }
+
+    /// Runs a player operation, on the recording as it is now, and reports
+    /// errors. Returns whether the moment shown was no longer in the recording
+    /// (the rewind buffer keeps its latest part once it reached its size limit),
+    /// so that the operation went on from the earliest moment it holds.
+    fn move_player(&mut self, f: impl FnOnce(&mut Player) -> anyhow::Result<()>) -> bool {
         let Some(p) = self.player.as_mut() else { return false };
         // The moment shown jumps: what changed before it is not known.
         self.flashes.clear();
