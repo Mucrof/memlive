@@ -37,6 +37,29 @@ const MAX_TOMBSTONES: usize = 4096;
 /// shows the new program, a poll interval or so later.
 const EXEC_REPORTS_NS: u64 = 2_000_000_000;
 
+/// The messages about blocks that lie where no program can have memory (see
+/// [`crate::pages::USER_END`]), which the heap does not take. They name no
+/// address: a program that returns many such keeps one message, with its count.
+const IMPOSSIBLE_BLOCK: &str = "an allocation returned an address that no program can have. memlive ignores this \
+                                block, and from now on it does not check for bad frees";
+const IMPOSSIBLE_POOL_BLOCK: &str =
+    "the program reported a pool block at an address that no program can have. memlive ignores this block";
+const IMPOSSIBLE_CHUNKS: &str =
+    "the heap walk lists blocks at addresses that no program can have. memlive ignores them";
+
+/// The collector that a message about an event of `src` names.
+fn collector_of(src: Source) -> Collector {
+    match src {
+        Source::Agent => Collector::Agent,
+        Source::Ebpf => Collector::Ebpf,
+        Source::Walker => Collector::Walker,
+        Source::ProcPoll => Collector::Poller,
+        Source::PageScan => Collector::Pages,
+        Source::Reconcile => Collector::Sequencer,
+        Source::Launcher => Collector::Setup,
+    }
+}
+
 mod trimmed_log {
     use std::collections::VecDeque;
 
@@ -601,8 +624,8 @@ impl Model {
                 false
             }
             Body::Alloc { addr, size, stack } => {
-                if !self.lean {
-                    self.heap.alloc(*addr, *size, event.tid, *stack, ts);
+                if !self.lean && !self.heap.alloc(*addr, *size, event.tid, *stack, ts) {
+                    self.impossible_block(event);
                 }
                 false
             }
@@ -617,7 +640,9 @@ impl Model {
                     // The old block is released when the call is entered,
                     // the new one exists when it returns.
                     self.heap.free_with(*old, None, event.tid, *begin_ns, *stack, true);
-                    self.heap.alloc(*new, *size, event.tid, *stack, ts);
+                    if !self.heap.alloc(*new, *size, event.tid, *stack, ts) {
+                        self.impossible_block(event);
+                    }
                 }
                 false
             }
@@ -630,8 +655,8 @@ impl Model {
                 false
             }
             Body::HeapWalk(walk) => {
-                if !self.lean {
-                    self.heap.apply_walk(walk, ts);
+                if !self.lean && self.heap.apply_walk(walk, ts) > 0 {
+                    self.ledger.warning(ts, Collector::Walker, IMPOSSIBLE_CHUNKS.into());
                 }
                 if walk.complete() {
                     self.ledger.walked(ts);
@@ -644,10 +669,11 @@ impl Model {
             }
             Body::PoolAlloc { pool, addr, size, stack } => {
                 if !self.lean {
-                    self.heap.pool_alloc(pool.clone(), *addr, *size, event.tid, *stack, ts);
-                    // The program frees no block of a pool in memory that it
-                    // unmaps: one told late, after that, went with its memory.
-                    if self.gone_since(*addr, addr.saturating_add((*size).max(1)), ts) {
+                    if !self.heap.pool_alloc(pool.clone(), *addr, *size, event.tid, *stack, ts) {
+                        self.ledger.warning(ts, collector_of(event.src), IMPOSSIBLE_POOL_BLOCK.into());
+                    } else if self.gone_since(*addr, addr.saturating_add((*size).max(1)), ts) {
+                        // The program frees no block of a pool in memory that it
+                        // unmaps: one told late, after that, went with its memory.
                         self.heap.pool_free(pool, *addr, ts);
                     }
                 }
@@ -714,6 +740,14 @@ impl Model {
             }
             self.log.push_back(logged.unwrap_or_else(|| event.clone()));
         }
+    }
+
+    /// `event` reports a block that the heap did not take, because no program
+    /// can have memory there. When it is freed, that is a free of a block the
+    /// heap does not know, and no wrong one.
+    fn impossible_block(&mut self, event: &Event) {
+        self.ledger.warning(event.ts_ns, collector_of(event.src), IMPOSSIBLE_BLOCK.into());
+        self.heap.stop_checks();
     }
 
     /// Whether what was read at `ts`, and comes only now, was read before the
@@ -983,7 +1017,7 @@ impl Model {
             } else if let Some(t) = template
                 && let Some(grown) = (Vma { start: old_end, end: new_end, ..t.clone() }).into_nonempty()
             {
-                let offset = t.offset + (old_end - t.start);
+                let offset = t.offset.wrapping_add(old_end - t.start);
                 self.map(Vma { offset, ..grown }, ts, false, Some(made));
             }
             return;
@@ -992,7 +1026,7 @@ impl Model {
         // not carried over: the next scan finds out.
         self.unmap(old_start, old_end, begin);
         if let Some(t) = template {
-            let offset = t.offset + (old_start - t.start);
+            let offset = t.offset.wrapping_add(old_start - t.start);
             self.map(Vma { start: new_start, end: new_end, offset, ..t }, ts, false, Some(made));
         }
     }
@@ -2424,6 +2458,31 @@ mod tests {
         m.apply(ev(Body::StackNames { id: 7, names: vec!["mmap".into(), inlined] }));
         let site = m.call_site(7).unwrap();
         assert_eq!((&**site.function, site.line, site.inlined, site.frame), ("map_region", 12, true, 1));
+    }
+
+    /// A block that no program can have is told once, however many there are,
+    /// and its free is no wrong one. The model that a recording keeps holds
+    /// none.
+    #[test]
+    fn blocks_that_no_program_can_have_are_told_and_left_out() {
+        let mut m = Model::default();
+        let ev = |ts_ns, src, body| Event { ts_ns, tid: 7, src, body };
+        m.apply(ev(1, Source::Agent, Body::HeapTraced { from_start: true }));
+        m.apply(ev(2, Source::Agent, Body::Alloc { addr: 0x20_0000, size: 100_000, stack: NO_STACK }));
+        let wild = u64::MAX - 0xfff;
+        for i in 0..3 {
+            let ts = 10 * (i + 1);
+            m.apply(ev(ts, Source::Agent, Body::Alloc { addr: wild, size: 77 + i, stack: NO_STACK }));
+            m.apply(ev(ts + 1, Source::Agent, Body::Free { addr: wild, size: None, stack: NO_STACK }));
+        }
+        let grown = Body::Realloc { old: 0x20_0000, new: wild, size: 8, begin_ns: 40, stack: NO_STACK };
+        m.apply(ev(41, Source::Agent, grown));
+        m.apply(ev(50, Source::Ebpf, Body::PoolAlloc { pool: "p".into(), addr: 8, size: u64::MAX, stack: NO_STACK }));
+        let told: Vec<_> = m.ledger().notes().iter().map(|n| (n.kind.source(), &*n.text, n.count)).collect();
+        assert_eq!(told, [("the agent", IMPOSSIBLE_BLOCK, 4), ("eBPF", IMPOSSIBLE_POOL_BLOCK, 1)]);
+        let heap = m.heap();
+        assert_eq!((heap.len(), heap.total().frees, heap.error_count(), heap.checks_frees()), (0, 1, 0, false));
+        m.check().unwrap();
     }
 
     /// A model read from outside must hold together: what applying events

@@ -1726,7 +1726,8 @@ fn a_window_is_given_back_once_its_copy_is_written() {
 
 /// The Chrome trace, written as it is made: one JSON object whose events are a
 /// track for each thread from its start to its exit (or to the end), the marks,
-/// the forks, and counters of memory and heap at every step of recorded time.
+/// the forks, and counters of memory and heap at the steps of recorded time
+/// where they changed.
 #[test]
 fn a_chrome_trace_holds_threads_marks_and_counters() {
     let at = |ts_ms: u64, tid: u32, body| Event { ts_ns: ts_ms * 1_000_000, tid, src: Source::Ebpf, body };
@@ -1759,9 +1760,44 @@ fn a_chrome_trace_holds_threads_marks_and_counters() {
     assert_eq!(named("late")[0]["dur"].as_f64(), Some(249_000.0 - 8000.0), "running to the end");
     assert_eq!(named("loaded")[0]["ph"], "i");
     assert_eq!(named("child process 99 (child)").len(), 1);
-    let memory = named("memory");
-    assert_eq!(memory.len(), 4, "every 100 ms from the start, and the end: {memory:?}");
-    assert_eq!(memory.last().unwrap()["args"]["rss"], 8192);
-    assert_eq!(named("heap").last().unwrap()["args"]["live bytes"], 64);
+    let told = |name: &str, value: &str| {
+        named(name).iter().map(|e| (e["ts"].as_f64().unwrap(), e["args"][value].as_u64().unwrap())).collect::<Vec<_>>()
+    };
+    assert_eq!(told("memory", "rss"), [(0.0, 4096), (249_000.0, 8192)]);
+    assert_eq!(told("heap", "live bytes"), [(0.0, 0), (100_000.0, 64), (249_000.0, 64)], "and the end");
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Time in which nothing happens takes nothing of a trace: not that of a quiet
+/// day, nor the centuries between two events of a file made by hand.
+#[test]
+fn a_chrome_trace_passes_over_quiet_time() {
+    const DAY: u64 = 24 * 3600 * 1_000_000_000;
+    let at = |ts_ns: u64, body| Event { ts_ns, tid: 7, src: Source::Agent, body };
+    let alloc = |addr: u64| Body::Alloc { addr, size: 64, stack: 0 };
+    let events = vec![
+        at(1000, Body::HeapTraced { from_start: true }),
+        at(2000, alloc(0x1000)),
+        at(DAY, alloc(0x2000)),
+        at(DAY + 50, alloc(0x3000)),
+        at(200_000 * DAY, alloc(0x4000)),
+        at(u64::MAX - 1, alloc(0x5000)),
+    ];
+    let path = temp_path("quiet");
+    write(&path, &events);
+    let (done, traced) = mpsc::channel();
+    let from = path.clone();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let mut player = Player::new(Reader::open(&from).unwrap());
+        mlv_format::export::chrome_trace(&mut player, 100_000_000, &mut out).unwrap();
+        done.send(out)
+    });
+    let out = traced.recv_timeout(Duration::from_secs(20)).expect("the trace never ends");
+    let trace: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    let all = trace["traceEvents"].as_array().unwrap();
+    let live: Vec<u64> =
+        all.iter().filter(|e| e["name"] == "heap").map(|e| e["args"]["live blocks"].as_u64().unwrap()).collect();
+    assert_eq!(live, [0, 1, 3, 4, 5]);
     let _ = std::fs::remove_file(&path);
 }

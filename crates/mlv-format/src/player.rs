@@ -272,12 +272,13 @@ impl Player {
     }
 
     /// Whether the recording starts with keyframe `k`, at the position the
-    /// model stands at, and the model was not loaded from it: the empty
-    /// model a player starts with is not where such a recording starts.
+    /// model stands at, and the model was loaded neither from it nor from a
+    /// later one at that position: the empty model a player starts with is not
+    /// where such a recording starts.
     fn starts_at(&self, k: &ChunkMeta) -> bool {
         self.earliest().is_some_and(|e| e.offset == k.offset)
             && k.first_index == self.position()
-            && self.base != Some(k.offset)
+            && self.base.is_none_or(|from| from < k.offset)
     }
 
     /// Where events are missing before the position the model stands at, takes
@@ -392,6 +393,17 @@ impl Player {
             self.playhead = self.playhead.max(t);
         }
         Ok(stop)
+    }
+
+    /// Where to look at the model next, after `t`, for who looks at it every
+    /// `step_ns` up to `last`: the first such moment by which another event has
+    /// happened, or `last`. The model does not change before, and a recording
+    /// can be quiet for days; the times in a file made by hand can lie
+    /// centuries apart.
+    pub fn next_step(&mut self, t: u64, step_ns: u64, last: u64) -> Result<u64> {
+        let Some(next) = self.event_at(self.position().max(self.earliest_index()))? else { return Ok(last) };
+        let steps = next.ts_ns.saturating_sub(t).div_ceil(step_ns).max(1);
+        Ok(t.saturating_add(steps.saturating_mul(step_ns)).min(last))
     }
 
     /// Applies exactly one more event (for snapshots, moves to the next

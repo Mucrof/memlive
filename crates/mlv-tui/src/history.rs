@@ -462,7 +462,7 @@ impl Timeline {
             self.heap.resize(b + 1, Extremes::EMPTY);
         }
         let from = start + b as u64 * self.bucket_ns;
-        self.bucket = (from, from + self.bucket_ns, b);
+        self.bucket = (from, from.saturating_add(self.bucket_ns), b);
         b
     }
 
@@ -517,7 +517,7 @@ impl Timeline {
     /// Takes in a sample of the model.
     pub fn add(&mut self, sample: Sample) {
         let ts = sample.ts_ns;
-        self.next_sample_ns = ts + SAMPLE_NS;
+        self.next_sample_ns = ts.saturating_add(SAMPLE_NS);
         for (t, span) in &sample.heap {
             self.heap_span(*t, span);
         }
@@ -650,11 +650,11 @@ impl Timeline {
 }
 
 /// Replays a recording in a thread of its own and sends a [`Sample`] of
-/// its model every [`SAMPLE_NS`] of recorded time, for the curves of a
-/// replay, whose timeline is otherwise read without a model: with the
-/// heap's extremes per [`FIRST_BUCKET_NS`] from `start` (the timeline's),
-/// read after every event, so that the replay's heap curve is as exact as
-/// a live one. Stops when the receiver is gone.
+/// its model every [`SAMPLE_NS`] of recorded time in which something
+/// happened, for the curves of a replay, whose timeline is otherwise read
+/// without a model: with the heap's extremes per [`FIRST_BUCKET_NS`] from
+/// `start` (the timeline's), read after every event, so that the replay's heap
+/// curve is as exact as a live one. Stops when the receiver is gone.
 pub fn sample_recording(mut player: Player, start: u64, to: Sender<Sample>) {
     let Some((first, last)) = player.time_range() else { return };
     if player.seek_index(0).is_err() {
@@ -683,7 +683,8 @@ pub fn sample_recording(mut player: Player, start: u64, to: Sender<Sample>) {
         if to.send(sample).is_err() || t >= last {
             return;
         }
-        t = (t + SAMPLE_NS).min(last);
+        let Ok(next) = player.next_step(t, SAMPLE_NS, last) else { return };
+        t = next;
     }
 }
 
@@ -848,7 +849,7 @@ pub fn cell_signature(model: &Model, addr: u64, len: u64) -> u64 {
 pub fn describe(e: &Event) -> String {
     match &e.body {
         Body::Map { vma: v, .. } => format!("mapped {:#x}-{:#x} {} {}", v.start, v.end, v.perms, v.display_name()),
-        Body::Unmap { start, len, .. } => format!("unmapped {:#x}-{:#x}", start, start + len),
+        Body::Unmap { start, len, .. } => format!("unmapped {:#x}-{:#x}", start, start.saturating_add(*len)),
         Body::PageRuns { .. } => "pages were moved into or out of RAM".to_string(),
         Body::Mark { label } => format!("mark {label}"),
         Body::Fork { child, name } => format!("started child process {child} ({name})"),
@@ -901,6 +902,14 @@ mod tests {
         tl.observe(&free(FIRST_BUCKET_NS * MAX_BUCKETS as u64));
         assert_eq!(tl.bucket_ns, 2 * FIRST_BUCKET_NS);
         assert_eq!(tl.events[0], 40);
+    }
+
+    /// The times of a damaged recording may end where numbers do.
+    #[test]
+    fn no_sample_is_due_after_the_last_moment_there_is() {
+        let mut tl = Timeline::default();
+        tl.add(Sample::of(&Model::default(), u64::MAX));
+        assert_eq!(tl.next_sample_ns, u64::MAX);
     }
 
     #[test]

@@ -73,7 +73,9 @@ fn heap_only(events: &[Event]) {
     let start = Instant::now();
     for e in events {
         match e.body {
-            Body::Alloc { addr, size, stack } => h.alloc(addr, size, e.tid, stack, e.ts_ns),
+            Body::Alloc { addr, size, stack } => {
+                h.alloc(addr, size, e.tid, stack, e.ts_ns);
+            }
             Body::Free { addr, size, .. } => h.free(addr, size, e.tid, e.ts_ns),
             _ => {}
         }

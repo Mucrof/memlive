@@ -400,7 +400,7 @@ impl MallocReport {
             arenas: walk.arenas.clone(),
             caches: walk.caches.clone(),
             mapped: mapped.clone().count() as u64,
-            mapped_bytes: mapped.map(|c| c.size).sum(),
+            mapped_bytes: mapped.fold(0, |sum, c| sum.saturating_add(c.size)),
             stopped_ns: walk.stopped_ns,
             skipped: walk.skipped.clone(),
         }

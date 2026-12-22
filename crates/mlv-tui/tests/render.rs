@@ -1647,6 +1647,28 @@ fn text_from_the_program_cannot_drive_the_terminal() {
     assert!(shown > 0, "the text is shown, without what was taken out");
 }
 
+/// The numbers of an event are those that a program reported, or what is left
+/// in a damaged recording. The list ends a range at the last address, and one
+/// that ends before it starts has no bytes.
+#[test]
+fn the_ranges_in_the_list_of_events_end_at_the_last_address() {
+    let mut app = sample_app();
+    let (start, len, stack) = (u64::MAX - 0xfff, 0x2000, 0);
+    let reported = |body| Event { ts_ns: 5, tid: 4242, src: Source::Agent, body };
+    app.ingest(Message::Events(vec![
+        reported(Body::Unmap { start, len, stack }),
+        reported(Body::Protect { start, len, perms: Perms::parse("rw-p").unwrap(), stack }),
+        reported(Body::Discard { start, len, stack }),
+        reported(Body::ThreadStack { tid: 4243, start, end: 0x1000, tls: 0 }),
+        vma(start, 0x1000, "rw-p", 0, None),
+    ]));
+    app.tab = Tab::Events;
+    let screen = render(&mut app, 120, 30);
+    assert_eq!(screen.matches("…ffffffff000-…fffffffffff").count(), 3, "{screen}");
+    let inverted: Vec<&str> = screen.lines().filter(|l| l.contains("…ffffffff000-000000001000")).collect();
+    assert!(inverted.len() == 2 && inverted.iter().all(|l| l.contains(" 0B ")), "{screen}");
+}
+
 /// How long from now until the first frame `app` asked for, for its map or
 /// for what lies around it, if any.
 fn redraw_in(app: &App) -> Option<std::time::Duration> {

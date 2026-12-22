@@ -826,8 +826,9 @@ impl<W: Write> Elements<'_, W> {
 }
 
 /// The whole recording as a Chrome trace: RSS and live heap counters
-/// (sampled every `step_ns` of recorded time), a track per thread from its
-/// start to its exit, and the marks. Written as it is made.
+/// (sampled every `step_ns` of recorded time, and written where they changed),
+/// a track per thread from its start to its exit, and the marks. Written as it
+/// is made.
 pub fn chrome_trace(player: &mut Player, step_ns: u64, out: &mut impl Write) -> Result<()> {
     let (first, last) = player.time_range().context("the recording is empty")?;
     let us = |t: u64| t.saturating_sub(first) as f64 / 1000.0;
@@ -837,6 +838,8 @@ pub fn chrome_trace(player: &mut Player, step_ns: u64, out: &mut impl Write) -> 
     out.write_all(b"{\"traceEvents\":[\n")?;
     let mut events = Elements { out, first: true };
     let mut t = first;
+    // The counters written last: a trace holds each value until the next.
+    let (mut memory, mut heap) = (None, None);
     loop {
         let mut failed = None;
         player.advance_to(t, |_, e| {
@@ -886,16 +889,23 @@ pub fn chrome_trace(player: &mut Player, step_ns: u64, out: &mut impl Write) -> 
         }
         let m = player.model();
         let c = m.counters();
-        events.push(format_args!(
-            r#"{{"name":"memory","ph":"C","pid":{pid},"ts":{:.3},"args":{{"rss":{},"anon":{},"file":{},"swap":{}}}}}"#,
-            us(t),
-            c.rss,
-            c.rss_anon,
-            c.rss_file,
-            c.swap
-        ))?;
-        if m.heap().since_ns.is_some() {
-            let h = m.heap().total();
+        // The end is always written: a counter's track ends at its last value.
+        let now = Some((c.rss, c.rss_anon, c.rss_file, c.swap));
+        if memory != now || t >= last {
+            memory = now;
+            events.push(format_args!(
+                r#"{{"name":"memory","ph":"C","pid":{pid},"ts":{:.3},"args":{{"rss":{},"anon":{},"file":{},"swap":{}}}}}"#,
+                us(t),
+                c.rss,
+                c.rss_anon,
+                c.rss_file,
+                c.swap
+            ))?;
+        }
+        let h = m.heap().total();
+        let now = m.heap().since_ns.map(|_| (h.live_bytes, h.live_count));
+        if now.is_some() && (heap != now || t >= last) {
+            heap = now;
             events.push(format_args!(
                 r#"{{"name":"heap","ph":"C","pid":{pid},"ts":{:.3},"args":{{"live bytes":{},"live blocks":{}}}}}"#,
                 us(t),
@@ -906,7 +916,7 @@ pub fn chrome_trace(player: &mut Player, step_ns: u64, out: &mut impl Write) -> 
         if t >= last {
             break;
         }
-        t = (t + step_ns).min(last);
+        t = player.next_step(t, step_ns, last)?;
     }
     // Threads still running at the end, by their start (a map's order
     // would change from one export to the next).

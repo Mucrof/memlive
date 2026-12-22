@@ -15,12 +15,27 @@
 //! has not been scanned yet, and the interface says so instead of guessing.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
 pub const PAGE_SIZE: u64 = 4096;
 pub const CHUNK_PAGES: usize = 512;
 pub const CHUNK_BYTES: u64 = PAGE_SIZE * CHUNK_PAGES as u64;
+
+/// Where the addresses end that a program can have for its own memory,
+/// whatever tag its pointers carry in their top byte. The rest is the
+/// kernel's, on x86-64 and on arm64. It leaves room enough that the ends of
+/// the pages below it, and of the groups that pages are kept in, are
+/// addresses too.
+pub const USER_END: u64 = 0xffff_0000_0000_0000;
+
+/// Where the `len` bytes from `addr` on end, if a program can have memory
+/// there (see [`USER_END`]).
+#[inline]
+pub fn user_end(addr: u64, len: u64) -> Option<u64> {
+    addr.checked_add(len).filter(|&end| end <= USER_END)
+}
 
 /// Where the part of `[.., end)` in chunk `k` ends: the chunk's end, or
 /// `end` if that comes first. The last chunk of the address space ends at
@@ -347,34 +362,31 @@ struct Stamps {
 struct Heat(BTreeMap<u64, Stamps>);
 
 impl Heat {
-    /// Stamps the pages of `[start, end)` (page-aligned) with `ts`, or
-    /// forgets their stamps if `ts` is 0.
+    /// Stamps the pages of `[start, end)` (page-aligned) with `ts`; 0 is none.
     fn stamp(&mut self, start: u64, end: u64, ts: u64) {
-        if start >= end || (ts == 0 && self.0.is_empty()) {
-            return;
+        if ts == 0 {
+            return self.forget(start, end);
         }
         let mut page = start;
         while page < end {
             let k = chunk_of(page);
-            let chunk_end = chunk_end(k, end);
-            let (from, to) = (page_in_chunk(page), page_in_chunk(chunk_end - 1) + 1);
-            if ts == 0 {
-                if let Some(w) = self.0.get_mut(&k) {
-                    w.at[from..to].fill(0);
-                    w.latest = w.at.iter().copied().max().unwrap_or(0);
-                    if w.latest == 0 {
-                        self.0.remove(&k);
-                    }
-                }
-            } else {
-                let w = self
-                    .0
-                    .entry(k)
-                    .or_insert_with(|| Stamps { at: vec![0; CHUNK_PAGES].into_boxed_slice(), latest: 0 });
-                w.at[from..to].fill(ts);
-                w.latest = w.latest.max(ts);
+            let w =
+                self.0.entry(k).or_insert_with(|| Stamps { at: vec![0; CHUNK_PAGES].into_boxed_slice(), latest: 0 });
+            w.at[pages_in_chunk(k, page, end)].fill(ts);
+            w.latest = w.latest.max(ts);
+            page = chunk_end(k, end);
+        }
+    }
+
+    /// Forgets the stamps of the pages of `[start, end)` (page-aligned).
+    fn forget(&mut self, start: u64, end: u64) {
+        for k in kept_in(&self.0, start, end) {
+            let w = self.0.get_mut(&k).expect("key just listed");
+            w.at[pages_in_chunk(k, start, end)].fill(0);
+            w.latest = w.at.iter().copied().max().unwrap_or(0);
+            if w.latest == 0 {
+                self.0.remove(&k);
             }
-            page = chunk_end;
         }
     }
 
@@ -427,6 +439,20 @@ fn page_in_chunk(addr: u64) -> usize {
     ((addr % CHUNK_BYTES) / PAGE_SIZE) as usize
 }
 
+/// The pages of `[start, end)` that lie in chunk `k`, by their places in it.
+fn pages_in_chunk(k: u64, start: u64, end: u64) -> Range<usize> {
+    page_in_chunk(start.max(k * CHUNK_BYTES))..page_in_chunk(chunk_end(k, end) - 1) + 1
+}
+
+/// The chunks of `[start, end)` that `chunks` holds. To forget a range is to go
+/// through these alone: a program can unmap most of its address space at once.
+fn kept_in<T>(chunks: &BTreeMap<u64, T>, start: u64, end: u64) -> Vec<u64> {
+    if start >= end {
+        return Vec::new();
+    }
+    chunks.range(chunk_of(start)..=chunk_of(end - 1)).map(|(&k, _)| k).collect()
+}
+
 impl Residency {
     /// Records the result of scanning `[start, end)`: pages covered by `runs`
     /// have the given flags, every other page of the range is absent.
@@ -473,10 +499,10 @@ impl Residency {
         let end = page_ceil(end);
         self.known.remove(start, end);
         self.zero_range(start, end);
-        self.written.stamp(start, end, 0);
-        self.accessed.stamp(start, end, 0);
+        self.written.forget(start, end);
+        self.accessed.forget(start, end);
         self.access_tracked.remove(start, end);
-        self.set_sharing(start, end, 0);
+        self.forget_sharing(start, end);
     }
 
     /// The result of a sharing scan of `[start, end)`: the pages of `runs`
@@ -484,7 +510,7 @@ impl Residency {
     /// others any more.
     pub fn apply_sharing(&mut self, start: u64, end: u64, runs: &[(u64, u64, u8)]) {
         let (start, end) = (start - start % PAGE_SIZE, page_ceil(end));
-        self.set_sharing(start, end, 0);
+        self.forget_sharing(start, end);
         for &(s, e, code) in runs {
             let (s, e) = (s.max(start), e.min(end));
             if s < e {
@@ -494,25 +520,25 @@ impl Residency {
     }
 
     fn set_sharing(&mut self, start: u64, end: u64, code: u8) {
-        if start >= end || (code == 0 && self.sharing.is_empty()) {
-            return;
+        if code == 0 {
+            return self.forget_sharing(start, end);
         }
         let mut page = start;
         while page < end {
             let k = chunk_of(page);
-            let chunk_end = chunk_end(k, end);
-            let (from, to) = (page_in_chunk(page), page_in_chunk(chunk_end - 1) + 1);
-            if code == 0 {
-                if let Some(c) = self.sharing.get_mut(&k) {
-                    c[from..to].fill(0);
-                    if c.iter().all(|&b| b == 0) {
-                        self.sharing.remove(&k);
-                    }
-                }
-            } else {
-                self.sharing.entry(k).or_insert_with(|| vec![0; CHUNK_PAGES].into_boxed_slice())[from..to].fill(code);
+            let codes = self.sharing.entry(k).or_insert_with(|| vec![0; CHUNK_PAGES].into_boxed_slice());
+            codes[pages_in_chunk(k, page, end)].fill(code);
+            page = chunk_end(k, end);
+        }
+    }
+
+    fn forget_sharing(&mut self, start: u64, end: u64) {
+        for k in kept_in(&self.sharing, start, end) {
+            let codes = self.sharing.get_mut(&k).expect("key just listed");
+            codes[pages_in_chunk(k, start, end)].fill(0);
+            if codes.iter().all(|&code| code == 0) {
+                self.sharing.remove(&k);
             }
-            page = chunk_end;
         }
     }
 
@@ -584,15 +610,9 @@ impl Residency {
     /// Sets the flag bytes of `[start, end)` to zero, dropping chunks that
     /// become empty.
     fn zero_range(&mut self, start: u64, end: u64) {
-        if start >= end {
-            return;
-        }
-        let keys: Vec<u64> = self.chunks.range(chunk_of(start)..=chunk_of(end - 1)).map(|(&k, _)| k).collect();
-        for k in keys {
+        for k in kept_in(&self.chunks, start, end) {
             let chunk = self.chunks.get_mut(&k).expect("key just listed");
-            let s = start.max(k * CHUNK_BYTES);
-            let e = chunk_end(k, end);
-            chunk.flags[page_in_chunk(s)..page_in_chunk(e - 1) + 1].fill(0);
+            chunk.flags[pages_in_chunk(k, start, end)].fill(0);
             if chunk.is_empty() {
                 self.chunks.remove(&k);
             } else {
@@ -871,6 +891,29 @@ mod tests {
         r.clear(P, 2 * P);
         assert_eq!(r.page(P), None);
         assert_eq!(r.counts(0, 4 * P), PageCounts { known: 3, present: 3, ..Default::default() });
+    }
+
+    /// A step for each 2 MiB of all addresses would never end.
+    #[test]
+    fn all_addresses_are_forgotten_at_once() {
+        let (far, end) = (USER_END - 2 * P, USER_END);
+        let mut r = Residency::default();
+        for (s, e) in [(P, 3 * P), (far, end)] {
+            r.apply_scan(s, e, &[PageRun { start: s, end: e, flags: PRESENT }]);
+            r.apply_sharing(s, e, &[(s, e, Sharers::PRIVATE)]);
+            r.mark_written(s, e, 7);
+            r.apply_accesses(s, e, &[(s, e)], &[(s, e)], 9);
+        }
+        // All but the first page and the last.
+        r.clear(2 * P, end - P);
+        assert_eq!((r.counts(0, end).present, r.sharing(0, end).private), (2, 2));
+        for (s, e) in [(P, 2 * P), (end - P, end)] {
+            assert_eq!((r.last_written(s, e), r.last_accessed(s, e)), (Some(7), Some(9)));
+        }
+        assert_eq!((r.last_written(2 * P, end - P), r.last_accessed(2 * P, end - P)), (None, None));
+        r.clear(0, end);
+        assert!(r.chunks.is_empty() && r.written.0.is_empty() && r.accessed.0.is_empty() && r.sharing.is_empty());
+        r.check().unwrap();
     }
 
     #[test]

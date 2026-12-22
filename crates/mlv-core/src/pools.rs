@@ -80,6 +80,11 @@ impl PoolBlocks {
         taken
     }
 
+    /// All the blocks, those of a layer after another's.
+    pub fn iter(&self) -> impl Iterator<Item = (u64, &PoolBlock)> {
+        self.layers.iter().flatten().map(|(&a, b)| (a, b))
+    }
+
     /// The blocks that intersect `[start, end)`, by address, and at one address
     /// the largest first, which the others were cut from.
     pub fn overlapping(&self, start: u64, end: u64) -> impl Iterator<Item = (u64, &PoolBlock)> {

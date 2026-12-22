@@ -54,7 +54,7 @@ pub(super) fn event_line(app: &App, e: &Event, places: Places) -> Line<'static> 
             ),
         ),
         Body::Unmap { start, len, .. } => {
-            let range = places.range(*start, start + len);
+            let range = places.range(*start, start.saturating_add(*len));
             ("unmap ", Color::Red, format!("{range}      {:>7}", format_size_short(*len)))
         }
         Body::ThreadStart { tid, name } => ("thread", Color::Cyan, format!("{tid} started ({name})")),
@@ -70,7 +70,7 @@ pub(super) fn event_line(app: &App, e: &Event, places: Places) -> Line<'static> 
             format!(
                 "{}      {:>7} contents saved at {}: {} in RAM",
                 places.range(c.start, c.end),
-                format_size_short(c.end - c.start),
+                format_size_short(c.end.saturating_sub(c.start)),
                 c.label,
                 format_size_short(c.copied())
             ),
@@ -78,7 +78,7 @@ pub(super) fn event_line(app: &App, e: &Event, places: Places) -> Line<'static> 
         Body::Protect { start, len, perms, .. } => (
             "prot  ",
             Color::Magenta,
-            format!("{} {perms} {:>7}", places.range(*start, start + len), format_size_short(*len)),
+            format!("{} {perms} {:>7}", places.range(*start, start.saturating_add(*len)), format_size_short(*len)),
         ),
         Body::Remap { old_start, old_len, new_start, new_len, .. } => (
             "remap ",
@@ -94,12 +94,20 @@ pub(super) fn event_line(app: &App, e: &Event, places: Places) -> Line<'static> 
         Body::Discard { start, len, .. } => (
             "discrd",
             Color::Blue,
-            format!("{}      {:>7} pages dropped", places.range(*start, start + len), format_size_short(*len)),
+            format!(
+                "{}      {:>7} pages dropped",
+                places.range(*start, start.saturating_add(*len)),
+                format_size_short(*len)
+            ),
         ),
         Body::ThreadStack { tid, start, end, .. } => (
             "stack ",
             Color::Cyan,
-            format!("{} {:>12} for thread {tid}", places.range(*start, *end), format_size_short(end - start)),
+            format!(
+                "{} {:>12} for thread {tid}",
+                places.range(*start, *end),
+                format_size_short(end.saturating_sub(*start))
+            ),
         ),
         // The kernel's expected second report of a first free is listed,
         // but not in the color of a loss.

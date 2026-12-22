@@ -115,6 +115,7 @@ sudo. So memlive treats it as data from the program:
 
 - all sizes come from memlive's own settings;
 - if a record is inconsistent, it is counted as lost;
+- a block at an address that no program can have is ignored, and memlive tells you so;
 - nobody can change the size of the memory files;
 - memlive checks the file descriptors that it copies when it attaches;
 - the agent checks that a file is memlive's before it writes to it;
@@ -133,9 +134,10 @@ must agree with each other. Damaged chunks are refused.
 If a recording has no index, and with `repair`, memlive searches the file for the
 chunks. If a file contains many false chunk headers, memlive reads at most four
 times its size (and at least 64 MiB), and ignores the rest. Text from a recording
-is treated like text from a program. Apart from this, memlive trusts the numbers
-in a recording: for example, a recording can claim that the program used a lot of
-memory, which makes the replay use more memory too.
+is treated like text from a program. Blocks at addresses that no program can have
+are ignored. Apart from this, memlive trusts the numbers in a recording: for
+example, a recording can claim that the program used a lot of memory, which makes
+the replay use more memory too.
 
 ### Core files from others
 

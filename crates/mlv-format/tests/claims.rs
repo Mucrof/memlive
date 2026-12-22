@@ -280,6 +280,49 @@ fn a_keyframe_holds_the_model_its_header_gives() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// Two keyframes at one position, the first one made where events are missing:
+/// the second takes its place there, and replaying goes on from it to the end.
+/// A writer makes no such file.
+#[test]
+fn a_recording_that_starts_with_two_keyframes_at_one_position_plays_to_its_end() {
+    let path = temp_path("two-keyframes");
+    let mark = |i: u64| Event::new(T + i, Source::Launcher, Body::Mark { label: format!("mark {i}").into() });
+    let model = |body: Body| {
+        let mut m = mlv_core::Model::default();
+        m.apply(Event::new(T, Source::Launcher, body));
+        m
+    };
+    let in_a_gap = model(Body::Gap { until_ns: T, events: 5 });
+    let after = model(Body::Mark { label: "after".into() });
+    let mut bytes = start();
+    let mut put = |kind, count, t_last, raw: Vec<u8>| {
+        let payload = codec::compress(&raw).unwrap();
+        let m = meta(bytes.len() as u64, kind, count, raw.len() as u32, &payload);
+        let m = summed(ChunkMeta { first_index: 1, t_last, ..m }, &payload);
+        bytes.extend(chunk(&m, &payload));
+    };
+    put(ChunkKind::Keyframe, 0, T, codec::encode_model(&in_a_gap).unwrap());
+    put(ChunkKind::Keyframe, 0, T, codec::encode_model(&after).unwrap());
+    let marks: Vec<Event> = (0..10).map(mark).collect();
+    put(ChunkKind::Events, 10, T + 9, codec::encode_events(&marks, T).unwrap());
+    std::fs::write(&path, &bytes).unwrap();
+
+    let play = {
+        let path = path.clone();
+        move || {
+            let mut player = Player::new(Reader::open(&path).unwrap());
+            player.seek_time(T + 9).unwrap();
+            assert!(player.model().ledger().gaps().is_empty(), "the second keyframe knows of no gap");
+            player.position()
+        }
+    };
+    let (done, played) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(play()));
+    let position = played.recv_timeout(std::time::Duration::from_secs(20)).expect("it never ends");
+    assert_eq!(position, 11);
+    std::fs::remove_file(&path).unwrap();
+}
+
 /// Recovery keeps every chunk but one that claims more than the file may
 /// take, and counts that one as unread.
 #[test]

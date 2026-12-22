@@ -750,7 +750,7 @@ impl Translator {
                 let anonymous = flags & MAP_ANONYMOUS != 0 || fd < 0;
                 let mut vma = Vma {
                     start,
-                    end: start + len,
+                    end: start.saturating_add(len),
                     perms,
                     offset: 0,
                     dev: (0, 0),
@@ -868,7 +868,8 @@ impl Translator {
             kind::CLONE3 => {
                 let (flags, stack, size, tls) = (a[0], a[1], a[2], a[3]);
                 if flags & CLONE_VM != 0 && stack != 0 && size != 0 {
-                    push(r.ts_ns, Body::ThreadStack { tid: r.ret as u32, start: stack, end: stack + size, tls });
+                    let end = stack.saturating_add(size);
+                    push(r.ts_ns, Body::ThreadStack { tid: r.ret as u32, start: stack, end, tls });
                 }
             }
             kind::CLONE => {

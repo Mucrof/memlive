@@ -134,8 +134,9 @@ pub struct Vma {
 }
 
 impl Vma {
+    /// Its bytes; none where a damaged recording has the end before the start.
     pub fn len(&self) -> u64 {
-        self.end - self.start
+        self.end.saturating_sub(self.start)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -190,7 +191,9 @@ impl Vma {
         }
         let mut piece = self.clone();
         if self.is_file_backed() {
-            piece.offset = self.offset + (s - self.start);
+            // Any offset may come from a program that writes into the agent's
+            // ring buffers.
+            piece.offset = self.offset.wrapping_add(s - self.start);
         }
         piece.start = s;
         piece.end = e;

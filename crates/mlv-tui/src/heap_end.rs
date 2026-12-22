@@ -348,7 +348,7 @@ pub(crate) fn site_in_words(model: &Model, stack: StackId) -> String {
 pub(crate) fn place_in_file(model: &Model, pc: u64) -> Option<String> {
     let v = model.vma_at(pc.saturating_sub(1))?;
     let file = v.name.as_deref().filter(|_| v.is_file_backed())?;
-    Some(format!("{}+{:#x}", file.rsplit('/').next().unwrap_or(file), pc - v.start + v.offset))
+    Some(format!("{}+{:#x}", file.rsplit('/').next().unwrap_or(file), v.offset.wrapping_add(pc - v.start)))
 }
 
 /// "1.5 MiB in 12 blocks still live".

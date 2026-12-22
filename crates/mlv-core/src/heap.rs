@@ -27,11 +27,11 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::chunks::{ALIGNMENT, MIN_CHUNK, chunk_for, taken};
-use crate::pages::{PAGE_SIZE, RangeSet};
+use crate::pages::{PAGE_SIZE, RangeSet, USER_END, user_end};
 use crate::pools::PoolBlocks;
 use crate::site::SiteRule;
 use crate::stacks::{FrameName, Names, StackRef, StackTable};
-use crate::walk::{ChunkState, HeapWalk, MallocReport, WalkSummary};
+use crate::walk::{CHUNK_HEADER, ChunkState, HeapWalk, MallocReport, WalkSummary};
 
 /// Identifies a call stack. Stacks are interned by the collector; events
 /// carry the id, and the frames come once, in a [`crate::Body::Stack`] event.
@@ -160,18 +160,20 @@ pub struct Tally {
     pub allocated_bytes: u64,
 }
 
+/// The bytes saturate: a program's allocator, or the program itself, can
+/// claim any sizes.
 impl Tally {
     /// A block that is live without its allocation having been seen.
     fn add_live(&mut self, size: u64) {
-        self.live_bytes += size;
+        self.live_bytes = self.live_bytes.saturating_add(size);
         self.live_count += 1;
     }
 
     fn add(&mut self, size: u64) {
-        self.live_bytes += size;
+        self.live_bytes = self.live_bytes.saturating_add(size);
         self.live_count += 1;
         self.allocs += 1;
-        self.allocated_bytes += size;
+        self.allocated_bytes = self.allocated_bytes.saturating_add(size);
     }
 
     fn remove(&mut self, size: u64) {
@@ -547,15 +549,18 @@ impl<'de> Deserialize<'de> for Page {
 /// overlapping nor touching); and none of those when the whole page is
 /// free. Its group's sums are made from it, and lookups trust that order.
 fn check_record(blocks: &[(u64, Allocation)], free: &[(u16, u16)], whole_free: bool) -> Result<(), String> {
-    let mut end: Option<u64> = None;
+    let mut end_before: Option<u64> = None;
     for &(a, al) in blocks {
         if al.size.max(1) > PAGE_SIZE - a % PAGE_SIZE || a / PAGE_SIZE != blocks[0].0 / PAGE_SIZE {
             return Err(format!("the block at {a:#x} of {} bytes is kept in a page it does not lie in", al.size));
         }
-        if end.is_some_and(|e| e > a) {
+        if end_before.is_some_and(|e| e > a) {
             return Err(format!("the block at {a:#x} comes before the one listed before it, or overlaps it"));
         }
-        end = Some(a + al.size.max(1));
+        let Some(end) = user_end(a, al.size.max(1)) else {
+            return Err(format!("the block at {a:#x} is where no program can have memory"));
+        };
+        end_before = Some(end);
     }
     let mut hi_before: Option<u16> = None;
     for &(lo, hi) in free {
@@ -1104,11 +1109,11 @@ impl<'de> Deserialize<'de> for PageMap {
                 use serde::de::Error as _;
                 let mut map = PageMap::default();
                 while let Some((p, page)) = access.next_entry::<u64, Page>()? {
-                    // A record read from outside: its page must be one an
-                    // address names, its blocks must be in it, and there
+                    // A record read from outside: its page must be one a
+                    // program can have, its blocks must be in it, and there
                     // is one record a page.
                     let first = page.blocks().first().map(|b| b.0);
-                    if p > u64::MAX / PAGE_SIZE || first.is_some_and(|a| a / PAGE_SIZE != p) || map.get(&p).is_some() {
+                    if p >= USER_END / PAGE_SIZE || first.is_some_and(|a| a / PAGE_SIZE != p) || map.get(&p).is_some() {
                         let p = p.wrapping_mul(PAGE_SIZE);
                         return Err(A::Error::custom(format!("the record of the page at {p:#x} is not that page's")));
                     }
@@ -1200,8 +1205,8 @@ impl<'de> Deserialize<'de> for LargeBlocks {
         let mut large = LargeBlocks::default();
         for (addr, al) in BTreeMap::<u64, Allocation>::deserialize(d)? {
             // The sums are made from the block's end: one read from outside
-            // must cross a page as these do, and end within the address
-            // space.
+            // must cross a page as these do, and end where a program can
+            // have memory.
             if across_pages(addr, &al).is_none() {
                 return Err(serde::de::Error::custom(format!(
                     "the block at {addr:#x} of {} bytes is kept as one across pages, which it is not",
@@ -1215,10 +1220,10 @@ impl<'de> Deserialize<'de> for LargeBlocks {
 }
 
 /// Where the block `al` at `addr` ends, if it crosses from one page into
-/// another, as the blocks [`LargeBlocks`] keeps do, and ends within the
-/// address space.
+/// another, as the blocks [`LargeBlocks`] keeps do, and ends where a program
+/// can have memory.
 fn across_pages(addr: u64, al: &Allocation) -> Option<u64> {
-    let end = addr.checked_add(al.size).filter(|_| al.size >= 2)?;
+    let end = user_end(addr, al.size).filter(|_| al.size >= 2)?;
     ((end - 1) / PAGE_SIZE > addr / PAGE_SIZE).then_some(end)
 }
 
@@ -1388,11 +1393,13 @@ impl Page {
     /// A record for page `p`, which had none: what it needs to know of the
     /// large blocks and the whole free pages.
     fn fresh(large: &BTreeMap<u64, Allocation>, free_pages: &RangeSet, p: u64) -> Page {
-        let (base, end) = (p * PAGE_SIZE, (p + 1) * PAGE_SIZE);
+        let base = p * PAGE_SIZE;
         let mut reaching = 0;
         if !large.is_empty() {
             reaching += large.range(..base).next_back().is_some_and(|(a, al)| a + al.size.max(1) > base) as u8;
-            reaching += large.range(base..end).take(2).count() as u8;
+            // Up to the page's last byte: the end of the last page of all is
+            // no address.
+            reaching += large.range(base..=base + (PAGE_SIZE - 1)).take(2).count() as u8;
         }
         let whole_free = !free_pages.is_empty() && free_pages.contains(base);
         Page::Bare(Meta { large: reaching, whole_free, slot: 0 })
@@ -2504,6 +2511,12 @@ impl Heap {
             return Err(format!("the heap's free pages hold {s:#x}-{e:#x}, which are not whole pages"));
         }
         self.fresh.check().map_err(|e| format!("the memory mapped while the heap was traced: {e}"))?;
+        if let Some((a, _)) = self.pool_blocks.iter().find(|&(a, b)| user_end(a, b.size.max(1)).is_none()) {
+            return Err(format!("the pool block at {a:#x} is where no program can have memory"));
+        }
+        if let Some((s, _)) = self.walked_free.iter().find(|&(&s, &(e, _))| s > e || e > USER_END) {
+            return Err(format!("the chunk at {s:#x} that a walk found free is where no program can have memory"));
+        }
         // The blocks across pages and their ends, which reading them found
         // within the address space.
         let large: Vec<(u64, u64)> = self.large.iter().map(|(&a, al)| (a, a + al.size)).collect();
@@ -2677,7 +2690,7 @@ impl Heap {
             // of the pages at either end lies outside it stays free.
             let first_whole = self.free_pages.contains(first * PAGE_SIZE);
             let last_whole = last != first && self.free_pages.contains(last * PAGE_SIZE);
-            self.free_pages.remove(first * PAGE_SIZE, (last + 1) * PAGE_SIZE);
+            self.free_pages.remove(first * PAGE_SIZE, (last + 1).saturating_mul(PAGE_SIZE));
             self.pages.edit_range(first..=last, |_, page| page.meta_mut().whole_free = false);
             let (first_base, last_base) = (first * PAGE_SIZE, last * PAGE_SIZE);
             if first_whole && start > first_base {
@@ -2771,11 +2784,15 @@ impl Heap {
     }
 
     /// A block of `size` bytes at `addr` was allocated at `ts` by `tid`.
-    pub fn alloc(&mut self, addr: u64, size: u64, tid: u32, stack: StackId, ts: u64) {
+    /// Returns false, and keeps nothing of it, if a program cannot have
+    /// memory there: an allocator can return any number, and a program can
+    /// write any into the agent's ring buffers.
+    pub fn alloc(&mut self, addr: u64, size: u64, tid: u32, stack: StackId, ts: u64) -> bool {
         self.start(ts);
         if addr == 0 {
-            return;
+            return true;
         }
+        let Some(end) = user_end(addr, size.max(1)) else { return false };
         // Freed after this allocation happened: already gone. Events of
         // different threads come in batches, one thread's possibly late
         // (the preload agent has a ring per thread), so a free by another
@@ -2809,9 +2826,8 @@ impl Heap {
                 self.last_blocks.remove(&tid);
                 self.count_lifetime(addr, Allocation { size, born_ns: ts, tid, stack }, freer, freed_at);
             }
-            return;
+            return true;
         }
-        let end = addr + size.max(1);
         let al = Allocation { size, born_ns: ts, tid, stack };
         if !self.alloc_in_one_page(addr, end, al) {
             // Usually nothing is there; only then is a list needed.
@@ -2819,7 +2835,7 @@ impl Heap {
                 self.evict_overlapping(addr, end, ts);
                 if self.overlapping(addr, end).next().is_some() {
                     // A newer block lives here: this one was freed in between.
-                    return;
+                    return true;
                 }
             }
             self.insert_block(addr, al);
@@ -2836,6 +2852,7 @@ impl Heap {
         self.threads.entry(tid).or_default().tally.add(size);
         // Through the entry, which is inlined, where `insert` is a call.
         *self.last_blocks.entry(tid).or_default() = addr;
+        true
     }
 
     /// The usual allocation: a block within one page, where nothing lives.
@@ -2954,8 +2971,8 @@ impl Heap {
                     if self.checking {
                         self.check_free(addr, tid, ts, stack, realloc);
                     }
-                    if let Some(size) = size_hint {
-                        self.insert_free(addr, addr + size);
+                    if let Some(end) = size_hint.and_then(|size| user_end(addr, size)) {
+                        self.insert_free(addr, end);
                     }
                 }
             },
@@ -2968,7 +2985,7 @@ impl Heap {
     fn check_free(&mut self, addr: u64, tid: u32, ts: u64, stack: StackId, realloc: bool) {
         let kind = if let Some((block, al)) = self.at(addr) {
             HeapErrorKind::Inside { block, size: al.size, born_ns: al.born_ns, tid: al.tid, stack: al.stack }
-        } else if self.known_free_in(addr, addr + 1) == 1 {
+        } else if self.known_free_in(addr, addr.saturating_add(1)) == 1 {
             let first = self
                 .recent_frees
                 .iter()
@@ -3112,13 +3129,18 @@ impl Heap {
     /// The program allocated `[addr, addr + size)` from its pool `pool` at
     /// `ts`. A block of the same pool there before was freed without the
     /// program saying so: it is replaced. A block of another pool there stays:
-    /// this one is cut from it.
-    pub fn pool_alloc(&mut self, pool: Arc<str>, addr: u64, size: u64, tid: u32, stack: StackId, ts: u64) {
+    /// this one is cut from it. Returns false, and keeps nothing of it, if a
+    /// program cannot have memory there, as [`Heap::alloc`] does.
+    pub fn pool_alloc(&mut self, pool: Arc<str>, addr: u64, size: u64, tid: u32, stack: StackId, ts: u64) -> bool {
+        if user_end(addr, size.max(1)).is_none() {
+            return false;
+        }
         let block = PoolBlock { pool: pool.clone(), size, born_ns: ts, tid, stack };
         for old in self.pool_blocks.insert(addr, block) {
             self.left_pool(old);
         }
         self.pools.entry(pool).or_default().add(size);
+        true
     }
 
     /// The program freed its block at `addr` of `pool` at `ts`.
@@ -3195,8 +3217,13 @@ impl Heap {
     /// may have been freed since: it is not added, and unless tracing knew its
     /// memory whole, the memory is left unknown and the walk counts it
     /// (`unguarded`).
-    pub fn apply_walk(&mut self, walk: &HeapWalk, ts: u64) {
+    ///
+    /// Returns how many chunks it passed over because a program cannot have
+    /// them: smaller than a chunk's header, or where it can have no memory. The
+    /// walker finds none, but a recording made by hand can hold them.
+    pub fn apply_walk(&mut self, walk: &HeapWalk, ts: u64) -> u64 {
         self.start(ts);
+        let mut impossible = 0;
         let mut summary = WalkSummary {
             ts_ns: ts,
             chunks: walk.chunks.len() as u64,
@@ -3211,7 +3238,7 @@ impl Heap {
         // recent frees hold, finds them in the free log, which holds more;
         // a heap loaded from a keyframe has only the recent frees for the
         // frees before it.
-        let just_before = |t: u64| t + WALK_IN_PROGRESS_NS >= ts;
+        let just_before = |t: u64| t.saturating_add(WALK_IN_PROGRESS_NS) >= ts;
         let being_freed: std::collections::HashSet<u64> = self
             .recent_frees
             .iter()
@@ -3232,9 +3259,13 @@ impl Heap {
         let guarded = self.free_log.holds_all_since(ts, self.newest_free_ns);
         let mut unguarded: Vec<(u64, u64)> = Vec::new();
         for c in &walk.chunks {
+            if c.size < CHUNK_HEADER || user_end(c.addr, c.size).is_none() {
+                impossible += 1;
+                continue;
+            }
             let (block, end) = (c.block(), c.block() + c.usable());
             if c.state.is_free() {
-                summary.free_bytes += c.size;
+                summary.free_bytes = summary.free_bytes.saturating_add(c.size);
                 summary.tcache_chunks += matches!(c.state, ChunkState::Tcache { .. }) as u64;
                 summary.stale += self.evict_for_walk(block, c.addr + c.size, ts);
                 if !self.insert_free_under_newer(block, c.addr + c.size) {
@@ -3295,6 +3326,7 @@ impl Heap {
         }
         self.last_walk = Some(summary);
         self.malloc = Some(Arc::new(MallocReport::of(walk, ts)));
+        impossible
     }
 
     /// Memory a walk saw free, or a block of which it saw freed since,
@@ -3460,6 +3492,49 @@ mod tests {
         }
         let kept: Vec<u64> = h.replaced().map(|r| r.total.live_bytes).collect();
         assert_eq!(kept, (60 - MAX_REPLACED as u64..60).collect::<Vec<_>>());
+    }
+
+    /// An allocator can return any number, and a program can write any into
+    /// the agent's ring buffers. A block where no program can have memory is
+    /// not taken, whatever else the heap holds; one that ends right below is.
+    /// Frees and walks that name such addresses change nothing there.
+    #[test]
+    fn a_block_where_no_program_can_have_memory_is_refused() {
+        let mut h = Heap::default();
+        h.restart(1);
+        // What the sums of blocks across pages and the lookups in a walk's
+        // free chunks need: one of each.
+        assert!(h.alloc(0x20_0000, 100_000, 1, 7, 10));
+        assert_eq!(h.apply_walk(&walk(&[(0x1_0000, 0x40, ChunkState::Binned)]), 11), 0);
+        let last_page = u64::MAX - (PAGE_SIZE - 1);
+        let impossible = [
+            (last_page, 64),
+            (last_page, PAGE_SIZE),
+            (last_page - 8, 64),
+            (u64::MAX, 0),
+            (0x1000, u64::MAX),
+            (0x1000, u64::MAX - 0xfff),
+            (USER_END, 0),
+            (USER_END - 8, 9),
+        ];
+        for (addr, size) in impossible {
+            assert!(!h.alloc(addr, size, 1, 7, 20), "{size:#x} bytes at {addr:#x}");
+            assert!(!h.pool_alloc("pool".into(), addr, size, 1, 7, 20), "{size:#x} bytes at {addr:#x}");
+            h.free(addr, Some(size), 1, 30);
+            assert_eq!(h.known_free_in(addr, addr.saturating_add(8)), 0, "{addr:#x}");
+        }
+        let chunks = [(last_page, 0x40, ChunkState::InUse), (0x5_0000, u64::MAX, ChunkState::Top)];
+        assert_eq!(h.apply_walk(&walk(&chunks), 40), 2);
+        assert_eq!(h.apply_walk(&walk(&[(0x6_0000, 8, ChunkState::Mapped)]), 41), 1, "less than a header");
+        assert_eq!((h.len(), h.total().live_bytes, h.pools().len()), (1, 100_000, 0));
+
+        assert!(h.alloc(USER_END - 64, 64, 1, 7, 50) && h.alloc(USER_END - 0x9000, 0x8000, 1, 7, 50));
+        assert_eq!(h.largest_block(0, u64::MAX).map(|(a, _)| a), Some(0x20_0000));
+        h.check().and_then(|()| h.check_sums()).unwrap();
+        h.free(USER_END - 0x9000, None, 1, 60);
+        h.forget_range(0, u64::MAX, 70);
+        assert_eq!((h.len(), h.free_ranges().count()), (0, 0));
+        h.check().and_then(|()| h.check_sums()).unwrap();
     }
 
     #[test]
@@ -3690,7 +3765,8 @@ mod tests {
     fn walk(chunks: &[(u64, u64, ChunkState)]) -> HeapWalk {
         use crate::walk::Chunk;
         let chunks: Vec<Chunk> = chunks.iter().map(|&(addr, size, state)| Chunk { addr, size, state }).collect();
-        let end = chunks.last().map_or(0, |c| c.addr + c.size);
+        // The size of a chunk can be an impossible one.
+        let end = chunks.last().map_or(0, |c| c.addr.wrapping_add(c.size));
         HeapWalk { regions: vec![(chunks[0].addr, end)], chunks, ..HeapWalk::default() }
     }
 
@@ -4385,6 +4461,10 @@ mod tests {
         assert!(record(&[], &[(10, 10)], false).unwrap_err().contains("empty or not in a page"));
         assert!(record(&[], &[(10, 20), (20, 30)], false).unwrap_err().contains("touches the one before"));
         assert!(record(&[], &[(10, 20)], true).unwrap_err().contains("lists free ranges of its own"));
+        let last_page = u64::MAX - (PAGE_SIZE - 1);
+        for blocks in [&[(last_page, al(8))], &[(last_page, al(PAGE_SIZE))]] {
+            assert!(record(blocks, &[], false).unwrap_err().contains("no program can have memory"));
+        }
         record(&[(base, al(8)), (base + 8, al(0))], &[(100, 200), (4000, 4096)], false).unwrap();
         let summary = |bytes, top| {
             let blocks = vec![(base, al(8)), (base + 8, al(24))];
@@ -4402,6 +4482,13 @@ mod tests {
             postcard::from_bytes::<LargeBlocks>(&raw).map(|_| ())
         };
         assert!(large(base + 0xff0, 0x20).is_ok() && large(base + 0x10, 0x20).is_err());
+        assert!(large(last_page - 0x10, 0x20).is_err());
+        let no_blocks = Page::Bare(Meta { large: 0, whole_free: true, slot: 0 });
+        let pages = |p: u64| {
+            let raw = postcard::to_stdvec(&BTreeMap::from([(p, &no_blocks)])).unwrap();
+            postcard::from_bytes::<PageMap>(&raw).map(|_| ())
+        };
+        assert!(pages(base / PAGE_SIZE).is_ok() && pages(last_page / PAGE_SIZE).is_err());
         // The whole heap.
         let broken = |change: &dyn Fn(&mut Heap)| {
             let mut b = back.clone();
@@ -4424,5 +4511,15 @@ mod tests {
             b.large.insert(base + 0x250, Allocation { size: 0xfb0, ..al });
         };
         assert!(broken(&overlap).contains("overlap"));
+        let pool_block = |b: &mut Heap| {
+            let block = PoolBlock { pool: "p".into(), size: PAGE_SIZE, born_ns: 1, tid: 1, stack: 1 };
+            b.pool_blocks.insert(last_page, block);
+        };
+        let walked = |b: &mut Heap| {
+            b.walked_free.insert(base, (u64::MAX, ChunkState::Top));
+        };
+        for change in [&pool_block as &dyn Fn(&mut Heap), &walked] {
+            assert!(broken(change).contains("no program can have memory"));
+        }
     }
 }

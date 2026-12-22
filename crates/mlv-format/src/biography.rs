@@ -38,24 +38,24 @@ pub struct Biography {
 }
 
 /// Whether `e` changed something in `[start, end)`. Residency scans and
-/// counters do not count: they observe, and there are many.
+/// counters do not count: they observe, and there are many. An event may name
+/// any address, one that no program can have included.
 pub fn touches(e: &Event, start: u64, end: u64) -> bool {
-    let hit = |s: u64, e: u64| s < end && e.max(s + 1) > start;
+    let of = |s: u64, len: u64| (s, s.saturating_add(len));
+    let hit = |(s, e): (u64, u64)| s < end && e.max(s.saturating_add(1)) > start;
     match &e.body {
         Body::Map { .. } | Body::Unmap { .. } | Body::Protect { .. } | Body::Remap { .. } | Body::Discard { .. } => {
-            e.body.ranges().into_iter().any(|(s, e)| hit(s, e))
+            e.body.ranges().into_iter().any(hit)
         }
-        Body::ThreadStack { start: s, end: e, .. } => hit(*s, *e),
-        Body::Alloc { addr, size, .. } | Body::PoolAlloc { addr, size, .. } => *addr != 0 && hit(*addr, addr + size),
-        Body::PoolFree { addr, .. } => hit(*addr, addr + 1),
-        Body::Free { addr, size, .. } => *addr != 0 && hit(*addr, addr + size.unwrap_or(1)),
+        Body::ThreadStack { start: s, end: e, .. } => hit((*s, *e)),
+        Body::Alloc { addr, size, .. } | Body::PoolAlloc { addr, size, .. } => *addr != 0 && hit(of(*addr, *size)),
+        Body::PoolFree { addr, .. } => hit(of(*addr, 1)),
+        Body::Free { addr, size, .. } => *addr != 0 && hit(of(*addr, size.unwrap_or(1))),
         // The old block's size is not in the event: its first byte stands
         // for it.
-        Body::Realloc { old, new, size, .. } => {
-            (*old != 0 && hit(*old, old + 1)) || (*new != 0 && hit(*new, new + size))
-        }
+        Body::Realloc { old, new, size, .. } => (*old != 0 && hit(of(*old, 1))) || (*new != 0 && hit(of(*new, *size))),
         Body::HeapWalk(w) => {
-            let first = w.chunks.partition_point(|c| c.addr + c.size <= start);
+            let first = w.chunks.partition_point(|c| c.addr.saturating_add(c.size) <= start);
             w.chunks.get(first).is_some_and(|c| c.addr < end)
         }
         // Those missing may have changed anything.
@@ -69,18 +69,18 @@ pub fn touched_ranges(e: &Event, mut f: impl FnMut(u64, u64)) {
     match &e.body {
         Body::Map { .. } | Body::Unmap { .. } | Body::Protect { .. } | Body::Remap { .. } | Body::Discard { .. } => {
             for (s, end) in e.body.ranges() {
-                f(s, end.max(s + 1));
+                f(s, end.max(s.saturating_add(1)));
             }
         }
-        Body::ThreadStack { start, end, .. } => f(*start, (*end).max(start + 1)),
+        Body::ThreadStack { start, end, .. } => f(*start, (*end).max(start.saturating_add(1))),
         Body::Alloc { addr, size, .. } | Body::PoolAlloc { addr, size, .. } if *addr != 0 => {
             f(*addr, addr.saturating_add((*size).max(1)))
         }
-        Body::PoolFree { addr, .. } => f(*addr, addr + 1),
+        Body::PoolFree { addr, .. } => f(*addr, addr.saturating_add(1)),
         Body::Free { addr, size, .. } if *addr != 0 => f(*addr, addr.saturating_add(size.unwrap_or(1).max(1))),
         Body::Realloc { old, new, size, .. } => {
             if *old != 0 {
-                f(*old, old + 1);
+                f(*old, old.saturating_add(1));
             }
             if *new != 0 {
                 f(*new, new.saturating_add((*size).max(1)));
@@ -88,7 +88,7 @@ pub fn touched_ranges(e: &Event, mut f: impl FnMut(u64, u64)) {
         }
         Body::HeapWalk(w) => {
             if let (Some(first), Some(last)) = (w.chunks.first(), w.chunks.last()) {
-                f(first.addr, (last.addr + last.size).max(first.addr + 1));
+                f(first.addr, last.addr.saturating_add(last.size).max(first.addr.saturating_add(1)));
             }
         }
         Body::Gap { .. } => f(0, u64::MAX),
@@ -237,5 +237,8 @@ mod tests {
         assert!(touches(&realloc, 0x9030, 0x9031) && touches(&realloc, 0x1000, 0x1010));
         assert!(!touches(&realloc, 0x2000, 0x8000), "not what lies between the two blocks");
         assert!(!touches(&at(Body::Mark { label: "m".into() }), 0, u64::MAX));
+        // No program can have this block, but an event can name it.
+        let last = at(Body::Alloc { addr: u64::MAX - 0xf, size: 0x40, stack: 1 });
+        assert!(touches(&last, u64::MAX - 8, u64::MAX) && !touches(&last, 0, 0x1000));
     }
 }
