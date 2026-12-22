@@ -678,8 +678,12 @@ fn a_cells_biography_tells_who_allocated_freed_and_reused_it() {
         at(1, 7, Body::HeapTraced { from_start: true }),
         at(2, 7, Body::Alloc { addr: 0x10100, size: 64, stack: 1 }),
         at(3, 8, Body::Alloc { addr: 0x18000, size: 64, stack: 1 }), // elsewhere
-        at(4, 9, Body::Free { addr: 0x10100, size: None, stack: mlv_core::heap::NO_STACK }),
+        at(3, 8, Body::Stack { id: 2, frames: vec![0x12340], cut: false }),
+        at(3, 8, Body::StackNames { id: 2, names: vec!["release".into()] }),
+        // The allocator had made the block larger.
+        at(4, 9, Body::Free { addr: 0x10100, size: Some(72), stack: 2 }),
         at(5, 8, Body::Alloc { addr: 0x10100, size: 48, stack: 1 }),
+        at(7, 9, Body::Free { addr: 0x10100, size: Some(56), stack: mlv_core::heap::NO_STACK }),
     ];
     record(&path, &events);
     let mut app = App::new(TargetSummary::default()).replaying(Player::new(Reader::open(&path).unwrap()));
@@ -701,12 +705,26 @@ fn a_cells_biography_tells_who_allocated_freed_and_reused_it() {
     let story: Vec<(u64, u32)> = b.events.iter().map(|(_, e)| (e.ts_ns / SEC, e.tid)).collect();
     assert_eq!(
         story,
-        vec![(1, 0), (2, 7), (4, 9), (5, 8)],
+        vec![(1, 0), (2, 7), (4, 9), (5, 8), (7, 9)],
         "the mapping, then alloc, free and reuse; not the block elsewhere"
     );
-    // The free: the view moves to just after it, where the cell is empty.
-    app.handle_key(KeyEvent::from(KeyCode::Up));
+    // Who freed the block, and the size that was asked for.
+    let shown = screen(&mut app);
+    let freed: Vec<&str> =
+        shown.lines().filter_map(|l| Some(l.split_once(" free ")?.1.trim_end_matches([' ', '│']))).collect();
+    let told = |line: &str| line.split_whitespace().skip(1).collect::<Vec<_>>().join(" ");
+    assert_eq!(
+        freed.iter().map(|l| told(l)).collect::<Vec<_>>(),
+        ["64B t9 release", "48B t9 (no call stack)"],
+        "{shown}"
+    );
+    // The first free: the view moves to just after it, where the cell is empty.
+    for _ in 0..2 {
+        app.handle_key(KeyEvent::from(KeyCode::Up));
+    }
     app.handle_key(KeyEvent::from(KeyCode::Enter));
+    let what = "thread 9 freed 64 bytes at 0x10100 in release";
+    assert!(app.status().is_some_and(|s| s.contains(&format!("just after: {what}"))), "{:?}", app.status());
     assert!(matches!(app.mode, Mode::History { .. }));
     assert_eq!(app.view().heap().len(), 1, "only the block elsewhere is live then");
     std::fs::remove_file(&path).unwrap();

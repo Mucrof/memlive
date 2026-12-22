@@ -267,8 +267,9 @@ fn biography_line(app: &App, e: &Event, start: u64, end: u64, places: Places) ->
         Body::Alloc { addr, size, stack } => {
             ("alloc ", Color::Green, format!("{addr:0aw$x} {:>7} {who:<8} {}", format_size_short(*size), site(*stack)))
         }
-        Body::Free { addr, size, .. } => {
-            ("free  ", Color::Red, format!("{addr:0aw$x} {:>7} {who}", size.map(format_size_short).unwrap_or_default()))
+        Body::Free { addr, size, stack } => {
+            let size = size.map(format_size_short).unwrap_or_default();
+            ("free  ", Color::Red, format!("{addr:0aw$x} {size:>7} {who:<8} {}", site(*stack)))
         }
         Body::PoolAlloc { pool, addr, size, stack } => (
             "pool+ ",

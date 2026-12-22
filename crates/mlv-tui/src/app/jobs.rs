@@ -3,6 +3,7 @@
 //! biographies of address ranges, and the samples of a replayed
 //! recording's curves.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
@@ -12,6 +13,7 @@ use mlv_core::pages::PAGE_SIZE;
 use mlv_core::pointers::{Pointers, Reachability};
 use mlv_core::units::{counted, format_size};
 use mlv_core::walk::{DOES_NOT_FIT, WalkBound};
+use mlv_core::{Body, Event};
 use mlv_format::biography::{self, Biography};
 
 use crate::app::playback::tell;
@@ -89,6 +91,28 @@ impl FindingsView {
             },
             FindingsState::Done(Found::Leaks(r)) => r.unreachable.get(self.selected).map(|b| b.0),
             _ => None,
+        }
+    }
+}
+
+/// Gives each free in a history the size that the program had asked for, as the
+/// line of the allocation has it. An event has the size that the allocator made
+/// the block, often a few bytes more, which would look like another block.
+fn say_sizes_asked_for(events: &mut [(u64, Event)]) {
+    let mut live = HashMap::new();
+    for (_, e) in events {
+        match &mut e.body {
+            Body::Alloc { addr, size, .. } | Body::Realloc { old: 0, new: addr, size, .. } => {
+                live.insert(*addr, *size);
+            }
+            // One that failed leaves the block as it was.
+            Body::Realloc { new: 0, size: 1.., .. } => {}
+            Body::Realloc { old, new, size, .. } => {
+                live.remove(old);
+                live.insert(*new, *size);
+            }
+            Body::Free { addr, size, .. } => *size = live.remove(addr).or(*size),
+            _ => {}
         }
     }
 }
@@ -455,7 +479,8 @@ impl App {
             && let Some(view) = self.biography.as_mut()
         {
             view.state = match r {
-                Ok(b) => {
+                Ok(mut b) => {
+                    say_sizes_asked_for(&mut b.events);
                     // The newest event; drawing keeps it within what the
                     // filter shows.
                     view.selected = usize::MAX;
