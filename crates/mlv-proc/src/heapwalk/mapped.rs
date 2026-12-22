@@ -82,26 +82,25 @@ pub(super) fn mapped_block(w: &mut Window, pos: u64, end: u64) -> Option<Mapped>
     // first multiple of it (less the header) past the mapping's start, or
     // one alignment further (older versions want a minimum chunk before
     // it). glibc made it by mapping a plain chunk first and moving it
-    // there, keeping its end, and that first header stays at the start: the
-    // aligned chunk is looked for only behind such a header, ending where
-    // it does (so a page without a block costs a read or two), and the
-    // chunk at the start is taken when there is none.
-    let plain = at(w, pos)?;
+    // there, and that first header stays at the start: the aligned chunk is
+    // looked for only behind such a header, within the size it has (so a page
+    // without a block costs a read or two), and the chunk at the start is taken
+    // when there is none. The two need not end at the same place: realloc
+    // changes the size of the aligned chunk, and where its mapping ends.
+    let first = mapped_size(w.u64(pos)?, w.u64(pos + 8)?, 0)?.min(end - pos);
     let mut align = 32u64;
-    while pos.checked_add(align).is_some_and(|a| a < plain.region.1) {
-        let chunk = (pos + CHUNK_HDR).next_multiple_of(align) - CHUNK_HDR;
-        for chunk in [chunk, chunk + align] {
+    while align < first {
+        let chunk = (pos + CHUNK_HDR).checked_next_multiple_of(align)? - CHUNK_HDR;
+        for chunk in [Some(chunk), chunk.checked_add(align)].into_iter().flatten() {
             if chunk > pos
                 && let Some(found) = at(w, chunk)
-                && found.region == plain.region
             {
                 return Some(found);
             }
         }
-        let Some(next) = align.checked_mul(2) else { break };
-        align = next;
+        align *= 2;
     }
-    Some(plain)
+    at(w, pos)
 }
 
 /// Looks for blocks at every page of `rest` that the program wrote, parts of

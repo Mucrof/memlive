@@ -21,7 +21,8 @@
  * With "mapped", it also holds blocks that glibc maps on their own, each beside
  * 1 MiB that the program mapped and wrote itself. The kernel shows the first
  * one in two parts, since the program keeps a page of it out of core files, and
- * the second is resized. One block more is freed: glibc gives it back, or keeps
+ * the second is resized, as are the third and the fourth, which are aligned, one
+ * to more and one to less. One block more is freed: glibc gives it back, or keeps
  * it in the thread's cache where the glibc.malloc.tcache_max tunable lets it.
  * With "reserve=GIB", GIB GiB of memory are mapped read-write without reserving
  * swap for them and never touched, as sanitizers and some runtimes reserve
@@ -170,17 +171,18 @@ static int map_blocks(void) {
     size_t own = 1 << 20, page = sysconf(_SC_PAGESIZE);
     for (int i = 0; i < MAPPED; i++) {
         char *m = mmap(NULL, own, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        mapped_blocks[i] = malloc(300000);
+        mapped_blocks[i] = i == 2 ? memalign(64, 300000) : i == 3 ? memalign(8192, 900000) : malloc(300000);
         if (m == MAP_FAILED || !mapped_blocks[i])
             return 0;
         memset(m, 7, own);
         memset(mapped_blocks[i], 0xa5, 300000);
     }
-    mapped_blocks[1] = realloc(mapped_blocks[1], 500000);
+    for (int i = 1; i < 4; i++)
+        mapped_blocks[i] = realloc(mapped_blocks[i], i == 3 ? 400000 : 500000);
     void *volatile freed = malloc(300000);
     free(freed);
     char *start = (char *)((unsigned long)mapped_blocks[0] & ~(unsigned long)(page - 1));
-    return mapped_blocks[1] && madvise(start + page, page, MADV_DONTDUMP) == 0;
+    return mapped_blocks[1] && mapped_blocks[2] && mapped_blocks[3] && madvise(start + page, page, MADV_DONTDUMP) == 0;
 }
 
 /* With "tick": each ticking thread's longest time between two wakings,

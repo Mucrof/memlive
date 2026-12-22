@@ -326,6 +326,42 @@ fn a_brk_heap_that_the_program_split_is_walked() {
     assert_eq!(walk.skipped, [format!("the main arena from {from:#x} on: {why}")]);
 }
 
+/// `realloc` changes the size of a block mapped on its own, and where its mapping
+/// ends. For an aligned block, the header that glibc left at the start of the
+/// mapping then still has the size the block was made with.
+#[test]
+fn an_aligned_block_that_was_resized_is_found() {
+    let l = GLIBC_2_43;
+    let mut img = heap_image(&l, 5, false);
+    let at = 0x7c00_0000_0000u64;
+    // Mappings that touch: how many pages each had at first and has now, and
+    // the block's alignment.
+    let made = [(8, 20, 64), (30, 9, 0x1000), (12, 12, 0x2000)];
+    let end = at + made.iter().map(|m| m.1 * PAGE).sum::<u64>();
+    img.mem.0.borrow_mut().insert(at, vec![0; (end - at) as usize]);
+    img.maps.insert(0, anon(at, end, "rw-p"));
+    let mut start = at;
+    let mut blocks = Vec::new();
+    for (was, now, align) in made {
+        img.mem.put_u64(start + 8, (was * PAGE - CHUNK_HDR) | IS_MMAPPED);
+        let (before, size) = (align - CHUNK_HDR, now * PAGE - align);
+        img.mem.put_u64(start + before, before);
+        img.mem.put_u64(start + before + 8, size | IS_MMAPPED);
+        blocks.push((start + align, size - 8));
+        start += now * PAGE;
+    }
+    blocks.push((img.parts[2].0 + CHUNK_HDR, 0x1_0000 - CHUNK_HDR));
+    // malloc counts them, now and at most so far.
+    for off in [0, 8] {
+        img.mem.put(img.parts[3].0 + 0x1000 + l.par_ints as u64 + off, &(blocks.len() as i32).to_le_bytes());
+    }
+    let walk = walk(&img.mem, &img.maps, &img.threads, &Glibc::with_layout("libc.so.6", l), false, far());
+    let walk = walk.unwrap().unwrap();
+    assert!(walk.skipped.is_empty(), "{:?}", walk.skipped);
+    let mapped = walk.chunks.iter().filter(|c| c.state == ChunkState::Mapped);
+    assert_eq!(mapped.map(|c| (c.block(), c.usable())).collect::<Vec<_>>(), blocks);
+}
+
 /// Blocks mapped on their own with more of the program's memory between them
 /// than a walk looks at for the next one: malloc's count says that there are
 /// more, and the walk finds them. One of them lies in two mappings, as where the
