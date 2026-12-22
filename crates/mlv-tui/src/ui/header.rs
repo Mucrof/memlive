@@ -15,7 +15,7 @@ use crate::app::{App, stop_name};
 use crate::history::Mode;
 use crate::spots::Spot;
 use crate::ui::fit::{Part, drop_to_fit, numbers_whole};
-use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, dim, format_count, time_state};
+use crate::ui::{dim, format_count, time_state};
 
 pub(super) fn exit_text(app: &App) -> Option<String> {
     Some(app.view().exited()?.describe())
@@ -85,7 +85,7 @@ pub(super) fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         Layout::horizontal([Constraint::Min(0), Constraint::Length(right_width)]).areas(line1);
     let room = left_area.width as usize;
     let columns = |parts: &[Part]| parts.iter().flat_map(|(_, spans)| spans).map(Span::width).sum::<usize>();
-    if area.width < MIN_WIDTH_FOR_INSPECTOR && columns(&left) > room {
+    if columns(&left) > room {
         // The directories of the program could take all the columns there are
         // for it.
         let command = &mut left[at_command].1[1].content;
