@@ -1040,7 +1040,8 @@ memlive prints its progress every ten seconds, and at the end it prints what the
 its heap (see [Leaks at the end of a run](#leaks-at-the-end-of-a-run)). If it could not finish
 the recording, its exit status is not 0.
 
-If the file from `-o` exists already, memlive replaces it, and says so.
+If the file from `-o` exists already, memlive replaces it, and says so. If another memlive is
+still writing to it, or if memlive cannot write there, it stops before it starts the program.
 
 You can write durations as a number of seconds, or with `ms`, `s`, `m` or `h` (`500ms`, `90s`,
 `10m`). Sizes are in bytes, or with `K`, `M`, `G` or `T` (powers of 1024).

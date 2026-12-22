@@ -19,6 +19,10 @@
 //!   name, and, when it existed already and memlive is root, the user's own.
 //!   Only then is it emptied, and handed to the user if it is not theirs.
 //!
+//! A file is locked (`flock`) before it is emptied, for as long as memlive
+//! writes it: two memlives writing one file would leave a mix of both, and
+//! each would call it whole. The second is refused.
+//!
 //! A program's output alone may also go to a character device (a terminal,
 //! `/dev/null`) or a named pipe that is there ([`open_program_output`]):
 //! opened with the user's identity, it is one they may write themselves,
@@ -37,7 +41,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
 /// What to do when something exists at the path already.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,6 +120,29 @@ pub fn open(path: &Path, existing: Existing, owner: Option<(u32, u32)>) -> Resul
     open_as(path, existing, owner, false)
 }
 
+/// Checks that [`open`] can open `path` with [`Existing::Replace`], and
+/// leaves things as they are: a file that is there keeps its contents, and one
+/// created to find out is removed again. For a command that starts a program
+/// first: the program should not run if its recording cannot be written.
+pub fn check_writable(path: &Path, owner: Option<(u32, u32)>) -> Result<()> {
+    let (_file, created) = open_checked(path, Existing::Replace, owner, false)?;
+    if created {
+        // Locked until this returns: a memlive that opened it meanwhile sees
+        // that it is gone, and opens the path again.
+        let _ = as_owner(owner, || std::fs::remove_file(path));
+    }
+    Ok(())
+}
+
+/// Whether a memlive has the file at `path` open to write it (see [`lock`]).
+/// Not known, and so false, of one that this user may not read, and where
+/// the file system has no locks.
+pub fn is_written(path: &Path) -> bool {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NOCTTY | libc::O_NONBLOCK);
+    opts.open(path).is_ok_and(|file| lock(&file, libc::LOCK_SH).is_err())
+}
+
 /// Opens `path` for the output of a program memlive starts (`run --program-output`,
 /// `record --program-output`), to write after its end: a regular file as
 /// [`open`] opens one with [`Existing::Append`], or a character device or
@@ -133,59 +160,111 @@ pub fn open_program_output(path: &Path, owner: Option<(u32, u32)>) -> Result<Fil
 /// [`open`], taking character devices and named pipes too if
 /// `program_output`.
 fn open_as(path: &Path, existing: Existing, owner: Option<(u32, u32)>, program_output: bool) -> Result<File> {
-    let (file, created) = match as_owner(owner, || open_unchecked(path, existing)) {
-        Ok(opened) => opened,
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(ExistsAlready(path.to_path_buf()).into()),
-        Err(e) if is_a_link(&e) => bail!(
-            "{} is a symbolic link, and memlive does not write through links. Give the file that it points to, or \
-             remove the link",
-            path.display()
-        ),
-        // Opened without waiting, a named pipe that nothing reads fails, as
-        // do a socket and a device without its driver.
-        Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {
-            let fifo = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_fifo());
-            match (program_output, fifo) {
-                (true, true) => {
-                    bail!(
-                        "{} is a named pipe, but no program is reading from it yet. Start that program first",
-                        path.display()
-                    )
-                }
-                (true, false) => bail!("{} is a socket or a device that is not there", path.display()),
-                (false, _) => bail!("{} is a named pipe, a socket or a device, not a regular file", path.display()),
-            }
-        }
-        Err(e) => {
-            let who = match owner {
-                Some((uid, _)) if is_root() && uid != 0 => format!(" as user {uid}, for whom memlive writes it"),
-                _ => String::new(),
-            };
-            return Err(e).with_context(|| format!("cannot open {}{who}", path.display()));
-        }
-    };
-    check(&file, path, created, existing, owner, program_output)?;
+    let (file, created) = open_checked(path, existing, owner, program_output)?;
+    let m = file.metadata().with_context(|| format!("cannot check {}", path.display()))?;
+    blocking(&file);
+    // Opened with the user's identity, a program's terminal or pipe is one
+    // they may write themselves, with no bytes to empty and no owner to
+    // change.
+    if !m.file_type().is_file() {
+        return Ok(file);
+    }
+    if existing == Existing::Replace && !created {
+        file.set_len(0).with_context(|| format!("cannot empty {}", path.display()))?;
+    }
+    if let Some((uid, gid)) = owner
+        && m.uid() != uid
+    {
+        std::os::unix::fs::fchown(&file, Some(uid), Some(gid))
+            .with_context(|| format!("cannot give {} to user {uid}", path.display()))?;
+    }
     Ok(file)
 }
 
-/// Checks the file opened at `path`, then empties it if it is to be
-/// replaced and hands it to `owner` if it is not theirs yet. Done on the
-/// descriptor, so that nothing put at the path meanwhile is touched. For a
-/// program's output, a character device or a named pipe is taken as it is.
-fn check(
-    file: &File,
+/// Opens `path` and checks what was opened, without changing it; says
+/// whether it is new. A file to write from its start is locked first, so
+/// that what is checked is still true while memlive writes it.
+fn open_checked(
     path: &Path,
-    created: bool,
     existing: Existing,
     owner: Option<(u32, u32)>,
     program_output: bool,
-) -> Result<()> {
+) -> Result<(File, bool)> {
+    let mut tries = 0;
+    loop {
+        let (file, created) =
+            as_owner(owner, || open_unchecked(path, existing)).map_err(|e| refused(e, path, owner, program_output))?;
+        if existing != Existing::Append && lock(&file, libc::LOCK_EX).is_err() {
+            bail!(
+                "{} is locked, probably because another memlive is still writing to it. Stop that memlive, or give \
+                 another file",
+                path.display()
+            );
+        }
+        // Removed between its opening and its locking, as by a memlive that
+        // had made it to check the path: what is written to it would be lost.
+        tries += 1;
+        if tries < 16 && file.metadata().is_ok_and(|m| m.nlink() == 0) {
+            continue;
+        }
+        check(&file, path, created, owner, program_output)?;
+        return Ok((file, created));
+    }
+}
+
+/// Why `path` could not be opened, for the user.
+fn refused(e: io::Error, path: &Path, owner: Option<(u32, u32)>, program_output: bool) -> anyhow::Error {
+    if e.kind() == io::ErrorKind::AlreadyExists {
+        return ExistsAlready(path.to_path_buf()).into();
+    }
+    if is_a_link(&e) {
+        return anyhow!(
+            "{} is a symbolic link, and memlive does not write through links. Give the file that it points to, or \
+             remove the link",
+            path.display()
+        );
+    }
+    // Opened without waiting, a named pipe that nothing reads fails, as do a
+    // socket and a device without its driver.
+    if e.raw_os_error() == Some(libc::ENXIO) {
+        let fifo = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_fifo());
+        return match (program_output, fifo) {
+            (true, true) => anyhow!(
+                "{} is a named pipe, but no program is reading from it yet. Start that program first",
+                path.display()
+            ),
+            (true, false) => anyhow!("{} is a socket or a device that is not there", path.display()),
+            (false, _) => anyhow!("{} is a named pipe, a socket or a device, not a regular file", path.display()),
+        };
+    }
+    let who = match owner {
+        Some((uid, _)) if is_root() && uid != 0 => format!(" as user {uid}, for whom memlive writes it"),
+        _ => String::new(),
+    };
+    anyhow::Error::new(e).context(format!("cannot open {}{who}", path.display()))
+}
+
+/// Locks `file` as `how` says (`LOCK_EX`, `LOCK_SH`), for as long as it is
+/// open, without waiting. Fails only if another program holds the lock: on a
+/// file system without locks, nothing keeps two memlives apart.
+fn lock(file: &File, how: libc::c_int) -> io::Result<()> {
+    // SAFETY: flock on our own open descriptor.
+    if unsafe { libc::flock(file.as_raw_fd(), how | libc::LOCK_NB) } == 0 {
+        return Ok(());
+    }
+    match io::Error::last_os_error() {
+        e if e.kind() == io::ErrorKind::WouldBlock => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Checks the file opened at `path`: on the descriptor, so that nothing put
+/// at the path meanwhile is touched. For a program's output, a character
+/// device or a named pipe is taken as it is.
+fn check(file: &File, path: &Path, created: bool, owner: Option<(u32, u32)>, program_output: bool) -> Result<()> {
     let m = file.metadata().with_context(|| format!("cannot check {}", path.display()))?;
     let kind = m.file_type();
     if program_output && (kind.is_char_device() || kind.is_fifo()) {
-        // Opened with the user's identity: one they may write themselves,
-        // with no bytes to empty and no owner to change.
-        blocking(file);
         return Ok(());
     }
     if program_output && kind.is_block_device() {
@@ -197,6 +276,9 @@ fn check(
     }
     if !kind.is_file() {
         bail!("{} is not a regular file", path.display());
+    }
+    if m.nlink() == 0 {
+        bail!("{} was removed while memlive opened it", path.display());
     }
     // Another name would be another place the bytes show up: a hard link
     // to a file of the system, made where the user can write.
@@ -212,16 +294,6 @@ fn check(
             path.display(),
             m.uid()
         );
-    }
-    blocking(file);
-    if existing == Existing::Replace && !created {
-        file.set_len(0).with_context(|| format!("cannot empty {}", path.display()))?;
-    }
-    if let Some((uid, gid)) = owner
-        && m.uid() != uid
-    {
-        std::os::unix::fs::fchown(file, Some(uid), Some(gid))
-            .with_context(|| format!("cannot give {} to user {uid}", path.display()))?;
     }
     Ok(())
 }
@@ -509,8 +581,7 @@ mod tests {
         let dir = Dir::new("existing");
         let path = dir.0.join("out");
         std::fs::write(&path, b"old contents").unwrap();
-        let mut f = open(&path, Existing::Replace, None).unwrap();
-        f.write_all(b"new").unwrap();
+        open(&path, Existing::Replace, None).unwrap().write_all(b"new").unwrap();
         let mut back = String::new();
         open(&path, Existing::Replace, None).unwrap().read_to_string(&mut back).unwrap();
         assert_eq!(back, "", "emptied when opened again");
@@ -562,6 +633,42 @@ mod tests {
         );
         assert!(!dir.0.join("nothing").exists());
         assert!(create_free(&dir.0.join("none/s.csv"), 1, None).is_err(), "in no directory");
+    }
+
+    /// Two memlives never write one file: while one has it open, the second
+    /// is refused, and what the first wrote stays. A program's output is
+    /// appended to by as many as like.
+    #[test]
+    fn a_file_being_written_is_refused_to_another() {
+        let dir = Dir::new("locked");
+        let path = dir.0.join("out");
+        let mut first = open(&path, Existing::Replace, None).unwrap();
+        first.write_all(b"the first").unwrap();
+        assert!(is_written(&path));
+        for second in [open(&path, Existing::Replace, None).map(drop), check_writable(&path, None)] {
+            let e = second.expect_err("another writes it");
+            assert!(format!("{e:#}").contains("another memlive is still writing to it"), "{e:#}");
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"the first");
+        drop(first);
+        assert!(!is_written(&path));
+        check_writable(&path, None).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"the first", "checking changes nothing");
+        open(&path, Existing::Replace, None).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
+        let output = dir.0.join("output");
+        let _first = open(&output, Existing::Append, None).unwrap();
+        open(&output, Existing::Append, None).unwrap();
+    }
+
+    #[test]
+    fn checking_a_path_leaves_nothing_behind() {
+        let dir = Dir::new("check");
+        let path = dir.0.join("new");
+        check_writable(&path, None).unwrap();
+        assert!(!path.exists());
+        assert!(check_writable(&dir.0.join("none/new"), None).is_err(), "in no directory");
+        assert!(check_writable(&dir.0, None).is_err(), "a directory");
     }
 
     /// A link at the path, to a file or to nothing, is refused whatever is

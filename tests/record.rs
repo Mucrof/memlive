@@ -1,10 +1,11 @@
 //! What `memlive record` leaves behind, and what it says of it: every crash that
-//! a flight recorder saves is kept.
+//! a flight recorder saves is kept, and two memlives never write one file.
 #![cfg(feature = "collect")]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use mlv_core::Body;
 use mlv_format::{Player, Reader};
@@ -82,6 +83,14 @@ fn ended(mut memlive: Recording) -> (bool, String) {
     (out.status.success(), String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned())
 }
 
+fn wait_until(what: &str, mut is: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !is() {
+        assert!(Instant::now() < deadline, "never happened: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Whether the recording at `path` ends with its program killed by SIGSEGV.
 fn holds_a_crash(path: &Path) -> bool {
     let mut player = Player::new(Reader::open(path).unwrap_or_else(|e| panic!("{e:#}")));
@@ -119,4 +128,34 @@ fn the_flight_recorder_keeps_every_crash() {
         }
     }
     assert_eq!(dir.files(), ["crash-2.mlvr", "crash-3.mlvr", "crash.mlvr", "victim"]);
+}
+
+/// While one memlive records to a file, another does not: it says so, and its
+/// program never runs.
+#[test]
+fn a_file_being_recorded_is_not_given_to_a_second_memlive() {
+    let dir = Dir::new("twice");
+    let (output, go, ran) = (dir.0.join("s.mlvr"), dir.0.join("go"), dir.0.join("ran"));
+    let script = format!("until [ -e {} ]; do sleep 0.05; done", go.display());
+    let first = record(&[], &output, &["sh", "-c", &script]);
+    wait_until("it records", || Reader::open(&output).is_ok_and(|r| Player::new(r).total_events() > 0));
+    let (done, said) = ended(record(&[], &output, &["touch", ran.to_str().unwrap()]));
+    assert!(!done && said.contains("another memlive is still writing to it"), "{said}");
+    assert!(!ran.exists(), "its program ran");
+    std::fs::write(&go, b"").unwrap();
+    let (done, said) = ended(first);
+    assert!(done && !said.contains("replaces"), "{said}");
+    let reader = Reader::open(&output).unwrap();
+    assert!(!reader.was_recovered() && reader.holes().is_empty());
+    assert_eq!(reader.header().target_name, "sh");
+
+    // Once it is written, it is a file like any other that the user names.
+    let (done, said) = ended(record(&[], &output, &["true"]));
+    assert!(done && said.contains("s.mlvr. This replaces the older file\n"), "{said}");
+    assert_eq!(Reader::open(&output).unwrap().header().target_name, "true");
+    // Where nothing can be written, no program runs either.
+    let nowhere = dir.0.join("none/s.mlvr");
+    let (done, said) = ended(record(&[], &nowhere, &["touch", ran.to_str().unwrap()]));
+    assert!(!done && said.contains("No such file or directory"), "{said}");
+    assert!(!ran.exists(), "its program ran");
 }

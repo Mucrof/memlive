@@ -408,6 +408,10 @@ fn not_serve(stream: &UnixStream, mut start: Vec<u8>, carrier: Option<&Carrier>)
 /// `memlive view`: shows what a collector serves, each process in a session of
 /// its own (`P` switches), recorded as `run` records.
 pub fn view(serve: Reached, record: Option<PathBuf>, no_dvr: bool, rewind_limit: Option<u64>) -> Result<()> {
+    // Before serve starts a program for this viewer.
+    if let Some(path) = &record {
+        crate::record::check_recording_path(path)?;
+    }
     let (carrier, stream) = match serve {
         Reached::At(socket) => {
             let stream =

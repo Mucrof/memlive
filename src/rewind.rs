@@ -42,10 +42,18 @@ pub(super) fn remove_stale_rewind_files() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(rest) = name.strip_prefix("memlive-rewind-").and_then(|r| r.strip_suffix(".mlvr")) else { continue };
         let Some(Ok(owner)) = rest.rsplit('-').next().map(str::parse::<u32>) else { continue };
-        if is_gone(owner) {
+        if is_stale(&entry.path(), owner) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
+}
+
+/// Whether the memlive that wrote the file at `path`, with its pid, `owner`,
+/// in the name, no longer runs. In a container that shares the directory with
+/// others, the pid says little: there the lock tells that the file is still
+/// written.
+pub(super) fn is_stale(path: &Path, owner: u32) -> bool {
+    is_gone(owner) && !mlv_format::output::is_written(path)
 }
 
 /// Whether the memlive that left a file with its pid, `owner`, in the name no

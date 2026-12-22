@@ -17,7 +17,7 @@ use crate::collectors::{Collectors, Launch};
 #[cfg(feature = "collect")]
 use crate::debuginfod::Awaited;
 use crate::monotonic_ns;
-use crate::rewind::{RewindSize, in_ram, invoking_user, rewind_limit, rewind_path};
+use crate::rewind::{RewindSize, in_ram, invoking_user, is_stale, rewind_limit, rewind_path};
 #[cfg(feature = "collect")]
 use crate::signals;
 
@@ -86,11 +86,18 @@ fn remove_stale_rolling_files(output: &Path) {
     for entry in entries.flatten() {
         let file = entry.file_name().to_string_lossy().into_owned();
         let Some(Ok(owner)) = file.strip_prefix(&prefix).map(str::parse::<u32>) else { continue };
-        let comm = std::fs::read(format!("/proc/{owner}/comm")).map(|b| String::from_utf8_lossy(&b).into_owned());
-        if owner != std::process::id() && comm.unwrap_or_default().trim() != "memlive" {
+        if is_stale(&entry.path(), owner) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
+}
+
+/// Refuses a recording that the user named if nothing can be written there,
+/// or if another memlive is writing it, before a program is started or
+/// anything is traced.
+pub(super) fn check_recording_path(path: &Path) -> Result<()> {
+    output::check_writable(path, invoking_user())
+        .with_context(|| format!("cannot start the recording at {}", path.display()))
 }
 
 /// Records `pid` into `path` without the interface (`memlive record`), until
@@ -115,6 +122,8 @@ pub(super) fn record(
             "--keep-last does not work on this file system, because it cannot free the oldest part of a file (ext4, \
              XFS, Btrfs and tmpfs can)",
         )?;
+    } else {
+        check_recording_path(path)?;
     }
     // SAFETY: the handlers only store into atomics, which is
     // async-signal-safe.

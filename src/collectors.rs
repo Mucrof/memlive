@@ -1153,6 +1153,10 @@ pub(super) fn watch_with(
     tour: Option<mlv_tui::tour::Tour>,
 ) -> Result<(Result<()>, String)> {
     let launched = launch.is_some();
+    // A program started to be recorded does not run if it cannot be.
+    if let Some(path) = &session.record {
+        crate::record::check_recording_path(path)?;
+    }
     // Told to stop, or its terminal closed, memlive leaves as when the user
     // quits. The interface reads keys raw: Ctrl-C is a key there, and SIGINT
     // comes from elsewhere, or during the start.
