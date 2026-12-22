@@ -122,6 +122,16 @@ impl Screen {
         let _ = Backend::clear(self.terminal.backend_mut());
     }
 
+    /// Has the next frame draw every cell, for a screen that another program
+    /// wrote on: a frame leaves out what the last one drew.
+    pub(crate) fn repaint(&mut self) {
+        // As for a new size, this clears the screen and forgets the last frame,
+        // without the question that `Screen::clear` avoids.
+        if let Ok(size) = self.terminal.size() {
+            let _ = self.terminal.resize(size.into());
+        }
+    }
+
     /// Where to write what is no frame, and flush it. Never waits for the
     /// terminal.
     pub(crate) fn output(&mut self) -> &mut impl Write {

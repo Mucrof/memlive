@@ -1171,6 +1171,40 @@ fn keys_that_do_nothing_say_so() {
     }
 }
 
+/// A key with Ctrl or Alt never does what the key does alone. Ctrl+L has the
+/// next frame draw every cell, in a prompt too.
+#[test]
+fn a_key_with_ctrl_or_alt_is_another_key() {
+    let mut app = app_with(&[(0x10000, 0x30000, "")]);
+    fixed_grid(&mut app);
+    app.jump_to(0x10000);
+    let state = |app: &App| (app.tab, app.grid.cursor, app.following(), app.hex.is_some(), app.time_view.is_some());
+    let before = state(&app);
+    for tab in Tab::ALL {
+        app.tab = tab;
+        for held in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            for c in ('a'..='z').chain('0'..='9').chain([' ', ',', '+', '/']) {
+                if held == KeyModifiers::ALT || !"cls".contains(c) {
+                    app.handle_key(KeyEvent::new(KeyCode::Char(c), held));
+                }
+            }
+            app.handle_key(KeyEvent::new(KeyCode::Right, held));
+        }
+        assert!(app.tab == tab && !app.quit && app.prompt.is_none() && app.status().is_none(), "{tab:?}");
+    }
+    app.tab = before.0;
+    assert_eq!(state(&app), before);
+
+    let again = KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL);
+    assert!(!app.take_repaint());
+    app.handle_key(again);
+    assert!(app.take_repaint() && !app.take_repaint(), "once");
+    app.handle_key(key(KeyCode::Char('g')));
+    app.handle_key(again);
+    assert!(app.take_repaint());
+    assert_eq!(app.prompt.as_ref().map(|p| p.input.as_str()), Some(""));
+}
+
 /// Of a program whose allocations are not traced, memlive knows no block. It
 /// says so, where it would otherwise look as if the program had none.
 #[test]

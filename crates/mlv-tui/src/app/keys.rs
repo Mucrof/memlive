@@ -13,7 +13,7 @@ use crate::heapview::{self, SitesLine, Solo};
 use crate::lists::{Chosen, List};
 use crate::palette::ColorMode;
 use crate::timeview::TimeView;
-use crate::typing::{Typed, alone, edit};
+use crate::typing::{Typed, alone, ctrl, edit};
 
 /// Shift + arrow moves this many cells or rows at once.
 pub const BIG_STEP: i64 = 8;
@@ -32,17 +32,26 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return;
         }
+        if ctrl(&key, 'l') {
+            self.repaint = true;
+            return;
+        }
         if self.prompt.is_some() {
             self.handle_prompt_key(key);
             return;
         }
+        // On every tab and in every view. The other keys with Ctrl or Alt do
+        // nothing: they are not the keys that a tab names.
+        if !alone(&key) {
+            return match key.code {
+                _ if ctrl(&key, 's') => self.ask_where_to_save(),
+                _ if ctrl(&key, 'c') => self.quit = true,
+                _ => {}
+            };
+        }
         // Before anything else that Esc ends: the status line says so.
         if key.code == KeyCode::Esc && self.stop_search() {
             return;
-        }
-        // On every tab and in every view, as quitting is.
-        if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            return self.ask_where_to_save();
         }
         if self.time_view.is_some() && self.handle_time_view_key(key) {
             return;
@@ -56,10 +65,8 @@ impl App {
         if self.handle_core_key(key) {
             return;
         }
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Char('q') => self.quit = true,
-            KeyCode::Char('c') if ctrl => self.quit = true,
             KeyCode::Tab => self.show_tab(Tab::ALL[(self.tab.index() + 1) % Tab::ALL.len()]),
             KeyCode::BackTab => self.show_tab(Tab::ALL[(self.tab.index() + Tab::ALL.len() - 1) % Tab::ALL.len()]),
             KeyCode::Char(d @ '1'..='8') => self.show_tab(Tab::ALL[(d as u8 - b'1') as usize]),
@@ -143,12 +150,10 @@ impl App {
     }
 
     /// Answers a key that does nothing where it was pressed, rather than
-    /// staying silent. Only a plain character: other keys, or a letter with
-    /// Ctrl or Alt, may be the terminal's own.
+    /// staying silent. Only a character: another key, or one with Ctrl or Alt,
+    /// may be the terminal's own.
     fn unbound(&mut self, key: KeyEvent) {
-        if let KeyCode::Char(c) = key.code
-            && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-        {
+        if let KeyCode::Char(c) = key.code {
             self.set_status(format!("{c} does nothing here. Press ? for help"));
         }
     }

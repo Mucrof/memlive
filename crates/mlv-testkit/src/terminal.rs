@@ -144,14 +144,7 @@ impl Terminal {
     /// stopped reading: its next write waits until [`Terminal::read`]. What fills
     /// the room shows nothing.
     pub fn stop_reading(&mut self) {
-        let mut name = [0; 128];
-        // SAFETY: writes the name of the terminal's other end into `name`, of
-        // the length given.
-        let named = unsafe { libc::ptsname_r(self.terminal.as_raw_fd(), name.as_mut_ptr().cast(), name.len()) };
-        let name = std::ffi::CStr::from_bytes_until_nul(&name).ok().and_then(|n| n.to_str().ok());
-        let Some(name) = name.filter(|_| named == 0) else { panic!("the terminal has no name") };
-        let flags = libc::O_NOCTTY | libc::O_NONBLOCK;
-        let mut end = OpenOptions::new().write(true).custom_flags(flags).open(name).expect("the terminal's other end");
+        let mut end = self.other_end();
         // The kernel makes room once more as it hands over what it was given,
         // which it does a little later.
         let mut full = 0;
@@ -159,6 +152,24 @@ impl Terminal {
             full = if end.write(&[0; 4096]).is_ok() { 0 } else { full + 1 };
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// Writes `text` to the terminal, as another program does that uses it.
+    pub fn others_write(&mut self, text: &str) {
+        self.other_end().write_all(text.as_bytes()).expect("room in the terminal");
+    }
+
+    /// The end of the terminal that programs write to, which this one never
+    /// waits for.
+    fn other_end(&self) -> File {
+        let mut name = [0; 128];
+        // SAFETY: writes the name of the terminal's other end into `name`, of
+        // the length given.
+        let named = unsafe { libc::ptsname_r(self.terminal.as_raw_fd(), name.as_mut_ptr().cast(), name.len()) };
+        let name = std::ffi::CStr::from_bytes_until_nul(&name).ok().and_then(|n| n.to_str().ok());
+        let Some(name) = name.filter(|_| named == 0) else { panic!("the terminal has no name") };
+        let flags = libc::O_NOCTTY | libc::O_NONBLOCK;
+        OpenOptions::new().write(true).custom_flags(flags).open(name).expect("the terminal's other end")
     }
 
     pub fn read(&mut self) {

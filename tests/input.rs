@@ -5,6 +5,9 @@
 //! each readiness and returns at the first event it makes of them: the rest
 //! of a paste that has all arrived would wait for the next input, and the
 //! `q` with it.
+//!
+//! What another program writes over the screen, memlive does not see. Ctrl+L
+//! has it draw all of the screen again.
 #![cfg(feature = "collect")]
 
 use std::fs::File;
@@ -13,6 +16,8 @@ use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+
+use mlv_testkit::terminal::{Screen, Terminal};
 
 /// memlive and the program it runs, killed when dropped (a test that
 /// failed).
@@ -153,4 +158,26 @@ fn a_large_paste_is_all_taken_at_once() {
         std::thread::sleep(Duration::from_millis(50));
     }
     session.program = 0;
+}
+
+#[test]
+fn ctrl_l_draws_the_screen_again() {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_memlive"));
+    cmd.args(["run", "--", "sleep", "600"]);
+    let mut terminal = Terminal::start(&mut cmd, (100, 30), Duration::from_secs(30));
+    terminal.until_text("Mappings");
+    let tabs = terminal.screen.rows.iter().position(|row| row.iter().collect::<String>().contains("Mappings"));
+    let tabs = tabs.expect("the row was just seen");
+    let row = |screen: &Screen| screen.rows[tabs].iter().collect::<String>();
+    let before = row(&terminal.screen);
+
+    let noise = "#".repeat(100);
+    terminal.others_write(&format!("\x1b[{};1H{noise}", tabs + 1));
+    terminal.until("what another program wrote", |screen| row(screen) == noise);
+    // It stays while memlive draws what changes.
+    assert!(!terminal.shows_within(Duration::from_secs(2), |screen| row(screen) != noise));
+    terminal.write(b"\x0c");
+    terminal.until("the tabs again", |screen| row(screen) == before);
+    terminal.write(b"q");
+    assert!(terminal.status().success());
 }

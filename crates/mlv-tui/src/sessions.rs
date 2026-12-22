@@ -35,6 +35,7 @@ use crate::history::{Mode, Moment};
 use crate::messages::{SessionEnd, keep_heap};
 use crate::share::screen::off_screen;
 use crate::tour::{BACK, Band, NEXT, Tour, presses};
+use crate::typing::alone;
 use crate::ui::{self, dim};
 
 /// A session: its interface and the stream it shows.
@@ -676,7 +677,7 @@ impl Processes {
         // Before the tour takes the key, and is out of sight: its hint is on
         // the screen too, as the process bar is.
         let pressed = key.kind != KeyEventKind::Release && self.list[self.active].app.prompt.is_none();
-        if pressed && key.code == KeyCode::Char('S') {
+        if pressed && alone(&key) && key.code == KeyCode::Char('S') {
             let cells = self.screen();
             self.list[self.active].app.ask_where_to_save_screen(cells);
             return;
@@ -689,7 +690,8 @@ impl Processes {
     /// A key for the session shown, or one that shows another.
     pub(crate) fn press(&mut self, key: KeyEvent) {
         let app = &self.list[self.active].app;
-        if key.kind != KeyEventKind::Release && key.code == KeyCode::Char('P') && app.prompt.is_none() {
+        let pressed = key.kind != KeyEventKind::Release && app.prompt.is_none();
+        if pressed && alone(&key) && key.code == KeyCode::Char('P') {
             if self.list.len() > 1 {
                 self.switch(1);
             } else {

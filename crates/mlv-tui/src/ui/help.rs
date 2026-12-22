@@ -508,6 +508,7 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
              setting that allows this. tmux needs `set -s set-clipboard on` if it is older than 3.2 or if memlive runs \
              over ssh.",
         ),
+        key("Ctrl+L", "Draw the whole screen again, for example after another program wrote on it."),
         key("Ctrl+U, Ctrl+W", "In a prompt: delete everything, or the last word."),
         key("Esc", "Cancel a prompt, stop a search, or clear the message."),
         key(

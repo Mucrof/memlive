@@ -14,7 +14,7 @@ use anyhow::Result;
 use mlv_core::units::format_size_short;
 use ratatui::Frame;
 use ratatui::crossterm::event::{
-    Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
@@ -24,7 +24,7 @@ use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState};
 use crate::app::mouse::Presses;
 use crate::input::{Next, TermInput};
 use crate::terminal::Screen;
-use crate::typing::{Typed, edit};
+use crate::typing::{Typed, alone, ctrl, edit};
 
 /// How far back growth is measured.
 const GROWTH_OVER: Duration = Duration::from_secs(10);
@@ -214,8 +214,9 @@ impl Picker {
             return ControlFlow::Continue(());
         }
         match key.code {
+            _ if ctrl(&key, 'c') => return ControlFlow::Break(None),
+            _ if !alone(&key) => {}
             KeyCode::Char('q') | KeyCode::Esc => return ControlFlow::Break(None),
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return ControlFlow::Break(None),
             KeyCode::Enter => return ControlFlow::Break(self.selected),
             KeyCode::Down | KeyCode::Char('j') => self.step(1),
             KeyCode::Up | KeyCode::Char('k') => self.step(-1),
@@ -347,7 +348,9 @@ fn run(screen: &mut Screen, uid: u32) -> Result<Option<u32>> {
             // No one is left to choose.
             Next::HungUp => return Ok(None),
             Next::Event(TermEvent::Key(key)) => {
-                if let ControlFlow::Break(chosen) = p.key(key) {
+                if ctrl(&key, 'l') {
+                    screen.repaint();
+                } else if let ControlFlow::Break(chosen) = p.key(key) {
                     return Ok(chosen);
                 }
             }
@@ -368,6 +371,8 @@ fn run(screen: &mut Screen, uid: u32) -> Result<Option<u32>> {
 
 #[cfg(test)]
 mod tests {
+    use ratatui::crossterm::event::KeyModifiers;
+
     use super::*;
 
     /// A command line holding escape sequences and bidirectional-text

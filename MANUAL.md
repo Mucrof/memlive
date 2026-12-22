@@ -500,6 +500,7 @@ mapping.
 | `P` | switch to the next process, with `-f` |
 | `S` | save the screen as a picture |
 | `y` | copy an address, a block, a call stack or a gdb command (see [Copying](#copying-y)) |
+| Ctrl+L | draw the whole screen again, for example after another program wrote on it |
 | Ctrl+U, Ctrl+W | in a prompt: delete everything, or the last word |
 | Esc | close a prompt or clear a message |
 | `q`, Ctrl+C | quit; this also ends a program that memlive started. In a prompt, Ctrl+C only closes the prompt |

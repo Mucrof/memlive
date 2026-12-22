@@ -9,7 +9,7 @@ use std::time::Duration;
 use mlv_core::units::format_size;
 use mlv_core::{Body, Event, Message, Model};
 use mlv_format::Player;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
 use crate::app::{App, BIG_STEP, Tab};
 use crate::describe::{code_behind, describe, is_programs, repeats};
@@ -533,7 +533,6 @@ impl App {
     /// leaves to the rest: quitting, switching tabs (which closes it) and
     /// playback, which moves the playhead the cursor follows.
     pub(super) fn handle_time_view_key(&mut self, key: KeyEvent) -> bool {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Char('t') | KeyCode::Esc => {
                 self.time_view = None;
@@ -557,7 +556,6 @@ impl App {
                 }
                 return false;
             }
-            KeyCode::Char('c') if ctrl => return false,
             _ => {}
         }
         let Some(start) = self.timeline.first() else {

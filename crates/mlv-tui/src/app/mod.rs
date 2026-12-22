@@ -523,6 +523,9 @@ pub struct App {
     /// pid may name another process by then, so nothing reads it.
     pub traced_only: bool,
     pub quit: bool,
+    /// Ctrl+L asked for a frame that draws every cell (see
+    /// [`App::take_repaint`]).
+    repaint: bool,
 }
 
 impl App {
@@ -635,7 +638,19 @@ impl App {
             from_fork: false,
             traced_only: false,
             quit: false,
+            repaint: false,
         }
+    }
+
+    /// Whether the next frame has to draw every cell, once: Ctrl+L asks for it
+    /// after another program wrote on the screen. A terminal that is cleared
+    /// drops the minimap's image too, which is then sent again.
+    pub(crate) fn take_repaint(&mut self) -> bool {
+        let asked = std::mem::take(&mut self.repaint);
+        if asked {
+            self.minimap_image = Default::default();
+        }
+        asked
     }
 
     /// Copies the present at each fork of a child that `copies` says

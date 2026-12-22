@@ -229,6 +229,9 @@ fn event_loop(screen: &mut Screen, procs: &mut Processes, mut follow: Option<&mu
                 (false, true) => BodyPlan::DrawAndKeep,
                 (false, false) => BodyPlan::Reuse,
             });
+            if procs.shown().take_repaint() {
+                screen.repaint();
+            }
             if let Err(e) = screen.draw(|f| procs.draw(f)) {
                 // A terminal that hung up takes nothing, and its SIGHUP
                 // asked to leave (see LEAVE). Where SIGHUP is ignored

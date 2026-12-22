@@ -23,6 +23,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::app::{App, BUSY_POLL, Tab};
 use crate::sessions::Processes;
+use crate::typing::alone;
 
 mod band;
 pub mod list;
@@ -258,13 +259,13 @@ impl Tour {
     /// Takes a key: one of the tour's own, or one for the session shown.
     /// While something is typed into a prompt, every key goes there.
     pub(crate) fn handle_key(&mut self, procs: &mut Processes, key: KeyEvent) {
-        let typing = procs.shown().prompt.is_some();
+        let own = procs.shown().prompt.is_none() && alone(&key) && key.kind != KeyEventKind::Release;
         match key.code {
-            KeyCode::Char(NEXT) if !typing && key.kind != KeyEventKind::Release => {
+            KeyCode::Char(NEXT) if own => {
                 procs.shown().release_message();
                 self.go_on(procs);
             }
-            KeyCode::Char(BACK) if !typing && key.kind != KeyEventKind::Release => {
+            KeyCode::Char(BACK) if own => {
                 self.show(self.at.saturating_sub(1));
             }
             _ => {

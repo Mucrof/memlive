@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use ratatui::Frame;
 use ratatui::crossterm::event::{
-    Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
@@ -20,6 +20,7 @@ use crate::app::mouse::Presses;
 use crate::input::{Next, TermInput};
 use crate::terminal::Screen;
 use crate::tour::Scenario;
+use crate::typing::{alone, ctrl};
 use crate::ui::dim;
 use crate::ui::fit::indented;
 use crate::{HUNG_UP, LEAVE};
@@ -52,6 +53,8 @@ enum Asked {
     Nothing,
     Leave,
     Start,
+    /// To draw the whole screen again.
+    Repaint,
 }
 
 impl List {
@@ -117,6 +120,7 @@ impl List {
                 Asked::Nothing => {}
                 Asked::Leave => return Ok(None),
                 Asked::Start => return Ok(self.scenarios.get(self.selected)),
+                Asked::Repaint => screen.repaint(),
             }
         }
     }
@@ -147,8 +151,10 @@ impl List {
         let last = self.scenarios.len().saturating_sub(1);
         match key.code {
             _ if key.kind == KeyEventKind::Release => {}
+            _ if ctrl(&key, 'c') => return Asked::Leave,
+            _ if ctrl(&key, 'l') => return Asked::Repaint,
+            _ if !alone(&key) => {}
             KeyCode::Char('q') | KeyCode::Esc => return Asked::Leave,
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return Asked::Leave,
             KeyCode::Enter => return Asked::Start,
             KeyCode::Down | KeyCode::Char('j') => self.selected = (self.selected + 1).min(last),
             KeyCode::Up | KeyCode::Char('k') => self.selected = self.selected.saturating_sub(1),
@@ -222,6 +228,7 @@ fn draw_report(f: &mut Frame, area: Rect, name: &str, report: &str, scroll: u16)
 mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::KeyModifiers;
 
     use super::*;
 
