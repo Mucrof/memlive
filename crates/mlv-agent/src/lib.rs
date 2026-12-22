@@ -129,6 +129,20 @@ unsafe fn from_loader(fp: usize) -> bool {
     let ret = strip_signature(*((fp + 8) as *const u64)) as usize;
     (LOADER_START.load(Ordering::Relaxed)..end).contains(&ret)
 }
+
+/// A number in a page that holds nothing else. On 64-bit ARM a page can have 64 KiB.
+#[cfg_attr(not(target_arch = "aarch64"), repr(align(4096)))]
+#[cfg_attr(target_arch = "aarch64", repr(align(65536)))]
+struct OwnPage(AtomicU32);
+
+impl core::ops::Deref for OwnPage {
+    type Target = AtomicU32;
+
+    fn deref(&self) -> &AtomicU32 {
+        &self.0
+    }
+}
+
 /// What memlive asked for in the header, and our process id. Written before
 /// `STATE` becomes `ACTIVE`, read only after.
 static MAX_FRAMES_NOW: AtomicU32 = AtomicU32::new(0);
@@ -138,7 +152,12 @@ static TRACE_MAPPINGS: AtomicU32 = AtomicU32::new(0);
 static FOLLOW_FORKS: AtomicU32 = AtomicU32::new(0);
 /// Whether frees carry their call stack (FLAG_FREE_STACKS).
 static FREE_STACKS: AtomicU32 = AtomicU32::new(0);
-static PID: AtomicU32 = AtomicU32::new(0);
+/// This process's id. It is 0 in a child until [`go_on_in_child`] has run there: the
+/// kernel clears the page in the copy of the memory that a child gets
+/// (`MADV_WIPEONFORK`).
+static PID: OwnPage = OwnPage(AtomicU32::new(0));
+/// The same, but until then a child has its parent's here.
+static COPIED_PID: AtomicU32 = AtomicU32::new(0);
 /// Whether the thread-specific keys and the fork handlers are made: once
 /// for the library's life, however many sessions it has.
 static KEYS_MADE: AtomicBool = AtomicBool::new(false);
@@ -266,7 +285,10 @@ fn active() -> bool {
     match STATE.load(Ordering::Acquire) {
         // Once memlive has left, calls pass on unrecorded, and the agent
         // stops.
-        ACTIVE => header().detached.load(Ordering::Relaxed) == 0 || left(),
+        ACTIVE => {
+            (header().detached.load(Ordering::Relaxed) == 0 || left())
+                && (PID.load(Ordering::Relaxed) != 0 || first_call_in_child())
+        }
         UNINIT => start(),
         _ => false,
     }
@@ -278,6 +300,22 @@ fn left() -> bool {
     // SAFETY: the agent was active, so the shared memory is mapped.
     unsafe { stop(false) };
     false
+}
+
+/// The first call in a child where the agent's fork handler has not run. It never
+/// does if the program made the child with a system call of its own, as `bwrap`
+/// does, or with `_Fork`. After `fork`, another library's handler can allocate
+/// before the agent's runs. The child has a copy of its parent's state, so its
+/// calls would be recorded as the parent's. Returns whether the child is recorded.
+///
+/// The environment stays as it is: `setenv` can make this call while it works on it.
+/// So do the descriptors, which the child can share with its parent (`CLONE_FILES`).
+#[cold]
+fn first_call_in_child() -> bool {
+    let _errno = KeepErrno::new();
+    // SAFETY: a plain system call.
+    go_on_in_child(unsafe { libc::getpid() } as u32);
+    STATE.load(Ordering::Acquire) == ACTIVE
 }
 
 /// Starts the agent when the library is loaded, before the program's own
@@ -411,7 +449,7 @@ unsafe fn setup() -> bool {
         None => false,
     };
     if !recorded {
-        environment::leave();
+        environment::leave(false);
     }
     recorded
 }
@@ -464,7 +502,10 @@ unsafe fn setup_fd(fd: c_int, running: bool) -> bool {
     FOLLOW_FORKS.store(flags & FLAG_FOLLOW_FORKS, Ordering::Relaxed);
     FREE_STACKS.store(flags & FLAG_FREE_STACKS, Ordering::Relaxed);
     UNWIND.store((flags & FLAG_UNWIND != 0 && unwind::init()) as u32, Ordering::Relaxed);
+    let (page, size) = (&raw const PID as u64, size_of::<OwnPage>() as u64);
+    sys(libc::SYS_madvise, [page, size, libc::MADV_WIPEONFORK as u64, 0, 0, 0]);
     PID.store(pid, Ordering::Relaxed);
+    COPIED_PID.store(pid, Ordering::Relaxed);
     // memlive's silence is counted from now.
     BEAT_MOVED_NS.store(now(), Ordering::Relaxed);
     BEAT_SEEN.store(beat, Ordering::Release);
@@ -485,7 +526,7 @@ unsafe fn setup_fd(fd: c_int, running: bool) -> bool {
             return false;
         }
         KEY.store(key, Ordering::Relaxed);
-        libc::pthread_atfork(Some(before_fork), None, Some(after_fork_in_child));
+        libc::pthread_atfork(Some(before_fork), Some(after_fork_in_parent), Some(after_fork_in_child));
         KEYS_MADE.store(true, Ordering::Relaxed);
     }
 
@@ -642,16 +683,43 @@ extern "C" fn before_fork() {
     let _ = THREAD.try_with(|t| t.fork_ns.set(now()));
 }
 
-/// In a forked child, before anything else runs in it. The child has one
-/// thread, the one that called fork, with a copy of that thread's state,
-/// which points at the parent's ring. Without children followed, the child
-/// stops recording, and goes on without memlive's variables and descriptors.
-/// With them, it goes on as a process of its own: the thread
-/// gets a ring of its own on its next call, its id and the top of its stack are
-/// those of the child's main thread, threads that other threads of the parent
-/// were starting do not exist here, and the child's first record says that it
-/// was forked, and when.
+/// After a fork, in the parent: a child that it makes in another way later is not
+/// to take the time for its own.
+extern "C" fn after_fork_in_parent() {
+    let _ = THREAD.try_with(|t| t.fork_ns.set(0));
+}
+
+/// In a forked child, before the program goes on in it. A child that is not recorded
+/// goes on without memlive's variables and descriptors.
 extern "C" fn after_fork_in_child() {
+    // SAFETY: a plain system call.
+    let pid = unsafe { libc::getpid() } as u32;
+    // The child's first call can have come before this, and has used up the time then.
+    // The id alone does not tell: in a new pid namespace a child can have its
+    // parent's, and a kernel before 4.14 does not clear it.
+    let forked = THREAD.try_with(|t| t.fork_ns.get() != 0).unwrap_or(false);
+    if forked || PID.load(Ordering::Relaxed) != pid {
+        go_on_in_child(pid);
+    }
+    if STATE.load(Ordering::Acquire) != ACTIVE {
+        let _ = THREAD.try_with(|t| t.fork_ns.set(0));
+        // SAFETY: the child has no other thread, and descriptors of its own.
+        unsafe {
+            environment::close_kept();
+            environment::leave(true);
+        }
+    }
+}
+
+/// Goes on in the child `pid`, in its fork handler or at its first call (see
+/// [`first_call_in_child`]). The child has one thread, the one that called fork, with
+/// a copy of that thread's state, which points at the parent's ring. Without children
+/// followed, the child stops recording. With them, it goes on as a process of its
+/// own: the thread gets a ring of its own on its next call, its id and the top of
+/// its stack are those of the child's main thread, threads that other threads of
+/// the parent were starting do not exist here, and the child's first record says
+/// that it was forked, and when.
+fn go_on_in_child(pid: u32) {
     let state = STATE.load(Ordering::Acquire);
     if state != ACTIVE || FOLLOW_FORKS.load(Ordering::Relaxed) == 0 {
         // An agent that stopped stays so (or, being stopped by
@@ -660,16 +728,10 @@ extern "C" fn after_fork_in_child() {
         if !matches!(state, STOPPING | INERT) {
             STATE.store(OFF, Ordering::Release);
         }
-        // SAFETY: the child has no other thread, and descriptors of its own.
-        unsafe {
-            environment::close_kept();
-            environment::leave();
-        }
         return;
     }
-    // SAFETY: plain system calls.
-    let pid = unsafe { libc::getpid() } as u32;
-    let parent = PID.swap(pid, Ordering::Relaxed);
+    PID.store(pid, Ordering::Relaxed);
+    let parent = COPIED_PID.swap(pid, Ordering::Relaxed);
     for slot in &START_USED {
         slot.store(0, Ordering::Relaxed);
     }
@@ -682,11 +744,12 @@ extern "C" fn after_fork_in_child() {
         t.own_stack.ends_at(unsafe { stack_top_after_fork() });
         // SAFETY: the agent's own key; the ring it named is the parent's.
         unsafe { libc::pthread_setspecific(KEY.load(Ordering::Relaxed), core::ptr::null()) };
-        let ts = match t.fork_ns.get() {
-            0 => now(),
-            t => t,
+        // A child that this one makes has another time.
+        let (ts, unknown) = match t.fork_ns.replace(0) {
+            0 => (now(), 1),
+            t => (t, 0),
         };
-        let mut rec = new_record(kind::FORK, 0, [pid as u64, parent as u64, forking_tid as u64]);
+        let mut rec = new_record(kind::FORK, unknown, [pid as u64, parent as u64, forking_tid as u64]);
         (rec.h.entry_ns, rec.h.ts_ns) = (ts, ts);
         // SAFETY: the agent is active and this thread is not inside it.
         unsafe {
@@ -716,7 +779,7 @@ unsafe fn stack_top_after_fork() -> usize {
 /// thread-local destructors and before the ring's key gives the ring back,
 /// whether the thread returned or called `pthread_exit`.
 extern "C" fn thread_exiting(_: *mut c_void) {
-    if STATE.load(Ordering::Acquire) != ACTIVE {
+    if !active() {
         return;
     }
     let _ = THREAD.try_with(|t| {
@@ -737,7 +800,7 @@ extern "C" fn thread_exiting(_: *mut c_void) {
 /// destructors go to the fallback ring.
 extern "C" fn thread_exit(value: *mut c_void) {
     let index = value as usize;
-    if index == 0 || STATE.load(Ordering::Acquire) != ACTIVE {
+    if index == 0 || !active() {
         return;
     }
     // A ring claimed in an earlier session (the agent was attached again
@@ -1282,19 +1345,19 @@ fn beat_still_ns(beat: u64, now: u64) -> u64 {
 }
 
 /// Another writer moved the head of the calling thread's ring `index`, or
-/// stopped the ring: a process forked without the fork handlers (a raw `clone`,
-/// `_Fork`) shares its parent's rings, and its thread the ring of the thread
-/// that forked. The ring stops: memlive counts what it holds as lost and never
-/// gives it out again. In such a child, which `getpid` tells apart, the fork
-/// handler runs now: the child stops recording, or goes on as a process of its
-/// own with a ring of its own; otherwise the thread takes a new ring. Returns
-/// whether the call is still recorded.
+/// stopped the ring: the program wrote there itself, or a child did in which the
+/// kernel could not clear [`PID`], and so the agent did not notice it. The ring
+/// stops: memlive counts what it holds as lost and never gives it out again. Such a
+/// child, which `getpid` tells apart, stops recording now, or goes on as a process of
+/// its own with a ring of its own (see [`go_on_in_child`]);
+/// otherwise the thread takes a new ring. Returns whether the call is still
+/// recorded.
 #[cold]
 unsafe fn another_writer(t: &ThreadState, index: u32) -> bool {
     RINGS.ring(index).state.store(RING_BROKEN, Ordering::Release);
-    if libc::getpid() as u32 != PID.load(Ordering::Relaxed) {
-        t.fork_ns.set(0);
-        after_fork_in_child();
+    let pid = libc::getpid() as u32;
+    if pid != PID.load(Ordering::Relaxed) {
+        go_on_in_child(pid);
         t.busy.set(true);
         return STATE.load(Ordering::Acquire) == ACTIVE && t.ring.get() != NO_RING_YET;
     }
@@ -2074,6 +2137,11 @@ pub unsafe extern "C" fn memlive_agent_attach(told: *const c_char, now: u64) -> 
 /// the memlive that attaches. The heartbeat is a time of the same clock.
 unsafe fn stop_if_left(now: u64) {
     if STATE.load(Ordering::Acquire) != ACTIVE {
+        return;
+    }
+    // Nobody records a child that has made no call since its parent made it, with a
+    // system call.
+    if PID.load(Ordering::Relaxed) == 0 && !first_call_in_child() {
         return;
     }
     let h = header();

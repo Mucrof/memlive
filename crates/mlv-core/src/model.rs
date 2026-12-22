@@ -339,6 +339,10 @@ impl Model {
         m.exit_scan = None;
         // The kernel starts a child's peak at the fork.
         m.counters.rss_peak = 0;
+        // The fork can become known late.
+        if self.last_ts_ns > ts_ns {
+            m.heap.undo_since(ts_ns);
+        }
         m.heap.fork(ts_ns);
         m.log.clear();
         m.cost = [None, None];
@@ -581,7 +585,7 @@ impl Model {
                 if *from_start {
                     self.heap.restart(ts);
                 } else {
-                    self.heap.start(ts);
+                    self.heap.start_late(ts);
                 }
                 true
             }
@@ -1646,6 +1650,19 @@ mod tests {
         assert_eq!((l.count(Loss::AgentRing), l.count(Loss::AgentUnknown)), (7, 0));
         let heap = l.layer(Layer::Heap).expect("the heap's state");
         assert_eq!((heap.degraded_since, heap.lost), (Some(25), 7));
+    }
+
+    /// A child that memlive learns of late has none of the blocks that its parent has
+    /// allocated meanwhile.
+    #[test]
+    fn a_child_known_late_has_the_heap_of_the_fork() {
+        let mut parent = Model::default();
+        for (ts, addr) in [(10, 0x1000), (30, 0x2000)] {
+            parent.apply(at(ts, Body::Alloc { addr, size: 100, stack: NO_STACK }));
+        }
+        let child = parent.inherit(77, 0, 20);
+        assert_eq!(child.heap().allocations().map(|(a, _)| a).collect::<Vec<_>>(), [0x1000]);
+        assert_eq!((child.heap().total().live_bytes, parent.heap().total().live_bytes), (100, 200));
     }
 
     /// After missing events, a free of a block not known is no wrong free: its

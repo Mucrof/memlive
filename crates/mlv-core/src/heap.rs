@@ -166,6 +166,14 @@ impl Tally {
         self.live_count = self.live_count.saturating_sub(1);
         self.frees += 1;
     }
+
+    /// As if a live block had never been allocated.
+    fn undo(&mut self, size: u64) {
+        self.live_bytes = self.live_bytes.saturating_sub(size);
+        self.live_count = self.live_count.saturating_sub(1);
+        self.allocs = self.allocs.saturating_sub(1);
+        self.allocated_bytes = self.allocated_bytes.saturating_sub(size);
+    }
 }
 
 /// The most bytes that were live at once, and since when.
@@ -1896,6 +1904,18 @@ impl Heap {
         self.since_ns.get_or_insert(ts);
     }
 
+    /// Tracing starts in a program that runs already. For a forked child this says
+    /// that nobody saw the fork itself. Its parent may have freed blocks since then,
+    /// before this copy of its heap was made: a block that the child has can be
+    /// missing here, and its free is no wrong one.
+    pub fn start_late(&mut self, ts: u64) {
+        if self.at_fork.is_some() {
+            self.all_known = false;
+            self.checking = false;
+        }
+        self.start(ts);
+    }
+
     /// Tracing starts together with a program (it was launched, or it
     /// executed a new one): every block it allocates will be seen, and
     /// whatever an earlier program had is gone. Stacks are kept, because
@@ -1914,6 +1934,18 @@ impl Heap {
         }
         let stacks = std::mem::take(&mut self.stacks);
         *self = Heap { stacks, replaced, since_ns: Some(ts), all_known: true, checking: true, ..Heap::default() };
+    }
+
+    /// Drops the blocks allocated after `ts`, as if they had never been: this heap is
+    /// a copy for a process that was forked at `ts`, and its parent has gone on.
+    pub fn undo_since(&mut self, ts: u64) {
+        let later: Vec<u64> = self.allocations().filter(|(_, al)| al.born_ns > ts).map(|(a, _)| a).collect();
+        for addr in later {
+            let Some(al) = self.remove_block(addr) else { continue };
+            self.total.undo(al.size);
+            self.sites.entry(al.stack).or_default().undo(al.size);
+            self.threads.entry(al.tid).or_default().tally.undo(al.size);
+        }
     }
 
     /// The process was forked at `ts`: what this heap holds is a copy of its
@@ -3277,6 +3309,14 @@ mod tests {
         h.stop_checks();
         h.free_with(0x5000, None, 1, 30, 5, false);
         assert_eq!(h.error_count(), 0);
+        // A child forked at a time that nobody knows: its parent may have freed
+        // a block since then that the child still has.
+        h.restart(40);
+        h.fork(50);
+        assert!(h.checks_frees() && h.all_known());
+        h.start_late(50);
+        h.free_with(0x6000, None, 1, 60, 5, false);
+        assert!(h.error_count() == 0 && !h.all_known());
     }
 
     /// The most that was live at once is kept, with when. A forked process
@@ -3302,6 +3342,25 @@ mod tests {
         // The program it runs next took its parent's place, not its own.
         h.restart(90);
         assert_eq!(h.replaced().len(), 0);
+    }
+
+    /// A fork that is known late: what the parent allocated since is not the child's,
+    /// and is in none of its figures.
+    #[test]
+    fn a_child_has_nothing_that_its_parent_allocated_after_the_fork() {
+        let mut h = Heap::default();
+        h.restart(1);
+        h.alloc(0x1000, 100, 1, 7, 10);
+        let (total, sites, threads) = (h.total, h.sites.clone(), h.threads.clone());
+        h.alloc(0x2000, 50, 1, 7, 20);
+        h.alloc(0x100000, 1 << 20, 1, 7, 30);
+        h.undo_since(10);
+        h.fork(10);
+        assert_eq!((h.total, h.peak()), (total, Peak { bytes: 100, ts_ns: 10 }));
+        assert_eq!((h.sites[&7], h.threads[&1].tally), (sites[&7], threads[&1].tally));
+        assert_eq!(h.allocations().map(|(a, _)| a).collect::<Vec<_>>(), [0x1000]);
+        assert_eq!((h.len(), h.own_total().allocs), (1, 0));
+        assert_eq!(h.summary(0, 1 << 30).allocated, 100);
     }
 
     /// What a program held as another took its place is kept, also when its

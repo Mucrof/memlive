@@ -21,6 +21,12 @@ const MEMLIVE: &str = env!("CARGO_BIN_EXE_memlive");
 /// that waits for ever under memlive fails its test instead of holding it up.
 const LIMIT: Duration = Duration::from_secs(60);
 
+/// Makes the directory `path`, in which anyone may write.
+fn for_everyone(path: &Path) {
+    fs::create_dir(path).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o1777)).unwrap();
+}
+
 /// A directory of the test's own, removed when dropped. Anyone may write in it:
 /// as root, memlive writes its files as the user who ran sudo.
 struct Dir(PathBuf);
@@ -29,8 +35,7 @@ impl Dir {
     fn new(what: &str) -> Dir {
         let dir = std::env::temp_dir().join(format!("memlive-ordinary-{what}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir(&dir).unwrap();
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o1777)).unwrap();
+        for_everyone(&dir);
         Dir(dir)
     }
 
@@ -271,7 +276,7 @@ fn events_of_each(dir: &Dir, program: &[&str], processes: usize) -> Vec<String> 
     let files = Files::new(dir);
     // memlive puts the recordings of the children beside the first one.
     let recordings = files.recording.with_extension("recordings");
-    fs::create_dir(&recordings).unwrap();
+    for_everyone(&recordings);
     let mut cmd = Command::new(MEMLIVE);
     cmd.args(["run", "-f", "--record"]).arg(recordings.join("shell.mlvr"));
     files.shell(cmd.arg("--"), CHILD, program);
@@ -590,6 +595,37 @@ fn a_program_inherits_what_it_does_alone() {
     assert!(did.output.starts_with("a page has "), "{did:?}");
 }
 
+/// A program with a child that becomes the program again, with the environment that
+/// `main` got as its third argument. That one says what is in it.
+const THIRD_ARGUMENT: &str = r#"
+#include <stdio.h>
+#include <sys/wait.h>
+#include <unistd.h>
+int main(int argc, char **argv, char **envp) {
+    if (argc > 1) {
+        int all = 0, empty = 0;
+        for (char **e = envp; *e; e++) all++, empty += !**e;
+        return printf("%d variables, %d of them empty\n", all, empty) < 0;
+    }
+    char *again[] = {argv[0], "again", 0};
+    if (!fork()) execve(argv[0], again, envp);
+    return wait(NULL) < 0;
+}
+"#;
+
+/// The agent takes memlive's variables out of the environment of a child. They leave
+/// no trace, whichever way the child finds its environment.
+#[test]
+fn a_child_passes_on_the_environment_that_main_got() {
+    let dir = Dir::new("third");
+    let source = dir.file("third.c", THIRD_ARGUMENT);
+    if !dir.build("gcc", &["-O1", "-o", "third", &source]) {
+        return skip(Need::Gcc, "gcc could not build the program");
+    }
+    let did = same(&dir, &[How::Recorded, How::Child], &[&dir.path("third")]);
+    assert!(did.output.ends_with(" variables, 0 of them empty\n"), "{did:?}");
+}
+
 /// A program that hands bad addresses to the functions that start others, and says
 /// what came of it.
 const BAD_ADDRESSES: &str = r#"
@@ -864,6 +900,86 @@ fn a_program_that_becomes_another_in_a_sandbox() {
     // Without /proc, no library can be named to the program. It runs, untraced.
     let script = format!(r#"{hidden}; mount -t tmpfs none /proc; exec "$0""#);
     same(&dir, &[How::Recorded], &["unshare", "--mount", "/bin/sh", "-c", &script, &program]);
+}
+
+/// A program that makes a child with a system call, as sandboxes do, so that the C
+/// library runs no fork handlers in it. The parent allocates before the child does,
+/// and waits for it then. With an argument, a child that it forks does all of that.
+const MAKES_A_CHILD: &str = r#"
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+static void *volatile kept[500];
+int main(int argc, char **argv) {
+    int go[2];
+    if (argc > 1 && fork() != 0) return wait(NULL) < 0;
+    kept[0] = malloc(100);
+    if (pipe(go) != 0) return 1;
+    long child = syscall(SYS_clone, SIGCHLD, 0, 0, 0, 0);
+    if (child == 0) {
+        char c;
+        if (read(go[0], &c, 1) != 1) return 1;
+        for (int i = 0; i < 500; i++) kept[i] = malloc(300);
+        usleep(500000);
+        return 3;
+    }
+    usleep(50000);
+    void *volatile of_the_parent[90];
+    for (int i = 0; i < 90; i++) of_the_parent[i] = malloc(7000);
+    if (write(go[1], "x", 1) != 1) return 1;
+    int status = 0;
+    waitpid(child, &status, 0);
+    for (int i = 0; i < 100; i++) {
+        void *volatile p = malloc(50);
+        free(p);
+    }
+    free(kept[0]);
+    printf("%d\n", WEXITSTATUS(status));
+    return 0;
+}
+"#;
+
+/// Such a child has a copy of what the agent knows of its parent. Its allocations
+/// are not its parent's all the same, and its parent's are not lost. With `-f`,
+/// memlive follows the child.
+#[test]
+fn a_child_that_the_c_library_does_not_know_of() {
+    let dir = Dir::new("child");
+    let source = dir.file("child.c", MAKES_A_CHILD);
+    if !dir.build("gcc", &["-O1", "-o", "child", &source]) {
+        return skip(Need::Gcc, "gcc could not build the program");
+    }
+    let program = dir.path("child");
+    assert_eq!(same(&dir, &EVERY_WAY, &[&program]).output, "3\n");
+    let (_, said) = recorded(&dir, How::Recorded, &[&program]);
+    assert!((101..500).contains(&allocations(&said)), "these are not the parent's allocations:\n{said}");
+    assert!(!said.contains("lost"), "{said}");
+    // With the shell, and in the second case with the one that forks the parent.
+    for (program, processes) in [(&[&*program][..], 3), (&[&program, "forked"], 4)] {
+        let each = events_of_each(&dir, program, processes);
+        let [child, parent, ..] = &each[..] else { panic!("{} processes", each.len()) };
+        let made = (allocated(child), allocated(parent));
+        let right = (500..600).contains(&made.0) && (101..500).contains(&made.1);
+        assert!(right, "{program:?}: allocations of child and parent: {made:?}");
+        // The parent has allocated some blocks since it made the child, whose first
+        // call comes later. The child does not have them.
+        let times = |of: &str| {
+            let time = |l: &str| l.split_once(r#""ts_ns":"#)?.1.split(',').next()?.parse::<u64>().ok();
+            parent.lines().filter(|l| l.contains(of)).map(|l| time(l).unwrap()).collect::<Vec<_>>()
+        };
+        let (made, since) = (times(r#""src":"Agent","kind":"Fork""#), times(r#""size":7000,"#));
+        let first = since.iter().min().expect("the parent's blocks");
+        assert!(
+            since.len() == 90 && made.iter().max().is_some_and(|fork| fork < first),
+            "{program:?}: {made:?}, {first}"
+        );
+        // The child may have blocks that the parent has freed since, so no free in the
+        // child can be told to be a wrong one.
+        assert!(child.contains(r#""kind":"HeapTraced","from_start":false"#), "{program:?}: {child}");
+    }
 }
 
 /// AppArmor confines some programs that every system has. The profile of tcpdump

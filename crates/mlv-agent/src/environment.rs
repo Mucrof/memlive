@@ -37,12 +37,14 @@
 //! Some programs get the variables and are not recorded: a shell that `system`
 //! starts, or one that was made in a way that the agent does not see. Such a program
 //! takes them out of its environment as it starts, and so does a child process
-//! that is not recorded as it is made ([`leave`]). It then goes on as it does
-//! without memlive, and so do the programs that it starts.
+//! that is not recorded as `fork` makes it ([`leave`]). It then goes on as it does
+//! without memlive, and so do the programs that it starts. A child that the program
+//! makes with a system call keeps them. The agent sees such a child only at its
+//! first call, and `setenv` can make that one while it works on the environment.
 
 use core::cell::UnsafeCell;
 use core::ffi::{CStr, c_char, c_int};
-use core::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 use mlv_ebpf_common::agent::{ASAN_OPTION, ENV, LibraryFile, Place};
 
@@ -256,16 +258,22 @@ pub(crate) fn forget_kept() {
 
 // ----- programs that are not recorded ----------------------------------------------
 
-/// Takes what memlive put into the environment out again. Not while the program
-/// has other threads, which may be reading the environment: that is a program
-/// that a memlive started, and another attaches to.
-pub(crate) unsafe fn leave() {
+/// The empty string that stands where memlive's variables were (see [`take_out`]).
+static NOTHING: AtomicPtr<c_char> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Takes what memlive put into the environment out again, in a program that starts,
+/// or in a child of one that runs (`forked`). Not while the program has other
+/// threads, which may be reading the environment: that is a program that a memlive
+/// started, and another attaches to.
+pub(crate) unsafe fn leave(forked: bool) {
     let Some(told) = told() else { return };
     if !single_threaded() {
         return;
     }
     let library = Place::read(told).map_or(&b""[..], |(_, library)| library);
-    environ = take_out(environ, library, is_the_kernels(environ));
+    // A program that runs has read what lies behind the list. Its child can pass on
+    // the list from where it began, the third argument of `main`.
+    environ = take_out(environ, library, !forked && is_the_kernels(environ));
 }
 
 /// Whether `list` is the environment that the kernel made, at the beginning of the
@@ -310,6 +318,7 @@ unsafe fn take_out(list: *mut *mut c_char, library: &[u8], end_stays: bool) -> *
         core::ptr::copy(to, list, end.offset_from_unsigned(to) + 1);
         return list;
     }
+    NOTHING.store(nothing, Ordering::Relaxed);
     while from != to {
         *from = nothing;
         from = from.add(1);
@@ -507,12 +516,17 @@ impl<'a> Gets<'a> {
         // The library stays in LD_PRELOAD where a program took out [`ENV`] alone.
         let told = told_in(envp).unwrap_or(TOLD.get());
         let earlier = Place::read(told).map_or(&b""[..], |(_, library)| library);
+        let nothing = NOTHING.load(Ordering::Relaxed);
         let mut out = List { entries, len: 0, text: Writer { buf: text, at: 0 }, changed: false };
         let mut there = [false; VARIABLES.len()];
         let mut e = envp;
         while !(*e).is_null() {
             let entry = *e;
             e = e.add(1);
+            if core::ptr::eq(entry, nothing) {
+                out.changed = true;
+                continue;
+            }
             let mut found = (0..VARIABLES.len()).filter_map(|i| Some((i, value(entry, VARIABLES[i])?)));
             match found.next() {
                 None => out.push(entry),
@@ -848,6 +862,17 @@ mod tests {
             assert_eq!(list[first..first + 4].iter().map(text).collect::<Vec<_>>(), left);
             assert!(list[first + 4].is_null());
             assert!(list[..first].iter().all(|p| text(p).is_empty()));
+            // The program can pass on the list from where it began.
+            let mut room = [core::ptr::null(); 8];
+            // SAFETY: the same list, and strings with their zeros.
+            unsafe {
+                let mut e = Gets::Nothing.environment(begins.cast(), &mut room, &mut []).unwrap();
+                for left in left {
+                    assert_eq!(CStr::from_ptr(*e).to_str().unwrap(), left);
+                    e = e.add(1);
+                }
+                assert!((*e).is_null());
+            }
         }
     }
 

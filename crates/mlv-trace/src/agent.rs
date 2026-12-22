@@ -1616,12 +1616,29 @@ fn kin(pid: u32) -> Option<Kin> {
 /// Clock ticks since boot now, the unit of a process's start time in its
 /// stat file.
 fn boot_ticks() -> u64 {
+    boot_ns() / tick_ns()
+}
+
+/// Nanoseconds since boot, those in which the machine slept included.
+fn boot_ns() -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: a valid timespec to fill.
     unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+/// How long a clock tick is: 10 ms.
+fn tick_ns() -> u64 {
     // SAFETY: sysconf has no preconditions.
     let hz = (unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).max(1) as u64;
-    (ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64) / (1_000_000_000 / hz).max(1)
+    (1_000_000_000 / hz).max(1)
+}
+
+/// The end of the clock tick in which a process started, `started` ticks after boot,
+/// by the clock of the events.
+fn started_by(started: u64) -> u64 {
+    let ago = boot_ns().saturating_sub((started + 1) * tick_ns());
+    mlv_proc::clock::monotonic_ns().saturating_sub(ago)
 }
 
 /// The processes refused that a report names, each by its pid and why;
@@ -2522,9 +2539,17 @@ impl Reader {
             return self.refuse(child, why);
         }
         self.refused.remove(child);
+        let started = process_state(child).map(|(t, _)| t);
+        // The agent did not see a child being made that a system call made. This is
+        // its first call, and its copy of the memory is older. The kernel says when it
+        // started, to the clock tick.
+        let forked_ns = match started {
+            Some(ticks) if h.func != 0 => started_by(ticks).min(h.ts_ns),
+            _ => h.ts_ns,
+        };
         let Some(p) = self.procs.get_mut(&parent) else { return };
         let fork = Body::Fork { child, name: name.into() };
-        p.held.push(Event { ts_ns: h.ts_ns, tid: forking, src: Source::Agent, body: fork });
+        p.held.push(Event { ts_ns: forked_ns, tid: forking, src: Source::Agent, body: fork });
         let Some(tx) = self.streams.as_ref().and_then(|s| s.open(parent, child, true, Source::Agent)) else {
             self.ignore(child);
             return;
@@ -2536,9 +2561,12 @@ impl Reader {
         let symbols = Symbols::spawn(child, pin.clone(), tx.clone(), self.clock, Source::Agent);
         let id = self.procs[&parent].id;
         let translator = self.procs[&parent].translator.fork(h.ts_ns, Some(symbols.sender()), id, reading);
-        let started = process_state(child).map(|(t, _)| t);
         let mut p = Proc::new(tx, translator, Some(symbols), started, pin.clone());
         p.id = id;
+        if h.func != 0 {
+            // Its parent may have freed blocks since then that the child has.
+            p.held.push(Event::new(h.ts_ns, Source::Agent, Body::HeapTraced { from_start: false }));
+        }
         p.held.extend(self.follow_to_exit(child, pin));
         self.procs.insert(child, p);
     }

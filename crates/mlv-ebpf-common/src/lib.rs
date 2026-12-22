@@ -75,7 +75,9 @@ pub mod kind {
     /// A process forked (preload agent only, when children are followed):
     /// args are the child's pid, the parent's pid and the thread that
     /// called fork in the parent; the name follows. It is the child's first
-    /// record, stamped when the parent was about to fork.
+    /// record, stamped when the parent was about to fork. If the program made
+    /// the child without the C library, the agent did not see it: `func` is 1
+    /// then, and the stamp is that of the child's first call.
     pub const FORK: u32 = 25;
     /// A process started a program with the agent loaded (preload agent
     /// only): args are its pid, its parent's and the address of the
@@ -716,11 +718,11 @@ pub mod agent {
     pub const RING_OWNED: u32 = 1;
     /// Its thread exited: memlive frees the ring once it has read it all.
     pub const RING_RETIRED: u32 = 2;
-    /// Two writers wrote it: a process forked without the fork handlers (a raw
-    /// `clone`, `_Fork`) shares its parent's rings, its thread the ring of the
-    /// thread that forked. The writer that sees the ring's head moved by
-    /// another stops the ring and takes a new one; memlive reads nothing more
-    /// from it, counts what it holds as lost, and never gives it out again.
+    /// Two writers wrote it: the program itself, or a child that shares its
+    /// parent's rings, since the agent could not notice that it is one. The writer
+    /// that sees the ring's head moved by another stops the ring and takes a new
+    /// one; memlive reads nothing more from it, counts what it holds as lost, and
+    /// never gives it out again.
     pub const RING_BROKEN: u32 = 3;
 
     /// Values of [`ExitPlace::state`]: the process has not asked yet.

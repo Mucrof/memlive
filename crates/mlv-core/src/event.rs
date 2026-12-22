@@ -398,7 +398,8 @@ pub enum Body {
         started_ns: u64,
     },
     /// Allocation tracing started now. When attaching, blocks allocated
-    /// before are not known until they are freed (or the heap is walked).
+    /// before are not known until they are freed (or the heap is walked). It
+    /// starts again in a forked child that became known only some time after its fork.
     /// With `from_start`, tracing starts with a new program (launch, or the
     /// program executed another): no block is unknown, and the blocks of an
     /// earlier program are gone.
