@@ -508,10 +508,12 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
              setting that allows this. tmux needs `set -s set-clipboard on` if it is older than 3.2 or if memlive runs \
              over ssh.",
         ),
+        key("Ctrl+U, Ctrl+W", "In a prompt: delete everything, or the last word."),
         key("Esc", "Cancel a prompt, stop a search, or clear the message."),
         key(
             "q, Ctrl+C",
-            "Quit. If memlive started the program, the program ends too, but not the processes that it started.",
+            "Quit. If memlive started the program, the program ends too, but not the processes that it started. In a \
+             prompt, Ctrl+C only cancels the prompt.",
         ),
         key("; :", "In the demo: go to the next step, or back to the previous one."),
     ]);

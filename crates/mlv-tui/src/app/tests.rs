@@ -544,6 +544,25 @@ fn z_fits_the_first_mapping_of_a_cell_that_starts_before_it() {
     assert!(app.grid.bytes_per_cell < 64 * 1024);
 }
 
+/// Ctrl+W and Ctrl+U take back what was typed into a prompt, and Ctrl+C closes
+/// it. It quits only without one.
+#[test]
+fn a_prompt_takes_the_keys_that_edit_a_line() {
+    let mut app = app_with(&[(0x10000, 0x30000, "")]);
+    fixed_grid(&mut app);
+    let ctrl = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+    let typed = |app: &App| app.prompt.as_ref().map(|p| p.input.clone());
+    "/name two".chars().for_each(|c| app.handle_key(key(KeyCode::Char(c))));
+    app.handle_key(ctrl('w'));
+    assert_eq!(typed(&app).as_deref(), Some("name "));
+    app.handle_key(ctrl('u'));
+    assert_eq!(typed(&app).as_deref(), Some(""));
+    app.handle_key(ctrl('c'));
+    assert_eq!((typed(&app), app.quit), (None, false));
+    app.handle_key(ctrl('c'));
+    assert!(app.quit);
+}
+
 #[test]
 fn granularity_prompt_requires_a_power_of_two() {
     let mut app = app_with(&[(0x10000, 0x110000, "")]);

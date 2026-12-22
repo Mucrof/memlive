@@ -7,13 +7,14 @@
 //! its own, which it restores before returning.
 
 use std::collections::{HashMap, VecDeque};
+use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use mlv_core::units::format_size_short;
 use ratatui::Frame;
 use ratatui::crossterm::event::{
-    Event as TermEvent, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
@@ -23,6 +24,7 @@ use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState};
 use crate::app::mouse::Presses;
 use crate::input::{Next, TermInput};
 use crate::terminal::Screen;
+use crate::typing::{Typed, edit};
 
 /// How far back growth is measured.
 const GROWTH_OVER: Duration = Duration::from_secs(10);
@@ -201,6 +203,36 @@ impl Picker {
         self.state.select(Some(to));
     }
 
+    /// A key. Breaks with the process chosen, or with none if the user leaves.
+    fn key(&mut self, key: KeyEvent) -> ControlFlow<Option<u32>> {
+        if key.kind != KeyEventKind::Press {
+            return ControlFlow::Continue(());
+        }
+        if self.typing {
+            self.typing = edit(&mut self.filter, &key) == Typed::On;
+            self.place();
+            return ControlFlow::Continue(());
+        }
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => return ControlFlow::Break(None),
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return ControlFlow::Break(None),
+            KeyCode::Enter => return ControlFlow::Break(self.selected),
+            KeyCode::Down | KeyCode::Char('j') => self.step(1),
+            KeyCode::Up | KeyCode::Char('k') => self.step(-1),
+            KeyCode::PageDown => self.step(20),
+            KeyCode::PageUp => self.step(-20),
+            KeyCode::Home | KeyCode::Char('g') => self.step(isize::MIN / 2),
+            KeyCode::End | KeyCode::Char('G') => self.step(isize::MAX / 2),
+            KeyCode::Char('s') => {
+                self.order = if self.order == Order::Memory { Order::Growth } else { Order::Memory };
+                self.place();
+            }
+            KeyCode::Char('/') => self.typing = true,
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+
     /// The mouse: the wheel and a click select a process, as the keys do. Returns
     /// whether a double click chose it: one whose second press found another
     /// process there, the rows having changed, chooses none.
@@ -315,35 +347,8 @@ fn run(screen: &mut Screen, uid: u32) -> Result<Option<u32>> {
             // No one is left to choose.
             Next::HungUp => return Ok(None),
             Next::Event(TermEvent::Key(key)) => {
-                if key.kind != KeyEventKind::Press {
-                    continue;
-                }
-                if p.typing {
-                    match key.code {
-                        KeyCode::Enter | KeyCode::Esc => p.typing = false,
-                        KeyCode::Backspace => drop(p.filter.pop()),
-                        KeyCode::Char(c) => p.filter.push(c),
-                        _ => {}
-                    }
-                    p.place();
-                    continue;
-                }
-                match key.code {
-                    KeyCode::Char('q') | KeyCode::Esc => return Ok(None),
-                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return Ok(None),
-                    KeyCode::Enter => return Ok(p.selected),
-                    KeyCode::Down | KeyCode::Char('j') => p.step(1),
-                    KeyCode::Up | KeyCode::Char('k') => p.step(-1),
-                    KeyCode::PageDown => p.step(20),
-                    KeyCode::PageUp => p.step(-20),
-                    KeyCode::Home | KeyCode::Char('g') => p.step(isize::MIN / 2),
-                    KeyCode::End | KeyCode::Char('G') => p.step(isize::MAX / 2),
-                    KeyCode::Char('s') => {
-                        p.order = if p.order == Order::Memory { Order::Growth } else { Order::Memory };
-                        p.place();
-                    }
-                    KeyCode::Char('/') => p.typing = true,
-                    _ => {}
+                if let ControlFlow::Break(chosen) = p.key(key) {
+                    return Ok(chosen);
                 }
             }
             Next::Event(TermEvent::Mouse(m)) => {
@@ -382,6 +387,26 @@ mod tests {
         let screen: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
         assert!(screen.contains("txt.exe"), "{screen}");
         assert!(!screen.chars().any(mlv_core::text::is_unsafe), "{screen:?}");
+    }
+
+    /// In the filter, Ctrl+W and Ctrl+U take back what was typed, and Ctrl+C
+    /// stops typing. It leaves only from the list.
+    #[test]
+    fn the_filter_takes_the_keys_that_edit_a_line() {
+        let mut p = Picker::default();
+        let mut press = |c: char, held: KeyModifiers| {
+            let left = p.key(KeyEvent::new(KeyCode::Char(c), held)).is_break();
+            (left, p.typing, p.filter.clone())
+        };
+        for c in "/my server".chars() {
+            press(c, KeyModifiers::NONE);
+        }
+        let ctrl = KeyModifiers::CONTROL;
+        assert_eq!(press('w', ctrl), (false, true, "my ".into()));
+        assert_eq!(press('u', ctrl), (false, true, String::new()));
+        press('m', KeyModifiers::NONE);
+        assert_eq!(press('c', ctrl), (false, false, "m".into()));
+        assert_eq!(press('c', ctrl), (true, false, "m".into()));
     }
 
     /// The wheel goes from process to process, a click selects the one under the

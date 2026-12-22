@@ -13,6 +13,7 @@ use crate::heapview::{self, SitesLine, Solo};
 use crate::lists::{Chosen, List};
 use crate::palette::ColorMode;
 use crate::timeview::TimeView;
+use crate::typing::{Typed, alone, edit};
 
 /// Shift + arrow moves this many cells or rows at once.
 pub const BIG_STEP: i64 = 8;
@@ -511,7 +512,7 @@ impl App {
     fn handle_prompt_key(&mut self, key: KeyEvent) {
         let Some(prompt) = self.prompt.as_mut() else { return };
         if let PromptKind::Copy(offers) = &mut prompt.kind {
-            let taken = offers.iter().position(|offer| key.code == KeyCode::Char(offer.key));
+            let taken = offers.iter().position(|offer| alone(&key) && key.code == KeyCode::Char(offer.key));
             let taken = taken.map(|i| offers.swap_remove(i));
             self.prompt = None;
             match taken {
@@ -520,13 +521,10 @@ impl App {
             }
             return;
         }
-        match key.code {
-            KeyCode::Esc => self.prompt = None,
-            KeyCode::Backspace => {
-                prompt.input.pop();
-            }
-            KeyCode::Char(c) => prompt.input.push(c),
-            KeyCode::Enter => {
+        match edit(&mut prompt.input, &key) {
+            Typed::On => {}
+            Typed::Leave => self.prompt = None,
+            Typed::Enter => {
                 let Prompt { kind, input } = self.prompt.take().expect("prompt is set");
                 match kind {
                     PromptKind::Goto => self.goto(&input),
@@ -548,7 +546,6 @@ impl App {
                     },
                 }
             }
-            _ => {}
         }
     }
 }

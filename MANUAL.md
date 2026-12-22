@@ -500,8 +500,9 @@ mapping.
 | `P` | switch to the next process, with `-f` |
 | `S` | save the screen as a picture |
 | `y` | copy an address, a block, a call stack or a gdb command (see [Copying](#copying-y)) |
+| Ctrl+U, Ctrl+W | in a prompt: delete everything, or the last word |
 | Esc | close a prompt or clear a message |
-| `q`, Ctrl+C | quit; this also ends a program that memlive started |
+| `q`, Ctrl+C | quit; this also ends a program that memlive started. In a prompt, Ctrl+C only closes the prompt |
 
 `S` saves the screen exactly as you see it, and asks for a file name. A `.svg`
 file is a picture. A `.html` file is a page with the picture and its text, which

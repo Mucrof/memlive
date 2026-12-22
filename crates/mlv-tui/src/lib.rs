@@ -57,6 +57,7 @@ mod terminal;
 pub mod timeview;
 mod tmux;
 pub mod tour;
+mod typing;
 pub mod ui;
 
 use std::sync::atomic::{AtomicBool, Ordering};
