@@ -110,6 +110,7 @@ fn nothing_is_read_once_the_pid_names_another_process() {
 /// are said not to be made, and a viewer's mark not to be set. The names of
 /// the stacks seen before the end stay, which the symbolizer gives later,
 /// after the end for most stacks of a program that ends at once. So does what
+/// the agent told, which comes after the end if its reader is late, and what
 /// tracing costs, which comes every second for as long as serve runs: counted,
 /// it would have every viewer warned as often. What else is taken out is
 /// counted.
@@ -152,6 +153,10 @@ fn nothing_after_the_end_reaches_a_viewer() {
         at(4, ebpf, Body::Stack { id: 1, frames: vec![0x40_1010], cut: false }),
         at(5, ebpf, Body::Alloc { addr: 0x1000, size: 16, stack: 1 }),
         at(6, mlv_core::Source::ProcPoll, Body::Exit(mlv_core::ExitInfo::default())),
+        // What the program did before its end, which its agent told late.
+        at(2, agent, Body::Stack { id: 4, frames: vec![0x40_1020], cut: false }),
+        at(2, agent, Body::Alloc { addr: 0x5000, size: 8, stack: 4 }),
+        at(3, agent, Body::ExitScan(Arc::new(mlv_core::leaks::ExitScan::nothing("too many threads")))),
         // Of the process that got the pid next.
         at(7, ebpf, Body::Stack { id: 2, frames: vec![0x50_1000], cut: false }),
         at(7, ebpf, Body::Alloc { addr: 0x2000, size: 32, stack: 2 }),
@@ -159,6 +164,7 @@ fn nothing_after_the_end_reaches_a_viewer() {
         at(8, ebpf, names(1, "main")),
         at(8, ebpf, names(2, "other")),
         at(8, ebpf, names(3, "work")),
+        at(8, ebpf, names(4, "late")),
         // Of a viewer's, which serve took as the process ended.
         at(9, launcher, Body::Mark { label: "late".into() }),
         at(10, launcher, Body::Mark { label: "copy".into() }),
@@ -183,8 +189,10 @@ fn nothing_after_the_end_reaches_a_viewer() {
             _ => (e.ts_ns, None),
         })
         .collect();
-    let expected = [(4, None), (5, None), (6, None), (8, Some(1)), (8, Some(3)), (11, None)];
-    assert_eq!(kept, expected, "{events:?}");
+    let of_agent = [(2, None), (2, None), (3, None)];
+    let named = [(8, Some(1)), (8, Some(3)), (8, Some(4))];
+    let expected = [&[(4, None), (5, None), (6, None)][..], &of_agent, &named, &[(11, None)]];
+    assert_eq!(kept, expected.concat(), "{events:?}");
     // The other stack, its names and its allocation.
     assert_eq!((out.unsent, out.why), (3, ENDED));
     assert_eq!(
@@ -201,12 +209,13 @@ fn nothing_after_the_end_reaches_a_viewer() {
         at(12, ebpf, Body::Alloc { addr: 0x3000, size: 64, stack: 0 }),
         mlv_core::Event::warning(13, mlv_core::Collector::Ebpf, "about the process that got the pid"),
         at(14, ebpf, names(3, "work")),
+        at(5, agent, Body::ExitScan(Arc::new(mlv_core::leaks::ExitScan::nothing("too many threads")))),
         at(15, agent, cost()),
         at(15, ebpf, cost()),
     ];
     let out = p.unless_ended(&mut later, &model);
     assert_eq!(texts(out.notes), Vec::<String>::new());
-    assert_eq!(later.iter().map(|e| e.ts_ns).collect::<Vec<_>>(), [14, 15, 15], "{later:?}");
+    assert_eq!(later.iter().map(|e| e.ts_ns).collect::<Vec<_>>(), [14, 5, 15, 15], "{later:?}");
     assert_eq!(out.unsent, 2);
 }
 
@@ -319,9 +328,10 @@ fn a_process_that_comes_to_run_as_another_user_is_served_no_more() {
     assert_eq!(events.iter().map(|e| e.ts_ns).collect::<Vec<_>>(), [5], "{events:?}");
     assert_eq!(notes, [format!("memlive serve sends nothing more about this process: {ANOTHER_USER}")]);
     let mut later = vec![at(8, alloc(0x3000)), at(9, Body::Exec { name: "sleep".into() }), at(10, alloc(0x4000))];
-    // What tracing costs is no event of the program.
-    later.push(at(11, Body::TracerCost { calls: 5, sampled: 0, sampled_ns: 1174, blocked_ns: 0 }));
+    // Nor what its agent tells. What tracing costs is no event of the program.
+    later.push(mlv_core::Event::new(11, mlv_core::Source::Agent, alloc(0x5000)));
+    later.push(at(12, Body::TracerCost { calls: 5, sampled: 0, sampled_ns: 1174, blocked_ns: 0 }));
     let out = p.unless_ended(&mut later, &Model::default());
-    assert_eq!((out.notes.len(), out.unsent), (0, 3));
+    assert_eq!((out.notes.len(), out.unsent), (0, 4));
     assert!(later.is_empty(), "{later:?}");
 }

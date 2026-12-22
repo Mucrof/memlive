@@ -418,6 +418,11 @@ impl Process {
     /// the program still runs, is memlive's own count: it is sent after the
     /// end too, and never counted as taken out.
     ///
+    /// What the agent tells is sent wherever it comes: the program wrote it
+    /// itself, before its end. Most of it comes before the end, the copy that
+    /// the leak scan looks through too, unless the thread that reads it fell
+    /// behind the one that notices the end (see [`mlv_core::sequencer`]).
+    ///
     /// The names of a stack seen before an end (in `model`, or earlier in
     /// the batch), which the symbolizer gives once it has read the files
     /// mapped, often after the end, are kept: the symbolizer reads by the
@@ -465,10 +470,12 @@ impl Process {
         if end == events.len() && !by_pid && notes.is_empty() {
             return out;
         }
-        let seen: std::collections::HashSet<mlv_core::heap::StackId> = events[..end]
+        let of_agent = |e: &mlv_core::Event| why_after == ENDED && e.src == mlv_core::Source::Agent;
+        let seen: std::collections::HashSet<mlv_core::heap::StackId> = events
             .iter()
-            .filter_map(|e| match e.body {
-                Body::Stack { id, .. } => Some(id),
+            .enumerate()
+            .filter_map(|(at, e)| match e.body {
+                Body::Stack { id, .. } if at < end || of_agent(e) => Some(id),
                 _ => None,
             })
             .collect();
@@ -512,6 +519,7 @@ impl Process {
                 }
                 Body::StackNames { id, .. } if after && why_after == ENDED && named(*id) => true,
                 Body::TracerCost { .. } if after => why_after == ENDED,
+                _ if after && of_agent(e) => true,
                 _ if after => {
                     out.unsent += 1;
                     false
