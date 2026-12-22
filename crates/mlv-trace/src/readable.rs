@@ -366,6 +366,15 @@ fn copy(
     out.finish(headers.header())
 }
 
+/// The contents of the section of `file` called `name`, inflated: nothing if it
+/// has none, or none that can be read, or one of more than `limit` bytes.
+pub(crate) fn contents(file: &MappedFile, headers: &ElfHeaders, name: &str, limit: u64) -> Option<Vec<u8>> {
+    let section = headers.section(name).or_else(|| headers.section(&old_name(name)))?;
+    let (mut out, mut left) = (Vec::new(), limit);
+    fill(&mut inflated(section, file).ok()?, &mut out, &mut left).ok()?;
+    Some(out)
+}
+
 /// What older tools call a section they compressed: `.zdebug_info`.
 fn old_name(name: &str) -> String {
     name.replacen(".debug_", ".zdebug_", 1)

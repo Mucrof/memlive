@@ -352,6 +352,25 @@ pub fn add_functions(file: &mut Vec<u8>, functions: &[Function], table: bool) {
     }
 }
 
+/// The call frame information of `functions` as debuggers have it
+/// (`.debug_frame`): with the addresses that the file itself gives them.
+pub fn debug_frame(functions: &[Function]) -> Vec<u8> {
+    let mut entries: Vec<u8> = Vec::new();
+    let mut add = |contents: &[u8]| {
+        let end = (entries.len() + 4 + contents.len()).next_multiple_of(8);
+        entries.extend(((end - entries.len() - 4) as u32).to_le_bytes());
+        entries.extend(contents);
+        entries.resize(end, 0);
+    };
+    // What they have in common: version 4, for addresses of eight bytes.
+    let at_call = if cfg!(target_arch = "aarch64") { 0 } else { 8 };
+    add(&[&[0xff; 4][..], &[4, 0, 8, 0, 1, 0x78, RETURNS, 0x0c, SP, at_call]].concat());
+    for f in functions {
+        add(&[&[0; 4][..], &words(&[u64::from(f.start), u64::from(f.len)]), &f.keeps].concat());
+    }
+    entries
+}
+
 /// A core file as the kernel writes it, of a program of two threads killed by a
 /// null pointer: its file at `path`.
 pub fn kernel(path: &[u8]) -> Image {

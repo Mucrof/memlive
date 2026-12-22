@@ -16,6 +16,11 @@
 //! `mlv_proc::corefile`). So a library replaced since says nothing, and the
 //! vdso, which is no file, is read like any other.
 //!
+//! What has no entry there can have one for debuggers alone (`.debug_frame`):
+//! Go's compiler writes no other, nor does GCC for a C program where it is told
+//! to leave `.eh_frame` out. That section is not loaded with the program. It is
+//! read from the very file, or, where that is stripped, from its debug file.
+//!
 //! # Signals
 //!
 //! To call a signal's handler the kernel puts a frame of its own on the stack,
@@ -41,7 +46,7 @@ use std::time::{Duration, Instant};
 
 use blazesym::symbolize::Symbolizer;
 use gimli::{
-    BaseAddresses, CfaRule, CieOrFde, EhFrame, EhFrameOffset, Encoding, EvaluationResult, LittleEndian, ReaderOffsetId,
+    BaseAddresses, CfaRule, CieOrFde, DebugFrame, EhFrame, Encoding, EvaluationResult, LittleEndian, ReaderOffsetId,
     RegisterRule, UnwindContext, UnwindExpression, UnwindSection, Value,
 };
 use mlv_core::FrameName;
@@ -49,12 +54,14 @@ use mlv_core::memory::MemoryReader;
 use mlv_ebpf_common::arch::native;
 use mlv_proc::corefile::{CoreFile, CoreMapping, CoreMemory, Missing};
 use mlv_proc::debugfile::Places;
+use mlv_proc::elffile::ElfHeaders;
 use mlv_proc::mapped::MappedFile;
 use mlv_proc::stop::StoppedThread;
 
 use crate::codefile::CodeFile;
 use crate::fetch::DebugFiles;
 use crate::later::Later;
+use crate::readable;
 use crate::symbols::{self, FileId};
 
 /// Frames of one thread kept at most: a stack of 8 MiB, the usual limit, full
@@ -74,6 +81,10 @@ const MAX_ENTRY: usize = 1 << 20;
 
 /// Functions listed at most of a file that has no table of them.
 const MAX_LISTED: usize = 1 << 22;
+
+/// Bytes of a file's `.debug_frame` at most: a million functions take some 50
+/// MiB.
+const MAX_DEBUG_FRAME: u64 = 128 << 20;
 
 /// Operations of one expression at most. Those in use have about ten.
 const MAX_OPERATIONS: u32 = 1000;
@@ -222,11 +233,33 @@ impl Pages {
     }
 }
 
-/// `[at, end)` of the program's memory, as gimli reads a section: only the
-/// pages it comes to are read.
+/// What a section is read from.
+trait Place {
+    /// Fills `buf` from `at` on; false where not all of it is there.
+    fn read(&self, at: u64, buf: &mut [u8]) -> bool;
+}
+
+impl Place for Pages {
+    fn read(&self, at: u64, buf: &mut [u8]) -> bool {
+        Pages::read(self, at, buf)
+    }
+}
+
+/// The contents of a file's section, counted from its start.
+struct Contents(Vec<u8>);
+
+impl Place for Contents {
+    fn read(&self, at: u64, buf: &mut [u8]) -> bool {
+        let there = usize::try_from(at).ok().and_then(|at| self.0.get(at..at.checked_add(buf.len())?));
+        there.map(|bytes| buf.copy_from_slice(bytes)).is_some()
+    }
+}
+
+/// `[at, end)` of the program's memory, or of a section by itself, as gimli
+/// reads it: of memory only the pages it comes to are read.
 #[derive(Clone)]
 struct Stretch<'a> {
-    pages: &'a Pages,
+    place: &'a dyn Place,
     at: u64,
     end: u64,
 }
@@ -283,7 +316,7 @@ impl gimli::Reader for Stretch<'_> {
     /// extended.
     fn find(&self, byte: u8) -> gimli::Result<usize> {
         let mut near = vec![0; self.len().min(64)];
-        if !self.pages.read(self.at, &mut near) {
+        if !self.place.read(self.at, &mut near) {
             return Err(gimli::Error::Io);
         }
         near.iter().position(|&b| b == byte).ok_or_else(|| self.over())
@@ -306,7 +339,7 @@ impl gimli::Reader for Stretch<'_> {
 
     fn to_slice(&self) -> gimli::Result<Cow<'_, [u8]>> {
         let mut bytes = vec![0; self.len().min(MAX_ENTRY)];
-        match self.len() <= MAX_ENTRY && self.pages.read(self.at, &mut bytes) {
+        match self.len() <= MAX_ENTRY && self.place.read(self.at, &mut bytes) {
             true => Ok(bytes.into()),
             false => Err(gimli::Error::Io),
         }
@@ -323,15 +356,47 @@ impl gimli::Reader for Stretch<'_> {
     fn read_slice(&mut self, buf: &mut [u8]) -> gimli::Result<()> {
         let from = self.at;
         self.skip(buf.len())?;
-        self.pages.read(from, buf).then_some(()).ok_or(gimli::Error::Io)
+        self.place.read(from, buf).then_some(()).ok_or(gimli::Error::Io)
     }
 }
 
-/// The call frame information of a program or library, where it is loaded.
+/// The call frame information of a program or library.
 struct Module {
-    /// Its entries, `.eh_frame`: `[start, end)` in the program's memory.
-    entries: (u64, u64),
+    entries: Entries,
+    /// What was added, when it was loaded, to the addresses that the entries
+    /// give: nothing for those in memory, which count from where they are.
+    bias: u64,
     functions: Functions,
+}
+
+/// A section of entries.
+enum Entries {
+    /// `.eh_frame`, loaded: `[start, end)` in the program's memory.
+    Loaded(u64, u64),
+    /// `.debug_frame`, which only the file has.
+    InFile(Contents),
+}
+
+impl Entries {
+    /// Those that are loaded, as gimli reads them.
+    fn loaded(pages: &Pages, start: u64, end: u64) -> EhFrame<Stretch<'_>> {
+        #[allow(unused_mut)]
+        let mut section = EhFrame::from(Stretch { place: pages, at: start, end });
+        // Code that signs its return addresses says so with an instruction of
+        // this machine's own.
+        #[cfg(target_arch = "aarch64")]
+        section.set_vendor(gimli::Vendor::AArch64);
+        section
+    }
+
+    /// Those of a file, as gimli reads them.
+    fn in_file(contents: &Contents) -> DebugFrame<Stretch<'_>> {
+        #[allow(unused_mut)]
+        let mut section = DebugFrame::from(Stretch { place: contents, at: 0, end: contents.0.len() as u64 });
+        #[cfg(target_arch = "aarch64")]
+        section.set_vendor(gimli::Vendor::AArch64);
+        section
+    }
 }
 
 impl Module {
@@ -368,13 +433,15 @@ impl Module {
         let start = table.wrapping_add(4).wrapping_add_signed(i64::from(u32_at(&b, 4) as i32));
         let (_, end) = of_kind(PT_LOAD).find(|&(s, e)| (s..e).contains(&start))?;
         let count = u64::from(u32_at(&b, 8)).min(table_end.saturating_sub(table) / 8);
-        Some(Module { entries: (start, end), functions: Functions::Table { base: table, count } })
+        let functions = Functions::Table { base: table, start, end, count };
+        Some(Module { entries: Entries::Loaded(start, end), bias: 0, functions })
     }
 
     /// The offset of the entry of the function that can hold `addr`.
     fn entry(&self, pages: &Pages, addr: u64) -> Option<usize> {
+        let addr = addr.wrapping_sub(self.bias);
         match &self.functions {
-            Functions::Table { base, count } => {
+            Functions::Table { base, start, end, count } => {
                 let address = |i: u64, of: u64| {
                     let distance = pages.bytes(base.checked_add(12 + 8 * i + of)?)?;
                     Some(base.wrapping_add_signed(i64::from(i32::from_le_bytes(distance))))
@@ -390,8 +457,7 @@ impl Module {
                     }
                 }
                 let entry = address(low.checked_sub(1)?, 4)?;
-                let (start, end) = self.entries;
-                (entry < end).then_some(entry.checked_sub(start)? as usize)
+                (entry < *end).then_some(entry.checked_sub(*start)? as usize)
             }
             Functions::Listed(functions) => {
                 let i = functions.partition_point(|&(start, ..)| start <= addr);
@@ -405,14 +471,14 @@ impl Module {
 enum Functions {
     /// In the table the linker made, sorted by address: `.eh_frame_hdr` at
     /// `base`, with `count` pairs of numbers from 12 bytes on, a function's
-    /// address and that of its entry, both relative to `base`.
-    Table { base: u64, count: u64 },
+    /// address and that of its entry, both relative to `base`. The entries are
+    /// at `[start, end)`.
+    Table { base: u64, start: u64, end: u64, count: u64 },
     /// Listed here: `[start, end)` of each function and the offset of its entry.
     Listed(Vec<(u64, u64, usize)>),
 }
 
 /// How the code at one instruction keeps its frame.
-#[derive(Debug)]
 struct Rules {
     cfa: CfaRule<usize>,
     /// Those of general registers, by number.
@@ -422,11 +488,39 @@ struct Rules {
     /// The code that a signal's handler returns to.
     signal: bool,
     encoding: Encoding,
-    /// Where the entries are that the expressions are in.
-    entries: (u64, u64),
+    /// What has the entry, and the expressions in it.
+    module: Rc<Module>,
 }
 
 impl Rules {
+    /// Those for the instruction at `addr` by the entry at `offset` in
+    /// `section`, one of `module`, if that is the entry of the function there.
+    fn read<'a, S: UnwindSection<Stretch<'a>>>(
+        section: &S,
+        bases: &BaseAddresses,
+        module: &Rc<Module>,
+        offset: usize,
+        addr: u64,
+        context: &mut UnwindContext<usize>,
+    ) -> Option<Rules> {
+        let addr = addr.wrapping_sub(module.bias);
+        let entry = section.fde_from_offset(bases, offset.into(), S::cie_from_offset).ok()?;
+        if !entry.contains(addr) || entry.entry_len() > MAX_ENTRY || entry.cie().entry_len() > MAX_ENTRY {
+            return None;
+        }
+        let row = entry.unwind_info_for_address(section, bases, context, addr).ok()?;
+        let returns = entry.cie().return_address_register().0;
+        let wanted = |n: u16| n == returns || usize::from(n) < native::REGISTER_NAMES.len();
+        Some(Rules {
+            cfa: row.cfa().clone(),
+            registers: row.registers().filter(|(n, _)| wanted(n.0)).map(|(n, rule)| (n.0, rule.clone())).collect(),
+            returns,
+            signal: entry.is_signal_trampoline(),
+            encoding: entry.cie().encoding(),
+            module: module.clone(),
+        })
+    }
+
     fn of(&self, number: u16) -> Option<&RegisterRule<usize>> {
         self.registers.iter().find(|(n, _)| *n == number).map(|(_, rule)| rule)
     }
@@ -572,6 +666,9 @@ pub struct CoreUnwinder<'a> {
     pages: Pages,
     /// By where each was loaded, or why it has no information.
     modules: HashMap<u64, Result<Rc<Module>, Rc<str>>>,
+    /// The same for what is there for debuggers alone, of those in which
+    /// something was missing.
+    for_debuggers: HashMap<u64, Option<Rc<Module>>>,
     /// By address, or why there are none.
     rules: HashMap<u64, Result<Rc<Rules>, Rc<str>>>,
     context: Box<UnwindContext<usize>>,
@@ -588,6 +685,7 @@ impl<'a> CoreUnwinder<'a> {
             core,
             pages: Pages { memory: core.memory(), kept: RefCell::default() },
             modules: HashMap::new(),
+            for_debuggers: HashMap::new(),
             rules: HashMap::new(),
             context: Box::default(),
             left: MAX_FRAMES_IN_ALL,
@@ -710,9 +808,11 @@ impl<'a> CoreUnwinder<'a> {
         frame.end = sp;
         match caller.ip {
             0 => Err("the return address is 0, so this is the first function, or the stack is damaged".into()),
-            ip if !self.can_be_code(ip - 1) => {
-                Err(format!("the stack is damaged: the return address, {ip:#x}, is not in code"))
-            }
+            // Go starts its threads without a return address: what lies there
+            // comes from before.
+            ip if !self.can_be_code(ip - 1) => Err(format!(
+                "the return address, {ip:#x}, is not in code, so this is the first function, or the stack is damaged"
+            )),
             _ => Ok(Some((caller, FrameKind::Called))),
         }
     }
@@ -735,7 +835,11 @@ impl<'a> CoreUnwinder<'a> {
     /// The value of expression `e` in the function with registers `at`, which
     /// starts from `cfa` if that is known yet.
     fn evaluate(&self, rules: &Rules, e: UnwindExpression<usize>, at: &Registers, cfa: Option<u64>) -> Option<u64> {
-        let mut evaluation = e.get(&self.section(rules.entries)).ok()?.evaluation(rules.encoding);
+        let expression = match &rules.module.entries {
+            Entries::Loaded(start, end) => e.get(&Entries::loaded(&self.pages, *start, *end)),
+            Entries::InFile(contents) => e.get(&Entries::in_file(contents)),
+        };
+        let mut evaluation = expression.ok()?.evaluation(rules.encoding);
         evaluation.set_max_iterations(MAX_OPERATIONS);
         if let Some(cfa) = cfa {
             evaluation.set_initial_value(cfa);
@@ -893,17 +997,6 @@ impl<'a> CoreUnwinder<'a> {
         format!("the stack at {addr:#x} is not in the core file: {why}")
     }
 
-    /// The section of entries at `[start, end)`.
-    fn section(&self, (start, end): (u64, u64)) -> EhFrame<Stretch<'_>> {
-        #[allow(unused_mut)]
-        let mut section = EhFrame::from(Stretch { pages: &self.pages, at: start, end });
-        // Code that signs its return addresses says so with an instruction of
-        // this machine's own.
-        #[cfg(target_arch = "aarch64")]
-        section.set_vendor(gimli::Vendor::AArch64);
-        section
-    }
-
     /// How the code at `addr` keeps its frame, or why that is not known.
     fn rules(&mut self, addr: u64) -> Result<Rc<Rules>, Rc<str>> {
         if let Some(known) = self.rules.get(&addr) {
@@ -921,46 +1014,52 @@ impl<'a> CoreUnwinder<'a> {
         let core = self.core;
         let none = |this: &Self| Rc::from(format!("{} has no unwind information for this code", this.name(addr)));
         let mapping = core.mapping(addr).ok_or_else(|| none(self))?;
-        let module = self.module(mapping)?;
-        let offset = module.entry(&self.pages, addr).ok_or_else(|| none(self))?;
-        let mut context = std::mem::take(&mut self.context);
-        let rules = self.rules_at(&module, offset, addr, &mut context);
-        self.context = context;
-        rules.ok_or_else(|| none(self))
+        let module = self.module(mapping);
+        let rules = module.as_ref().ok().and_then(|module| self.rules_by(module, addr));
+        let rules = rules.or_else(|| self.for_debuggers(mapping).and_then(|module| self.rules_by(&module, addr)));
+        rules.ok_or_else(|| module.err().unwrap_or_else(|| none(self)))
     }
 
-    /// The rules for the instruction at `addr` by the entry at `offset`, if it
-    /// is that of the function there.
-    fn rules_at(&self, module: &Module, offset: usize, addr: u64, context: &mut UnwindContext<usize>) -> Option<Rules> {
-        let section = self.section(module.entries);
-        let bases = BaseAddresses::default().set_eh_frame(module.entries.0);
-        let entry = section.fde_from_offset(&bases, EhFrameOffset(offset), EhFrame::cie_from_offset).ok()?;
-        if !entry.contains(addr) || entry.entry_len() > MAX_ENTRY || entry.cie().entry_len() > MAX_ENTRY {
-            return None;
+    /// What `module` says of the instruction at `addr`.
+    fn rules_by(&mut self, module: &Rc<Module>, addr: u64) -> Option<Rules> {
+        let offset = module.entry(&self.pages, addr)?;
+        let bases = BaseAddresses::default();
+        match &module.entries {
+            &Entries::Loaded(start, end) => {
+                let bases = bases.set_eh_frame(start);
+                let section = Entries::loaded(&self.pages, start, end);
+                Rules::read(&section, &bases, module, offset, addr, &mut self.context)
+            }
+            Entries::InFile(contents) => {
+                Rules::read(&Entries::in_file(contents), &bases, module, offset, addr, &mut self.context)
+            }
         }
-        let row = entry.unwind_info_for_address(&section, &bases, context, addr).ok()?;
-        let returns = entry.cie().return_address_register().0;
-        let wanted = |n: u16| n == returns || usize::from(n) < native::REGISTER_NAMES.len();
-        Some(Rules {
-            cfa: row.cfa().clone(),
-            registers: row.registers().filter(|(n, _)| wanted(n.0)).map(|(n, rule)| (n.0, rule.clone())).collect(),
-            returns,
-            signal: entry.is_signal_trampoline(),
-            encoding: entry.cie().encoding(),
-            entries: module.entries,
-        })
     }
 
     /// The call frame information of what is mapped at `mapping`, or why there
     /// is none.
     fn module(&mut self, mapping: &CoreMapping) -> Result<Rc<Module>, Rc<str>> {
-        // The vdso is one mapping, its headers at its start.
-        let base = mapping.loaded.unwrap_or(mapping.vma.start);
+        let base = first_byte(mapping);
         if let Some(known) = self.modules.get(&base) {
             return known.clone();
         }
         let module = self.read_module(mapping, base).map(Rc::new).map_err(Rc::from);
         self.modules.insert(base, module.clone());
+        module
+    }
+
+    /// The call frame information that is in the file alone, or in its debug
+    /// file.
+    fn for_debuggers(&mut self, mapping: &CoreMapping) -> Option<Rc<Module>> {
+        let base = first_byte(mapping);
+        if let Some(known) = self.for_debuggers.get(&base) {
+            return known.clone();
+        }
+        let module = debug_frame(self.core, mapping).map(|contents| {
+            let functions = list(&Entries::in_file(&contents), &BaseAddresses::default(), self.until);
+            Rc::new(Module { entries: Entries::InFile(contents), bias: mapping.bias, functions })
+        });
+        self.for_debuggers.insert(base, module.clone());
         module
     }
 
@@ -988,30 +1087,63 @@ impl<'a> CoreUnwinder<'a> {
         let file = self.core.file(mapping.vma.inode).ok()?;
         let (address, size) = section_of_entries(&file)?;
         let start = mapping.bias.wrapping_add(address);
-        let entries = (start, start.checked_add(size)?);
-        let section = self.section(entries);
+        let end = start.checked_add(size)?;
         let bases = BaseAddresses::default().set_eh_frame(start);
-        let mut functions = Vec::new();
-        let mut iter = section.entries(&bases);
-        while let Ok(Some(entry)) = iter.next() {
-            let CieOrFde::Fde(entry) = entry else { continue };
-            let Ok(entry) = entry.parse(EhFrame::cie_from_offset) else { continue };
-            functions.push((entry.initial_address(), entry.end_address(), entry.offset()));
-            if functions.len() == MAX_LISTED || Instant::now() >= self.until {
-                break;
-            }
-        }
-        functions.sort_unstable();
-        Some(Module { entries, functions: Functions::Listed(functions) })
+        let functions = list(&Entries::loaded(&self.pages, start, end), &bases, self.until);
+        Some(Module { entries: Entries::Loaded(start, end), bias: 0, functions })
     }
+}
+
+/// Where the first byte of what is mapped at `mapping` is. The vdso is one
+/// mapping, its headers at its start.
+fn first_byte(mapping: &CoreMapping) -> u64 {
+    mapping.loaded.unwrap_or(mapping.vma.start)
+}
+
+/// The functions that the entries of `section` are of, as many as are listed by
+/// `until`.
+fn list<'a, S: UnwindSection<Stretch<'a>>>(section: &S, bases: &BaseAddresses, until: Instant) -> Functions {
+    let mut functions = Vec::new();
+    let mut iter = section.entries(bases);
+    while let Ok(Some(entry)) = iter.next() {
+        let CieOrFde::Fde(entry) = entry else { continue };
+        let Ok(entry) = entry.parse(S::cie_from_offset) else { continue };
+        // Of a function that the linker left out, the entry stays in
+        // `.debug_frame`, with 0 for its address.
+        if entry.initial_address() != 0 {
+            functions.push((entry.initial_address(), entry.end_address(), entry.offset()));
+        }
+        if functions.len() == MAX_LISTED || Instant::now() >= until {
+            break;
+        }
+    }
+    functions.sort_unstable();
+    Functions::Listed(functions)
+}
+
+/// The section `.debug_frame` of the file mapped at `mapping`: its own, or that
+/// of its debug file.
+fn debug_frame(core: &CoreFile, mapping: &CoreMapping) -> Option<Contents> {
+    let inode = mapping.vma.inode;
+    let file = core.file(inode).ok()?;
+    let headers = ElfHeaders::read(&file)?;
+    let of = |file: &MappedFile, headers: &ElfHeaders| {
+        readable::contents(file, headers, ".debug_frame", MAX_DEBUG_FRAME).map(Contents)
+    };
+    of(&file, &headers).or_else(|| {
+        let found = places_of_core(core).debug_file(&file, &headers, &core.file_info(inode)?.path()).found?;
+        of(&found.file, &found.headers)
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
     use std::path::Path;
     use std::time::Instant;
 
     use mlv_testkit::corefile::*;
+    use mlv_testkit::elf::{COMPRESSED, compressed, with_sections};
     use proptest::prelude::*;
 
     use super::{CoreFile, CoreFrame, CoreStack, CoreUnwinder, FrameKind, MAX_FRAMES};
@@ -1319,6 +1451,65 @@ mod tests {
         let stack = walk(&image(Path::new("/no/such/prog")));
         assert!(stack.cut.unwrap().starts_with("prog: there is no file at its path"));
         assert_eq!(stack.frames.len(), 1);
+    }
+
+    /// A function without an entry in what is loaded can have one for debuggers,
+    /// in the file or in its debug file, compressed or not; those of a program
+    /// that Go's compiler made are all there. The entry of a function that the
+    /// linker left out is for no code, whatever its length.
+    #[test]
+    fn information_for_debuggers_is_read_from_the_file() {
+        let function = |i: u32, keeps| Function { start: 0x1000 + 0x100 * i, len: 0x100, keeps, signal: false };
+        let left_out = Function { start: 0, len: 0x4000, keeps: frame(40), signal: false };
+        let two = debug_frame(&[left_out.clone(), function(1, frame(32)), function(0, frame(24))]);
+        let all = debug_frame(&[function(0, frame(24)), function(1, frame(32)), function(2, first_frame())]);
+        let mut zlib = Vec::new();
+        flate2::read::ZlibEncoder::new(&two[..], flate2::Compression::default()).read_to_end(&mut zlib).unwrap();
+        let mut stripped = program(1, 0xc3);
+        add_functions(&mut stripped, &[function(2, first_frame())], false);
+        let with = |name: &str, flags: u64, contents: &[u8]| {
+            with_sections(&stripped, &[(name, Some((flags, contents))), (".debug_info", Some((0, &[0; 4])))])
+        };
+        let gos = with_sections(&with(".debug_frame", 0, &all), &[(".eh_frame", None)]);
+        let whole = with(".debug_frame", 0, &two);
+        let packed = with(".debug_frame", COMPRESSED, &compressed(1, &two, &zlib));
+        let nothing = with(".debug_line", 0, &[0; 4]);
+        let no_function = with(".debug_frame", 0, &debug_frame(&[left_out, function(1, frame(32))]));
+        let dir = std::env::temp_dir().join(format!("mlv-corestack-debug-frame-{}", std::process::id()));
+        let walk = |file: &[u8], debug_file: Option<&[u8]>| {
+            let path = dir.join("prog");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(&path, file).unwrap();
+            if let Some(debug_file) = debug_file {
+                std::fs::write(dir.join("prog.debug"), debug_file).unwrap();
+            }
+            let mut image = kernel(path.to_str().unwrap().as_bytes());
+            image.loads[0].bytes = file[..PAGE as usize].to_vec();
+            image.notes.retain(|n| ![1, 0x401].contains(&n.1));
+            thread(&mut image, THREAD, 11, CODE, TOP, HEAP);
+            put_word(&mut image, TOP + 16, inside(1));
+            put_word(&mut image, TOP + 48, inside(2));
+            let named = [dir.clone()];
+            let core = with_file(&image.bytes(), |path| CoreFile::open_with(path, &named).unwrap());
+            let stack = CoreUnwinder::new(&core).walk(&core.threads[0]);
+            std::fs::remove_dir_all(&dir).unwrap();
+            (places(&stack), stack.cut)
+        };
+        let expected = vec![(CODE, TOP, TOP + 24), (inside(1), TOP + 24, TOP + 56), (inside(2), TOP + 56, TOP + 64)];
+        let cases = [
+            ("in the file", &whole, None),
+            ("compressed", &packed, None),
+            ("in the debug file", &stripped, Some(&whole[..])),
+            ("a program of Go", &gos, None),
+        ];
+        for (case, file, debug_file) in cases {
+            assert_eq!(walk(file, debug_file), (expected.clone(), None), "{case}");
+        }
+        for file in [&stripped, &nothing, &no_function] {
+            let (frames, cut) = walk(file, None);
+            assert_eq!(frames, [(CODE, TOP, 0)]);
+            assert_eq!(cut.as_deref(), Some("prog has no unwind information for this code"));
+        }
     }
 
     /// A thread out of stack has as many frames as fit in it; a crafted file
