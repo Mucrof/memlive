@@ -7,12 +7,13 @@
 use std::cell::RefCell;
 use std::time::Instant;
 
+use mlv_core::model::ThreadInfo;
 use mlv_core::{Event, Vma};
 
 use crate::app::{App, BiographyState, BiographyView, Tab};
 use crate::eventfilter::EventFilter;
 use crate::heapview::{self, SiteSort, SitesLine};
-use crate::lists::List;
+use crate::lists::{Chosen, List};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SortKey {
@@ -48,6 +49,9 @@ impl SortKey {
     }
 }
 
+/// Said where the row that a key acts on stands for nothing any more.
+pub(super) const GONE: &str = "what was selected is gone by now. Select another row";
+
 /// An order of a tab's list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Order {
@@ -58,6 +62,8 @@ pub(crate) enum Order {
 /// The Mappings tab's state.
 pub struct MappingsTab {
     pub selected: usize,
+    /// The start of the mapping selected.
+    pub(crate) chosen: Chosen<u64>,
     pub sort: SortKey,
 }
 
@@ -68,6 +74,8 @@ pub type FoundArenas = (Instant, heapview::ThreadArenas, (u64, u64));
 /// The Threads tab's state.
 pub struct ThreadsTab {
     pub selected: usize,
+    /// The id of the thread selected.
+    pub(crate) chosen: Chosen<u32>,
     /// The row of the selected thread's call stack the cursor is at, while it
     /// is in there (`l`), in a core file's session.
     pub in_stack: Option<usize>,
@@ -79,9 +87,40 @@ pub struct ThreadsTab {
     pub arenas: RefCell<Option<FoundArenas>>,
 }
 
+/// What a line of the Sites tab stands for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SitesThing {
+    /// A site, by its name.
+    Site(String),
+    /// A call path of a site, by the site's name, the functions that called it,
+    /// and whether there were more of them.
+    Path(String, Vec<String>, bool),
+}
+
+impl SitesThing {
+    pub(crate) fn of(line: &SitesLine) -> SitesThing {
+        match line {
+            SitesLine::Site(row) => SitesThing::Site(row.name.clone()),
+            SitesLine::Path { site, path, .. } => SitesThing::Path(site.clone(), path.callers.clone(), path.cut),
+        }
+    }
+
+    pub(crate) fn is(&self, line: &SitesLine) -> bool {
+        match (self, line) {
+            (SitesThing::Site(name), SitesLine::Site(row)) => *name == row.name,
+            (SitesThing::Path(name, callers, cut), SitesLine::Path { site, path, .. }) => {
+                name == site && *callers == path.callers && *cut == path.cut
+            }
+            _ => false,
+        }
+    }
+}
+
 /// The Sites tab's state.
 pub struct SitesTab {
     pub selected: usize,
+    /// The site or call path selected.
+    pub(crate) chosen: Chosen<SitesThing>,
     pub sort: SiteSort,
     /// The site opened into its call paths (`l`), by name.
     pub open: Option<String>,
@@ -91,6 +130,8 @@ pub struct SitesTab {
 pub struct MallocTab {
     /// The arena whose bins the tab shows.
     pub selected: usize,
+    /// Where that arena starts.
+    pub(crate) chosen: Chosen<u64>,
 }
 
 /// The Events tab's state.
@@ -144,11 +185,11 @@ impl App {
     pub(super) fn sort_by(&mut self, order: Order) {
         match order {
             Order::Mappings(by) => {
-                (self.mappings.sort, self.mappings.selected) = (by, 0);
+                self.mappings = MappingsTab { selected: 0, chosen: Chosen::default(), sort: by };
                 self.set_status(format!("sorted by {}", by.label()));
             }
             Order::Sites(by) => {
-                (self.sites.sort, self.sites.selected) = (by, 0);
+                (self.sites.sort, self.sites.selected, self.sites.chosen) = (by, 0, Chosen::default());
                 self.set_status(format!("sites sorted by {}", by.label()));
             }
         }
@@ -167,12 +208,69 @@ impl App {
         }
     }
 
+    /// Selects `row` of `list`, as it is on the screen.
+    pub(super) fn choose_row(&mut self, list: List, row: usize) {
+        if let Some(selected) = self.selected_row(list) {
+            *selected = row;
+        }
+        match list {
+            List::Mappings => self.mappings.chosen.choose(row),
+            List::Sites => self.sites.chosen.choose(row),
+            List::Threads => self.threads.chosen.choose(row),
+            List::Arenas => self.malloc.chosen.choose(row),
+            // Their rows stay where they are.
+            List::Stack | List::Findings | List::Biography => {}
+        }
+    }
+
     /// Scrolls `list` by `rows`.
     pub(super) fn scroll_list(&mut self, list: List, rows: isize) {
         let Some(selected) = self.selected_row(list).map(|row| *row) else { return };
         let to = self.lists.get_mut().scroll(list, selected, rows);
+        if to == selected {
+            return;
+        }
         if let Some(row) = self.selected_row(list) {
             *row = to;
+        }
+        match list {
+            List::Mappings => self.mappings.chosen.scrolled_to(to),
+            List::Sites => self.sites.chosen.scrolled_to(to),
+            List::Threads => self.threads.chosen.scrolled_to(to),
+            List::Arenas => self.malloc.chosen.scrolled_to(to),
+            List::Stack | List::Findings | List::Biography => {}
+        }
+    }
+
+    /// The mapping selected in the Mappings tab, wherever it is in the list by
+    /// now; `None` once nothing is mapped there.
+    pub(crate) fn selected_mapping(&self) -> Option<&Vma> {
+        match self.mappings.chosen.thing(self.mappings.selected) {
+            Some(&start) => self.view().vma_at(start),
+            None => self.sorted_mappings().get(self.mappings.selected).copied(),
+        }
+    }
+
+    /// The line selected in the Sites tab, wherever it is in the list by now;
+    /// `None` once it is gone.
+    pub(crate) fn selected_site(&self) -> Option<SitesLine> {
+        let mut lines = self.sites_lines();
+        let at = match self.sites.chosen.thing(self.sites.selected) {
+            Some(thing) => lines.iter().position(|line| thing.is(line))?,
+            None => self.sites.selected.min(lines.len().checked_sub(1)?),
+        };
+        Some(lines.swap_remove(at))
+    }
+
+    /// The thread selected in the Threads tab, wherever it is in the list by now;
+    /// `None` once it has ended.
+    pub(crate) fn selected_thread(&self) -> Option<&ThreadInfo> {
+        let threads = self.view().threads();
+        match (&self.core, self.threads.chosen.thing(self.threads.selected)) {
+            // Listed with the one that crashed first.
+            (Some(core), _) => threads.get(&core.threads.get(self.threads.selected)?.tid),
+            (None, Some(tid)) => threads.get(tid),
+            (None, None) => threads.values().nth(self.threads.selected),
         }
     }
 
@@ -207,15 +305,21 @@ impl App {
         (0..b.events.len()).filter(|&i| self.events.filter.matches(&b.events[i].1, cell)).collect()
     }
 
-    /// The lines of the Sites tab as they are drawn.
+    /// The lines of the Sites tab as they are drawn, each site with its trend at
+    /// the playhead.
     pub fn sites_lines(&self) -> Vec<SitesLine> {
-        self.sites_lines_open(self.sites.open.as_deref())
+        let trends = self.timeline.site_trends(self.playhead());
+        let open = self.sites.open.as_deref();
+        heapview::sites_lines_with(self.view().heap(), self.diff.as_ref(), self.sites.sort, open, Some(&trends))
     }
 
-    /// The lines of the Sites tab with the site `open` open, each site with
-    /// its trend at the playhead.
-    pub(super) fn sites_lines_open(&self, open: Option<&str>) -> Vec<SitesLine> {
-        let trends = self.timeline.site_trends(self.playhead());
-        heapview::sites_lines_with(self.view().heap(), self.diff.as_ref(), self.sites.sort, open, Some(&trends))
+    /// Selects the line of the site `name`, or the first one where it has none.
+    pub(super) fn select_site(&mut self, name: &str) {
+        let at = self.sites_lines().iter().position(|l| matches!(l, SitesLine::Site(row) if row.name == name));
+        self.sites.selected = at.unwrap_or(0);
+        self.sites.chosen = Chosen::default();
+        if let Some(at) = at {
+            self.sites.chosen.hold(at, SitesThing::Site(name.to_string()));
+        }
     }
 }

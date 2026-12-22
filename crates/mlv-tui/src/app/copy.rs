@@ -128,9 +128,7 @@ impl App {
         match self.tab {
             Tab::Map => self.map_offers(),
             Tab::Mappings => {
-                let Some(v) = self.sorted_mappings().get(self.mappings.selected).copied().cloned() else {
-                    return Vec::new();
-                };
+                let Some(v) = self.selected_mapping() else { return Vec::new() };
                 let mut offers = vec![Offer::address(v.start), Offer::range(v.start, v.end)];
                 offers.extend(v.name.as_deref().map(|name| Offer::new('n', "name", name)));
                 offers.extend(self.view().origin_at(v.start).and_then(|o| Offer::stack(heap, o.stack)));
@@ -150,7 +148,10 @@ impl App {
             Tab::Malloc => {
                 let Some(report) = &heap.malloc else { return Vec::new() };
                 let arenas = in_order(report);
-                let arena = arenas.get(self.malloc.selected.min(arenas.len().saturating_sub(1)));
+                let arena = match self.malloc.chosen.thing(self.malloc.selected) {
+                    Some(start) => arenas.iter().find(|a| start_of(a) == *start),
+                    None => arenas.get(self.malloc.selected.min(arenas.len().saturating_sub(1))),
+                };
                 arena.map(|a| Offer::address(start_of(a))).into_iter().collect()
             }
             Tab::Stats | Tab::Help => Vec::new(),
@@ -208,14 +209,13 @@ impl App {
     /// Of a call path, its functions, and of a site, its name, with the call
     /// path too where it has only one.
     fn site_offers(&self) -> Vec<Offer> {
-        let lines = self.sites_lines();
-        let Some(line) = lines.get(self.sites.selected.min(lines.len().saturating_sub(1))) else { return Vec::new() };
+        let Some(line) = self.selected_site() else { return Vec::new() };
         let path = |site: &str, callers: &[String]| {
             let site = heapview::short_name(site).to_string();
             let rows: Vec<String> = std::iter::once(site).chain(callers.iter().cloned()).collect();
             Offer::new('s', "call path", path_text(&rows))
         };
-        match line {
+        match &line {
             SitesLine::Path { site, path: p, .. } => vec![path(site, &p.callers)],
             SitesLine::Site(row) => {
                 let name = Offer::new('n', "site's name", row.name.as_str());
@@ -249,7 +249,7 @@ impl App {
             offers.push(nth(t.tid));
             return offers;
         }
-        let Some(t) = self.view().threads().values().nth(self.threads.selected) else { return Vec::new() };
+        let Some(t) = self.selected_thread() else { return Vec::new() };
         let stack = t.stack.map(|(start, end)| Offer::range(start, end));
         t.sp.map(Offer::address).into_iter().chain(stack).chain([nth(t.tid)]).collect()
     }

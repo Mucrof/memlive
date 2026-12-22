@@ -38,7 +38,7 @@ use crate::flashes::Flashes;
 use crate::heapview::{self, Baseline, SiteSort, Solo};
 use crate::history::{Mode, RecordingInfo, Sample, Timeline, Watch};
 use crate::legend::LegendMemory;
-use crate::lists::Lists;
+use crate::lists::{Chosen, Lists};
 use crate::palette::{ColorMode, KeyedHues, detect_truecolor};
 use crate::spots::{Spot, Spots};
 use crate::timeview::TimeView;
@@ -70,8 +70,8 @@ pub use hex::{HEX_ROW_BYTES, HexSource, HexState, hex_top_limit, read_resident};
 pub use jobs::{BiographyNews, BiographyState, BiographyView, FindingsKind, FindingsState, FindingsView, Found};
 pub use keys::BIG_STEP;
 pub use screen::TakenScreen;
-pub(crate) use tabs::Order;
 pub use tabs::{EventsTab, HelpTab, InspectorView, MallocTab, MappingsTab, SitesTab, SortKey, ThreadsTab};
+pub(crate) use tabs::{Order, SitesThing};
 
 const STATUS_TTL: Duration = Duration::from_secs(4);
 
@@ -606,10 +606,16 @@ impl App {
             kept_body: Default::default(),
             footprint: Default::default(),
             served: false,
-            mappings: MappingsTab { selected: 0, sort: SortKey::Address },
-            threads: ThreadsTab { selected: 0, in_stack: None, registers: false, arenas: Default::default() },
-            sites: SitesTab { selected: 0, sort: SiteSort::Live, open: None },
-            malloc: MallocTab { selected: 0 },
+            mappings: MappingsTab { selected: 0, chosen: Chosen::default(), sort: SortKey::Address },
+            threads: ThreadsTab {
+                selected: 0,
+                chosen: Chosen::default(),
+                in_stack: None,
+                registers: false,
+                arenas: Default::default(),
+            },
+            sites: SitesTab { selected: 0, chosen: Chosen::default(), sort: SiteSort::Live, open: None },
+            malloc: MallocTab { selected: 0, chosen: Chosen::default() },
             inspector: InspectorView::default(),
             picked: None,
             solo: None,

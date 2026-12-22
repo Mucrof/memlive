@@ -9,7 +9,7 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use crate::app::{App, Order};
+use crate::app::{App, Order, SitesThing};
 use crate::heapview::{SiteSort, SitesLine, Solo, lifetime_range, site_name, temporary_percent};
 use crate::history::Trend;
 use crate::lists::List;
@@ -255,7 +255,9 @@ pub(super) fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
     };
     let columns = columns(narrow, show_growth, show_leaked);
     let names = columns.len() - 1;
-    let listing = Listing { title, list: Some(List::Sites), columns, rows, selected: Some(app.sites.selected) };
+    let selected = app.sites.selected;
+    let row = app.sites.chosen.row_now(selected, |thing| lines.iter().position(|line| thing.is(line)));
+    let listing = Listing { title, list: Some(List::Sites), columns, rows, selected: Some(row) };
     let places = draw_listing(f, area, app, listing);
     for (row, line) in lines.iter().enumerate() {
         if let (SitesLine::Site(site), Some(name)) = (line, places.cell(row, names))
@@ -264,8 +266,9 @@ pub(super) fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
             app.note(Rect { width: 2, ..name }, Spot::Paths(row));
         }
     }
-    let selected = lines.get(app.sites.selected.min(lines.len().saturating_sub(1)));
-    let lifetimes = match selected {
+    app.sites.chosen.note(selected, row, places.first, places.drawn(&lines).iter().map(SitesThing::of).collect());
+    app.sites.selected = row;
+    let lifetimes = match lines.get(row.min(lines.len().saturating_sub(1))) {
         Some(SitesLine::Site(r)) => Some(lifetime_line(&r.lifetimes, r.allocs)),
         Some(SitesLine::Path { path, .. }) => Some(lifetime_line(&path.lifetimes, path.allocs)),
         None => None,

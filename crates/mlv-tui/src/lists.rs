@@ -76,6 +76,78 @@ impl Lists {
     }
 }
 
+/// What the selected row of a list stands for. The rows of a running program's
+/// lists move: the list is sorted anew, and rows come and go. The selection goes
+/// along with its mapping, site or thread, so that a key acts on the one that
+/// was on the screen as it was pressed.
+#[derive(Clone, Debug)]
+pub struct Chosen<T> {
+    /// The row last drawn as the selected one, or chosen since, and what it
+    /// stands for, where that was on the screen.
+    row: usize,
+    thing: Option<T>,
+    /// The row where the selection stays, whatever comes there, where nobody
+    /// chose it for what it is: a list begins at its top, and the wheel takes
+    /// the selection along.
+    home: Option<usize>,
+    /// What the rows on the screen stand for, and the first of them.
+    drawn: Vec<T>,
+    first: usize,
+}
+
+impl<T> Default for Chosen<T> {
+    fn default() -> Chosen<T> {
+        Chosen { row: 0, thing: None, home: Some(0), drawn: Vec::new(), first: 0 }
+    }
+}
+
+impl<T: Clone> Chosen<T> {
+    /// What the row `selected` stands for: `None` where that was not on the
+    /// screen, and is what the row is now.
+    pub(crate) fn thing(&self, selected: usize) -> Option<&T> {
+        self.thing.as_ref().filter(|_| self.row == selected)
+    }
+
+    /// The user chose `row` of the list on the screen: for what it stands for,
+    /// or, of the first row, to be at the top of the list.
+    pub(crate) fn choose(&mut self, row: usize) {
+        self.go(row, (row == 0).then_some(0));
+    }
+
+    /// The wheel moved the selection to `row` of the list on the screen.
+    pub(crate) fn scrolled_to(&mut self, row: usize) {
+        self.go(row, Some(row));
+    }
+
+    fn go(&mut self, row: usize, home: Option<usize>) {
+        self.thing = row.checked_sub(self.first).and_then(|i| self.drawn.get(i)).cloned();
+        (self.row, self.home) = (row, home);
+    }
+
+    /// The user chose `thing`, which is in `row`.
+    pub(crate) fn hold(&mut self, row: usize, thing: T) {
+        (self.row, self.thing, self.home) = (row, Some(thing), None);
+    }
+
+    fn home_of(&self, selected: usize) -> Option<usize> {
+        if self.row == selected { self.home } else { (selected == 0).then_some(0) }
+    }
+
+    /// The row to draw as the selected one, of which `selected` was: where `find`
+    /// says that its thing is now, or the same row where that is gone.
+    pub(crate) fn row_now(&self, selected: usize, find: impl FnOnce(&T) -> Option<usize>) -> usize {
+        self.home_of(selected).or_else(|| self.thing(selected).and_then(find)).unwrap_or(selected)
+    }
+
+    /// The list was drawn with `row` as the selected one, of which `selected` was.
+    /// Its rows on the screen, from `first` on, stand for `drawn`.
+    pub(crate) fn note(&mut self, selected: usize, row: usize, first: usize, drawn: Vec<T>) {
+        let home = self.home_of(selected);
+        *self = Chosen { row, thing: None, home, drawn, first };
+        self.go(row, home);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,6 +169,67 @@ mod tests {
         assert_eq!(lists.first_row(LIST, 4, 8, 5), 0, "nor does one with more room");
         assert_eq!(lists.first_row(LIST, 0, 0, 0), 0);
         assert_eq!(lists.first_row(List::Threads, 2, 4, 10), 0, "each list stands by itself");
+    }
+
+    /// A list in room for three rows, as a tab draws one.
+    #[derive(Default)]
+    struct Drawn {
+        lists: Lists,
+        chosen: Chosen<char>,
+        selected: usize,
+    }
+
+    impl Drawn {
+        /// Draws the rows `list`, and returns which is selected and what it
+        /// stands for.
+        fn draw(&mut self, list: &str) -> (usize, char) {
+            let rows: Vec<char> = list.chars().collect();
+            let row = self.chosen.row_now(self.selected, |thing| rows.iter().position(|c| c == thing));
+            let row = row.min(rows.len() - 1);
+            let first = self.lists.first_row(LIST, row, 3, rows.len());
+            self.chosen.note(self.selected, row, first, rows.iter().skip(first).take(3).copied().collect());
+            self.selected = row;
+            (row, rows[row])
+        }
+
+        fn choose(&mut self, row: usize) {
+            self.selected = row;
+            self.chosen.choose(row);
+        }
+    }
+
+    #[test]
+    fn the_selection_goes_along_with_what_its_row_stands_for() {
+        let mut list = Drawn::default();
+        list.draw("abcde");
+        list.choose(1);
+        assert_eq!(list.chosen.thing(1), Some(&'b'), "chosen as it is on the screen");
+        assert_eq!(list.draw("acbde"), (2, 'b'));
+        assert_eq!(list.draw("acdeb"), (4, 'b'), "the list scrolls along");
+        assert_eq!(list.draw("acde"), (3, 'e'), "gone: the row that is there now");
+        assert_eq!(list.draw("eacd"), (0, 'e'));
+        assert_eq!(list.draw("acde"), (3, 'e'), "it was chosen, although it is in the first row");
+        // A row that was not on the screen is what it is when drawn.
+        list.choose(0);
+        assert_eq!(list.chosen.thing(0), None);
+        assert_eq!(list.draw("cadeb"), (0, 'c'));
+    }
+
+    #[test]
+    fn a_selection_that_nobody_chose_stays_in_its_row() {
+        let mut list = Drawn::default();
+        assert_eq!(list.draw("abcde"), (0, 'a'));
+        assert_eq!(list.chosen.thing(0), Some(&'a'), "a key acts on what is on the screen");
+        assert_eq!(list.draw("bacde"), (0, 'b'));
+        // The wheel takes it along.
+        list.selected = list.lists.scroll(LIST, list.selected, 1);
+        list.chosen.scrolled_to(list.selected);
+        assert_eq!((list.selected, list.chosen.thing(1)), (1, Some(&'a')));
+        assert_eq!(list.draw("bdcae"), (1, 'd'));
+        // Sorted anew, a list starts at its top.
+        (list.chosen, list.selected) = (Chosen::default(), 0);
+        assert_eq!(list.draw("edcba"), (0, 'e'));
+        assert_eq!(list.draw("dcbae"), (0, 'd'));
     }
 
     #[test]

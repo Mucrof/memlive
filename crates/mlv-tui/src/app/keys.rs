@@ -6,9 +6,11 @@ use mlv_core::walk::WalkBound;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::app::grid::LineTarget;
+use crate::app::tabs::GONE;
 use crate::app::{App, FindingsKind, InspectorView, Order, Prompt, PromptKind, Tab};
 use crate::eventfilter::EventFilter;
 use crate::heapview::{self, SitesLine, Solo};
+use crate::lists::{Chosen, List};
 use crate::palette::ColorMode;
 use crate::timeview::TimeView;
 
@@ -132,7 +134,8 @@ impl App {
                 Tab::Malloc if !is_scroll_key(key) => self.unbound(key),
                 Tab::Malloc => {
                     let n = self.view().heap().malloc.as_ref().map_or(0, |m| m.arenas.len());
-                    self.malloc.selected = list_nav(key, self.malloc.selected, n, self.grid.rows_visible as usize);
+                    let to = list_nav(key, self.malloc.selected, n, self.grid.rows_visible as usize);
+                    self.choose_row(List::Arenas, to);
                 }
             },
         }
@@ -308,15 +311,15 @@ impl App {
     fn handle_mappings_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char('s') => self.sort_by(Order::Mappings(self.mappings.sort.next(self.core.is_some()))),
-            KeyCode::Enter => {
-                if let Some(start) = self.sorted_mappings().get(self.mappings.selected).map(|v| v.start) {
-                    self.jump_to(start);
-                }
-            }
+            KeyCode::Enter => match self.selected_mapping().map(|v| v.start) {
+                Some(start) => self.jump_to(start),
+                None => self.set_status(GONE),
+            },
             _ if !is_scroll_key(key) => self.unbound(key),
             _ => {
                 let n = self.view().vma_count();
-                self.mappings.selected = list_nav(key, self.mappings.selected, n, self.grid.rows_visible as usize);
+                let to = list_nav(key, self.mappings.selected, n, self.grid.rows_visible as usize);
+                self.choose_row(List::Mappings, to);
             }
         }
     }
@@ -330,7 +333,7 @@ impl App {
                 if matches!(self.solo, Some(Solo::Site(_))) {
                     self.solo = None;
                 }
-                (self.sites.selected, self.sites.open) = (0, None);
+                (self.sites.selected, self.sites.chosen, self.sites.open) = (0, Chosen::default(), None);
                 self.set_status(if by_line {
                     "each line that allocates is now a site of its own (L: join them again)"
                 } else {
@@ -339,7 +342,7 @@ impl App {
             }
             KeyCode::Char('s') => self.sort_by(Order::Sites(self.sites.sort.next())),
             KeyCode::Right | KeyCode::Char('l') => {
-                let Some(line) = self.sites_lines().into_iter().nth(self.sites.selected) else { return };
+                let Some(line) = self.selected_site() else { return self.set_status(GONE) };
                 match line {
                     SitesLine::Site(row) if row.stacks == 0 => self.set_status(
                         "memlive counts all blocks of a pool together, so there are no call paths to \
@@ -348,11 +351,7 @@ impl App {
                     SitesLine::Site(row) => {
                         self.sites.open = Some(row.name.clone());
                         // The site opened before closes: stay on this one.
-                        self.sites.selected = self
-                            .sites_lines()
-                            .iter()
-                            .position(|l| matches!(l, SitesLine::Site(r) if r.name == row.name))
-                            .unwrap_or(0);
+                        self.select_site(&row.name);
                         self.set_status(format!(
                             "call paths of {}, innermost function first (h: close)",
                             heapview::short_name(&row.name)
@@ -364,15 +363,11 @@ impl App {
             KeyCode::Left | KeyCode::Char('h') => {
                 // Back to the site's own line, from one of its paths.
                 if let Some(open) = self.sites.open.take() {
-                    let at = self
-                        .sites_lines_open(None)
-                        .iter()
-                        .position(|l| matches!(l, SitesLine::Site(r) if r.name == open));
-                    self.sites.selected = at.unwrap_or(0);
+                    self.select_site(&open);
                 }
             }
             KeyCode::Enter => {
-                let Some(line) = self.sites_lines().into_iter().nth(self.sites.selected) else { return };
+                let Some(line) = self.selected_site() else { return self.set_status(GONE) };
                 let (name, stacks) = match line {
                     SitesLine::Site(row) => (row.name, None),
                     SitesLine::Path { site, path, .. } => (site, Some(path.stacks)),
@@ -402,7 +397,8 @@ impl App {
                 // The table has one line per site, and several call stacks
                 // can share one: count the lines, not the stacks.
                 let n = self.sites_lines().len();
-                self.sites.selected = list_nav(key, self.sites.selected, n, self.grid.rows_visible as usize);
+                let to = list_nav(key, self.sites.selected, n, self.grid.rows_visible as usize);
+                self.choose_row(List::Sites, to);
             }
         }
     }
@@ -413,15 +409,11 @@ impl App {
         }
         if key.code != KeyCode::Enter {
             let n = self.view().threads().len();
-            self.threads.selected = list_nav(key, self.threads.selected, n, self.grid.rows_visible as usize);
+            let to = list_nav(key, self.threads.selected, n, self.grid.rows_visible as usize);
+            self.choose_row(List::Threads, to);
             return;
         }
-        // A core file's threads are listed with the one that crashed first.
-        let t = match &self.core {
-            Some(c) => c.threads.get(self.threads.selected).and_then(|t| self.view().threads().get(&t.tid)),
-            None => self.view().threads().values().nth(self.threads.selected),
-        };
-        let Some(t) = t else { return };
+        let Some(t) = self.selected_thread() else { return self.set_status(GONE) };
         // Where the thread is in its stack right now, else its stack.
         let main_stack = || self.view().vmas().find(|v| v.name.as_deref() == Some("[stack]")).map(|v| v.end - 1);
         let stack_top =

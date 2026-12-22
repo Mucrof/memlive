@@ -198,7 +198,10 @@ pub(super) fn draw_malloc(f: &mut Frame, area: Rect, app: &mut App) {
     .areas(area);
     f.render_widget(Paragraph::new(params).block(table_block(title, area.width)), params_area);
     let arenas = in_order(&report);
-    let selected = app.malloc.selected.min(arenas.len().saturating_sub(1));
+    let starts: Vec<u64> = arenas.iter().map(|a| start_of(a)).collect();
+    let was = app.malloc.selected;
+    let selected = app.malloc.chosen.row_now(was, |start| starts.iter().position(|s| s == start));
+    let selected = selected.min(arenas.len().saturating_sub(1));
     let arena_name = |a: &WalkedArena| match (a.main, a.heaps.first()) {
         (true, _) if a.heaps.len() > 1 => format!("main arena, {} parts", a.heaps.len()),
         (true, _) => "main arena".to_string(),
@@ -248,7 +251,9 @@ pub(super) fn draw_malloc(f: &mut Frame, area: Rect, app: &mut App) {
         rows,
         selected: Some(selected),
     };
-    draw_listing(f, arenas_area, app, listing);
+    let places = draw_listing(f, arenas_area, app, listing);
+    app.malloc.chosen.note(was, selected, places.first, places.drawn(&starts).to_vec());
+    app.malloc.selected = selected;
     // The chosen arena's bins, and the threads' caches.
     let [bins_area, caches_area] =
         Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(lower);

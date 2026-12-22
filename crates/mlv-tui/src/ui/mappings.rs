@@ -44,10 +44,14 @@ pub(super) fn draw_mappings(f: &mut Frame, area: Rect, app: &mut App) {
     // Short addresses, before any column is left out.
     let (own, all) = address_digits(app.view());
     let digits = if shows_all(&columns(all, made), area.width.saturating_sub(2)) { all } else { own };
-    let rows: Vec<ListRow> = app
-        .sorted_mappings()
-        .into_iter()
-        .map(|v| {
+    let mappings = app.sorted_mappings();
+    let selected = app.mappings.selected;
+    // One that grew downwards, as a stack does, begins below where it did.
+    let find = |start: &u64| mappings.iter().position(|v| (v.start..v.end).contains(start));
+    let row = app.mappings.chosen.row_now(selected, find);
+    let rows: Vec<ListRow> = mappings
+        .iter()
+        .map(|&v| {
             let u = app.view().usage(v);
             let num =
                 |f: fn(&mlv_core::VmaUsage) -> u64| u.map(|u| format_size_short(f(u))).unwrap_or_else(|| "-".into());
@@ -70,14 +74,12 @@ pub(super) fn draw_mappings(f: &mut Frame, area: Rect, app: &mut App) {
         })
         .collect();
     let title = format!(" mappings · {total} · sorted by {} (s) · Enter: show on map ", app.mappings.sort.label());
-    let listing = Listing {
-        title,
-        list: Some(List::Mappings),
-        columns: columns(digits, made),
-        rows,
-        selected: Some(app.mappings.selected),
-    };
-    draw_listing(f, area, app, listing);
+    let listing =
+        Listing { title, list: Some(List::Mappings), columns: columns(digits, made), rows, selected: Some(row) };
+    let places = draw_listing(f, area, app, listing);
+    let drawn = places.drawn(&mappings).iter().map(|v| v.start).collect();
+    app.mappings.chosen.note(selected, row, places.first, drawn);
+    app.mappings.selected = row;
 }
 
 /// Width of the Mappings tab's "made by" column, and the narrowest tab

@@ -165,12 +165,18 @@ pub(super) fn rows_shown(height: u16, notes: usize) -> usize {
 pub(super) struct Places {
     /// The rows there is room for, and the first one drawn.
     area: Rect,
-    first: usize,
+    pub first: usize,
     /// The columns drawn, each with where it begins and its width.
     columns: Vec<(usize, u16, u16)>,
 }
 
 impl Places {
+    /// What the rows on the screen stand for, of what all `rows` do.
+    pub(super) fn drawn<'a, T>(&self, rows: &'a [T]) -> &'a [T] {
+        let rows = rows.get(self.first..).unwrap_or_default();
+        &rows[..rows.len().min(self.area.height as usize)]
+    }
+
     /// Where `column` is in `row`, if both are drawn.
     pub(super) fn cell(&self, row: usize, column: usize) -> Option<Rect> {
         let &(_, x, width) = self.columns.iter().find(|&&(i, ..)| i == column)?;

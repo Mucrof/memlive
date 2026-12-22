@@ -171,6 +171,11 @@ pub(super) fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
     } else {
         format!(" threads · {n}{baseline} · read from /proc (run memlive with sudo to see the stacks and their depth) ")
     };
-    let (list, selected) = (Some(List::Threads), Some(app.threads.selected));
-    draw_listing(f, area, app, Listing { title, list, columns: columns(), rows, selected });
+    let tids: Vec<u32> = view.threads().keys().copied().collect();
+    let selected = app.threads.selected;
+    let row = app.threads.chosen.row_now(selected, |tid| tids.iter().position(|t| t == tid));
+    let listing = Listing { title, list: Some(List::Threads), columns: columns(), rows, selected: Some(row) };
+    let places = draw_listing(f, area, app, listing);
+    app.threads.chosen.note(selected, row, places.first, places.drawn(&tids).to_vec());
+    app.threads.selected = row;
 }

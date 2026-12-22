@@ -28,6 +28,8 @@ pub(super) struct Pointer {
     /// is shown (see [`App::catch_up`]).
     dragged_to: Option<(Columns, u16)>,
     presses: Presses,
+    /// The list in which the last press selected a row.
+    selected_in: Option<List>,
     /// The pointer's column and row at the wheel's last zoom of the map, and
     /// the cursor that zoom left. The next turn there zooms at the cursor
     /// again, unless something else moved it.
@@ -125,8 +127,14 @@ impl App {
     /// The left button was pressed.
     fn press(&mut self, x: u16, y: u16, now: Instant) -> bool {
         let again = self.pointer.presses.press(x, y, now);
+        let selected_in = self.pointer.selected_in.take();
         let spot = self.spots.borrow().at(x, y);
         match spot {
+            // Another row can have come here since the first click.
+            Some((_, Spot::Row(list, _))) if again && selected_in == Some(list) => {
+                self.press_key(KeyCode::Enter);
+                true
+            }
             Some((area, spot)) => self.click(spot, (x - area.x, y - area.y), again),
             None => self.click_map(x, y, again),
         }
@@ -141,6 +149,7 @@ impl App {
             Spot::Tab(tab) => self.press_key(KeyCode::Char(tab.digit())),
             Spot::Row(list, row) => {
                 self.select_row(list, row);
+                self.pointer.selected_in = Some(list);
                 if again {
                     self.press_key(KeyCode::Enter);
                 }
@@ -151,7 +160,8 @@ impl App {
             Spot::Paths(row) => {
                 self.select_row(List::Sites, row);
                 let open = self.sites.open.clone();
-                let is_open = matches!(self.sites_lines().get(row), Some(SitesLine::Site(site)) if open == Some(site.name.clone()));
+                let is_open =
+                    matches!(self.selected_site(), Some(SitesLine::Site(site)) if open.as_ref() == Some(&site.name));
                 self.press_key(KeyCode::Char(if is_open { 'h' } else { 'l' }));
             }
             Spot::Byte(first) => {
@@ -338,12 +348,11 @@ impl App {
     fn select_row(&mut self, list: List, row: usize) {
         match list {
             List::Stack => self.threads.in_stack = Some(row),
-            List::Threads => (self.threads.in_stack, self.threads.selected) = (None, row),
-            _ => {
-                if let Some(selected) = self.selected_row(list) {
-                    *selected = row;
-                }
+            List::Threads => {
+                self.threads.in_stack = None;
+                self.choose_row(list, row);
             }
+            _ => self.choose_row(list, row),
         }
     }
 }

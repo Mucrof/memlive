@@ -318,6 +318,128 @@ fn a_double_click_on_a_row_is_enter() {
     }
 }
 
+/// What of a running program puts a new first row into a list of `LISTS`, and
+/// whether Enter on the row that says `says(3)` showed that one.
+type Moves = (usize, fn(u64) -> Body, fn(&App) -> bool);
+
+const MOVES: [Moves; 4] = [
+    (
+        0,
+        |i| map(0x10_0000 - 0x1000 * i, 0x1000, "r--p", None).body,
+        |app| app.tab == Tab::Map && app.grid.cursor.is_some_and(|c| (lib(1)..lib(2)).contains(&c)),
+    ),
+    // The last sites get the most bytes.
+    (
+        1,
+        |i| Body::Alloc { addr: ARENA + 0x10_0000 + 0x1000 * i, size: 1000 + i, stack: (MANY - i) as u32 },
+        |app| app.solo == Some(Solo::Site("site_03".into())),
+    ),
+    (
+        2,
+        |i| Body::ThreadStart { tid: 900 - i as u32, name: "early".into() },
+        |app| app.tab == Tab::Map && app.grid.cursor.is_some_and(|c| (lib(3)..lib(4)).contains(&c)),
+    ),
+    (
+        5,
+        |i| {
+            let arena =
+                |start: u64| WalkedArena { heaps: vec![(start, start + 0x1000)], ..WalkedArena::new(start, false) };
+            let arenas = (0..=i).map(|i| arena(LIBS - 0x1_0000 * (i + 1))).chain((0..MANY).map(|i| arena(lib(i))));
+            let walk = HeapWalk { arenas: arenas.collect(), glibc: "2.43".into(), ..HeapWalk::default() };
+            Body::HeapWalk(Arc::new(walk))
+        },
+        // It shows nothing else.
+        |app| app.tab == Tab::Malloc,
+    ),
+];
+
+/// The rows of a running program's lists move, and rows come and go. The
+/// selection goes along with what it was put on, and a key or a double click
+/// acts on what the row was on the screen, not on what came there since.
+#[test]
+fn the_selection_goes_along_with_what_it_was_put_on() {
+    let come = |app: &mut App, body| {
+        app.ingest(Message::Events(vec![Event { ts_ns: 4 * S, tid: 1000, src: Source::Agent, body }]));
+        app.clear_status();
+    };
+    for size in SIZES {
+        for (i, moved, entered) in &MOVES {
+            let list = &LISTS[*i];
+            let says = |row: u64| (list.says)(row);
+            let shown = || {
+                let mut app = program();
+                Screen::of(&mut app, size);
+                (list.show)(&mut app);
+                Screen::of(&mut app, size);
+                app
+            };
+            // By keys, one after the other without a frame in between.
+            let mut app = shown();
+            (0..3).for_each(|_| press_key(&mut app, KeyCode::Down));
+            come(&mut app, moved(0));
+            press_key(&mut app, KeyCode::Enter);
+            assert!(entered(&app), "{} at {size:?}: {:?}", says(3), app.status());
+
+            let is_selected = |app: &mut App, row: u64| {
+                let screen = Screen::of(app, size);
+                let (x, y) = screen.at(&says(row));
+                assert_eq!(screen.selected(x), [y], "{} at {size:?}", says(row));
+            };
+            let mut app = shown();
+            for _ in 0..3 {
+                press_key(&mut app, KeyCode::Down);
+                Screen::of(&mut app, size);
+            }
+            come(&mut app, moved(0));
+            is_selected(&mut app, 3);
+            assert_eq!((list.selected)(&app), 4, "{} at {size:?}", says(3));
+            press_key(&mut app, KeyCode::Down);
+            is_selected(&mut app, 4);
+            assert_eq!((list.selected)(&app), 5, "the next row, counted from there");
+
+            // By a double click, whose second press finds another row. The small
+            // screen has room for two of the Malloc tab's arenas only.
+            if (size, *i) != (SIZES[0], 5) {
+                let mut app = shown();
+                let at = Screen::of(&mut app, size).at(&says(3));
+                let now = later();
+                press(&mut app, at, now);
+                come(&mut app, moved(0));
+                assert!(!Screen::of(&mut app, size).row(at.1).contains(&says(3)));
+                press(&mut app, at, now + Duration::from_millis(250));
+                assert!(entered(&app), "{} at {size:?}: {:?}", says(3), app.status());
+            }
+
+            // Where nobody chose a row, the list stays at its top.
+            let mut app = shown();
+            for i in 0..2 {
+                come(&mut app, moved(i));
+                Screen::of(&mut app, size);
+                assert_eq!((list.selected)(&app), 0, "at {size:?}");
+            }
+        }
+    }
+}
+
+/// What was selected can be gone by the time a key is pressed. The key then does
+/// nothing to the row that took its place.
+#[test]
+fn a_key_does_nothing_to_a_row_that_took_the_place_of_the_selected_one() {
+    let mut app = program();
+    app.tab = Tab::Threads;
+    Screen::of(&mut app, SIZES[1]);
+    (0..3).for_each(|_| press_key(&mut app, KeyCode::Down));
+    let ended = Event { ts_ns: 4 * S, tid: 1003, src: Source::Agent, body: Body::ThreadExit { tid: 1003 } };
+    app.ingest(Message::Events(vec![ended]));
+    press_key(&mut app, KeyCode::Enter);
+    assert_eq!((app.tab, app.status()), (Tab::Threads, Some("what was selected is gone by now. Select another row")));
+    let screen = Screen::of(&mut app, SIZES[1]);
+    let (x, y) = screen.at("worker04");
+    assert_eq!(screen.selected(x), [y], "the row in its place is selected once it is on the screen");
+    press_key(&mut app, KeyCode::Enter);
+    assert_eq!(app.tab, Tab::Map);
+}
+
 /// Where a list has no row, a click does nothing: on its titles, its borders,
 /// and the room under its last row.
 #[test]
