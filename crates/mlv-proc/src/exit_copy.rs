@@ -17,7 +17,7 @@ use mlv_core::units::format_size;
 
 use crate::stop::{Stopped, StoppedThread, TooLong};
 use crate::target::{MapsRead, Pin, read_maps};
-use crate::written::{Also, ByThread, PART, Progress, Unknown, enough_memory_for, fill, what_it_wrote};
+use crate::written::{self, Also, ByThread, PART, Progress, Unknown, enough_memory_for, fill, what_it_wrote};
 
 /// How long a program may stand still at its exit for the copy of its
 /// memory, its threads stopped and let go included: as long as a heap walk
@@ -30,10 +30,6 @@ pub(crate) const MAX_COPY_BYTES: u64 = 2 << 30;
 /// As [`PART`], where some pages are swapped out: the kernel reads them from
 /// the disk, and no clock is read meanwhile.
 const SWAPPED_PART: usize = 64 << 10;
-
-/// Below the stack pointer, functions may use this much without moving it
-/// (the red zone of the x86-64 System V ABI).
-const RED_ZONE: u64 = 128;
 
 /// The thread that exits, as it says itself: which it is, and where the
 /// program's frames on its stack begin, with the registers they had. `sp` is 0
@@ -130,9 +126,8 @@ pub fn copy(
 fn thread(t: &StoppedThread, exiting: &ExitingThread, areas: &[Area]) -> ImageThread {
     let sp = t.sp();
     let known = t.tid == exiting.tid && exiting.sp >= sp && areas.iter().any(|a| a.start <= sp && exiting.sp <= a.end);
-    let (stack_from, registers) = match known {
-        true => (exiting.sp, exiting.registers.clone()),
-        false => (sp.saturating_sub(RED_ZONE), t.regs.to_vec()),
-    };
-    ImageThread { tid: t.tid, tp: t.tp, stack_from, registers }
+    match known {
+        true => ImageThread { stack_from: exiting.sp, registers: exiting.registers.clone(), ..written::thread(t) },
+        false => written::thread(t),
+    }
 }

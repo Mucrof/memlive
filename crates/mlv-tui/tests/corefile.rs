@@ -9,6 +9,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use mlv_core::leaks::KnownHeap;
 use mlv_core::memory::MemoryReader;
 use mlv_core::pointers::{PointerHit, PointerScanner, Pointers, Reachability};
 use mlv_core::search::{ContentSearcher, Hit, LeftOut, Pattern, Step};
@@ -106,9 +107,9 @@ impl PointerScanner for Scans {
         Ok(Pointers { hits, left_out: NOT_HELD, ..Pointers::default() })
     }
 
-    fn reachability(&self, blocks: &[(u64, u64)]) -> Result<Reachability, String> {
-        let unreachable = blocks[..1].to_vec();
-        Ok(Reachability { unreachable, blocks: blocks.len(), left_out: NOT_HELD, ..Reachability::default() })
+    fn reachability(&self, heap: &KnownHeap) -> Result<Reachability, String> {
+        let unreachable = heap.blocks[..1].to_vec();
+        Ok(Reachability { unreachable, blocks: heap.blocks.len(), left_out: NOT_HELD, ..Reachability::default() })
     }
 }
 

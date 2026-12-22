@@ -777,6 +777,8 @@ stacks, its registers and its heap.
 - **memlive only reads memory that is in RAM**, so the program uses as much memory after the
   search as before. If some memory is swapped out, a line above the list says how much,
   because there may be more pointers in it.
+- **`R` looks for leaks in the same way as the report [at the end of a
+  run](#leaks-at-the-end-of-a-run).** What that report can miss or get wrong, `R` can too.
 
 ### Child processes (`-f`)
 

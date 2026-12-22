@@ -53,6 +53,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use mlv_core::leaks::KnownHeap;
 use mlv_core::memory::MemoryReader;
 use mlv_core::pointers::{PointerScanner, Pointers, Reachability};
 use mlv_core::units::format_size;
@@ -332,9 +333,9 @@ impl PointerScanner for CorePointers {
         Ok(self.scan(|scan| scan.who_points(start, end, limit)))
     }
 
-    fn reachability(&self, blocks: &[(u64, u64)]) -> Result<Reachability, String> {
-        match self.scan(|scan| scan.leaks(blocks)) {
-            Ok(read) => Ok(read.reachability(blocks)),
+    fn reachability(&self, heap: &KnownHeap) -> Result<Reachability, String> {
+        match self.scan(|scan| scan.leaks(&heap.blocks)) {
+            Ok(read) => Ok(read.reachability(heap)),
             Err(NotMade::Failed(why)) => Err(why),
             Err(NotMade::TooSlow(_)) => unreachable!("nothing waits for the scan of a core file"),
         }

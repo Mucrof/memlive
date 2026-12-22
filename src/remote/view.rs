@@ -12,6 +12,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use mlv_core::contents::CaptureRequest;
 use mlv_core::focus::Focus;
+use mlv_core::leaks::KnownHeap;
 use mlv_core::pointers::{PointerScanner, Pointers, Reachability};
 use mlv_core::search::{ContentSearcher, Pattern, Step};
 use mlv_core::{Message, Model};
@@ -122,17 +123,10 @@ impl PointerScanner for RemotePointers {
         }
     }
 
-    fn reachability(&self, blocks: &[(u64, u64)]) -> Result<Reachability, String> {
-        // Serve takes no more (see `wire::read_request`).
-        if blocks.len() > wire::MAX_REACH_BLOCKS {
-            return Err(format!(
-                "memlive serve can only check {} blocks for leaks, but the program has {}",
-                wire::MAX_REACH_BLOCKS,
-                blocks.len()
-            ));
-        }
-        let blocks = blocks.to_vec();
-        match self.0.call(self.1, |id| Request::Reach { id, blocks }, SCAN_TIMEOUT)? {
+    /// Among the blocks that serve's model has, which is nearer to the program
+    /// than this one.
+    fn reachability(&self, _: &KnownHeap) -> Result<Reachability, String> {
+        match self.0.call(self.1, |id| Request::Reach { id }, SCAN_TIMEOUT)? {
             Reply::Reach(r) => r,
             _ => Err("memlive serve sent an unexpected answer".into()),
         }

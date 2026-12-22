@@ -18,6 +18,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use mlv_core::FrameName;
+use mlv_core::leaks::KnownHeap;
 use mlv_core::memory::MemoryReader;
 use mlv_core::pointers::{Holder, PointerHit, PointerScanner};
 use mlv_core::symbols::bare_name;
@@ -456,7 +457,8 @@ fn a_core_file_says_what_the_live_program_says() {
     }
 
     let (of_core, of_live) = (core.pointers(), ProcessPointers::new(pid));
-    let (a, b) = (of_core.reachability(&in_use).unwrap(), of_live.reachability(&in_use).unwrap());
+    let heap = KnownHeap::from(in_use.clone());
+    let (a, b) = (of_core.reachability(&heap).unwrap(), of_live.reachability(&heap).unwrap());
     assert_eq!((&a.unreachable, a.blocks, a.reachable), (&b.unreachable, b.blocks, b.reachable));
     let pointers = |scanner: &dyn PointerScanner, (start, end): (u64, u64)| {
         let mut hits: Vec<PointerHit> = scanner.who_points(start, end, 10_000).expect("a scan").hits;

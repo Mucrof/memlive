@@ -13,13 +13,14 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
-use mlv_core::leaks::image::{Area, AreaKind, MemoryImage, Part};
+use mlv_core::leaks::image::{Area, AreaKind, ImageThread, MemoryImage, Part};
 use mlv_core::pages::{PAGE_SIZE, PageFlags, PageRun};
 use mlv_core::units::format_size;
 use mlv_core::vma::Vma;
 
 use crate::limits;
 use crate::pagemap::{Method, PageScanner};
+use crate::stop::StoppedThread;
 
 /// The most address space whose pages are looked at one by one, as kernels
 /// before 6.7 have memlive do.
@@ -38,6 +39,10 @@ const FIRST_BYTES: u64 = 16 << 20;
 
 /// Copies up to this size are made without asking how much memory there is.
 const SMALL_COPY_BYTES: u64 = 64 << 20;
+
+/// Below the stack pointer, functions may use this much without moving it
+/// (the red zone of the x86-64 System V ABI).
+const RED_ZONE: u64 = 128;
 
 /// Which pages a scan reads besides those in RAM that the program wrote.
 #[derive(Clone, Copy, Debug, Default)]
@@ -69,6 +74,13 @@ impl Written {
     /// Bytes to read.
     pub fn bytes(&self) -> u64 {
         self.ranges.iter().map(|r| r.1 - r.0).sum()
+    }
+
+    /// The pages to read of one of the mappings.
+    pub fn of(&self, a: &Area) -> Vec<(u64, u64)> {
+        let first = self.ranges.partition_point(|r| r.1 <= a.start);
+        let ranges = self.ranges[first..].iter().take_while(|r| r.0 < a.end);
+        ranges.map(|&(start, end)| (start.max(a.start), end.min(a.end))).collect()
     }
 
     /// Takes in `r`, the next pages of mapping `v` that are all alike.
@@ -159,6 +171,12 @@ fn kind_of(v: &Vma, follows: Option<&Vma>) -> AreaKind {
         None if v.inode == 0 && !v.perms.shared => AreaKind::Anonymous,
         _ => AreaKind::Other,
     }
+}
+
+/// Thread `t` as a scan needs it: its stack is in use from its stack pointer
+/// up.
+pub(crate) fn thread(t: &StoppedThread) -> ImageThread {
+    ImageThread { tid: t.tid, tp: t.tp, stack_from: t.sp().saturating_sub(RED_ZONE), registers: t.regs.to_vec() }
 }
 
 /// Reads ranges of a program's memory.

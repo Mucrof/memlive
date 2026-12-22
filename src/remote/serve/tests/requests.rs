@@ -207,7 +207,7 @@ fn a_copy_refused_is_said_to_its_viewer_alone() {
     let (marks, stream) = mpsc::sync_channel(16);
     // A copier that takes nothing: always still copying.
     let (capturer, _copies) = mpsc::sync_channel::<CaptureRequest>(0);
-    let p = Process {
+    let p = Arc::new(Process {
         pid,
         pin: Arc::new(target::Pin::new(pid).unwrap()),
         target: crate::collectors::summary(&target::inspect(pid).unwrap(), false),
@@ -228,7 +228,7 @@ fn a_copy_refused_is_said_to_its_viewer_alone() {
         foreign: AtomicBool::new(false),
         asked: Mutex::new(Vec::new()),
         forwarder: Mutex::new(None),
-    };
+    });
     let (viewer, mut theirs) = viewer_pair();
     theirs.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     p.handle(&viewer, Request::Capture(CaptureRequest { start: 0x1000, end: 0x2000, label: "busy".into() }));
@@ -341,7 +341,7 @@ fn a_viewer_sends_only_marks_and_its_scans_take_one_thread() {
     let mut seen = std::collections::BTreeSet::new();
     let mut look = || seen.extend(scan_threads().into_iter().filter(|t| !earlier.contains(t)));
     for id in 0..100 {
-        assert!(ask(Request::Reach { id, blocks: vec![(0x1000, 16)] }));
+        assert!(ask(Request::Reach { id }));
         look();
     }
     let mut answered = std::collections::BTreeSet::new();
@@ -419,7 +419,7 @@ fn requests_are_answered_when_the_program_ends() {
     assert!(processes[0].pointers, "serve may stop a program it started");
     let writer = Mutex::new(stream.try_clone().unwrap());
     let ask = |pid, request| wire::write_frame(&mut *lock(&writer), &ToServer::For { pid, request }).is_ok();
-    let reach = |id| Request::Reach { id, blocks: vec![(0x1000, 16)] };
+    let reach = |id| Request::Reach { id };
     // The scans wait while the test holds the lock that stopping a
     // program takes, and the program is killed meanwhile: one waits
     // for the lock in the scan thread, up to SCANS_WAITING behind it,
@@ -512,7 +512,7 @@ fn what_a_viewer_asked_for_and_was_not_made_is_said_to_it_alone() {
     let pid = live.pid();
     let (marks, marked) = mpsc::sync_channel(16);
     let (capturer, _copies) = mpsc::sync_channel(4);
-    let p = Process {
+    let p = Arc::new(Process {
         pid,
         pin: Arc::new(target::Pin::new(pid).unwrap()),
         target: crate::collectors::summary(&target::inspect(pid).unwrap(), false),
@@ -533,7 +533,7 @@ fn what_a_viewer_asked_for_and_was_not_made_is_said_to_it_alone() {
         foreign: AtomicBool::new(false),
         asked: Mutex::new(Vec::new()),
         forwarder: Mutex::new(None),
-    };
+    });
     let ((copier, _copier_end), (marker, _marker_end)) = (viewer_pair(), viewer_pair());
     let label: Arc<str> = "mark 1".into();
     let copy = CaptureRequest { start: 0x1010, end: 0x1800, label: label.clone() };

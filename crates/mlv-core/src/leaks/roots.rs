@@ -13,6 +13,11 @@
 //!   threads that have ended, which glibc keeps for the next ones
 //!   ([`unused_stacks`]).
 //!
+//! Which mapping a word lies in says nothing: the kernel makes one of mappings
+//! that touch, so that a block malloc mapped on its own can share one with the
+//! thread-local storage of the main thread, or with memory that an interpreter
+//! keeps its own objects in.
+//!
 //! Where memlive does not know every block of an arena, as after attaching to
 //! a program whose heap it could not walk whole, what lies between the blocks
 //! it knows may be blocks: there every word counts.

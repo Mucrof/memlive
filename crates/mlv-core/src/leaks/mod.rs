@@ -1,16 +1,19 @@
-//! The leak scan at the program's exit: which blocks nothing pointed at any
-//! more as the program ended.
+//! Leak scans: which blocks nothing points at any more. One is made as the
+//! program ends, and the user can ask for one while it runs, or in a core file
+//! (see `pointers`). They judge alike ([`reach`]).
 //!
 //! # From a copy
 //!
-//! The scan needs two things of the same moment: the program's memory, and
-//! the blocks it had then. The memory goes with the program, so it is copied
-//! as the program exits, its threads stopped, and the program waits for that
-//! copy alone ([`MemoryImage`]). The blocks are the model's, which is behind
-//! the program by what is on its way. So the copy travels as an event among
-//! the others ([`Body::ExitScan`]), and whoever holds a model that has come to
-//! it looks through the copy then ([`HeapThen`], [`find`]), with the program
-//! gone.
+//! A scan needs two things of the same moment: the program's memory, and
+//! the blocks it had then. The program stands still while its memory is read,
+//! so it is copied, and looked through once the program goes on
+//! ([`MemoryImage`]).
+//!
+//! At its exit the program waits for that copy alone. The blocks are the
+//! model's, which is behind the program by what is on its way. So the copy
+//! travels as an event among the others ([`Body::ExitScan`]), and whoever holds
+//! a model that has come to it looks through the copy then ([`HeapThen`],
+//! [`find`]), with the program gone.
 //!
 //! What was found is an event of the same kind, per call stack, which the
 //! recording keeps and every model holds. The copy itself is never recorded
@@ -37,6 +40,7 @@ use serde::{Deserialize, Serialize};
 use crate::event::{Body, Event};
 use crate::heap::{FastMap, Heap, StackId};
 use crate::leaks::image::{AreaKind, MemoryImage};
+use crate::pointers::Reachability;
 use crate::units::format_size;
 
 pub mod image;
@@ -185,58 +189,85 @@ pub struct Leaks {
 /// leaked blocks count the rest.
 pub const MOST_STACKS: usize = 4096;
 
-/// What a model knew of the heap as it came to the copy.
-#[derive(Debug, Default)]
-pub struct HeapThen {
-    /// The live blocks, `[start, end)`, in address order, the call stack that
-    /// allocated each, and whether the process was forked with it.
-    blocks: Vec<(u64, u64)>,
-    stacks: Vec<(StackId, bool)>,
-    /// Whether the blocks are glibc's malloc's, by the records in the copy.
-    glibcs: bool,
+/// What a model knows of the program's heap, as far as it says what the
+/// program can reach.
+#[derive(Clone, Debug, Default)]
+pub struct KnownHeap {
+    /// The live blocks, `[start, end)`, in address order.
+    pub blocks: Vec<(u64, u64)>,
     /// Where every block is known: `None` for everywhere.
     known: Option<Vec<(u64, u64)>>,
-    /// Memory known to be free, where the blocks are another allocator's.
+    /// Memory known to be free. It says nothing where the blocks are glibc's,
+    /// whose own records do.
     free: Vec<(u64, u64)>,
-    complete: bool,
+}
+
+/// A heap whose blocks are all known, `[start, end)`, in address order.
+impl From<Vec<(u64, u64)>> for KnownHeap {
+    fn from(blocks: Vec<(u64, u64)>) -> KnownHeap {
+        KnownHeap { blocks, ..KnownHeap::default() }
+    }
 }
 
 /// Blocks looked at to tell whether malloc is glibc's.
 const LOOKED_AT: usize = 64;
 
+impl KnownHeap {
+    pub fn of(heap: &Heap) -> KnownHeap {
+        KnownHeap { free: heap.free_ranges().collect(), ..KnownHeap::but_for_free(heap) }
+    }
+
+    fn but_for_free(heap: &Heap) -> KnownHeap {
+        let mut blocks = Vec::new();
+        blocks.reserve_exact(heap.len());
+        blocks.extend(heap.allocations().map(|(at, al)| (at, at + al.size)));
+        let known = (!heap.all_known()).then(|| heap.known_ranges().collect());
+        KnownHeap { blocks, known, free: Vec::new() }
+    }
+
+    /// Whether the blocks are glibc's malloc's, by the records in `image`: most
+    /// of them then lie in chunks of glibc's that fit them. The word before a
+    /// block of another allocator is anything.
+    fn is_glibcs(&self, image: &MemoryImage) -> bool {
+        let looked = &self.blocks[..self.blocks.len().min(LOOKED_AT)];
+        let fit = looked.iter().filter(|b| roots::usable_end(image, b.0, b.1).is_some()).count();
+        fit * 2 > looked.len()
+    }
+}
+
+/// What a model knew of the heap as it came to the copy made at the exit.
+#[derive(Debug, Default)]
+pub struct HeapThen {
+    heap: KnownHeap,
+    /// The call stack that allocated each block, and whether the process was
+    /// forked with it.
+    stacks: Vec<(StackId, bool)>,
+    /// Whether the blocks are glibc's malloc's.
+    glibcs: bool,
+    complete: bool,
+}
+
 impl HeapThen {
     pub fn of(heap: &Heap, image: &MemoryImage) -> HeapThen {
-        // Most of the blocks lie in chunks of glibc's that fit them: the
-        // word before a block of another allocator is anything.
-        let (mut looked, mut fit) = (0, 0);
-        for (at, al) in heap.allocations().take(LOOKED_AT) {
-            looked += 1;
-            fit += usize::from(roots::usable_end(image, at, at + al.size).is_some());
+        let mut known = KnownHeap::but_for_free(heap);
+        let glibcs = known.is_glibcs(image);
+        if !glibcs {
+            known.free = heap.free_ranges().collect();
         }
-        let glibcs = fit * 2 > looked;
-        let mut then = HeapThen {
-            glibcs,
-            known: (!heap.all_known()).then(|| heap.known_ranges().collect()),
-            free: if glibcs { Vec::new() } else { heap.free_ranges().collect() },
-            complete: heap.all_known() || heap.last_walk.is_some_and(|w| w.skipped == 0 && w.unguarded == 0),
-            ..HeapThen::default()
-        };
-        then.blocks.reserve_exact(heap.len());
-        then.stacks.reserve_exact(heap.len());
-        for (at, al) in heap.allocations() {
-            then.blocks.push((at, at + al.size));
-            then.stacks.push((al.stack, heap.forked_with(al)));
-        }
-        then
+        let mut stacks = Vec::new();
+        stacks.reserve_exact(heap.len());
+        stacks.extend(heap.allocations().map(|(_, al)| (al.stack, heap.forked_with(al))));
+        let complete = heap.all_known() || heap.last_walk.is_some_and(|w| w.skipped == 0 && w.unguarded == 0);
+        HeapThen { heap: known, stacks, glibcs, complete }
     }
 }
 
 /// Looks through `image` for the blocks of `heap` that nothing points at.
 pub fn find(image: &MemoryImage, heap: &HeapThen) -> Leaks {
-    let reached = reachable(image, heap);
+    let reached = reachable(image, &[], &heap.heap, heap.glibcs).blocks;
     let mut out = Leaks { complete: heap.complete, ..Leaks::default() };
     let mut by_stack: FastMap<StackId, Held> = FastMap::default();
-    for ((&(start, end), &(stack, inherited)), reached) in heap.blocks.iter().zip(&heap.stacks).zip(reached) {
+    for ((&(start, end), &(stack, inherited)), reached) in heap.heap.blocks.iter().zip(&heap.stacks).zip(reached) {
         out.live.add(end - start);
         if !reached && inherited {
             out.inherited.add(end - start);
@@ -251,26 +282,56 @@ pub fn find(image: &MemoryImage, heap: &HeapThen) -> Leaks {
     out
 }
 
+/// Looks through `image` for the blocks of `heap` that the program can still
+/// reach. `elsewhere` are the words of its other memory that point into the
+/// memory copied: none of that was copied, as it holds none of the blocks.
+pub fn reach(image: &MemoryImage, elsewhere: &[u64], heap: &KnownHeap) -> Reachability {
+    let reached = reachable(image, elsewhere, heap, heap.is_glibcs(image));
+    let blocks = heap.blocks.iter().zip(&reached.blocks);
+    Reachability {
+        unreachable: blocks.filter(|(_, reached)| !**reached).map(|(b, _)| *b).collect(),
+        blocks: heap.blocks.len(),
+        reachable: reached.blocks.iter().filter(|reached| **reached).count(),
+        root_bytes: reached.root_bytes,
+        block_bytes: reached.block_bytes,
+        ..Reachability::default()
+    }
+}
+
+/// The blocks the program can reach.
+#[derive(Default)]
+struct Reached {
+    /// Of each block, whether it is one.
+    blocks: Vec<bool>,
+    /// Bytes looked at outside the blocks, and in those reached.
+    root_bytes: u64,
+    block_bytes: u64,
+}
+
 /// Which of the blocks of `heap` the program can reach: from the registers,
-/// and from the words outside blocks that `roots` lets count, through the
-/// words of the blocks reached.
-fn reachable(image: &MemoryImage, heap: &HeapThen) -> Vec<bool> {
+/// from the words outside blocks that `roots` lets count, and from the words
+/// `elsewhere`, through the words of the blocks reached. `glibcs` says whether
+/// the blocks are glibc's malloc's.
+fn reachable(image: &MemoryImage, elsewhere: &[u64], heap: &KnownHeap, glibcs: bool) -> Reached {
+    let mut out = Reached::default();
     let mut marks =
         Marks { blocks: &heap.blocks, reached: vec![false; heap.blocks.len()], todo: Vec::new(), span: (0, 0) };
-    let (Some(first), Some(last)) = (heap.blocks.first(), heap.blocks.last()) else { return marks.reached };
+    let (Some(first), Some(last)) = (heap.blocks.first(), heap.blocks.last()) else { return out };
     marks.span = (first.0, last.1.max(last.0 + 1));
-    let arenas = if heap.glibcs { roots::joined(roots::arenas(image)) } else { Vec::new() };
+    let arenas = if glibcs { roots::joined(roots::arenas(image)) } else { Vec::new() };
     // What is not the program's to follow: malloc's own memory between the
     // blocks, where all of them are known; memory freed; unused stacks.
-    let mut out = roots::unused_stacks(image);
-    out.extend_from_slice(&heap.free);
-    match &heap.known {
-        None => out.extend_from_slice(&arenas),
-        Some(known) => out.extend(arenas.iter().flat_map(|&(s, e)| within(known, s, e))),
+    let mut not_its = roots::unused_stacks(image);
+    if !glibcs {
+        not_its.extend_from_slice(&heap.free);
     }
-    let out = roots::joined(out);
+    match &heap.known {
+        None => not_its.extend_from_slice(&arenas),
+        Some(known) => not_its.extend(arenas.iter().flat_map(|&(s, e)| within(known, s, e))),
+    }
+    let not_its = roots::joined(not_its);
     // Where glibc's malloc keeps its records, and lists of chunks in them.
-    let records = match heap.glibcs {
+    let records = match glibcs {
         true => roots::joined(
             image
                 .areas
@@ -285,8 +346,10 @@ fn reachable(image: &MemoryImage, heap: &HeapThen) -> Vec<bool> {
     for t in &image.threads {
         t.registers.iter().for_each(|&w| marks.reach(w));
     }
+    elsewhere.iter().for_each(|&w| marks.reach(w));
     for (start, end) in image.ranges() {
-        for_each_gap(start, end, &heap.blocks, &out, |s, e| {
+        for_each_gap(start, end, &heap.blocks, &not_its, |s, e| {
+            out.root_bytes += e - s;
             let in_records = within(&records, s, e).next().is_some();
             image.for_each_word(s, e, |_, w| {
                 if !(in_records && marks.is_next_chunk(w)) {
@@ -300,12 +363,14 @@ fn reachable(image: &MemoryImage, heap: &HeapThen) -> Vec<bool> {
         // What malloc gave beyond what was asked for is the program's to use
         // too, once it has asked how much that is: up to the next block at
         // most, since the program can have written over what says so.
-        let given = if heap.glibcs { roots::usable_end(image, start, end) } else { None };
+        let given = if glibcs { roots::usable_end(image, start, end) } else { None };
         let next = heap.blocks.get(i + 1).map_or(u64::MAX, |b| b.0);
         let end = given.map_or(end, |g| g.min(next).max(end));
+        out.block_bytes += end - start;
         image.for_each_word(start, end, |_, w| marks.reach(w));
     }
-    marks.reached
+    out.blocks = marks.reached;
+    out
 }
 
 /// The blocks reached so far, and those whose words were not followed yet.
@@ -460,8 +525,8 @@ mod tests {
             self.words.push((at, word));
         }
 
-        /// What leaked, as the model and the copy tell.
-        fn leaks(&self) -> Leaks {
+        /// Its memory, copied.
+        fn image(&self) -> MemoryImage {
             let mut pages: Vec<(u64, u64)> =
                 self.words.iter().map(|(at, _)| (at & !(PAGE_SIZE - 1), (at & !(PAGE_SIZE - 1)) + PAGE_SIZE)).collect();
             pages = roots::joined(pages);
@@ -476,7 +541,13 @@ mod tests {
                     }
                 }
             }
-            let copied = Event::new(self.ts, Source::Agent, Body::ExitScan(Arc::new(ExitScan::copied(image, 7))));
+            image
+        }
+
+        /// What leaked, as the model and the copy tell.
+        fn leaks(&self) -> Leaks {
+            let scan = ExitScan::copied(self.image(), 7);
+            let copied = Event::new(self.ts, Source::Agent, Body::ExitScan(Arc::new(scan)));
             let found = Judge::of(self.model.heap(), &copied).expect("the event carries a copy").run();
             match found.body {
                 Body::ExitScan(scan) => match &scan.outcome {
@@ -520,6 +591,28 @@ mod tests {
         let l = p.leaks();
         assert_eq!((l.leaked, l.live), (Held { bytes: 104, blocks: 3 }, Held { bytes: 604, blocks: 8 }));
         assert!(l.complete);
+    }
+
+    /// A scan that the user asks for goes by the same words. Those in a mapping
+    /// with a block count where no block is: it can be one with memory of the
+    /// program's own. So do those of memory that was not copied.
+    #[test]
+    fn words_beside_a_block_count_in_its_mapping() {
+        const MAPPED: u64 = 0x6000_0000;
+        let mut p = Program::new(true);
+        p.areas.push(Area { start: MAPPED, end: MAPPED + 0x3000, kind: AreaKind::Anonymous });
+        // A page of the program's own, then a block malloc mapped on its own.
+        let mapped = MAPPED + 0x1010;
+        p.write(mapped - 8, 0x2000 | 2);
+        p.apply(Body::Alloc { addr: mapped, size: 0x1f00, stack: 1 });
+        let [by_own, by_block, not_copied, leaked] = [2, 3, 4, 5].map(|stack| p.malloc(24, stack));
+        p.write(MAPPED + 8, mapped);
+        p.write(MAPPED + 16, by_own);
+        p.write(mapped + 0x100, by_block);
+        let r = reach(&p.image(), &[not_copied + 8], &KnownHeap::of(p.model.heap()));
+        assert_eq!((r.unreachable, r.blocks, r.reachable), (vec![(leaked, leaked + 24)], 5, 4));
+        // The scan at the exit copies all there is.
+        assert_eq!(p.leaked(), [(4, 24, 1), (5, 24, 1)]);
     }
 
     /// What malloc keeps between the blocks, and what the program left in

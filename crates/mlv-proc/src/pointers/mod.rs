@@ -9,6 +9,7 @@
 
 use std::sync::Arc;
 
+use mlv_core::leaks::KnownHeap;
 use mlv_core::pointers::{PointerScanner, Pointers, Reachability, SCAN_BUDGET};
 use mlv_core::units::format_size;
 
@@ -97,8 +98,8 @@ impl PointerScanner for ProcessPointers {
         Ok(Pointers { stopped_ns, ..found })
     }
 
-    fn reachability(&self, blocks: &[(u64, u64)]) -> Result<Reachability, String> {
-        let (read, stopped_ns) = self.stopped(Also::default(), |scan| scan.leaks(blocks))?;
-        Ok(Reachability { stopped_ns, ..read.reachability(blocks) })
+    fn reachability(&self, heap: &KnownHeap) -> Result<Reachability, String> {
+        let (read, stopped_ns) = self.stopped(Also::default(), |scan| scan.leaks(&heap.blocks))?;
+        Ok(Reachability { stopped_ns, ..read.reachability(heap) })
     }
 }

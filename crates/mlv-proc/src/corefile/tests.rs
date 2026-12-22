@@ -497,7 +497,7 @@ fn a_pointer_scan_reads_only_what_the_file_has() {
     assert_eq!(at, [Memory(below), Memory(HEAP + 0x88), Memory(THREADS + PAGE + 0x1100)]);
     // Of two blocks, the one those words point at is reached.
     let blocks = [(HEAP + 0x40, HEAP + 0x80), (HEAP + 0x100, HEAP + 0x140)];
-    let found = scanner.reachability(&blocks).unwrap();
+    let found = scanner.reachability(&blocks.to_vec().into()).unwrap();
     assert_eq!(found.unreachable, [blocks[1]]);
     assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
 }

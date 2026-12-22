@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use mlv_core::leaks::KnownHeap;
 use mlv_core::pointers::PointerScanner;
 use mlv_core::search::{ContentSearcher, Hit, LeftOut, Pattern};
 use mlv_proc::corefile::CoreFile;
@@ -143,7 +144,7 @@ fn scans_for_pointers_leave_the_memory_as_it_was() {
     let found = scanner.who_points(p.block, end, 1000).expect("a scan");
     assert!(found.hits.iter().any(|h| h.value == p.block), "{found:x?}");
     assert_eq!((found.late, found.left_out, found.more), (0, LeftOut::default(), false));
-    let r = scanner.reachability(&[(p.block, end)]).expect("a leak scan");
+    let r = scanner.reachability(&KnownHeap::from(vec![(p.block, end)])).expect("a leak scan");
     assert_eq!((r.reachable, r.left_out), (1, LeftOut::default()));
     assert_eq!(p.uses(), before);
     assert!(r.root_bytes < 8 << 20, "{} bytes were read, some of them never touched", r.root_bytes);

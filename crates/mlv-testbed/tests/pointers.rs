@@ -1,8 +1,8 @@
 //! Pointer navigation on a program whose pointers are known: the conservative
-//! leak scan finds exactly the blocks it leaked, a cycle included, and not the
-//! one whose only pointer lies in memory that can no longer be written, and
-//! "who points here" finds the global that holds its list and the node that
-//! points at the next one.
+//! leak scan finds exactly the blocks it leaked, a cycle included, and none of
+//! those whose only pointers lie outside its data and stacks, and "who points
+//! here" finds the global that holds its list and the node that points at the
+//! next one.
 //!
 //! The program is a child of the test, which may stop and read it without
 //! root. Needs gcc; without it the test says it skips and passes.
@@ -10,6 +10,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
+use mlv_core::leaks::KnownHeap;
 use mlv_core::pointers::{Holder, PointerScanner};
 use mlv_core::walk::ChunkState;
 use mlv_proc::pointers::ProcessPointers;
@@ -43,7 +44,7 @@ fn leaks_and_the_pointers_to_a_block_are_found() {
     }
     let leak = hex(&lines[0][1]);
     let cycle = [hex(&lines[1][1]), hex(&lines[1][2])];
-    let kept = hex(&lines[2][1]);
+    let kept: Vec<u64> = lines[2][1..].iter().map(|at| hex(at)).collect();
     let (head, global) = (hex(&lines[3][1]), hex(&lines[3][3]));
 
     // The live blocks, from a walk of the heap.
@@ -57,9 +58,17 @@ fn leaks_and_the_pointers_to_a_block_are_found() {
         .map(|c| (c.block(), c.block() + c.usable()))
         .collect();
     let scanner = ProcessPointers::new(pid);
-    let r = scanner.reachability(&blocks).expect("leak scan");
+    let r = scanner.reachability(&KnownHeap::from(blocks.clone())).expect("leak scan");
     let unreachable: Vec<u64> = r.unreachable.iter().map(|b| b.0).collect();
-    assert!(blocks.iter().any(|b| b.0 == kept), "the walk found the block that read-only memory points to");
+    // What the program keeps is known, the block mapped on its own in one
+    // mapping with the memory that points at it.
+    assert!(kept.iter().all(|k| blocks.iter().any(|b| b.0 == *k)), "{kept:x?}");
+    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
+    let own = maps.lines().any(|l| {
+        let (start, end) = l.split_once(' ').unwrap().0.split_once('-').unwrap();
+        (hex(start)..hex(end)).contains(&kept[0]) && (hex(start)..hex(end)).contains(&(kept[0] - 4096))
+    });
+    assert!(own, "one mapping:\n{maps}");
     eprintln!(
         "{} blocks, {} reachable; unreachable {unreachable:x?}; read {} bytes of roots, {} of blocks; stopped {:.2} ms",
         r.blocks,

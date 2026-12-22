@@ -57,7 +57,7 @@ fn main() -> Result<()> {
     let in_use = walk.chunks.iter().filter(|c| !c.state.is_free());
     let blocks: Vec<(u64, u64)> = in_use.map(|c| (c.block(), c.block() + c.usable())).collect();
     let t0 = Instant::now();
-    match core.pointers().reachability(&blocks) {
+    match core.pointers().reachability(&blocks.into()) {
         Ok(r) => println!(
             "scanned in {:.1} ms: {} of {} blocks unreachable, {} of roots and {} of blocks read",
             t0.elapsed().as_secs_f64() * 1e3,

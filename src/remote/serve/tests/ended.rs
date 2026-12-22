@@ -38,7 +38,7 @@ fn nothing_is_read_once_the_pid_names_another_process() {
         .and_then(|l| u64::from_str_radix(l.split('-').next()?, 16).ok())
         .expect("the stack of sleep");
     let (marks, _stream) = mpsc::sync_channel(16);
-    let p = Process {
+    let p = Arc::new(Process {
         pid,
         pin: Arc::new(ended),
         target: crate::collectors::summary(&target::inspect(pid).unwrap(), false),
@@ -59,10 +59,10 @@ fn nothing_is_read_once_the_pid_names_another_process() {
         foreign: AtomicBool::new(false),
         asked: Mutex::new(Vec::new()),
         forwarder: Mutex::new(None),
-    };
+    });
     let (viewer, mut theirs) = viewer_pair();
     p.handle(&viewer, Request::Read { id: 1, addr: stack, len: 16 });
-    p.handle(&viewer, Request::Reach { id: 2, blocks: vec![(stack, 16)] });
+    p.handle(&viewer, Request::Reach { id: 2 });
     p.handle(&viewer, Request::Search { id: 3, what: Pattern::Bytes(b"sleep".to_vec()), from: 0, limit: 1 });
     let mut replies = std::collections::BTreeMap::new();
     while replies.len() < 3 {
@@ -249,7 +249,7 @@ fn a_process_that_comes_to_run_as_another_user_is_served_no_more() {
         .and_then(|l| u64::from_str_radix(l.split('-').next()?, 16).ok())
         .expect("the stack of python3");
     let (marks, _stream) = mpsc::sync_channel(16);
-    let p = Process {
+    let p = Arc::new(Process {
         pid,
         pin: Arc::new(target::Pin::new(pid).unwrap()),
         target: crate::collectors::summary(&target::inspect(pid).unwrap(), false),
@@ -270,7 +270,7 @@ fn a_process_that_comes_to_run_as_another_user_is_served_no_more() {
         foreign: AtomicBool::new(false),
         asked: Mutex::new(Vec::new()),
         forwarder: Mutex::new(None),
-    };
+    });
     let (viewer, mut theirs) = viewer_pair();
     let mut read = |id| {
         p.handle(&viewer, Request::Read { id, addr: stack, len: 16 });

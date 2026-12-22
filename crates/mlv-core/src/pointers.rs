@@ -9,6 +9,7 @@ use std::time::Duration;
 use mlv_ebpf_common::arch;
 use serde::{Deserialize, Serialize};
 
+use crate::leaks::KnownHeap;
 use crate::search::LeftOut;
 
 /// How long a scan may stop the program, its threads stopped and let go
@@ -70,7 +71,8 @@ pub struct Reachability {
     /// Blocks scanned in all, and of those reachable.
     pub blocks: usize,
     pub reachable: usize,
-    /// Bytes of roots (data, stacks) and of reachable blocks read.
+    /// Bytes looked at for pointers: outside the blocks, and in those
+    /// reachable.
     pub root_bytes: u64,
     pub block_bytes: u64,
     /// Memory that was not searched, and why: a block that only a word there
@@ -87,68 +89,9 @@ pub trait PointerScanner: Send + Sync {
     /// threads, that points into `[start, end)`, at most `limit`.
     fn who_points(&self, start: u64, end: u64, limit: usize) -> Result<Pointers, String>;
 
-    /// Which of `blocks` (live blocks, `[start, end)`, sorted and disjoint)
-    /// can be reached from the program's roots: its writable data, the live
-    /// part of each thread stack and the threads' registers, through
-    /// pointers to anywhere inside a block.
-    fn reachability(&self, blocks: &[(u64, u64)]) -> Result<Reachability, String>;
-}
-
-/// Index of the block of `blocks` (sorted, disjoint `[start, end)`) that
-/// contains `addr`.
-pub fn block_containing(blocks: &[(u64, u64)], addr: u64) -> Option<usize> {
-    let i = blocks.partition_point(|&(s, _)| s <= addr);
-    (i > 0 && addr < blocks[i - 1].1).then(|| i - 1)
-}
-
-/// Marks the blocks reachable from `roots` (words found in root memory and
-/// registers), following the pointers inside each block reached, whose
-/// words `words_of` gives. Returns one flag per block.
-pub fn mark(
-    blocks: &[(u64, u64)],
-    roots: impl IntoIterator<Item = u64>,
-    mut words_of: impl FnMut(usize) -> Vec<u64>,
-) -> Vec<bool> {
-    let mut reached = vec![false; blocks.len()];
-    let (lo, hi) = match (blocks.first(), blocks.last()) {
-        (Some(f), Some(l)) => (f.0, l.1),
-        _ => return reached,
-    };
-    let mut todo = Vec::new();
-    let reach = |w: u64, todo: &mut Vec<usize>, reached: &mut Vec<bool>| {
-        if w >= lo
-            && w < hi
-            && let Some(i) = block_containing(blocks, w)
-            && !reached[i]
-        {
-            reached[i] = true;
-            todo.push(i);
-        }
-    };
-    for w in roots {
-        reach(w, &mut todo, &mut reached);
-    }
-    while let Some(i) = todo.pop() {
-        for w in words_of(i) {
-            reach(w, &mut todo, &mut reached);
-        }
-    }
-    reached
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn marking_follows_pointers_and_leaves_cycles_unreached() {
-        // Block 0 is pointed at by a root and points to block 1 (inside
-        // it); blocks 2 and 3 point at each other only.
-        let blocks = [(0x100, 0x140), (0x200, 0x240), (0x300, 0x340), (0x400, 0x440)];
-        let contents = [vec![0x208u64], vec![], vec![0x400], vec![0x300]];
-        let reached = mark(&blocks, [0x110, 0x999], |i| contents[i].clone());
-        assert_eq!(reached, vec![true, true, false, false]);
-        assert_eq!(block_containing(&blocks, 0x23f), Some(1));
-        assert_eq!(block_containing(&blocks, 0x240), None);
-    }
+    /// Which of the blocks of `heap` the program can reach: from its
+    /// registers, its data, the parts of its stacks in use and whatever other
+    /// memory it wrote, through pointers to anywhere inside a block (see
+    /// `leaks`). A scan made elsewhere goes by what is known of the heap there.
+    fn reachability(&self, heap: &KnownHeap) -> Result<Reachability, String>;
 }

@@ -24,23 +24,11 @@ use serde::{Deserialize, Serialize};
 /// MiB, and a heap walk of millions of chunks some tens.
 const MAX_FRAME: u32 = 256 << 20;
 
-/// The most blocks a leak scan through serve asks about
-/// ([`Request::Reach`]), 32 MiB once decoded: more are refused from their
-/// count, which comes before them, before any is decoded (see
-/// [`read_request`]).
-pub const MAX_REACH_BLOCKS: usize = 2 << 20;
-
-/// Requests larger than this are refused (see [`read_request`]): the
-/// largest a viewer makes is a leak scan of [`MAX_REACH_BLOCKS`] blocks,
-/// at most 20 bytes each, with a few bytes before them.
-pub const MAX_REQUEST: u32 = 20 * MAX_REACH_BLOCKS as u32 + 64;
-
-/// Requests other than a leak scan larger than this are refused: on serve,
-/// a mark's or a copy's label is at most 256 bytes. What a request's body
-/// decodes to may be many times its size, an allocation for every empty
-/// string of a byte, so that only the leak scan's, whose blocks are
-/// bounded, may be large.
-const SMALL_REQUEST: usize = 64 << 10;
+/// Requests larger than this are refused before they are decoded: on serve, a
+/// mark's or a copy's label is at most 256 bytes. What a request's body decodes
+/// to may be many times its size, an allocation for every empty string of a
+/// byte.
+const MAX_REQUEST: u32 = 64 << 10;
 
 /// The longest first frame a collector sends: a [`Hello`] of a few bytes, or
 /// a sentence that says why it takes no viewer. Text read as a frame claims a
@@ -128,7 +116,8 @@ pub struct Process {
 /// model, and the heap's peak there; version 22, the search for contents of
 /// memory; version 23, where events are missing from a damaged recording, as
 /// events and in the model; version 24, the first viewer's go-ahead over a
-/// socket too ([`go_ahead`]), and what a scan for pointers did not search.
+/// socket too ([`go_ahead`]), what a scan for pointers did not search, and leak
+/// scans that go by the blocks the collector knows.
 /// New fields go into [`Process`], which comes after the version is
 /// checked, not into [`Hello`], whose fields an older or newer viewer must
 /// still decode to find the version.
@@ -223,9 +212,9 @@ pub enum Request {
         end: u64,
         limit: u32,
     },
+    /// Look for leaks among the blocks that the collector's model has.
     Reach {
         id: u64,
-        blocks: Vec<(u64, u64)>,
     },
     /// Look for contents in memory, from address `from` on: a step of a search,
     /// which says where the next goes on (see [`mlv_core::search`]).
@@ -342,22 +331,10 @@ fn read_up_to(r: &mut impl Read, len: usize, came: &mut Vec<u8>) -> Result<bool,
     Ok(came.len() == len)
 }
 
-/// Reads a request of a viewer, refused before it is decoded if its frame is
-/// larger than [`MAX_REQUEST`], or than [`SMALL_REQUEST`] for anything but a
-/// leak scan: a request costs serve its frame and what that decodes to, and a
-/// leak scan's blocks decode to about eight times their frame.
+/// Reads a request of a viewer, refused before it is read if its frame is
+/// larger than [`MAX_REQUEST`].
 pub fn read_request(r: &mut impl Read) -> io::Result<ToServer> {
-    let body = read_body(r, MAX_REQUEST)?;
-    match leak_scan_blocks(&body) {
-        Some(n) if n > MAX_REACH_BLOCKS as u64 => {
-            return Err(invalid(format!("a leak scan of {n} blocks: at most {MAX_REACH_BLOCKS}")));
-        }
-        None if body.len() > SMALL_REQUEST => {
-            return Err(invalid(format!("a request of {} bytes that is not a leak scan", body.len())));
-        }
-        _ => {}
-    }
-    decode(&body)
+    decode(&read_body(r, MAX_REQUEST)?)
 }
 
 /// The body of a frame of at most `max` bytes, read from its length on.
@@ -371,41 +348,6 @@ fn read_body(r: &mut impl Read, max: u32) -> io::Result<Vec<u8>> {
     let mut body = vec![0u8; len as usize];
     r.read_exact(&mut body)?;
     Ok(body)
-}
-
-/// How many blocks `body` asks about, if it is a leak scan's, read from
-/// what it starts with, before anything is decoded: postcard's varints of
-/// the variant `ToServer::For`, the pid, the variant `Request::Reach`, the
-/// request's id, then the count of the blocks.
-fn leak_scan_blocks(body: &[u8]) -> Option<u64> {
-    let sample = ToServer::For { pid: 0, request: Request::Reach { id: 0, blocks: Vec::new() } };
-    let sample = postcard::to_stdvec(&sample).ok()?;
-    let sample = &mut sample.as_slice();
-    let (outer, _pid, inner) = (varint(sample)?, varint(sample)?, varint(sample)?);
-    let body = &mut &body[..];
-    if varint(body)? != outer {
-        return None;
-    }
-    varint(body)?; // The pid.
-    if varint(body)? != inner {
-        return None;
-    }
-    varint(body)?; // The request's id.
-    varint(body)
-}
-
-/// The varint `bytes` start with, taken out of them: seven bits a byte,
-/// the low ones first, every byte but the last with its top bit set.
-fn varint(bytes: &mut &[u8]) -> Option<u64> {
-    let mut value = 0u64;
-    for (i, &b) in bytes.iter().enumerate().take(10) {
-        value |= u64::from(b & 0x7f) << (7 * i);
-        if b & 0x80 == 0 {
-            *bytes = &bytes[i + 1..];
-            return Some(value);
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -432,43 +374,18 @@ mod tests {
         assert!(read_frame::<ToViewer>(&mut b).is_err(), "the other end closed");
     }
 
-    /// A request larger than serve takes is refused before it is read or
-    /// decoded: past [`MAX_REQUEST`], or past [`SMALL_REQUEST`] if it is not a
-    /// leak scan, or a leak scan of more than [`MAX_REACH_BLOCKS`] blocks, from
-    /// their count. The largest leak scan of [`MAX_REACH_BLOCKS`] blocks is
-    /// taken.
+    /// A request larger than serve takes is refused by its length alone, before
+    /// it is read or decoded.
     #[test]
-    fn requests_larger_than_serve_takes_are_refused_before_they_are_decoded() {
-        let refused = |frame: Vec<u8>| {
-            let e = read_request(&mut frame.as_slice()).expect_err("taken");
-            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
-            e.to_string()
+    fn requests_larger_than_serve_takes_are_refused_before_they_are_read() {
+        let mark = |label: usize| {
+            let label = "x".repeat(label).into();
+            let mark = Event::new(0, Source::Launcher, Body::Mark { label });
+            encode_frame(&ToServer::For { pid: 1, request: Request::Mark(mark) }).unwrap()
         };
-        // Its length alone, past the most a request may be.
-        refused((MAX_REQUEST + 1).to_le_bytes().to_vec());
-        // A mark of more than a small request, which decodes to as much.
-        let label = "x".repeat(SMALL_REQUEST);
-        let mark = Event::new(0, Source::Launcher, Body::Mark { label: label.into() });
-        let mark = encode_frame(&ToServer::For { pid: 1, request: Request::Mark(mark) }).unwrap();
-        assert!(refused(mark).contains("not a leak scan"));
-        // A leak scan that says it has one block more than serve takes,
-        // with fewer: refused from the count.
-        let mut body =
-            postcard::to_stdvec(&ToServer::For { pid: 1000, request: Request::Reach { id: 300, blocks: vec![] } })
-                .unwrap();
-        body.pop();
-        body.extend(postcard::to_stdvec(&(MAX_REACH_BLOCKS as u64 + 1)).unwrap());
-        body.resize(SMALL_REQUEST + 1, 0);
-        let mut frame = (body.len() as u32).to_le_bytes().to_vec();
-        frame.extend(body);
-        let why = refused(frame);
-        assert_eq!(why, format!("a leak scan of {} blocks: at most {MAX_REACH_BLOCKS}", MAX_REACH_BLOCKS + 1));
-        // The largest the viewer sends is taken.
-        let blocks = vec![(u64::MAX, u64::MAX); MAX_REACH_BLOCKS];
-        let largest = ToServer::For { pid: u32::MAX, request: Request::Reach { id: u64::MAX, blocks } };
-        let frame = encode_frame(&largest).unwrap();
-        assert!(frame.len() - 4 <= MAX_REQUEST as usize, "{} bytes", frame.len());
-        assert_eq!(read_request(&mut frame.as_slice()).unwrap(), largest);
+        assert!(read_request(&mut mark(1000).as_slice()).is_ok());
+        let e = read_request(&mut &mark(MAX_REQUEST as usize)[..4]).expect_err("taken");
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
     }
 
     /// A greeting is read whole and nothing after it. What is none is given

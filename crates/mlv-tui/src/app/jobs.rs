@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
 use mlv_core::contents::{Capture, CaptureRequest, MAX_CAPTURE_BYTES};
+use mlv_core::leaks::KnownHeap;
 use mlv_core::pages::PAGE_SIZE;
 use mlv_core::pointers::{Pointers, Reachability};
 use mlv_core::units::{counted, format_size};
@@ -335,16 +336,19 @@ impl App {
             );
             return;
         };
-        let blocks: Vec<(u64, u64)> = self.live.heap().allocations().map(|(a, al)| (a, a + al.size.max(1))).collect();
+        let heap = match what {
+            FindingsKind::Leaks => KnownHeap::of(self.live.heap()),
+            FindingsKind::WhoPoints { .. } => KnownHeap::default(),
+        };
         if what == FindingsKind::Leaks {
-            if blocks.is_empty() && self.core.is_some() {
+            if heap.blocks.is_empty() && self.core.is_some() {
                 self.set_status(
                     "memlive does not know any blocks: it is still reading the heap, or could not read \
                                  it (see Help)",
                 );
                 return;
             }
-            if blocks.is_empty() {
+            if heap.blocks.is_empty() {
                 self.set_status(
                     "memlive does not know any live blocks. A leak scan needs traced allocations or a \
                                  heap walk (W)",
@@ -362,7 +366,7 @@ impl App {
         let spawned = std::thread::Builder::new().name("mlv-pointers".into()).spawn(move || {
             let result = match what {
                 FindingsKind::WhoPoints { start, end } => scanner.who_points(start, end, 1000).map(Found::Pointers),
-                FindingsKind::Leaks => scanner.reachability(&blocks).map(Found::Leaks),
+                FindingsKind::Leaks => scanner.reachability(&heap).map(Found::Leaks),
             };
             let _ = tx.send(result);
         });

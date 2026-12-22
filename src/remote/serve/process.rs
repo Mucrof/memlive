@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use mlv_core::contents::CaptureRequest;
 use mlv_core::focus::Focus;
-use mlv_core::leaks::Judge;
+use mlv_core::leaks::{Judge, KnownHeap};
 use mlv_core::memory::MemoryReader;
 use mlv_core::pointers::PointerScanner;
 use mlv_core::search::ContentSearcher;
@@ -221,7 +221,7 @@ impl Process {
     /// process that has ended: by its pid, it would be asked of the process
     /// that has the pid next; nor of one that runs as another user now, which
     /// its own user may not read.
-    pub(super) fn handle(&self, viewer: &Arc<Viewer>, request: Request) {
+    pub(super) fn handle(self: &Arc<Process>, viewer: &Arc<Viewer>, request: Request) {
         let handles = lock(&self.handles);
         let unserved = lost(&self.pin);
         let Some(h) = handles.as_ref().filter(|_| unserved.is_none()) else {
@@ -341,12 +341,12 @@ impl Process {
                     not_made: Box::new(move |why| ToViewer::Reply { id, reply: Reply::Pointers(Err(why.into())) }),
                 });
             }
-            Request::Reach { id, blocks } => {
-                let (pin, pointers) = (self.pin.clone(), h.pointers.clone());
+            Request::Reach { id } => {
+                let (process, pointers) = (self.clone(), h.pointers.clone());
                 viewer.scan(Scan {
                     make: Box::new(move || {
-                        let reach = scanned(&pin, || match &pointers {
-                            Some(p) => p.reachability(&blocks),
+                        let reach = scanned(&process.pin, || match &pointers {
+                            Some(p) => p.reachability(&KnownHeap::of(lock(&process.stream).model.heap())),
                             None => Err("memlive serve cannot stop this program".into()),
                         });
                         ToViewer::Reply { id, reply: Reply::Reach(reach) }

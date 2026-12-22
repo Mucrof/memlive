@@ -3,35 +3,38 @@
 //!
 //! The memory scanned is all that the program can have written (see
 //! `written`): its data and zero-initialized data, the heap, thread stacks,
-//! anonymous memory. Of a thread stack only the part in use counts as a root,
-//! from the thread's stack pointer up (with the 128 bytes below it that
-//! functions may use without moving it); below lies stale data of returned
-//! calls. The rings of memlive's own preload agent are left out: they hold the
-//! addresses of blocks the program allocated, and would keep every block
-//! reachable.
+//! anonymous memory. The rings of memlive's own preload agent are left out:
+//! they hold the addresses of blocks the program allocated, and would keep
+//! every block reachable.
 //!
 //! A program that runs waits meanwhile, so a scan of it has a deadline. What
 //! the search for pointers into a range found by then is true, if not all
 //! there is. A leak scan needs all of the memory: from a part of it, blocks
 //! that the rest points at would look leaked.
+//!
+//! Which words of the memory keep a block from counting as leaked is not for
+//! this module to say (see `mlv_core::leaks`). It copies the memory that takes
+//! more than one look, and of the rest hands on the words that may point at
+//! blocks.
 
 use std::ops::ControlFlow;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use mlv_core::leaks::image::{MemoryImage, cut};
-use mlv_core::pointers::{Holder, PointerHit, Pointers, Reachability, block_containing, mark};
+use mlv_core::leaks::image::{Area, AreaKind, MemoryImage, cut};
+use mlv_core::leaks::{KnownHeap, reach};
+use mlv_core::pointers::{Holder, PointerHit, Pointers, Reachability};
 use mlv_core::search::LeftOut;
 use mlv_core::units::format_size;
 
 use crate::exit_copy::MAX_COPY_BYTES;
 use crate::stop::StoppedThread;
-use crate::written::{Bytes, PART, Progress, Written, enough_memory_for, fill, share};
+use crate::written::{Bytes, PART, Progress, Written, enough_memory_for, fill, share, thread};
 
-/// Below the stack pointer, functions may use this much without moving it
-/// (the red zone of the x86-64 System V ABI).
-const RED_ZONE: u64 = 128;
+/// A mapping without blocks is copied for a leak scan up to this much of it in
+/// RAM: more than malloc's own records, or a thread's stack, take as a rule.
+const SMALL_AREA: u64 = 16 << 20;
 
 /// What a scan goes through.
 pub(crate) struct Scan<'a> {
@@ -93,30 +96,24 @@ impl Scan<'_> {
         }
     }
 
-    /// Reads the roots, and the memory that holds `blocks` (`[start, end)`,
-    /// sorted and disjoint). What is made of them ([`LeakScan::reachability`])
-    /// reads nothing of the program, which may go on by then.
+    /// Reads what a leak scan needs, with `blocks` (`[start, end)`, in address
+    /// order) as those known: they tell where the heap is. What is made of it
+    /// ([`LeakScan::reachability`]) reads nothing of the program, which may go
+    /// on by then.
+    ///
+    /// The mappings that hold blocks are copied, to follow the pointers in the
+    /// blocks that are reached. So is what shows which words the program left
+    /// behind: malloc's records, and the stacks. Of other memory, which can be
+    /// far more than there is room for, every word counts, and those that point
+    /// at none of the mappings with blocks are not kept.
     pub fn leaks(&self, blocks: &[(u64, u64)]) -> Result<LeakScan, NotMade> {
-        let (lo, hi) = match (blocks.first(), blocks.last()) {
-            (Some(f), Some(l)) => (f.0, l.1),
-            _ => return Ok(LeakScan::default()),
-        };
-        // Mappings holding blocks are copied, to follow the pointers inside
-        // reachable blocks; the others are roots.
-        let (mut heap, mut roots) = (Vec::new(), Vec::new());
-        for a in &self.written.areas {
-            let i = blocks.partition_point(|&(_, e)| e <= a.start);
-            let holds_blocks = blocks.get(i).is_some_and(|&(s, _)| s < a.end);
-            let (into, from) = match holds_blocks {
-                true => (&mut heap, a.start),
-                false => (&mut roots, self.in_use_from(a.start, a.end)),
-            };
-            let first = self.written.ranges.partition_point(|r| r.1 <= from);
-            let ranges = self.written.ranges[first..].iter().take_while(|r| r.0 < a.end);
-            into.extend(ranges.map(|&(s, e)| (s.max(from), e.min(a.end))));
-        }
         let size = |ranges: &[(u64, u64)]| ranges.iter().map(|r| r.1 - r.0).sum::<u64>();
-        let (heap_bytes, root_bytes) = (size(&heap), size(&roots));
+        let holds_blocks = |a: &Area| {
+            let first = blocks.partition_point(|b| b.1 <= a.start);
+            blocks.get(first).is_some_and(|b| b.0 < a.end)
+        };
+        let (heap, others): (Vec<&Area>, Vec<&Area>) = self.written.areas.iter().partition(|a| holds_blocks(a));
+        let heap_bytes: u64 = heap.iter().map(|a| size(&self.written.of(a))).sum();
         if heap_bytes > MAX_COPY_BYTES {
             return Err(NotMade::Failed(format!(
                 "its heap has {} in RAM, and memlive can copy {} at most to look for leaks",
@@ -124,49 +121,61 @@ impl Scan<'_> {
                 format_size(MAX_COPY_BYTES)
             )));
         }
-        enough_memory_for(heap_bytes).map_err(NotMade::Failed)?;
-        let progress = Progress::new(heap_bytes + root_bytes, self.deadline);
-        let mut image = MemoryImage::with_room(heap);
+        let mut copied: Vec<(u64, u64)> = heap.iter().flat_map(|a| self.written.of(a)).collect();
+        let (mut copy_bytes, mut read_through) = (heap_bytes, Vec::new());
+        for a in others {
+            let ranges = self.written.of(a);
+            let bytes = size(&ranges);
+            let has_a_stack = || self.threads.iter().any(|t| (a.start..a.end).contains(&t.sp()));
+            let may_have_records = a.kind != AreaKind::Other && (bytes <= SMALL_AREA || has_a_stack());
+            if may_have_records && copy_bytes + bytes <= MAX_COPY_BYTES {
+                copy_bytes += bytes;
+                copied.extend(ranges);
+            } else {
+                read_through.extend(ranges);
+            }
+        }
+        copied.sort_unstable();
+        enough_memory_for(copy_bytes).map_err(NotMade::Failed)?;
+        let root_bytes = size(&read_through);
+        let progress = Progress::new(copy_bytes + root_bytes, self.deadline);
+        let mut image = MemoryImage::with_room(copied);
+        image.areas = self.written.areas.clone();
+        image.guards = self.written.guards.clone();
+        image.threads = self.threads.iter().map(thread).collect();
         let mut unread = fill(&mut image, self.memory, PART, &progress);
-        let words = Mutex::new(self.threads.iter().flat_map(|t| t.regs).collect::<Vec<u64>>());
-        unread += self.read_through(cut(roots, PART as u64).collect(), |part, len| {
+        let span = heap.first().map_or(0, |a| a.start)..heap.last().map_or(0, |a| a.end);
+        let in_heap = |w: u64| {
+            // Most words are far from every block.
+            span.contains(&w) && {
+                let next = heap.partition_point(|a| a.end <= w);
+                heap.get(next).is_some_and(|a| a.start <= w)
+            }
+        };
+        let words = Mutex::new(Vec::new());
+        unread += self.read_through(cut(read_through, PART as u64).collect(), |part, len| {
             let mut here = Vec::new();
             part.for_each(|_, w| {
-                if w >= lo && w < hi {
+                if in_heap(w) {
                     here.push(w);
                 }
             });
+            // Each once: a table can point at the same few blocks all over.
+            here.sort_unstable();
+            here.dedup();
             words.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).append(&mut here);
             progress.read(len)
         });
         if !progress.all_read() {
-            return Err(NotMade::TooSlow(heap_bytes + root_bytes));
+            return Err(NotMade::TooSlow(copy_bytes + root_bytes));
         }
-        Ok(LeakScan {
-            roots: words.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner()),
-            root_bytes,
-            image,
-            left_out: self.left_out(unread),
-        })
+        let words = words.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
+        Ok(LeakScan { image, words, root_bytes, left_out: self.left_out(unread) })
     }
 
     /// What a scan did not look at, of which so many bytes could not be read.
     fn left_out(&self, unreadable: u64) -> LeftOut {
         LeftOut { swapped: self.written.swapped, unreadable, unknown: self.written.unknown }
-    }
-
-    /// From where `[start, end)` counts as roots: of a thread stack the part
-    /// in use, from the stack pointer up. glibc 2.42 and later mark the guard
-    /// pages of thread stacks in place, so the kernel merges stacks that lie
-    /// next to each other into one mapping: then the scan starts at the lowest
-    /// stack pointer in it, and covers every thread's stack and control block
-    /// above (with the unused parts of the higher stacks, which only makes the
-    /// scan more conservative).
-    fn in_use_from(&self, start: u64, end: u64) -> u64 {
-        match self.threads.iter().map(|t| t.sp()).filter(|sp| (start..end).contains(sp)).min() {
-            Some(sp) => (sp.saturating_sub(RED_ZONE) & !7).max(start),
-            None => start,
-        }
     }
 
     /// Reads `parts` of the memory and hands each to `f`, with its size, on
@@ -211,35 +220,23 @@ impl Words<'_> {
 }
 
 /// What a leak scan read of a program while nothing changed it.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct LeakScan {
-    /// The words of the roots that point between the first block and the
-    /// last, and every register.
-    roots: Vec<u64>,
-    root_bytes: u64,
-    /// The mappings that hold blocks.
+    /// The mappings that hold blocks, and those that tell what the program left
+    /// behind.
     image: MemoryImage,
+    /// The words of its other memory that point into the mappings with blocks,
+    /// and the bytes of that memory.
+    words: Vec<u64>,
+    root_bytes: u64,
     left_out: LeftOut,
 }
 
 impl LeakScan {
-    /// Which of `blocks`, those given to [`Scan::leaks`], the roots reach.
-    pub fn reachability(self, blocks: &[(u64, u64)]) -> Reachability {
-        let LeakScan { roots, root_bytes, image, left_out } = self;
-        let mut out = Reachability { blocks: blocks.len(), root_bytes, left_out, ..Reachability::default() };
-        let mut block_bytes = 0u64;
-        let reached = mark(blocks, roots, |i| {
-            let (s, e) = blocks[i];
-            block_bytes += e - s;
-            let mut words = Vec::with_capacity(((e - s) / 8) as usize);
-            image.for_each_word(s, e, |_, w| words.push(w));
-            words
-        });
-        out.block_bytes = block_bytes;
-        out.reachable = reached.iter().filter(|r| **r).count();
-        out.unreachable = blocks.iter().zip(&reached).filter(|(_, r)| !**r).map(|(b, _)| *b).collect();
-        debug_assert!(out.unreachable.iter().all(|b| block_containing(blocks, b.0).is_some()));
-        out
+    /// Which blocks of `heap` the program can still reach.
+    pub fn reachability(self, heap: &KnownHeap) -> Reachability {
+        let found = reach(&self.image, &self.words, heap);
+        Reachability { root_bytes: found.root_bytes + self.root_bytes, left_out: self.left_out, ..found }
     }
 }
 
@@ -332,8 +329,7 @@ mod tests {
             other => panic!("{:?}", other.err()),
         }
         let scan = Scan { deadline: Some(Instant::now() + Duration::from_secs(600)), ..scan };
-        let Ok(copied) = scan.leaks(&blocks) else { panic!("there is time") };
-        let found = copied.reachability(&blocks);
+        let found = scan.leaks(&blocks).expect("there is time").reachability(&blocks.to_vec().into());
         assert_eq!((found.unreachable, found.left_out.swapped), (vec![blocks[1]], 3 * PAGE_SIZE));
     }
 }
