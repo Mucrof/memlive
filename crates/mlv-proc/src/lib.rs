@@ -35,6 +35,7 @@ pub mod segments;
 pub mod sequencer;
 pub mod sharing;
 pub mod stop;
+pub mod stored;
 pub mod target;
 mod written;
 

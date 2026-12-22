@@ -20,6 +20,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use common::{Pipeline, snapshot};
+use mlv_core::ledger::STORED_POINTERS;
 use mlv_core::{Body, Message, Model};
 use mlv_testkit::{Need, built, built_part, skip, skip_part};
 use mlv_trace::agent::{Agent, AgentConfig};
@@ -1493,9 +1494,63 @@ fn calls_through_pointers_in_data_are_traced() {
     let live: Vec<u64> = p.model.heap().allocations().map(|(_, a)| a.size).filter(|&s| s > 1000).collect();
     assert!(live.is_empty(), "blocks whose free was not seen, by size: {live:?}");
     assert!(warned.iter().any(|w| w.starts_with("2 of the program's pointers")), "{warned:#?}");
+    assert!(!warned.iter().any(|w| w.contains(STORED_POINTERS)), "it stored none itself: {warned:#?}");
     drop(rx);
     drop(reader);
     round(&mut stdin, &lines, pid, "after the agent left");
+}
+
+/// Stores malloc and free in 20 objects, as a parser does that is given an
+/// allocator, and says "ready". Then it allocates and frees through them at each
+/// line it reads, and says "done".
+const STORED_CALLER: &str = r#"
+#include <stdio.h>
+#include <stdlib.h>
+typedef struct { void *(*alloc)(size_t); void (*release)(void *); } calls;
+int main(void) {
+    char line[16];
+    calls *objects[20];
+    for (int i = 0; i < 20; i++) {
+        objects[i] = malloc(sizeof(calls));
+        *objects[i] = (calls){malloc, free};
+    }
+    printf("ready\n");
+    fflush(stdout);
+    while (fgets(line, sizeof line, stdin)) {
+        for (int i = 0; i < 20; i++) objects[i]->release(objects[i]->alloc(1000));
+        printf("done\n");
+        fflush(stdout);
+    }
+    return 0;
+}
+"#;
+
+/// The agent does not change pointers that the program stored itself, and does
+/// not see the calls made through them. memlive counts them once, and warns.
+#[test]
+fn pointers_that_the_program_stored_are_counted() {
+    if !able() {
+        return;
+    }
+    let Some(exe) = build("stored_caller", STORED_CALLER) else {
+        return skip(Need::Gcc, "gcc could not build the program");
+    };
+    let (child, mut stdin, lines) = spawn(Command::new(&exe));
+    let pid = child.0.id();
+    assert_eq!(next_line(&lines), "ready");
+    let agent = Agent::inject(pid, &AgentConfig::default()).expect("loading the agent");
+    let (tx, rx) = mlv_core::pipeline();
+    let _reader = agent.start(pid, tx, mlv_proc::clock::monotonic_ns, None).expect("starting the agent reader");
+    let (mut warned, deadline) = (Vec::new(), Instant::now() + Duration::from_secs(20));
+    while warned.is_empty() && Instant::now() < deadline {
+        let Ok(Message::Events(batch)) = rx.recv_timeout(Duration::from_millis(50)) else { continue };
+        warned.extend(batch.iter().filter_map(|e| match &e.body {
+            Body::Warning { text, .. } if text.contains(STORED_POINTERS) => Some(text.to_string()),
+            _ => None,
+        }));
+    }
+    assert!(warned.iter().any(|w| w.starts_with("the program had stored 40 pointers ")), "{warned:#?}");
+    round(&mut stdin, &lines, pid, "with the agent loaded");
 }
 
 /// Enters a new time namespace whose monotonic clock lags the machine's by

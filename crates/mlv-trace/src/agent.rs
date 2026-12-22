@@ -32,6 +32,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use mlv_core::heap::FastMap;
 use mlv_core::leaks::ExitScan;
+use mlv_core::ledger::STORED_POINTERS;
+use mlv_core::units::counted;
 use mlv_core::{Body, Collector, Event, Layer, Layers, Loss, Message, Source};
 use mlv_ebpf_common::agent::{
     ASAN_OPTION, CONFINED_BYTES, DETACHED, ENV, EXIT_READY, FLAG_DROP_WHEN_FULL, FLAG_FOLLOW_FORKS, FLAG_FREE_STACKS,
@@ -42,6 +44,7 @@ use mlv_ebpf_common::{Record, kind};
 use mlv_proc::inject::{Arg, Thread, copy_fd};
 use mlv_proc::limits;
 use mlv_proc::poller::AgentPresence;
+use mlv_proc::stored::{self, Stored};
 
 use crate::grace::Grace;
 use crate::keeper::{Keeper, Places};
@@ -781,6 +784,7 @@ impl Agent {
             warned_absent: false,
             told_absent: false,
             injected: self.injected.is_some(),
+            stored: self.injected.as_ref().and_then(|_| count_stored(pid, stop.clone())),
             warned_exec: false,
             skipped_seen: 0,
             foreign_seen: 0,
@@ -1192,6 +1196,42 @@ fn malloc_library_code(pid: u32, maps: &[mlv_proc::mapped::Mapping]) -> Result<V
         }
     }
     bail!("the dynamic loader's list has no C library")
+}
+
+/// C's functions that allocate and free, which a program can store pointers to.
+const ALLOCATION_FUNCTIONS: [&str; 10] = [
+    "malloc",
+    "calloc",
+    "realloc",
+    "reallocarray",
+    "memalign",
+    "aligned_alloc",
+    "posix_memalign",
+    "valloc",
+    "pvalloc",
+    "free",
+];
+
+/// The addresses of [`ALLOCATION_FUNCTIONS`] in process `pid`: of each, the one
+/// that the dynamic loader finds first (see [`malloc_library_code`]).
+fn allocation_functions(pid: u32) -> Result<Vec<u64>> {
+    let maps = mlv_proc::mapped::read(pid)?;
+    let (mut missing, mut found) = (ALLOCATION_FUNCTIONS.to_vec(), Vec::new());
+    for load in objects(pid, &maps)? {
+        let library = ProgramLibrary::read(pid, load)?;
+        missing.retain(|name| library.symbol(name).inspect(|&at| found.push(at)).is_none());
+        if missing.is_empty() || mlv_proc::mapped::is_libc(load.file_name()) {
+            break;
+        }
+    }
+    Ok(found)
+}
+
+/// Counts the pointers to [`ALLOCATION_FUNCTIONS`] that process `pid` stored
+/// itself, on a thread of its own, until `stop` is set.
+fn count_stored(pid: u32, stop: Arc<AtomicBool>) -> Option<JoinHandle<Stored>> {
+    let count = move || stored::pointers_to(&allocation_functions(pid).unwrap_or_default(), pid, &stop);
+    thread::Builder::new().name("mlv-stored".into()).spawn(count).ok()
 }
 
 /// The dynamic loader's code in process `pid`.
@@ -1750,6 +1790,9 @@ struct Reader {
     /// was found to have executed another without it.
     injected: bool,
     warned_exec: bool,
+    /// Counts the pointers to malloc and the like that the running program had
+    /// stored itself.
+    stored: Option<JoinHandle<Stored>>,
     /// Slots the agent reported it could not redirect, as last
     /// seen: the rise is reported as a loss.
     skipped_seen: u32,
@@ -2865,7 +2908,28 @@ impl Reader {
             self.report_costs(pid);
         }
         self.warn_absent();
+        self.warn_stored();
         self.report_losses();
+    }
+
+    /// Says how many pointers to malloc and the like the program had stored
+    /// itself, once they are counted.
+    fn warn_stored(&mut self) {
+        let Some(count) = self.stored.take_if(|count| count.is_finished()) else { return };
+        let Stored { pointers, all } = count.join().unwrap_or_default();
+        // What was read by the pid is the program's only if that still runs.
+        if pointers == 0 || !self.alive(self.pid) {
+            return;
+        }
+        let text = format!(
+            "the program had stored {}{} to malloc, free or the like before memlive attached. {STORED_POINTERS}, so \
+             blocks can be missing, or be listed although they were freed. To trace those calls as well, attach as \
+             root with --alloc-via uprobes",
+            if all { "" } else { "at least " },
+            counted(pointers, "pointer")
+        );
+        let warning = Event::warning((self.clock)(), Collector::Agent, text);
+        self.procs.get_mut(&self.pid).expect("the target is always followed").held.push(warning);
     }
 
     /// Says that the agent has not started in the program: once that has run for

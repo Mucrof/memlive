@@ -918,8 +918,10 @@ thread stays stopped forever. With `--alloc-via uprobes`, memlive stops no threa
 
 The agent sees the calls that the program makes itself, and those that a library makes through
 a variable, as libxml2 and libuv do. It doesn't see calls through a pointer to `malloc` or
-`free` that the program stored before you attached, for example in an object of a parser. If
-your program does that, use `--alloc-via uprobes`.
+`free` that the program stored before you attached, for example in an object of a parser, or
+in a `shared_ptr` of C++ that ends with `free`. memlive searches the program's memory for such
+pointers, for 2 seconds at most, and warns you if it finds any. As root, `--alloc-via uprobes`
+traces these calls too.
 
 **Programs built with a sanitizer** (`-fsanitize=address`, `leak` or `thread`) have a malloc
 of their own, and AddressSanitizer refuses to run if another library was loaded first. So

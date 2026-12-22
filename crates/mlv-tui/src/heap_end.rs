@@ -17,7 +17,7 @@ use std::sync::Arc;
 use mlv_core::event::signal_name;
 use mlv_core::heap::{StackId, Tally};
 use mlv_core::leaks::{ExitScan, Held, Leaks, Lost, LostFrom, Outcome};
-use mlv_core::ledger::{UNSEEN_CHILDREN, UNSEEN_EXEC};
+use mlv_core::ledger::{STORED_POINTERS, UNSEEN_CHILDREN, UNSEEN_EXEC};
 use mlv_core::text::printable;
 use mlv_core::units::{counted, format_size};
 use mlv_core::{Collector, Gap, Layer, Model};
@@ -98,7 +98,10 @@ impl HeapEnd {
         let total = if untraced.is_some() { heap.total_before_unmaps() } else { *heap.total() };
         // A filter leaves the heap walks out with the blocks that they found.
         let from_before = unknown_from_before(model).filter(|_| kept.is_none());
-        let lossy = model.ledger().in_gap().is_some()
+        // Calls through these are not traced.
+        let stored = model.ledger().warned(Collector::Agent, STORED_POINTERS).is_some();
+        let lossy = stored
+            || model.ledger().in_gap().is_some()
             || model.ledger().layer(Layer::Heap).is_some_and(|state| state.is_marked());
         let known = match kept {
             Some(kept) => Known::Kept(kept),
@@ -181,6 +184,13 @@ impl HeapEnd {
             };
             let stack = stack_line(heap, e.stack, 3);
             end.lines.push(format!("bad frees: {wrong}, {which}at {}: {}, in {stack}", at(e.ts_ns), error_summary(e)));
+        }
+        if stored {
+            end.lines.push(
+                "the program had stored pointers to malloc or free itself, and calls through them were not traced, so \
+                 these numbers may be wrong"
+                    .into(),
+            );
         }
         if let Some(gap) = model.ledger().in_gap() {
             end.lines.push(format!(
@@ -691,6 +701,13 @@ peak: 76.2 KiB live at +3.700s; 13 allocations, 0 frees";
             let doubt = format!("{were} lost, so these numbers may be wrong");
             assert_eq!(after(true, vec![lost], None), (vec![TRACED.to_string(), doubt], false));
         }
+        // Nor does one without the calls through pointers that the program had
+        // stored itself.
+        let text = format!("the program had stored 2 pointers. {STORED_POINTERS}");
+        let stored = Body::Warning { from: Collector::Agent, text: text.into() };
+        let doubt = "the program had stored pointers to malloc or free itself, and calls through them were not traced, \
+                     so these numbers may be wrong";
+        assert_eq!(after(true, vec![stored], None), (vec![TRACED.to_string(), doubt.to_string()], false));
         // Nor does a recording of some of the blocks.
         let recorded = "every recorded block was freed; no leak scan: SIGTERM ended it".to_string();
         assert_eq!(after(false, vec![], Some("blocks of at least 1.0 MiB")), (vec![recorded], false));
