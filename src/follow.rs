@@ -14,7 +14,7 @@ use crate::collectors::{Collectors, summary};
 use crate::family::Family;
 use crate::monotonic_ns;
 use crate::record::{Kept, finish_recording, record_path, start_recording};
-use crate::rewind::RewindSize;
+use crate::rewind::Buffers;
 
 /// Starts sessions for the target's child processes when following them
 /// (`-f`), and stops them once the interface is done. Each child is collected
@@ -29,10 +29,8 @@ pub(super) struct Follower {
     descendants: bool,
     /// The streams of children followed from their fork.
     family: Arc<Family>,
-    /// The limits of the session's rewind buffers and how much each holds:
-    /// a new buffer takes its share of what they leave (see
-    /// [`RewindSize::sharing`]).
-    buffers: Vec<(u64, Arc<mlv_format::recorder::RecordingStats>)>,
+    /// The rewind buffers of the program and its children.
+    buffers: Buffers,
     /// Collectors started in threads of their own come back here.
     started_tx: mpsc::Sender<Started>,
     started_rx: mpsc::Receiver<Started>,
@@ -91,7 +89,7 @@ impl Follower {
         poll: &PollArgs,
         session: &SessionArgs,
         descendants: bool,
-        buffers: Vec<(u64, Arc<mlv_format::recorder::RecordingStats>)>,
+        buffers: Buffers,
         family: Arc<Family>,
         log: Option<mlv_tui::messages::MessageLog>,
     ) -> Self {
@@ -145,7 +143,7 @@ impl Follower {
         if let Some(model) = &inherited {
             app = app.with_model(model.clone());
         }
-        let size = RewindSize::sharing(self.session.rewind_limit, &self.buffers);
+        let size = self.buffers.next(self.session.rewind_limit);
         let (rx, recorder, limit) =
             match start_recording(&target, record.as_ref(), size, collected, &mut app, c.sender(), inherited) {
                 Ok(r) => r,
@@ -154,9 +152,7 @@ impl Follower {
                     return Err(e);
                 }
             };
-        if let (Some(limit), Some(r)) = (limit, &recorder) {
-            self.buffers.push((limit, r.stats()));
-        }
+        self.buffers.add(child, limit, recorder.as_ref());
         if let Some(w) = &c.walker {
             app = app.with_heap_walker(w.requester(), true);
         }
@@ -258,6 +254,7 @@ impl mlv_tui::Follow for Follower {
     }
 
     fn unfollow(&mut self, child: u32) {
+        self.buffers.remove(child);
         if let Some(i) = self.children.iter().position(|c| c.pid == child) {
             let c = self.children.remove(i);
             self.finishing.push(std::thread::spawn(move || c.finish()));

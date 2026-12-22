@@ -24,7 +24,7 @@ use crate::record::{Kept, finish_recording, record_path_for, start_recording};
 use crate::remote::carrier::Carrier;
 use crate::remote::memory::RemoteMemory;
 use crate::remote::{Reached, lock};
-use crate::rewind::RewindSize;
+use crate::rewind::Buffers;
 
 /// Why no answer comes once the connection closed.
 pub(super) const GONE: &str = "memlive serve has ended";
@@ -187,10 +187,8 @@ struct ViewContext {
     record: Option<PathBuf>,
     no_dvr: bool,
     rewind_limit: Option<u64>,
-    /// The limits of the sessions' rewind buffers and how much each holds:
-    /// a new buffer takes its share of what they leave (see
-    /// [`RewindSize::sharing`]).
-    buffers: Vec<(u64, Arc<mlv_format::recorder::RecordingStats>)>,
+    /// The rewind buffers of the sessions.
+    buffers: Buffers,
     /// Each session's recording, by pid, finished when the viewer quits or
     /// when the session is dropped.
     recordings: Vec<SessionRecording>,
@@ -259,12 +257,10 @@ impl ViewContext {
             }
         });
         let record = record_path_for(self.record.as_ref(), self.no_dvr, pid, p.parent);
-        let size = RewindSize::sharing(self.rewind_limit, &self.buffers);
+        let size = self.buffers.next(self.rewind_limit);
         let (rx, recorder, limit) =
             start_recording(&target, record.as_ref(), size, collected, &mut app, marks_tx, model)?;
-        if let (Some(limit), Some(r)) = (limit, &recorder) {
-            self.buffers.push((limit, r.stats()));
-        }
+        self.buffers.add(pid, limit, recorder.as_ref());
         self.recordings.push((pid, recorder, record));
         if p.walker {
             // W only: serve walks within its budget, and the wire has no
@@ -297,6 +293,7 @@ impl ViewContext {
     /// Finishes the recording of `pid`'s session, in the background.
     fn drop_session(&mut self, pid: u32) {
         lock(&self.focuses).retain(|(p, _)| *p != pid);
+        self.buffers.remove(pid);
         if let Some(i) = self.recordings.iter().position(|r| r.0 == pid) {
             let (_, recorder, record) = self.recordings.remove(i);
             self.finishing.push(std::thread::spawn(move || finish_recording(recorder, record)));
@@ -546,7 +543,7 @@ pub fn view(serve: Reached, record: Option<PathBuf>, no_dvr: bool, rewind_limit:
         record,
         no_dvr,
         rewind_limit,
-        buffers: Vec::new(),
+        buffers: Buffers::default(),
         recordings: Vec::new(),
         finishing: Vec::new(),
     };

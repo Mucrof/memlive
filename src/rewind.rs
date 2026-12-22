@@ -5,9 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use mlv_format::RecordingStats;
 pub(super) use mlv_format::output::invoking_user;
+use mlv_format::{Recorder, RecordingStats};
 use mlv_tui::history::{BufferLimit, LimitBy};
+use mlv_tui::sessions::MAX_PROCESSES;
 
 /// Where the temporary rewind recordings go: the runtime directory of the
 /// user memlive works for, a RAM-backed tmpfs of their own on most systems,
@@ -68,6 +69,10 @@ const DEFAULT_MOST: u64 = 1 << 30;
 /// two fifths of RAM is available, when memory is short.
 const RAM_SHARE: u64 = 8;
 
+/// The share of what the buffers of a session of several processes may take
+/// together that each of them is sure of, however many there are.
+const LEAST_SHARE: u64 = 64;
+
 /// How large a rewind buffer may grow, and what of the session it shares.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct RewindSize {
@@ -78,21 +83,38 @@ pub(super) struct RewindSize {
     pub(super) limits: u64,
     /// What those buffers hold now, added up.
     pub(super) held: u64,
-    /// Buffers of other processes may start later in the session (`-f`,
-    /// `view`): this one leaves them half of what is left.
-    pub(super) shared: bool,
+    /// How many more processes the session can come to show, each with a buffer
+    /// that this one leaves some room. None in a session of one process.
+    pub(super) to_come: Option<usize>,
 }
 
-impl RewindSize {
-    /// For a buffer of a session whose other buffers are `buffers`, their
-    /// limits with what each holds, and to whom more may come.
-    pub(super) fn sharing(asked: Option<u64>, buffers: &[(u64, Arc<RecordingStats>)]) -> RewindSize {
+/// The rewind buffers of a session that can show several processes (with `-f`,
+/// and under `view`): of each its process, its limit and what it holds. A new
+/// buffer takes its share of what they leave.
+#[derive(Default)]
+pub(super) struct Buffers(Vec<(u32, u64, Arc<RecordingStats>)>);
+
+impl Buffers {
+    /// The size of the next one.
+    pub(super) fn next(&self, asked: Option<u64>) -> RewindSize {
         RewindSize {
             asked,
-            limits: buffers.iter().map(|(limit, _)| limit).sum(),
-            held: buffers.iter().map(|(_, stats)| stats.bytes.load(Ordering::Relaxed)).sum(),
-            shared: true,
+            limits: self.0.iter().map(|(_, limit, _)| limit).sum(),
+            held: self.0.iter().map(|(.., stats)| stats.bytes.load(Ordering::Relaxed)).sum(),
+            to_come: Some(MAX_PROCESSES.saturating_sub(self.0.len() + 1)),
         }
+    }
+
+    /// Adds that of process `pid`, if it has a limit. A recording that is kept
+    /// has none.
+    pub(super) fn add(&mut self, pid: u32, limit: Option<u64>, recorder: Option<&Recorder>) {
+        self.0.extend(limit.zip(recorder).map(|(limit, recorder)| (pid, limit, recorder.stats())));
+    }
+
+    /// The session no longer shows process `pid`: its buffer goes, and leaves
+    /// its share to others.
+    pub(super) fn remove(&mut self, pid: u32) {
+        self.0.retain(|&(of, ..)| of != pid);
     }
 }
 
@@ -126,18 +148,28 @@ pub(super) fn rewind_limit(path: &Path, owner: u32, size: RewindSize) -> BufferL
 /// where they are kept, and, where that is in RAM, at most `available`, the
 /// memory available, divided by [`RAM_SHARE`]. What the session's other
 /// buffers hold (`size.held`) is part of what `room` and `available` lack
-/// now, and what their limits allow them (`size.limits`) is theirs: this one
-/// takes what is left, or half of it when more may come, so that all of them
-/// together stay within those bounds, however many come.
+/// now, and what their limits allow them (`size.limits`) is theirs.
+///
+/// This one takes what is left. Where more may come, it leaves each of them its
+/// [`LEAST_SHARE`], and of the rest it takes half. So all of them together stay
+/// within those bounds, and the last still has room for some of its past. A
+/// bound can have fallen since the others got their limits, below their sum
+/// even: a new buffer has its least share all the same.
 fn limit_from(size: RewindSize, room: u64, available: Option<u64>) -> BufferLimit {
-    let shared = size.shared;
+    let shared = size.to_come.is_some();
     let by_room = (room + size.held) / 2;
     let (bound, by) = match available.map(|a| (a + size.held) / RAM_SHARE) {
         Some(by_memory) if by_memory < by_room => (by_memory, LimitBy::Memory { shared }),
         _ => (by_room, LimitBy::Room { shared }),
     };
     let left = bound.saturating_sub(size.limits);
-    let share = if shared { left / 2 } else { left };
+    let share = match size.to_come {
+        Some(more) => {
+            let least = bound / LEAST_SHARE;
+            least + left.saturating_sub(least * (more as u64 + 1)) / 2
+        }
+        None => left,
+    };
     let most = size.asked.unwrap_or(DEFAULT_MOST);
     match size.asked {
         _ if share < most => BufferLimit { bytes: share, by },
@@ -243,27 +275,39 @@ mod tests {
         assert_eq!(limit_from(alone(Some(4 << 30)), 800 * M, None), BufferLimit { bytes: 400 * M, by: room(false) });
     }
 
-    /// With `-f` the buffers share one budget, the bounds of a buffer alone:
-    /// each takes half of what the others left of it, so that however many
-    /// children come, all of them together stay within it. What the others
-    /// hold, gone from the room and the memory meanwhile, is counted back.
+    /// With `-f` the buffers share one budget, the bounds of a buffer alone: the
+    /// program's takes the largest part, and each of the others has some, however
+    /// many children come. What the others hold, gone from the room and the
+    /// memory meanwhile, is counted back.
     #[test]
     fn the_buffers_of_followed_children_share_one_budget() {
         // 800M of room and 2G available: the budget is an eighth, 256M.
         let (room, available) = (800 * M, 2048 * M);
-        let mut buffers: Vec<(u64, Arc<RecordingStats>)> = Vec::new();
-        for _ in 0..12 {
-            let size = RewindSize::sharing(None, &buffers);
+        let mut buffers = Buffers::default();
+        let start = |buffers: &mut Buffers, pid: u32| {
+            let size = buffers.next(None);
             let limit = limit_from(size, room - size.held, Some(available - size.held));
             assert_eq!(limit.by, LimitBy::Memory { shared: true });
             // Each fills half of its limit before the next one starts.
             let stats = Arc::new(RecordingStats::default());
             stats.bytes.store(limit.bytes / 2, Ordering::Relaxed);
-            buffers.push((limit.bytes, stats));
+            buffers.0.push((pid, limit.bytes, stats));
+            limit.bytes
+        };
+        let limits: Vec<u64> = (0..MAX_PROCESSES as u32).map(|pid| start(&mut buffers, pid)).collect();
+        assert_eq!(limits[..4], [100 * M, 52 * M, 28 * M, 16 * M]);
+        assert!(limits.iter().all(|&limit| limit >= 4 * M), "{limits:?}");
+        assert!(limits.iter().sum::<u64>() <= 256 * M, "together they outgrew the budget: {limits:?}");
+        // Children come and go for as long as the program runs.
+        for pid in 100..200 {
+            buffers.remove(if pid < 100 + 15 { pid - 99 } else { pid - 15 });
+            assert!(start(&mut buffers, pid) >= 4 * M, "child {pid}");
         }
-        let limits: Vec<u64> = buffers.iter().map(|(limit, _)| *limit).collect();
-        assert_eq!(limits[..3], [128 * M, 64 * M, 32 * M], "the program's buffer leaves half to its children");
-        assert!(limits.iter().sum::<u64>() < 256 * M, "together they outgrew the budget: {limits:?}");
+        assert!(buffers.next(None).limits <= 256 * M);
+        // Memory has become short since: 256M available, of which 32M are for
+        // buffers.
+        let short = limit_from(RewindSize { held: 0, ..buffers.next(None) }, room, Some(256 * M));
+        assert_eq!(short.bytes, M / 2);
         // Without children to come, the program's buffer takes it all.
         let alone = limit_from(RewindSize::default(), room, Some(available));
         assert_eq!(alone, BufferLimit { bytes: 256 * M, by: LimitBy::Memory { shared: false } });

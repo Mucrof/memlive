@@ -955,7 +955,8 @@ the [time keys](#time). Press `$` to return to live. memlive keeps recording all
   most systems) or in the temporary directory. memlive deletes it when it ends.
 - It takes 1 GiB at most (`--rewind-limit`). It also takes no more than half of the free space,
   or an eighth of the available memory if it is in RAM. With `-f` and with `view`, all processes
-  share this limit. When the buffer is full, its oldest part is dropped.
+  share this limit: the program gets the largest part, and each child at least a 64th. When the
+  buffer is full, its oldest part is dropped.
 - The title of the timeline shows how large the buffer is, and whether it is in RAM or on disk.
   The Stats tab also shows its limit, the reason for that limit, and its directory.
 - Press Ctrl+S to save the buffer as a recording. memlive asks for a file name and suggests the

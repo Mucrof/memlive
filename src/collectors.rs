@@ -9,7 +9,6 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use mlv_core::Message;
 use mlv_core::focus::Focus;
-use mlv_format::Recorder;
 use mlv_proc::{Poller, ProcessMemory, ResidencyConfig, ResidencyWatcher, SharedMaps, launch, target};
 use mlv_tui::{App, TargetSummary};
 
@@ -18,7 +17,7 @@ use crate::family::{Family, Feed};
 use crate::follow::Follower;
 use crate::monotonic_ns;
 use crate::record::{finish_recording, record_path, start_recording, stopped_by};
-use crate::rewind::{RewindSize, invoking_user};
+use crate::rewind::{Buffers, RewindSize, invoking_user};
 use crate::signals;
 
 pub(super) fn summary(info: &target::TargetInfo, launched: bool) -> TargetSummary {
@@ -1169,7 +1168,11 @@ pub(super) fn watch_with(
         app = app.with_fork_snapshots(move |child| f.copies(child));
     }
     // Followed children's buffers share the session's room with this one.
-    let size = RewindSize { asked: session.rewind_limit, shared: family.is_some(), ..RewindSize::default() };
+    let mut buffers = Buffers::default();
+    let size = match family {
+        Some(_) => buffers.next(session.rewind_limit),
+        None => RewindSize { asked: session.rewind_limit, ..RewindSize::default() },
+    };
     let (rx, recorder, limit) =
         start_recording(&target, record_path.as_ref(), size, collected, &mut app, c.sender(), None)?;
     if let Some(w) = &c.walker {
@@ -1182,7 +1185,7 @@ pub(super) fn watch_with(
         app = app.with_pointer_scanner(p.clone());
     }
     let mut follower = family.clone().map(|family| {
-        let buffers = limit.zip(recorder.as_ref().map(Recorder::stats)).into_iter().collect();
+        buffers.add(pid, limit, recorder.as_ref());
         Follower::new(poll, session, launched, buffers, family, log.clone())
     });
     // The interface keeps the terminal, saying "stopping…", until the
