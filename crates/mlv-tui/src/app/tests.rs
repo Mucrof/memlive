@@ -947,6 +947,74 @@ fn the_hex_view_goes_where_other_tabs_and_the_maps_keys_go() {
     assert_eq!((app.hex.is_some(), app.grid.cursor), (false, Some(0x50000)));
 }
 
+/// The hex view hides the map, so a key that only changes the map does nothing
+/// there, and says so.
+#[test]
+fn keys_in_the_hex_view_leave_the_hidden_map_as_it_is() {
+    let mut app = app_with(&[(0x10000, 0x12000, "a"), (0x50000, 0x51000, "b")]);
+    app.memory = Some(Box::new(FakeMemory([].into())));
+    fixed_grid(&mut app);
+    app.handle_key(key(KeyCode::Char('x')));
+    let state = |app: &App| {
+        let g = &app.grid;
+        let looks = [g.fit, g.borders, g.bars, g.shading, g.flashes, g.dense, g.hilbert, g.true_scale];
+        let (hex, solo) = (app.hex.as_ref().map(|h| h.cursor), app.solo.is_some());
+        (g.bytes_per_cell, g.cursor, looks, g.landing, app.selection, solo, hex)
+    };
+    let before = state(&app);
+    for c in "v+-0zZsiIFboDu#".chars() {
+        app.clear_status();
+        app.handle_key(key(KeyCode::Char(c)));
+        assert_eq!(app.status(), Some(format!("{c} does nothing here. Press ? for help").as_str()));
+        assert_eq!(state(&app), before, "{c}");
+    }
+    for code in [KeyCode::Home, KeyCode::End] {
+        app.handle_key(key(code));
+        assert_eq!(state(&app), before, "{code:?}");
+    }
+}
+
+/// `B`, `p`, `w` and `X` act on what the selected row of a list stands for, and
+/// not on the cell of the map that the cursor was on. In the hex view they act
+/// on the block under its cursor. Where there is no one place, they say so.
+#[test]
+fn a_key_acts_on_the_selected_row() {
+    let (heap, stack) = ((0x400000, 0x480000), (0x7ff0_0000, 0x7ff2_0000));
+    let mut app = app_with(&[(0x10000, 0x12000, "a"), (heap.0, heap.1, "[heap]"), (stack.0, stack.1, "[stack]")]);
+    app.target.pid = 7;
+    app.memory = Some(Box::new(FakeMemory([].into())));
+    fixed_grid(&mut app);
+    app.apply_live(Event::new(1, Source::ProcPoll, Body::ThreadStart { tid: 7, name: "main".into() }));
+    let agent = |body| Event::new(1, Source::Agent, body);
+    app.apply_live(agent(Body::HeapTraced { from_start: true }));
+    for (id, name) in [(1, "one()"), (2, "several()")] {
+        app.apply_live(agent(Body::StackNames { id, names: vec![name.into()] }));
+    }
+    for (addr, size, stack) in [(0x400010, 64, 1), (0x400100, 100, 2), (0x400200, 100, 2)] {
+        app.apply_live(agent(Body::Alloc { addr, size, stack }));
+    }
+    let mut watched = |keys: &str| {
+        app.watch = None;
+        app.clear_status();
+        for c in keys.chars() {
+            app.handle_key(key(if c == '\n' { KeyCode::Enter } else { KeyCode::Char(c) }));
+        }
+        let place = app.watch.as_ref().map(|w| (w.addr, w.addr + w.len));
+        place.ok_or_else(|| app.status().unwrap_or_default().to_string())
+    };
+    assert_eq!(watched("w"), Ok((0x10000, 0x11000)), "the cell under the cursor");
+    assert_eq!(watched("2jw"), Ok(heap), "the mapping selected");
+    assert_eq!(watched("4w"), Ok(stack), "the stack of the thread selected");
+    let several = "several has 2 blocks. Press Enter to go to the first one on the map, then w";
+    assert_eq!(watched("3w"), Err(several.into()));
+    assert_eq!(watched("3jw"), Ok((0x400010, 0x400050)), "the only block of the site selected");
+    assert_eq!(watched("6w"), Err("w does nothing here. Press ? for help".into()));
+    assert_eq!(watched("7w"), Err("this list is empty".into()), "no arena is known without a heap walk");
+    assert_eq!(watched("1xg400014\nw"), Ok((0x400010, 0x400050)), "the block under the hex cursor");
+    assert_eq!(watched("g10014\nw"), Ok((0x10010, 0x10020)), "the line, where no block is");
+    assert_eq!(watched("2kw"), Ok((0x10000, 0x12000)), "the mapping selected, not the byte in the hex view");
+}
+
 #[test]
 fn focus_follows_the_visible_rows() {
     let mut app = app_with(&[(0x10000, 0x30000, "")]);

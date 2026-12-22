@@ -625,10 +625,11 @@ impl App {
             self.set_status("stopped watching");
             return;
         }
-        let Some(cursor) = self.grid.cursor else { return };
-        let len = self.grid.bytes_per_cell;
-        self.watch = Some(Watch::new(self.view(), cursor, len));
-        self.set_status(format!("watching {cursor:#x} ({}). Playback stops when it changes", format_size(len)));
+        // On the map the cell under the cursor, also at the end of a selection.
+        let cell = self.cursor_cell().filter(|_| self.tab == Tab::Map && self.hex.is_none());
+        let Some((start, end)) = cell.or_else(|| self.place_for('w')) else { return };
+        self.watch = Some(Watch::new(self.view(), start, end - start));
+        self.set_status(format!("watching {start:#x} ({}). Playback stops when it changes", format_size(end - start)));
     }
 
     pub(super) fn tick_playback(&mut self, elapsed: Duration) -> bool {

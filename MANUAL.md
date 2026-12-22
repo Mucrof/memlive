@@ -469,7 +469,9 @@ how far you are behind live.
 | `H` `J` `K` `L`, Shift+arrows | move by 8 bytes or 8 lines |
 | `f` or Enter | follow the pointer under the cursor; Backspace goes back |
 | `g` | go to an address, a function or a variable |
+| `[` `]`, `{` `}` | go to the previous or next mapping or block |
 | `/`, `n` `N` | search for contents or for a block; go to the next or previous match |
+| `B`, `p`, `w` | show the history of the block under the cursor, find what points into it, or watch it. If there is no block, they act on the line |
 | `X` | save the contents on the screen to the recording, at a new mark |
 | `x` or Esc | close the hex view |
 
@@ -504,6 +506,10 @@ mapping.
 | Ctrl+U, Ctrl+W | in a prompt: delete everything, or the last word |
 | Esc | close a prompt or clear a message |
 | `q`, Ctrl+C | quit; this also ends a program that memlive started. In a prompt, Ctrl+C only closes the prompt |
+
+In a list, `B`, `p`, `w` and `X` act on the selected row: on a mapping, on the
+stack of a thread, on an arena, on a result of a scan, or on the block of a site
+that has only one.
 
 `S` saves the screen exactly as you see it, and asks for a file name. A `.svg`
 file is a picture. A `.html` file is a page with the picture and its text, which

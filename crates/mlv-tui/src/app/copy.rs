@@ -16,7 +16,7 @@ use crate::app::{App, BiographyState, BiographyView, Prompt, PromptKind, Tab};
 use crate::clipboard::one_line;
 use crate::corestack::rounds_text;
 use crate::heapview::{self, CellBlock, SitesLine, line_text, site_text};
-use crate::ui::{clip, in_order, start_of, thread_label};
+use crate::ui::{clip, thread_label};
 
 /// The most bytes a processor watches at once: four words of eight, on x86-64
 /// and on most aarch64 ones. gdb watches more than that by running the program
@@ -145,15 +145,7 @@ impl App {
                 }
                 _ => Vec::new(),
             },
-            Tab::Malloc => {
-                let Some(report) = &heap.malloc else { return Vec::new() };
-                let arenas = in_order(report);
-                let arena = match self.malloc.chosen.thing(self.malloc.selected) {
-                    Some(start) => arenas.iter().find(|a| start_of(a) == *start),
-                    None => arenas.get(self.malloc.selected.min(arenas.len().saturating_sub(1))),
-                };
-                arena.map(|a| Offer::address(start_of(a))).into_iter().collect()
-            }
+            Tab::Malloc => self.selected_arena().map(Offer::address).into_iter().collect(),
             Tab::Stats | Tab::Help => Vec::new(),
         }
     }

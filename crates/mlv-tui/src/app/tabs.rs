@@ -50,7 +50,7 @@ impl SortKey {
 }
 
 /// Said where the row that a key acts on stands for nothing any more.
-pub(super) const GONE: &str = "what was selected is gone by now. Select another row";
+const GONE: &str = "what was selected is gone by now. Select another row";
 
 /// An order of a tab's list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -272,6 +272,18 @@ impl App {
             (None, Some(tid)) => threads.get(tid),
             (None, None) => threads.values().nth(self.threads.selected),
         }
+    }
+
+    /// Why no row is selected in the list of the tab shown.
+    pub(super) fn why_nothing(&self) -> &'static str {
+        let chosen = match self.tab {
+            Tab::Mappings => self.mappings.chosen.thing(self.mappings.selected).is_some(),
+            Tab::Sites => self.sites.chosen.thing(self.sites.selected).is_some(),
+            Tab::Threads => self.threads.chosen.thing(self.threads.selected).is_some(),
+            Tab::Malloc => self.malloc.chosen.thing(self.malloc.selected).is_some(),
+            Tab::Map | Tab::Events | Tab::Stats | Tab::Help => false,
+        };
+        if chosen { GONE } else { "this list is empty" }
     }
 
     /// Mappings in the table's current sort order.

@@ -422,6 +422,11 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("Backspace", "Go back to the pointer that you followed."),
         key("g <addr|name>", "Go to an address, a function or a variable."),
         key("/  n  N", "Search for contents (\"text\", x:de ad, =42) or for a block. Matches are black on gray."),
+        key(
+            "B  p  w",
+            "Show the history of the block under the cursor, find what points into it, or watch it. If there is no \
+             block, they act on the line.",
+        ),
         key("X", "Save the contents on the screen to the recording, at a new mark (see X above)."),
         key("x  Esc", "Close the hex view."),
         also(
@@ -439,6 +444,11 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         Line::raw(""),
         section("Mappings, Threads, Events and Help"),
         key("j k PgUp PgDn Home End", "Move or scroll."),
+        key(
+            "B  p  w  X",
+            "Do what they do on the map, for the selected row: a mapping, the stack of a thread, an arena, a result of \
+             a scan, or the block of a site that has only one.",
+        ),
         also("If some columns don't fit on the screen, the border below the table shows them for the selected row."),
         key(
             "f (Events)",

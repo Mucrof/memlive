@@ -169,12 +169,10 @@ impl App {
             self.set_status("memlive saves contents to the recording, but this session has none (--no-dvr)");
             return;
         }
-        let (start, end) = match (self.selected_range().filter(|_| self.hex.is_none()), &self.hex, self.grid.cursor) {
-            (Some(range), _, _) => range,
-            (None, Some(h), _) => (h.top, h.top + h.rows.max(1) * HEX_ROW_BYTES),
-            (None, None, Some(c)) => (c, c.saturating_add(self.grid.bytes_per_cell)),
-            (None, None, None) => return,
-        };
+        // In the hex view, all the lines on the screen.
+        let lines = self.hex.as_ref().filter(|_| self.tab == Tab::Map);
+        let lines = lines.map(|h| (h.top, h.top + h.rows.max(1) * HEX_ROW_BYTES));
+        let Some((start, end)) = lines.or_else(|| self.place_for('X')) else { return };
         let (start, end) = (start - start % PAGE_SIZE, end.next_multiple_of(PAGE_SIZE));
         if self.live.overlapping(start, end).next().is_none() {
             self.set_status(format!("nothing is mapped in {start:#x}-{end:#x}, so there is nothing to save"));
@@ -430,22 +428,11 @@ impl App {
         self.tab = Tab::Events;
     }
 
-    /// `p`: who points at the block under the hex cursor (or its line), or
-    /// into the cursor's cell.
+    /// `p`: who points into the block, the cell or the row that is selected.
     pub(super) fn who_points_here(&mut self) {
-        if let Some((start, end)) = self.selected_range().filter(|_| self.hex.is_none()) {
+        if let Some((start, end)) = self.place_for('p') {
             self.scan_pointers(FindingsKind::WhoPoints { start, end });
-            return;
         }
-        let (start, end) = match (&self.hex, self.grid.cursor) {
-            (Some(hex), _) => match self.view().heap().at(hex.cursor) {
-                Some((a, al)) => (a, a + al.size.max(1)),
-                None => (hex.cursor & !(HEX_ROW_BYTES - 1), (hex.cursor & !(HEX_ROW_BYTES - 1)) + HEX_ROW_BYTES),
-            },
-            (None, Some(cell)) => (cell, cell.saturating_add(self.grid.bytes_per_cell)),
-            (None, None) => return,
-        };
-        self.scan_pointers(FindingsKind::WhoPoints { start, end });
     }
 
     /// Enter on a finding: the map, and the hex view where memory can be
@@ -492,23 +479,12 @@ impl App {
         news
     }
 
-    /// `B`: reads the biography of the cursor's cell from the recording; in
-    /// the hex view, of the block under the hex cursor, or of its line of 16
-    /// bytes if no block is there.
+    /// `B`: reads the biography of the block, the cell or the row that is
+    /// selected from the recording.
     pub(super) fn open_biography(&mut self) {
-        if let Some((start, end)) = self.selected_range().filter(|_| self.hex.is_none()) {
+        if let Some((start, end)) = self.place_for('B') {
             self.open_biography_of(start, end);
-            return;
         }
-        let (start, end) = match (&self.hex, self.grid.cursor) {
-            (Some(hex), _) => match self.view().heap().at(hex.cursor) {
-                Some((a, al)) => (a, a + al.size.max(1)),
-                None => (hex.cursor & !(HEX_ROW_BYTES - 1), (hex.cursor & !(HEX_ROW_BYTES - 1)) + HEX_ROW_BYTES),
-            },
-            (None, Some(cell)) => (cell, cell.saturating_add(self.grid.bytes_per_cell)),
-            (None, None) => return,
-        };
-        self.open_biography_of(start, end);
     }
 
     /// Reads the biography of `[start, end)` from the recording, in a

@@ -53,6 +53,7 @@ mod hex;
 mod jobs;
 mod keys;
 pub(crate) mod mouse;
+mod place;
 mod playback;
 mod save;
 mod screen;

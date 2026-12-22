@@ -6,7 +6,6 @@ use mlv_core::walk::WalkBound;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::app::grid::LineTarget;
-use crate::app::tabs::GONE;
 use crate::app::{App, FindingsKind, InspectorView, Order, Prompt, PromptKind, Tab};
 use crate::eventfilter::EventFilter;
 use crate::heapview::{self, SitesLine, Solo};
@@ -99,7 +98,10 @@ impl App {
             KeyCode::Char('W') => self.request_walk(WalkBound::Budget),
             KeyCode::Char('A') => self.request_walk(WalkBound::Whole),
             KeyCode::Char('X') => self.capture_contents(),
-            KeyCode::Char('B') if self.tab != Tab::Events => self.open_biography(),
+            KeyCode::Char('B') if self.tab == Tab::Events && self.findings.is_none() && self.biography.is_some() => {
+                self.biography = None;
+            }
+            KeyCode::Char('B') => self.open_biography(),
             KeyCode::Char('p') => self.who_points_here(),
             KeyCode::Char('M') => {
                 self.minimap = !self.minimap;
@@ -154,7 +156,7 @@ impl App {
     /// may be the terminal's own.
     fn unbound(&mut self, key: KeyEvent) {
         if let KeyCode::Char(c) = key.code {
-            self.set_status(format!("{c} does nothing here. Press ? for help"));
+            self.set_status(does_nothing(c));
         }
     }
 
@@ -202,6 +204,12 @@ impl App {
     }
 
     fn handle_map_key(&mut self, key: KeyEvent) {
+        // The hex view hides the map: of its keys, only those do something that
+        // go to another place, which the hex view then shows, or open the
+        // inspector over both.
+        if self.hex.is_some() && !matches!(key.code, KeyCode::Char('[' | ']' | '{' | '}' | 'e')) {
+            return self.unbound(key);
+        }
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let step = if shift { BIG_STEP } else { 1 };
         let page = self.grid.rows_visible.saturating_sub(1).max(1) as i64;
@@ -319,7 +327,7 @@ impl App {
             KeyCode::Char('s') => self.sort_by(Order::Mappings(self.mappings.sort.next(self.core.is_some()))),
             KeyCode::Enter => match self.selected_mapping().map(|v| v.start) {
                 Some(start) => self.jump_to(start),
-                None => self.set_status(GONE),
+                None => self.set_status(self.why_nothing()),
             },
             _ if !is_scroll_key(key) => self.unbound(key),
             _ => {
@@ -348,7 +356,7 @@ impl App {
             }
             KeyCode::Char('s') => self.sort_by(Order::Sites(self.sites.sort.next())),
             KeyCode::Right | KeyCode::Char('l') => {
-                let Some(line) = self.selected_site() else { return self.set_status(GONE) };
+                let Some(line) = self.selected_site() else { return self.set_status(self.why_nothing()) };
                 match line {
                     SitesLine::Site(row) if row.stacks == 0 => self.set_status(
                         "memlive counts all blocks of a pool together, so there are no call paths to \
@@ -373,7 +381,7 @@ impl App {
                 }
             }
             KeyCode::Enter => {
-                let Some(line) = self.selected_site() else { return self.set_status(GONE) };
+                let Some(line) = self.selected_site() else { return self.set_status(self.why_nothing()) };
                 let (name, stacks) = match line {
                     SitesLine::Site(row) => (row.name, None),
                     SitesLine::Path { site, path, .. } => (site, Some(path.stacks)),
@@ -419,7 +427,7 @@ impl App {
             self.choose_row(List::Threads, to);
             return;
         }
-        let Some(t) = self.selected_thread() else { return self.set_status(GONE) };
+        let Some(t) = self.selected_thread() else { return self.set_status(self.why_nothing()) };
         // Where the thread is in its stack right now, else its stack.
         let main_stack = || self.view().vmas().find(|v| v.name.as_deref() == Some("[stack]")).map(|v| v.end - 1);
         let stack_top =
@@ -439,20 +447,12 @@ impl App {
             self.prompt = Some(Prompt { kind: PromptKind::EventFilter, input });
             return;
         }
+        let page = self.grid.rows_visible as usize;
         if let Some(view) = self.findings.as_mut() {
-            let last = view.len().saturating_sub(1);
-            let page = self.grid.rows_visible as usize;
-            view.selected = match key.code {
-                KeyCode::Up | KeyCode::Char('k') => view.selected.saturating_sub(1),
-                KeyCode::Down | KeyCode::Char('j') => (view.selected + 1).min(last),
-                KeyCode::PageUp => view.selected.saturating_sub(page),
-                KeyCode::PageDown => (view.selected + page).min(last),
-                KeyCode::Home => 0,
-                KeyCode::End => last,
-                _ => view.selected,
-            };
-            if key.code == KeyCode::Enter {
-                self.show_finding();
+            match key.code {
+                KeyCode::Enter => self.show_finding(),
+                _ if !is_scroll_key(key) => self.unbound(key),
+                _ => view.selected = list_nav(key, view.selected, view.len(), page),
             }
             return;
         }
@@ -460,31 +460,10 @@ impl App {
             let n = self.biography_shown().len();
             let Some(view) = self.biography.as_mut() else { return };
             view.selected = view.selected.min(n.saturating_sub(1));
-            let page = self.grid.rows_visible as usize;
-            let last = n.saturating_sub(1);
-            view.selected = match key.code {
-                KeyCode::Up | KeyCode::Char('k') => view.selected.saturating_sub(1),
-                KeyCode::Down | KeyCode::Char('j') => (view.selected + 1).min(last),
-                KeyCode::PageUp => view.selected.saturating_sub(page),
-                KeyCode::PageDown => (view.selected + page).min(last),
-                KeyCode::Home => 0,
-                KeyCode::End => last,
-                _ => view.selected,
-            };
             match key.code {
                 KeyCode::Enter => self.show_biography_moment(),
-                KeyCode::Char('B') => self.biography = None,
-                _ => {}
-            }
-            return;
-        }
-        if key.code == KeyCode::Char('B') {
-            match self.events.filter.range_with(self.cursor_cell()) {
-                Some((start, end)) => self.open_biography_of(start, end),
-                None => self.set_status(
-                    "B shows the history of a range. First add a range, or `cell`, to the filter \
-                                         (f)",
-                ),
+                _ if !is_scroll_key(key) => self.unbound(key),
+                _ => view.selected = list_nav(key, view.selected, n, page),
             }
             return;
         }
@@ -492,7 +471,6 @@ impl App {
             return self.unbound(key);
         }
         let n = self.events_shown().len();
-        let page = self.grid.rows_visible as usize;
         self.events.scroll = match key.code {
             KeyCode::Up | KeyCode::Char('k') => self.events.scroll + 1,
             KeyCode::Down | KeyCode::Char('j') => self.events.scroll.saturating_sub(1),
@@ -553,6 +531,11 @@ impl App {
             }
         }
     }
+}
+
+/// The answer to a key that does nothing where it was pressed.
+pub(super) fn does_nothing(key: char) -> String {
+    format!("{key} does nothing here. Press ? for help")
 }
 
 /// Whether `key` moves through a list or a text: the arrows, `j` `k`,

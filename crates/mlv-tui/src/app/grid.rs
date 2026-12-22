@@ -889,14 +889,12 @@ impl App {
     /// Jumps to the next (or previous) mapping that starts outside the
     /// cursor's cell, so that the jump is visible even at coarse zoom.
     pub(super) fn jump_vma(&mut self, forward: bool) {
-        let Some(cursor) = self.grid.cursor else { return };
-        let b = self.grid.bytes_per_cell;
-        let target = if forward {
-            self.view().next_vma(cursor.saturating_add(b - 1)).map(|v| v.start)
-        } else {
-            self.view().prev_vma(cursor).map(|v| v.start)
-        };
-        match target {
+        let Some((start, end)) = self.seen_from() else { return };
+        // In the hex view the previous one is not the one that holds the byte.
+        let inside = self.hex.as_ref().and_then(|_| self.view().vma_at(start));
+        let start = inside.map_or(start, |v| v.start);
+        let target = if forward { self.view().next_vma(end - 1) } else { self.view().prev_vma(start) };
+        match target.map(|v| v.start) {
             Some(addr) => self.jump_to(addr),
             None => self.set_status(if forward { "this is the last mapping" } else { "this is the first mapping" }),
         }
@@ -1083,6 +1081,13 @@ impl App {
         self.grid.cursor.map(|c| (c, c.saturating_add(self.grid.bytes_per_cell)))
     }
 
+    /// Where the keys that go to the next or previous thing start from: the
+    /// cursor's cell, or in the hex view the byte under its cursor.
+    fn seen_from(&self) -> Option<(u64, u64)> {
+        let byte = self.hex.as_ref().map(|hex| (hex.cursor, hex.cursor.saturating_add(1)));
+        byte.or_else(|| self.cursor_cell())
+    }
+
     /// `i` and `I` on the map: the next or previous block of the cursor's
     /// cell, whose call stack the inspector shows.
     pub(super) fn pick_block(&mut self, step: i64) {
@@ -1193,9 +1198,8 @@ impl App {
     /// go from the cell to the nearest cell holding a block. The cursor goes
     /// to the block, and the inspector and the status line name it.
     pub(super) fn jump_allocation(&mut self, forward: bool) {
-        let Some(cursor) = self.grid.cursor else { return };
+        let Some((cursor, cell_end)) = self.seen_from() else { return };
         let heap = self.view().heap();
-        let cell_end = cursor.saturating_add(self.grid.bytes_per_cell);
         let shown = (cell_end - cursor <= heapview::BLOCK_LIST_MAX_CELL)
             .then(|| {
                 let blocks = heapview::cell_blocks(heap, cursor, cell_end);
