@@ -1175,24 +1175,18 @@ impl Model {
     /// its own account, among the functions of its frames' sources
     /// innermost first (those inlined at a frame's address before the
     /// frame's own, see [`crate::stacks::FrameName`]): the first that is
-    /// neither in the C library, the
-    /// dynamic loader or memlive's agent (the system call's wrapper, the
-    /// allocator's own mappings, a thread's stack made by `pthread_create`,
-    /// a library mapped by `dlopen`; see [`crate::heap::is_system_library`])
-    /// nor a function that allocates for its caller (by the site rule, see
-    /// [`Model::set_site_rule`]). `None` while the frames have no names
-    /// yet, or when every frame is the C library's: the dynamic loader
-    /// mapping the program's libraries as it starts.
+    /// neither in a library (the system call's wrapper, the allocator's own
+    /// mappings, a thread's stack made by `pthread_create`, a library mapped by
+    /// `dlopen`; see [`crate::site::is_library_file`]) nor another that is no
+    /// site (by the site rule, see [`Model::set_site_rule`]). `None` while the
+    /// frames have no names yet, or when every frame is a library's: the dynamic
+    /// loader mapping the program's libraries as it starts.
     pub fn call_site(&self, stack: StackId) -> Option<SourceRef<'_>> {
         let st = self.heap.stack(stack)?;
-        let rule = self.heap.site_rule();
-        st.lines().find(|l| {
+        st.own_lines().find(|l| {
             let pc = st.frames.get(l.frame).copied().unwrap_or_default();
-            let system = self
-                .vma_at(pc.saturating_sub(1))
-                .and_then(|v| v.name.as_deref())
-                .is_some_and(crate::heap::is_system_library);
-            !system && !crate::heap::is_mapping_call(l.function) && !rule.skips_line(l)
+            let mapped = self.vma_at(pc.saturating_sub(1)).and_then(|v| v.name.as_deref());
+            !mapped.is_some_and(crate::site::is_library_file) && !crate::heap::is_mapping_call(l.function)
         })
     }
 

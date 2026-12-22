@@ -137,6 +137,27 @@ fn clean_env(cmd: &mut Command) {
     }
 }
 
+/// The Rust program `source`, of one file and without crates, built with the
+/// compiler that builds this crate, for this machine only.
+fn build_rust(var: &str, file: &str, flags: &[&str], source: &str, out: &Path) {
+    let skip = |why: &str| unbuilt(var, "platform", &format!("{file}: {why}"));
+    if env::var("HOST").ok() != env::var("TARGET").ok() {
+        return skip("it is built for this machine only");
+    }
+    let path = out.join(file);
+    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let built_it =
+        Command::new(rustc).args(["--edition", "2024"]).args(flags).arg(source).arg("-o").arg(&path).output();
+    match built_it {
+        Ok(o) if o.status.success() => built(var, &path),
+        Ok(o) => {
+            let stderr = String::from_utf8_lossy(&o.stderr);
+            skip(&format!("rustc could not build it: {}", stderr.lines().next().unwrap_or("")))
+        }
+        Err(e) => skip(&format!("rustc could not be run: {e}")),
+    }
+}
+
 /// Rust programs whose global allocator is an allocator crate's, from `rust/`,
 /// a workspace of their own with its own lock file, built by a nested cargo
 /// into this build's output directory. The crates (mimalloc, tikv-jemallocator)
@@ -254,6 +275,24 @@ fn main() {
             cxx: true,
             ..c("MLV_SHARED_NODES", "shared-nodes", &["-O0", "-g", "-fno-omit-frame-pointer"], "cpp/shared_nodes.cpp")
         },
+        // Blocks that the languages' libraries make in many ways: in C with
+        // the names of the symbol tables alone, in C++ through functions that
+        // are not inlined, and through ones that only the debug information
+        // names.
+        c("MLV_LIBRARY_SITES_C", "library-sites-c", &["-O2", "-pthread"], "cpp/library_sites.c"),
+        Program {
+            cxx: true,
+            ..c("MLV_LIBRARY_SITES_CXX", "library-sites-cxx", &["-O0", "-pthread"], "cpp/library_sites.cpp")
+        },
+        Program {
+            cxx: true,
+            ..c(
+                "MLV_LIBRARY_SITES_CXX_INLINED",
+                "library-sites-cxx-inlined",
+                &["-O2", "-g", "-pthread"],
+                "cpp/library_sites.cpp",
+            )
+        },
         // A program that turns against memlive. With frame pointers: the
         // agent is loaded into it at a safe point, which a walk of its frame
         // pointers tells.
@@ -303,6 +342,11 @@ fn main() {
     for p in &programs {
         build(p, &out);
     }
+    // As the ones in C++: without optimization, and with functions inlined.
+    // The first has the debug information, so that each kind of name is there.
+    let sites = "rust/library_sites.rs";
+    build_rust("MLV_LIBRARY_SITES_RUST", "library-sites-rust", &["-g"], sites, &out);
+    build_rust("MLV_LIBRARY_SITES_RUST_INLINED", "library-sites-rust-inlined", &["-O"], sites, &out);
     // Named by their debug files alone.
     strip("MLV_HEAP_WORKERS_STRIPPED", "heap-workers", &out);
     strip("MLV_LINES_STRIPPED", "lines", &out);

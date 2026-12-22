@@ -41,7 +41,7 @@ use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize};
 
 use crate::heap::{FastMap, StackId};
-use crate::site::SiteRule;
+use crate::site::{Fit, SiteRule, site_among};
 use crate::symbols::short_name;
 
 /// The place of a string, a function's name or a file's path, in a table of
@@ -303,6 +303,7 @@ struct StoredStackOut<'a> {
 pub struct StackRef<'a> {
     stack: &'a Stack,
     table: &'a Names,
+    fits: &'a [Box<[Fit]>],
 }
 
 impl Deref for StackRef<'_> {
@@ -344,6 +345,13 @@ impl<'a> StackRef<'a> {
     pub fn lines(&self) -> impl Iterator<Item = SourceRef<'a>> + 'a {
         let table = self.table;
         self.stack.names.iter().enumerate().flat_map(move |(i, &place)| table.source(place, i))
+    }
+
+    /// Those of the functions of [`StackRef::lines`] that are the program's own
+    /// by the heap's rule (see [`SiteRule::skips_line`]).
+    pub fn own_lines(&self) -> impl Iterator<Item = SourceRef<'a>> + 'a {
+        let own = fits_of(self.fits, &self.stack.names).map(|fit| fit == Fit::Program);
+        self.lines().zip(own).filter_map(|(line, own)| own.then_some(line))
     }
 
     /// Each frame's name as the event that named the stack carried it (see
@@ -410,6 +418,9 @@ pub(crate) struct StackTable {
     frames: u64,
     /// The rule that tells each stack's site.
     rule: SiteRule,
+    /// What the rule says of the functions of each source of `names`. Stacks
+    /// share their sources, so each is judged once.
+    fits: Vec<Box<[Fit]>>,
 }
 
 /// The stacks of a table as a keyframe writes them, by id.
@@ -447,38 +458,46 @@ impl<'de> Deserialize<'de> for StackTable {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let stored = StoredTable::deserialize(deserializer)?;
         let names = Names::of_lists(stored.names, stored.sources).map_err(D::Error::custom)?;
-        let rule = SiteRule::default();
-        let mut by_id = FastMap::with_capacity_and_hasher(stored.stacks.len(), Default::default());
-        let mut frames = 0;
+        let mut table = StackTable { names, rule: SiteRule::default(), ..StackTable::default() };
+        table.judge_new_sources();
+        let StackTable { by_id, names, frames, fits, .. } = &mut table;
+        by_id.reserve(stored.stacks.len());
         for (id, st) in stored.stacks {
             if st.names.iter().any(|&place| place as usize >= names.sources.len()) {
                 return Err(D::Error::custom(format!("call stack {id} names a frame outside the table of names")));
             }
-            let mut stack = Stack { frames: st.frames, names: st.names, site_line: None, cut: st.cut };
-            stack.site_line = site_line(&rule, &names, &stack);
-            frames += stack.frames.len() as u64;
-            by_id.insert(id, stack);
+            let site_line = site_among(fits_of(fits, &st.names));
+            *frames += st.frames.len() as u64;
+            by_id.insert(id, Stack { frames: st.frames, names: st.names, site_line, cut: st.cut });
         }
-        Ok(StackTable { by_id, names, frames, rule })
+        Ok(table)
     }
 }
 
-/// The site of `stack` by `rule`, among the functions of its frames' sources
-/// in `names`.
-fn site_line(rule: &SiteRule, names: &Names, stack: &Stack) -> Option<usize> {
-    rule.site_line(stack.names.iter().enumerate().flat_map(|(i, &place)| names.source(place, i)))
+/// What a table's rule says of the functions of a stack whose frames have the
+/// sources `names`, innermost first.
+fn fits_of<'a>(fits: &'a [Box<[Fit]>], names: &'a [SourceId]) -> impl Iterator<Item = Fit> + 'a {
+    names.iter().filter_map(|&place| fits.get(place as usize)).flat_map(|fits| fits.iter().copied())
 }
 
 impl StackTable {
     pub(crate) fn get(&self, id: StackId) -> Option<StackRef<'_>> {
-        let table = &self.names;
-        self.by_id.get(&id).map(|stack| StackRef { stack, table })
+        let (table, fits) = (&self.names, &self.fits[..]);
+        self.by_id.get(&id).map(|stack| StackRef { stack, table, fits })
     }
 
     /// Every stack, by id, in no particular order.
     pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = (StackId, StackRef<'_>)> {
-        let table = &self.names;
-        self.by_id.iter().map(move |(&id, stack)| (id, StackRef { stack, table }))
+        let (table, fits) = (&self.names, &self.fits[..]);
+        self.by_id.iter().map(move |(&id, stack)| (id, StackRef { stack, table, fits }))
+    }
+
+    /// Asks the rule about the sources that came since it was last asked.
+    fn judge_new_sources(&mut self) {
+        for place in self.fits.len()..self.names.sources() {
+            let functions = self.names.source(place as SourceId, 0);
+            self.fits.push(functions.map(|l| self.rule.fit(&l)).collect());
+        }
     }
 
     pub(crate) fn names(&self) -> &Names {
@@ -500,10 +519,11 @@ impl StackTable {
 
     /// Gives stack `id` the names of its frames, innermost first.
     pub(crate) fn name(&mut self, id: StackId, names: &[FrameName]) {
-        let StackTable { by_id, names: table, rule, .. } = self;
-        let st = by_id.entry(id).or_default();
-        st.names = names.iter().map(|name| table.place_source(name)).collect();
-        st.site_line = site_line(rule, table, st);
+        let names: Vec<SourceId> = names.iter().map(|name| self.names.place_source(name)).collect();
+        self.judge_new_sources();
+        let st = self.by_id.entry(id).or_default();
+        st.site_line = site_among(fits_of(&self.fits, &names));
+        st.names = names;
     }
 
     pub(crate) fn rule(&self) -> &SiteRule {
@@ -514,9 +534,10 @@ impl StackTable {
     /// stacks named already.
     pub(crate) fn set_rule(&mut self, rule: SiteRule) {
         self.rule = rule;
-        let StackTable { by_id, names, rule, .. } = self;
-        for st in by_id.values_mut() {
-            st.site_line = site_line(rule, names, st);
+        self.fits.clear();
+        self.judge_new_sources();
+        for st in self.by_id.values_mut() {
+            st.site_line = site_among(fits_of(&self.fits, &st.names));
         }
     }
 }
@@ -601,6 +622,7 @@ mod tests {
         let st = table.get(1).unwrap();
         assert_eq!((st.name(0).map(|n| &**n), st.name(1).map(|n| &**n)), (Some("build()"), Some("main")));
         let site = st.site_line().unwrap();
+        assert_eq!(st.own_lines().map(|l| &**l.function).collect::<Vec<_>>(), ["make_node(int)", "build()", "main"]);
         assert_eq!((&**site.function, site.file.map(|f| &**f), site.line), ("make_node(int)", Some("/src/node.h"), 12));
         assert!(site.inlined);
         assert_eq!((st.site(), st.site_frame(), st.site_line), (Some("make_node(int)"), Some(0), Some(2)));

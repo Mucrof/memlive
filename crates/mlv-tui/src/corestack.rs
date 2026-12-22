@@ -17,7 +17,6 @@
 use std::ops::Range;
 
 use mlv_core::heap::is_system_library;
-use mlv_core::site::is_library_source;
 use mlv_core::stacks::SourceRef;
 
 use crate::app::App;
@@ -216,13 +215,10 @@ impl App {
         let ip = t.walked.get().and_then(|stack| Some(stack.frames.get(row.frame)?.ip));
         let path = ip.and_then(|ip| self.view().vma_at(ip)?.name.as_deref()).unwrap_or_default();
         let file = path.rsplit('/').next().unwrap_or(path);
-        let rule = self.view().site_rule();
-        let compiled_in =
-            |f: SourceRef<'_>| rule.skips(f.function) || f.file.is_some_and(|file| is_library_source(file));
         is_system_library(path)
             || path == "[vdso]"
             || CPP_LIBRARIES.iter().any(|name| file.starts_with(name))
-            || row.function.is_some_and(compiled_in)
+            || row.function.is_some_and(|f| self.view().site_rule().skips_line(&f))
     }
 
     /// The row of the first function of the program's own code: past those of

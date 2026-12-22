@@ -693,7 +693,9 @@ pub struct TimelineSummary {
 /// - 2: the site series.
 /// - 3: the prefixes the site rule added (`--site-skip`), which named the
 ///   site series, before the timeline.
-const SUMMARY_VERSION: u32 = 3;
+/// - 4: the rule itself, which gives a stack another site than before where it
+///   knows more functions of libraries, or fewer.
+const SUMMARY_VERSION: u32 = 4;
 
 /// A summary as stored: the prefixes the site rule added, then the
 /// timeline.
@@ -994,7 +996,7 @@ mod tests {
         let form = mlv_testkit::form::Form::default();
         let _: StoredOwned = form.read("summary", &mut postcard::Deserializer::from_bytes(&raw)).unwrap();
         assert_eq!(form.unseen(), [""; 0]);
-        let of_version_3 = "\
+        let of_version_4 = "\
 summary: StoredOwned
 
 struct Extremes
@@ -1032,7 +1034,7 @@ struct Timeline
   end: u64
   origin: option u64
 ";
-        assert_eq!((SUMMARY_VERSION, form.text().as_str()), (3, of_version_3));
+        assert_eq!((SUMMARY_VERSION, form.text().as_str()), (4, of_version_4));
     }
 
     /// A summary is used only if it decodes within what reading it may

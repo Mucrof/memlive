@@ -165,33 +165,132 @@ pub fn bare_name(demangled: &str) -> String {
     out
 }
 
+/// What the name of a demangled function is made of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Parts<'a> {
+    /// The name from where its qualified name starts, whole to its end.
+    pub from_name: &'a str,
+    /// The qualified name alone: `std::operator+<char>`.
+    pub name: &'a str,
+    /// A parameter list follows it, as every C++ function's name has it that
+    /// was demangled whole. Rust's and C's have none.
+    pub parameters: bool,
+}
+
+/// The parts of `demangled` (see [`qualified_name`]).
+pub(crate) fn parts(demangled: &str) -> Parts<'_> {
+    let (mut start, mut at) = (0, 0);
+    while let Some(c) = demangled[at..].chars().next() {
+        if let Some(end) = after_operator(demangled, at) {
+            at = end;
+            continue;
+        }
+        match c {
+            '<' | '{' | '[' => at = after_bracket(demangled, at),
+            // The parameter list, or the place of what the function defines:
+            // `main()::Node`, `(anonymous namespace)::grow`. A type written as
+            // `decltype (a+b)` has parentheses too, and a function that returns
+            // a pointer to another begins in one: `void (*handler<int>(int))()`.
+            '(' => {
+                let end = after_bracket(demangled, at);
+                if demangled[at..].starts_with("(*") && start == at {
+                    (start, at) = (at + 2, at + 2);
+                } else if demangled[end..].starts_with("::") || demangled[..at].trim_end().ends_with("decltype") {
+                    at = end;
+                } else {
+                    return Parts { from_name: &demangled[start..], name: &demangled[start..at], parameters: true };
+                }
+            }
+            ' ' => {
+                at += 1;
+                start = at;
+            }
+            _ => at += c.len_utf8(),
+        }
+    }
+    Parts { from_name: &demangled[start..], name: &demangled[start..], parameters: false }
+}
+
+/// Where the bracket that opens at `at` in `text` closes: right after it, or at
+/// the end of a text that does not close it. A `>` closes the innermost bracket
+/// only if that is a `<`: others compare (`(N)>(3)`) or point (`fn() -> u8`).
+pub(crate) fn after_bracket(text: &str, at: usize) -> usize {
+    let mut open = Vec::new();
+    let mut before = ' ';
+    for (i, c) in text[at..].char_indices() {
+        match c {
+            '<' | '(' | '{' | '[' => open.push(c),
+            '>' if before != '-' && open.last() == Some(&'<') => {
+                open.pop();
+            }
+            ')' | '}' | ']' => {
+                let opens = |&o: &char| matches!((o, c), ('(', ')') | ('{', '}') | ('[', ']'));
+                if let Some(i) = open.iter().rposition(opens) {
+                    open.truncate(i);
+                }
+            }
+            _ => {}
+        }
+        if open.is_empty() {
+            return at + i + c.len_utf8();
+        }
+        before = c;
+    }
+    text.len()
+}
+
+/// Where `what` is first in `text` outside all brackets.
+pub(crate) fn find_outside(text: &str, what: &str) -> Option<usize> {
+    let mut at = 0;
+    while let Some(c) = text[at..].chars().next() {
+        if text[at..].starts_with(what) {
+            return Some(at);
+        }
+        at = if "<({[".contains(c) { after_bracket(text, at) } else { at + c.len_utf8() };
+    }
+    None
+}
+
+/// The symbols of C++'s operators, those that begin with another after it.
+const OPERATORS: [&str; 40] = [
+    "()", "[]", "->*", "->", "<=>", "<<=", ">>=", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "++", "--", "+=",
+    "-=", "*=", "/=", "%=", "^=", "&=", "|=", "+", "-", "*", "/", "%", "^", "&", "|", "~", "!", "=", "<", ">", ",",
+    "\"\"",
+];
+
+/// Where the name of the operator that starts at `at` in `demangled` ends, if
+/// one does: `operator new[]`, `operator<<`, `operator unsigned long`. Its
+/// spaces and angles neither end a return type nor open template arguments.
+fn after_operator(demangled: &str, at: usize) -> Option<usize> {
+    let is_of_word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let rest = demangled[at..].strip_prefix("operator")?;
+    if demangled[..at].ends_with(is_of_word) || rest.starts_with(is_of_word) {
+        return None;
+    }
+    let end = |rest: &str| demangled.len() - rest.len();
+    if let Some(rest) = OPERATORS.iter().find_map(|o| rest.strip_prefix(o)) {
+        // A space keeps template arguments, or a literal's suffix, from the symbol.
+        let after = rest.strip_prefix(' ').filter(|r| r.starts_with(|c: char| c == '<' || is_of_word(c)));
+        return Some(end(after.unwrap_or(rest)));
+    }
+    let word = rest.strip_prefix(' ')?;
+    for name in ["new", "delete", "co_await"] {
+        if let Some(rest) = word.strip_prefix(name).filter(|r| !r.starts_with(is_of_word)) {
+            return Some(end(rest.strip_prefix("[]").unwrap_or(rest)));
+        }
+    }
+    // A conversion, to the type that comes before its empty parameters.
+    Some(word.find("()").map_or(demangled.len(), |i| end(word) + i))
+}
+
 /// A demangled function's name from where its qualified name starts. A
 /// function template's name begins with its return type, which is left
 /// out: `void std::vector<int>::_M_realloc_append<int>(int&&)` starts at
-/// `std::vector`. So is the `<` that opens the name of a Rust method of a
-/// trait's implementation: `<alloc::vec::Vec<u8> as Clone>::clone` starts
-/// at `alloc::vec`. Other names come back whole.
+/// `std::vector`. So is the `<` that opens the name of a Rust method:
+/// `<alloc::vec::Vec<u8> as Clone>::clone` starts at `alloc::vec`. Other names
+/// come back whole.
 pub fn qualified_name(demangled: &str) -> &str {
-    // An operator's name holds spaces and angles of its own (`operator
-    // new`, `operator<<`), which neither end a return type nor open
-    // template arguments.
-    let operator = |before: &str| before.trim_end_matches(|c| "<>=!+-*/%^&|~[]".contains(c)).ends_with("operator");
-    let (mut start, mut angle) = (0, 0i32);
-    for (i, c) in demangled.char_indices() {
-        match c {
-            '<' | '>' if angle == 0 && operator(&demangled[..i]) => {}
-            '<' => angle += 1,
-            '>' => angle -= 1,
-            // The parameter list, a lambda's place (`{lambda at main.cpp:12}`),
-            // or a name that begins with a parenthesis
-            // (`(anonymous namespace)::helper`): the qualified name has
-            // started by then.
-            '(' | '{' if angle == 0 => break,
-            ' ' if angle == 0 && !operator(&demangled[..i]) => start = i + 1,
-            _ => {}
-        }
-    }
-    let name = &demangled[start..];
+    let name = parts(demangled).from_name;
     name.strip_prefix('<').unwrap_or(name)
 }
 
@@ -284,6 +383,46 @@ mod tests {
             "0x7f12deadbeef",
         ] {
             assert_eq!(qualified_name(name), name);
+        }
+    }
+
+    /// Where a name ends and its parameters begin, whatever brackets, spaces and
+    /// operators are in it. Names of the odder kinds that compilers and
+    /// demanglers write.
+    #[test]
+    fn a_name_is_told_from_its_return_type_and_parameters() {
+        for (name, qualified) in [
+            ("std::ostream& std::operator<< <char>(std::ostream&, char)", "std::operator<< <char>"),
+            ("Matrix::operator()(int, int) const", "Matrix::operator()"),
+            ("operator new[](unsigned long, std::align_val_t)", "operator new[]"),
+            ("Foo::operator unsigned long() const", "Foo::operator unsigned long"),
+            ("std::literals::operator\"\" s(char const*, unsigned long)", "std::literals::operator\"\" s"),
+            ("std::function<void ()>::operator()() const", "std::function<void ()>::operator()"),
+            (
+                "work()::{lambda()#1}& std::__get<0ul, work()::{lambda()#1}>(int)",
+                "std::__get<0ul, work()::{lambda()#1}>",
+            ),
+            ("main()::Local* std::copy<main()::Local const*>(int)", "std::copy<main()::Local const*>"),
+            ("(anonymous namespace)::pool::allocate(unsigned long)", "(anonymous namespace)::pool::allocate"),
+            ("decltype ((declval<int>)()) add<int>(int, int)", "add<int>"),
+            ("make<((N)>(3))>(int)", "make<((N)>(3))>"),
+            ("void (*handler<int>(int))(char)", "handler<int>"),
+            ("größe::naïve(int)", "größe::naïve"),
+        ] {
+            let Parts { name: of, parameters, .. } = parts(name);
+            assert_eq!((of, parameters), (qualified, true), "{name}");
+        }
+        for name in [
+            "malloc",
+            "operator new",
+            "std::make_shared<Node>",
+            "<app::Node as core::ops::function::FnOnce<fn(u8) -> u64>>::call_once",
+            "main()::Node",
+            // Not whole, as a name made by hand can be.
+            "make<int",
+            "operator<",
+        ] {
+            assert_eq!(parts(name), Parts { from_name: name, name, parameters: false });
         }
     }
 

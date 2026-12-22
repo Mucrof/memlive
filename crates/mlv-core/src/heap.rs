@@ -115,17 +115,29 @@ pub fn is_mapping_call(name: &str) -> bool {
     MAPPING_CALLS.contains(&name)
 }
 
-/// Whether `path` is the C library, the dynamic loader or memlive's own
-/// preload agent (`libmlv_agent.so.<hash>`, or a memory file named
-/// `/memfd:libmlv_agent.so`), whose code makes system calls on behalf of the
-/// program: their frames in a call stack are the means, not the reason. The
-/// internal functions of a stripped C library have no names, so they are
-/// recognized by the file they are in.
+/// Whether `path` is the C library with the libraries that belong to it, the
+/// dynamic loader or memlive's own preload agent (`libmlv_agent.so.<hash>`, or
+/// a memory file named `/memfd:libmlv_agent.so`), whose code makes system calls
+/// on behalf of the program: their frames in a call stack are the means, not the
+/// reason. The internal functions of a stripped C library have no names, so they
+/// are recognized by the file they are in.
 pub fn is_system_library(path: &str) -> bool {
     let file = path.rsplit(['/', ':']).next().unwrap_or(path);
-    ["libc.so", "libc-", "ld-linux", "ld-musl", "ld.so", "libpthread", "libmlv_agent"]
-        .iter()
-        .any(|p| file.starts_with(p))
+    const NAMES: [&str; 12] = [
+        "libc.so",
+        "libc-",
+        "ld-linux",
+        "ld-musl",
+        "ld.so",
+        "ld-2.",
+        "libpthread",
+        "libdl.so",
+        "libdl-2.",
+        "libresolv",
+        "libnss_",
+        "libmlv_agent",
+    ];
+    NAMES.iter().any(|p| file.starts_with(p))
 }
 
 /// A block of one of the program's own pools.

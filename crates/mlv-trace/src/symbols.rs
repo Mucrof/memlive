@@ -9,7 +9,9 @@
 //! line ([`FrameName`]). A frame in a
 //! file the target maps is named from that file, opened here as the very
 //! file mapped, or from its debug file (see [`crate::codefile`]);
-//! blazesym's own reading of the process names the others. The
+//! blazesym's own reading of the process names the others. A frame in a
+//! library whose functions are no allocation sites says so by its functions'
+//! files ([`Library`]). The
 //! names are recorded like any other event, so a recording can be replayed with
 //! names on a machine that does not have the binaries.
 //!
@@ -67,7 +69,8 @@ use blazesym::symbolize::cache::{self, Cache};
 use blazesym::symbolize::source::{Process, Source};
 use blazesym::symbolize::{Input, Symbolized, Symbolizer};
 use mlv_core::heap::StackId;
-use mlv_core::{Body, Collector, Event, FrameName, Layer, Layers, Message, Source as EventSource};
+use mlv_core::site::is_library_file;
+use mlv_core::{Body, Collector, Event, FrameName, Layer, Layers, Message, Source as EventSource, SourceLine};
 use mlv_proc::debugfile::Places;
 use mlv_proc::mapped::{self, Mapping};
 use mlv_proc::target::Pin;
@@ -311,6 +314,50 @@ pub(crate) fn address(a: u64) -> FrameName {
     format!("{a:#x}").into()
 }
 
+/// A library whose functions are no allocation sites, such as the C library
+/// (see `mlv_core::site`). Its functions are told by the file they are in: many
+/// have no name, and the name of others says nothing of whose they are.
+struct Library {
+    path: Arc<str>,
+}
+
+impl Library {
+    /// The library that `m` maps, if it maps one.
+    fn at(m: &Mapping) -> Option<Library> {
+        let path = m.name();
+        let path = path.strip_prefix("/memfd:").unwrap_or(&path);
+        is_library_file(path).then(|| Library { path: path.into() })
+    }
+
+    /// `name`, of a frame in the library, with the library in the file of each
+    /// function: as the place of the source file that the debug information
+    /// names (`libc.so.6/string/strdup.c`), or alone where it names none.
+    fn of(&self, name: &FrameName) -> FrameName {
+        let library = self.path.rsplit('/').next().unwrap_or(&self.path);
+        let in_library = |l: &SourceLine| {
+            let file = l.file.as_ref().map(|file| Arc::from(format!("{library}/{}", downwards(file))));
+            SourceLine { function: l.function.clone(), file: file.or(Some(self.path.clone())), line: l.line }
+        };
+        FrameName::new(name.lines().iter().map(in_library).collect()).unwrap_or_else(|| name.clone())
+    }
+}
+
+/// The path `file` without what leads up in it before its first name: glibc's
+/// debug information names `./string/strdup.c`.
+fn downwards(mut file: &str) -> &str {
+    while let Some(rest) = ["/", "./", "../"].iter().find_map(|up| file.strip_prefix(up)) {
+        file = rest;
+    }
+    file
+}
+
+/// `name`, of a frame of return address `a`, with the library it lies in, if
+/// `maps` have one there.
+fn in_library(maps: &[Mapping], a: u64, name: FrameName) -> FrameName {
+    let library = mapping_at(maps, a.saturating_sub(1)).and_then(Library::at);
+    library.map_or(name.clone(), |library| library.of(&name))
+}
+
 /// blazesym as memlive asks it: for names as the files have them, which
 /// [`demangle`] then makes readable, and from no file but the one it is given.
 pub(crate) fn symbolizer() -> Symbolizer {
@@ -340,6 +387,8 @@ pub(crate) type FileId = ((u32, u32), u64);
 /// offset is named once, and every frame there shares the name.
 struct OpenFile {
     code: CodeFile,
+    /// The library that the file is, if it is one of [`Library`].
+    library: Option<Library>,
     /// How the frames at each offset asked for are named. While the file
     /// is open, no other file can take its identity, so the names hold.
     names: HashMap<u64, Named>,
@@ -359,15 +408,16 @@ enum Named {
 impl OpenFile {
     /// How the frame at `offset` in the file, of return address `a`, is named.
     fn name(&mut self, symbolizer: &Symbolizer, offset: u64, a: u64) -> FrameName {
-        let OpenFile { code, names } = self;
+        let OpenFile { code, library, names } = self;
+        let placed = |name: FrameName| library.as_ref().map_or(name.clone(), |library| library.of(&name));
         let named = names.entry(offset).or_insert_with(|| match code.name(symbolizer, offset) {
-            Some(name) => Named::Function(name),
-            None => Named::Address { at: a, text: address(a) },
+            Some(name) => Named::Function(placed(name)),
+            None => Named::Address { at: a, text: placed(address(a)) },
         });
         match named {
             Named::Function(name) => name.clone(),
             Named::Address { at, text } if *at == a => text.clone(),
-            Named::Address { .. } => address(a),
+            Named::Address { .. } => placed(address(a)),
         }
     }
 }
@@ -389,7 +439,7 @@ impl Files {
             }
             let code = CodeFile::open(file, m.path(), &places(pid));
             self.later.ask(key, &code);
-            self.open.insert(key, OpenFile { code, names: HashMap::new() });
+            self.open.insert(key, OpenFile { code, library: Library::at(m), names: HashMap::new() });
         }
         self.open.get_mut(&key)
     }
@@ -408,7 +458,7 @@ impl Files {
         let arrived = self.later.arrived();
         for &id in &arrived {
             let Some(file) = self.open.get_mut(&id) else { continue };
-            *file = OpenFile { code: file.code.again(), names: HashMap::new() };
+            (file.code, file.names) = (file.code.again(), HashMap::new());
             self.later.ask(id, &file.code);
         }
         self.later.stacks_through(&arrived)
@@ -495,7 +545,7 @@ fn names_elsewhere(
     let picked: Vec<u64> = rest.iter().map(|&i| frames[i]).collect();
     let Ok(found) = reading(|| self::names(symbolizer, src, &picked)) else { return };
     for (i, name) in rest.into_iter().zip(found) {
-        names[i] = Some(name);
+        names[i] = Some(in_library(maps, frames[i], name));
     }
 }
 
@@ -632,7 +682,8 @@ fn run(
                     if by_pid && !program.replaced {
                         names_elsewhere(&symbolizer, &src, &program.maps, frames, &mut n);
                     }
-                    n.into_iter().zip(frames).map(|(n, &a)| n.unwrap_or_else(|| address(a))).collect::<Vec<_>>()
+                    let unnamed = |a| in_library(&program.maps, a, address(a));
+                    n.into_iter().zip(frames).map(|(n, &a)| n.unwrap_or_else(|| unnamed(a))).collect::<Vec<_>>()
                 };
                 let by_pid = !over;
                 let mut named: Vec<Vec<FrameName>> = stacks.iter().map(|(_, frames)| name(frames, by_pid)).collect();
@@ -731,6 +782,49 @@ mod tests {
         }
         files.keep(&[]);
         assert!(files.open.is_empty(), "files kept, with their names, after their mappings went");
+    }
+
+    /// A function in the C library has a file in the library's own, whether or not
+    /// the debug information names its source, and also where nothing names it;
+    /// one of the program's own has none but its source.
+    #[test]
+    fn functions_in_the_c_library_are_told_by_their_files() {
+        let maps = mapped::read(std::process::id()).unwrap();
+        let named = |a: u64| {
+            let mut n = vec![None];
+            names_from_files(&symbolizer(), Some(std::process::id()), &maps, &mut Files::default(), &[a], &mut n);
+            n.remove(0).expect("named")
+        };
+        let file = |name: &FrameName| name.lines().last().and_then(|l| l.file.clone()).unwrap_or_default();
+        // As return addresses: one byte past the start of the function.
+        let strdup = named(libc::strdup as *const () as usize as u64 + 1);
+        assert!(strdup.function().contains("strdup"), "{strdup:?}");
+        let libc = maps.iter().find(|m| m.file_name().starts_with(b"libc.so")).expect("the C library is mapped");
+        let library = String::from_utf8_lossy(libc.file_name()).into_owned();
+        assert!(file(&strdup).split('/').any(|part| part == library), "{strdup:?}");
+        // No function covers the library's ELF header.
+        let header = maps.iter().find(|m| m.path == libc.path && m.offset == 0).expect("the library's header mapped");
+        assert_eq!(*file(&named(header.start + 0x11)), *libc.name());
+        let here = named(functions_in_the_c_library_are_told_by_their_files as fn() as usize as u64 + 1);
+        assert!(!file(&here).contains(&library), "{here:?}");
+    }
+
+    #[test]
+    fn a_library_is_in_the_paths_of_its_functions_files() {
+        let mut m = mapped::read(std::process::id()).unwrap().remove(0);
+        let at = |path: &str| {
+            m.path = path.as_bytes().to_vec();
+            Library::at(&m)
+        };
+        let [libc, agent, other] = ["/usr/lib/libc.so.6", "/memfd:libmlv_agent.so", "/usr/lib/libcurl.so.4"].map(at);
+        let line = |file: Option<&str>| SourceLine { function: "f".into(), file: file.map(Arc::from), line: 7 };
+        let name = FrameName::new(vec![line(Some("./string/strdup.c")), line(Some("../../src/x.c")), line(None)]);
+        let file = |l: &SourceLine| l.file.as_deref().map(str::to_string);
+        let files: Vec<_> = libc.unwrap().of(&name.unwrap()).lines().iter().map(file).collect();
+        let expected = ["libc.so.6/string/strdup.c", "libc.so.6/src/x.c", "/usr/lib/libc.so.6"];
+        assert_eq!(files, expected.map(|f| Some(f.to_string())));
+        assert_eq!(agent.unwrap().of(&address(0x10)).lines()[0].file.as_deref(), Some("libmlv_agent.so"));
+        assert!(other.is_none());
     }
 
     #[test]

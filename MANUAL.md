@@ -1348,28 +1348,31 @@ tells you where it belongs.
 
 ### Allocation sites
 
-The site of a block is the first function in its call stack that is not part of allocating memory:
-not malloc, not `operator new`, not the C++ standard library, and not Rust's `alloc` crate. If your
-program allocates through its own function (such as `xmalloc`, `g_malloc` or `PyMem_Malloc`), every
-block seems to come from that function. With `--site-skip PREFIX`, memlive also skips functions
-whose name starts with PREFIX, so the callers of your function become the sites:
+The site of a block is the first function in its call stack that is your program's own. memlive skips
+malloc, `operator new`, and the functions of the C library and of the C++ and Rust standard libraries,
+because they allocate memory for the code that called them. If your program allocates through its own
+function (such as `xmalloc`, `g_malloc` or `PyMem_Malloc`), every block seems to come from that
+function. With `--site-skip PREFIX`, memlive also skips functions whose name starts with PREFIX, so
+the callers of your function become the sites:
 
 ```
 memlive run --site-skip xmalloc --site-skip xstrdup -- ./prog
 ```
 
 - You can use the option several times. Write the name as the code shows it, without a return type:
-  `--site-skip Arena::` matches `Node* Arena::make<Node>()`, and `alloc::` matches Rust's
-  `<alloc::vec::Vec<u8> as Clone>::clone`.
+  `--site-skip Arena::` matches `Node* Arena::make<Node>()`, and `app::Arena` matches Rust's
+  `<app::Arena as Clone>::clone`.
+- If a program contains the C library itself (it is statically linked), memlive can recognize the
+  library's functions only by their names. A few of them can then still appear as sites.
 - This also applies to the code that made a mapping, in the Mappings tab and the inspector.
 - You can use it with `attach`, `top`, `run`, `view`, `replay` and `export`, and with `record` for
   `--save-on site:` and for the report at the end. With `serve`, use it in the viewer instead.
 - A recording contains the names of the functions, but not this option. Use it again when you replay
   or export the recording. The Help tab lists the prefixes in use.
 
-If the program has debug information, inlined functions can be sites too. The exception is inlined
-code of the standard library, which memlive skips. Two allocations in the same function belong to the
-same site, as in pprof. Press `L` in the Sites tab to split the sites by line (`build tree.cc:57`).
+If the program has debug information, inlined functions can be sites too. Two allocations in the same
+function belong to the same site, as in pprof. Press `L` in the Sites tab to split the sites by line
+(`build tree.cc:57`).
 This changes the Sites tab, its call paths, the map, solo mode and the leak scan. Growth is always
 shown per function. Press `L` again to join the lines. Recordings contain the lines, so this also works
 on a machine without the program.
