@@ -668,6 +668,7 @@ impl Agent {
             pid,
             started: Instant::now(),
             warned_absent: false,
+            told_absent: false,
             injected: self.injected.is_some(),
             warned_exec: false,
             skipped_seen: 0,
@@ -1596,7 +1597,10 @@ struct Reader {
     clock: fn() -> u64,
     pid: u32,
     started: Instant,
+    /// Whether it was said that the agent has not started in the program: while
+    /// that ran, and once it had ended.
     warned_absent: bool,
+    told_absent: bool,
     /// The agent was loaded into the running program, and whether the program
     /// was found to have executed another without it.
     injected: bool,
@@ -2708,23 +2712,30 @@ impl Reader {
         self.report_losses();
     }
 
-    /// Warns, once, if the preload agent has not started in the program
-    /// within its first 3 s.
+    /// Says that the agent has not started in the program: once that has run for
+    /// 3 s, and once it has ended, as a program does whose libraries are not
+    /// found.
     fn warn_absent(&mut self) {
-        let target = self.procs.get(&self.pid).expect("the target is always followed");
-        if !self.warned_absent && self.started.elapsed() >= Duration::from_secs(3) {
-            self.warned_absent = true;
-            let alive = std::path::Path::new(&format!("/proc/{}", self.pid)).exists();
-            if alive && self.shared.header().images.load(Ordering::Relaxed) == 0 {
-                let warning = Message::warning(
-                    (self.clock)(),
-                    Collector::Agent,
-                    "the agent has not started in the program yet. Maybe the program has not used malloc so far, or \
-                     it ignores LD_PRELOAD (as setuid programs do)",
-                );
-                send_waiting(&target.tx, warning, &self.shared, self.clock, &self.stop);
-            }
+        if self.told_absent || self.shared.header().images.load(Ordering::Acquire) > 0 {
+            return;
         }
+        let now = (self.clock)();
+        let warning = |text: &str| Event::warning(now, Collector::Agent, text);
+        let said = if !self.alive(self.pid) {
+            self.told_absent = true;
+            let text = "the agent did not start in the program, so memlive does not know its allocations. Maybe the \
+                        program ended while its libraries were being loaded, or it ignores LD_PRELOAD (as setuid \
+                        programs do)";
+            vec![warning(text), no_scan(now, "the agent did not start in the program")]
+        } else if !self.warned_absent && self.started.elapsed() >= Duration::from_secs(3) {
+            self.warned_absent = true;
+            let text = "the agent has not started in the program yet. Maybe the program is still loading its \
+                        libraries, or it ignores LD_PRELOAD (as setuid programs do)";
+            vec![warning(text)]
+        } else {
+            return;
+        };
+        self.procs.get_mut(&self.pid).expect("the target is always followed").held.extend(said);
     }
 
     /// Reports what the agent's header and the reader keep, rather than the

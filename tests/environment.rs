@@ -1134,6 +1134,31 @@ fn a_file_size_limit_below_the_agents_rings_is_an_error_not_a_crash() {
     assert!(!out.status.success() && text.contains("ulimit -f"), "{text}");
 }
 
+/// A program ends before the agent can start in it if its C library is not
+/// found: memlive says that the agent did not start, and gives that as the
+/// reason why it has no leak scan.
+#[test]
+fn a_program_that_ends_before_the_agent_starts_is_said_so() {
+    let dir = Dir::new("absent");
+    let Some(program) = dir.program("absent", "int main(void) { return 0; }\n") else { return };
+    let mut file = std::fs::read(&program).unwrap();
+    let library = b"libc.so.6\0";
+    let at = file.windows(library.len()).position(|w| w == library).expect("the name of its C library");
+    file[at..at + 4].copy_from_slice(b"gone");
+    std::fs::write(&program, &file).unwrap();
+    let path = dir.join("r.mlvr");
+    let out = Command::new(MEMLIVE)
+        .args(["record", "--alloc-via", "agent", "-o"])
+        .arg(&path)
+        .arg("--")
+        .arg(&program)
+        .output()
+        .unwrap();
+    let (text, absent) = (printed(&out), "the agent did not start in the program");
+    assert!(text.contains(&format!("no leak scan: {absent}")), "{text}");
+    assert!(noted(&replayed(&path), NoteKind::Warning(Collector::Agent), absent), "{text}");
+}
+
 /// The program killed while the agent is loaded into it (as root, with
 /// `record -p`): memlive says the program ended, and its recording opens.
 #[test]
