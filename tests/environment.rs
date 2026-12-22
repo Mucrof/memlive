@@ -1131,7 +1131,7 @@ fn a_file_size_limit_below_the_agents_rings_is_an_error_not_a_crash() {
     let out = cmd.output().unwrap();
     let text = printed(&out);
     assert_eq!(out.status.signal(), None, "memlive ended by a signal: {text}");
-    assert!(!out.status.success() && text.contains("File too large"), "{text}");
+    assert!(!out.status.success() && text.contains("ulimit -f"), "{text}");
 }
 
 /// The program killed while the agent is loaded into it (as root, with

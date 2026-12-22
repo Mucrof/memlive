@@ -175,7 +175,9 @@ static LOADS: AtomicU64 = AtomicU64::new(0);
 
 /// Makes the table: a private mapping of a memory file named after the
 /// agent, so that memlive counts it as its own, not the program's (as it
-/// does the rings). After a fork the child has a copy, which holds for its
+/// does the rings). The kernel would end a program whose limit of the size of
+/// a file is smaller (SIGXFSZ): its table has no file, and counts as the
+/// program's. After a fork the child has a copy, which holds for its
 /// code, the same until it executes another program. Returns whether the
 /// table is there.
 pub(crate) unsafe fn init() -> bool {
@@ -183,7 +185,12 @@ pub(crate) unsafe fn init() -> bool {
         return true;
     }
     let len = ENTRIES * size_of::<Entry>();
-    let fd = libc::syscall(libc::SYS_memfd_create, c"memlive-agent-unwind".as_ptr(), libc::MFD_CLOEXEC) as c_int;
+    let mut limit: libc::rlimit = core::mem::zeroed();
+    let fd = if libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) == 0 && limit.rlim_cur >= len as libc::rlim_t {
+        libc::syscall(libc::SYS_memfd_create, c"memlive-agent-unwind".as_ptr(), libc::MFD_CLOEXEC) as c_int
+    } else {
+        -1
+    };
     let mut table = libc::MAP_FAILED;
     if fd >= 0 {
         if libc::ftruncate(fd, len as libc::off_t) == 0 {

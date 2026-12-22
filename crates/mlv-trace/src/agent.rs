@@ -263,6 +263,18 @@ struct Injected {
     code: mlv_proc::inject::Code,
 }
 
+/// Why one of the agent's memory files could not be made: they are files to the
+/// limit of the size of files too. The larger one takes `len` bytes.
+fn not_made(e: std::io::Error, len: usize) -> anyhow::Error {
+    if e.raw_os_error() != Some(libc::EFBIG) {
+        return e.into();
+    }
+    anyhow::anyhow!(
+        "the size limit for files (ulimit -f) is too low. The agent needs a file in memory of {} MiB",
+        len.div_ceil(1 << 20)
+    )
+}
+
 impl Agent {
     pub fn create(cfg: &AgentConfig) -> Result<Agent> {
         Agent::in_files(cfg, memfd(c"memlive-agent-rings")?, memfd(c"libmlv_agent.so")?)
@@ -287,12 +299,16 @@ impl Agent {
         };
         check_empty_memfd(&rings, "the memory file for the agent's rings")?;
         check_empty_memfd(&library, "the memory file for the agent's library")?;
-        std::fs::File::from(library.try_clone()?).write_all(LIBRARY).context("cannot write the agent library")?;
+        std::fs::File::from(library.try_clone()?)
+            .write_all(LIBRARY)
+            .map_err(|e| not_made(e, layout.total_bytes()))
+            .context("cannot write the agent library")?;
         seal(&library, LIBRARY.len() as u64, "the agent's library")?;
         let len = layout.total_bytes();
         // SAFETY: plain calls on our own descriptor; results are checked.
         if unsafe { libc::ftruncate(rings.as_raw_fd(), len as libc::off_t) } != 0 {
-            return Err(std::io::Error::last_os_error()).context("cannot set the size of the agent's rings");
+            return Err(not_made(std::io::Error::last_os_error(), len))
+                .context("cannot set the size of the agent's rings");
         }
         seal(&rings, len as u64, "the agent's rings")?;
         // SAFETY: a plain call on our own descriptor; the result is checked.

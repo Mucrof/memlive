@@ -355,7 +355,7 @@ fn a_python_program_ends_in_an_exception() {
     assert!(did.errors.ends_with("KeyError: 'b'\n"), "{}", did.errors);
 }
 
-// ----- stacks of the program's own -----------------------------------------------
+// ----- stacks and limits of the program's own ------------------------------------
 
 /// A program that calls a function on a stack that it made, with a guard page on
 /// each side, on its main thread and on another. A few lines of assembly switch
@@ -416,6 +416,44 @@ fn a_program_allocates_on_stacks_that_it_made() {
     let did = same(&dir, &EVERY_WAY, &[&dir.path("stacks")]);
     assert_eq!((did.output.as_str(), did.status), ("ready\n200\n", 0));
     same_attached(&dir, &[&dir.path("stacks")]);
+}
+
+/// A program that allocates, and has nothing special about it.
+const ALLOCATES: &str = r#"
+#include <stdio.h>
+#include <stdlib.h>
+int main(void) {
+    puts("ready");
+    fflush(stdout);
+    getchar();
+    for (int i = 0; i < 1000; i++) {
+        void *volatile p = malloc(100);
+        free(p);
+    }
+    puts("done");
+    return 5;
+}
+"#;
+
+/// The kernel ends a program that makes a file larger than its limit
+/// (`ulimit -f`, or `LimitFSIZE=` of a service), a file in memory too. The agent
+/// must not make one for it.
+#[test]
+fn a_program_with_a_limit_of_the_size_of_files() {
+    let dir = Dir::new("fsize");
+    let source = dir.file("allocates.c", ALLOCATES);
+    if !dir.build("gcc", &["-O1", "-o", "allocates", &source]) {
+        return skip(Need::Gcc, "gcc could not build the program");
+    }
+    let program = ["/bin/sh", "-c", r#"ulimit -f 100; exec "$0""#, &dir.path("allocates")];
+    let did = same(&dir, &EVERY_WAY, &program);
+    assert_eq!((did.output.as_str(), did.status), ("ready\ndone\n", 5));
+    same_attached(&dir, &program);
+    // The limit holds for memlive's own files as well. It says which limit.
+    let script = r#"ulimit -f 100; exec "$0" record -o "$1" true"#;
+    let memlive = Command::new("/bin/sh").args(["-c", script, MEMLIVE, &dir.path("limited")]).output().unwrap();
+    let said = String::from_utf8_lossy(&memlive.stderr);
+    assert!(!memlive.status.success() && said.contains("ulimit -f"), "{said}");
 }
 
 // ----- errno ---------------------------------------------------------------------
