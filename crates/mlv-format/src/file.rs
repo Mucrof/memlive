@@ -2300,18 +2300,15 @@ impl Claims {
 
 /// Whether a recording in directory `dir` can give back its oldest part
 /// (punch holes, see [`Writer::forget_oldest`]): tried on a small file of
-/// its own, which is removed. The flight recorder needs it.
-pub fn can_punch_holes(dir: &Path) -> Result<()> {
+/// its own, which is removed. The flight recorder needs it. An error is one
+/// of writing that file, which says nothing of the file system's kind.
+pub fn can_punch_holes(dir: &Path) -> std::io::Result<bool> {
     let probe = dir.join(format!(".memlive-probe-{}", std::process::id()));
-    let result = (|| -> Result<()> {
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&probe)?;
-        file.write_all(&[1u8; 3 * 4096])?;
-        file.flush()?;
-        punch_hole(&file, 0, 4096)?;
-        Ok(())
-    })();
+    let mut file = OpenOptions::new().write(true).create_new(true).open(&probe)?;
+    let written = file.write_all(&[1u8; 3 * 4096]);
+    let can = written.map(|()| punch_hole(&file, 0, 4096).is_ok());
     let _ = std::fs::remove_file(&probe);
-    result.with_context(|| format!("cannot give back part of a file in {}", dir.display()))
+    can
 }
 
 /// Whether the file at `path` ends as a recording does that was closed

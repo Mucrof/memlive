@@ -128,6 +128,24 @@ fn keep_rolling_file(rolling: &Path, output: &Path, stopped: Option<&anyhow::Err
     }
 }
 
+/// Refuses a flight recorder whose rolling file cannot be written beside
+/// `output`, or cannot give back its oldest part, before a program is started
+/// or anything is traced. Under sudo the file is the invoking user's, who may
+/// not write wherever root may.
+#[cfg(feature = "collect")]
+fn check_rolling_file(output: &Path) -> Result<()> {
+    let dir = output.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let can = output::as_owner(invoking_user(), || mlv_format::file::can_punch_holes(dir))
+        .with_context(|| format!("cannot start the recording at {}", output.display()))?;
+    if !can {
+        bail!(
+            "--keep-last does not work on this file system, because it cannot free the oldest part of a file (ext4, \
+             XFS, Btrfs and tmpfs can)"
+        );
+    }
+    Ok(())
+}
+
 /// Refuses a recording that the user named if nothing can be written there,
 /// or if another memlive is writing it, before a program is started or
 /// anything is traced.
@@ -148,16 +166,11 @@ pub(super) fn record(
     args: RecordArgs,
 ) -> Result<()> {
     let RecordArgs { path, duration, snapshots, filter, flight, log } = args;
-    // The flight recorder rolls in a file next to where it saves, which
-    // must be able to give back its oldest part.
+    // The flight recorder rolls in a file next to where it saves.
     let rolling = flight.as_ref().map(|_| rolling_path(path));
-    if let Some(rolling) = &rolling {
+    if rolling.is_some() {
         remove_stale_rolling_files(path);
-        let dir = rolling.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        mlv_format::file::can_punch_holes(dir).context(
-            "--keep-last does not work on this file system, because it cannot free the oldest part of a file (ext4, \
-             XFS, Btrfs and tmpfs can)",
-        )?;
+        check_rolling_file(path)?;
     } else {
         check_recording_path(path)?;
     }

@@ -170,6 +170,29 @@ fn a_crash_that_cannot_be_saved_is_no_success() {
     assert!(hidden.exists() && !left.exists(), "{:?}", dir.files());
 }
 
+/// Where the flight recorder cannot write, it says so and blames no file
+/// system, and its program never runs. Under sudo, that goes by what the user
+/// may write.
+#[test]
+fn the_flight_recorder_says_why_it_cannot_start() {
+    let dir = Dir::new("closed");
+    let ran = dir.0.join("ran");
+    let closed = dir.0.join("closed");
+    std::fs::create_dir(&closed).unwrap();
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o555)).unwrap();
+    // SAFETY: geteuid has no preconditions.
+    let anywhere = unsafe { libc::geteuid() } == 0 && std::env::var_os("SUDO_UID").is_none();
+    let missing = (dir.0.join("none"), "No such file or directory");
+    let refused = [Some(missing), (!anywhere).then_some((closed, "Permission denied"))];
+    for (place, why) in refused.into_iter().flatten() {
+        let output = place.join("crash.mlvr");
+        let (done, said) = ended(record(&["--keep-last", "30s"], &output, &["touch", ran.to_str().unwrap()]));
+        let told = format!("Error: cannot start the recording at {}: {why}\n", output.display());
+        assert!(!done && said.contains(&told), "{said}");
+        assert!(!ran.exists(), "its program ran");
+    }
+}
+
 /// While one memlive records to a file, another does not: it says so, and its
 /// program never runs.
 #[test]
