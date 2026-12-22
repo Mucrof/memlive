@@ -169,9 +169,10 @@ fn heading(page: &mut Page, app: &App, about: &About, end: Option<&HeapEnd>) {
             format_size(own.live_bytes),
             format!("in {}", counted(own.live_count, "block")),
         );
-        let when = match peak.ts_ns < start {
-            true => "before the recording starts".into(),
-            false => format!("at {}", at(app, peak.ts_ns)),
+        let when = match peak {
+            _ if peak.bytes == 0 => "memlive traced no allocations".into(),
+            _ if peak.ts_ns < start => "before the recording starts".into(),
+            _ => format!("at {}", at(app, peak.ts_ns)),
         };
         tile(page, "Largest live heap", Mark::None, format_size(peak.bytes), when);
         tile(page, "Allocations", Mark::None, own.allocs.to_string(), counted(own.frees, "free"));

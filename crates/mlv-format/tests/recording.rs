@@ -1806,7 +1806,9 @@ fn a_chrome_trace_holds_threads_marks_and_counters() {
         at(6, 1, Body::Mark { label: "loaded".into() }),
         at(7, 1, Body::Fork { child: 99, name: "child".into() }),
         at(8, 1, Body::ThreadExit { tid: 7 }),
-        at(9, 1, Body::ThreadStart { tid: 8, name: "late".into() }),
+        // Told again by /proc, once it has given itself a name.
+        at(9, 1, Body::ThreadStart { tid: 8, name: "program".into() }),
+        at(10, 1, Body::ThreadStart { tid: 8, name: "late".into() }),
         at(250, 1, Body::Counters(Box::new(Counters { rss: 8192, ..Default::default() }))),
     ];
     let path = temp_path("chrome");
@@ -1824,6 +1826,7 @@ fn a_chrome_trace_holds_threads_marks_and_counters() {
         (&"X".into(), Some(1000.0), Some(6000.0))
     );
     assert_eq!(named("late")[0]["dur"].as_f64(), Some(249_000.0 - 8000.0), "running to the end");
+    assert_eq!(named("program").len(), 0);
     assert_eq!(named("loaded")[0]["ph"], "i");
     assert_eq!(named("child process 99 (child)").len(), 1);
     let told = |name: &str, value: &str| {
@@ -1831,6 +1834,85 @@ fn a_chrome_trace_holds_threads_marks_and_counters() {
     };
     assert_eq!(told("memory", "rss"), [(0.0, 4096), (249_000.0, 8192)]);
     assert_eq!(told("heap", "live bytes"), [(0.0, 0), (100_000.0, 64), (249_000.0, 64)], "and the end");
+    let _ = std::fs::remove_file(&path);
+}
+
+/// The elements of the Chrome trace of the recording at `path`, made with a
+/// step of 100 ms.
+fn traced(path: &Path) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    let mut player = Player::new(Reader::open(path).unwrap());
+    mlv_format::export::chrome_trace(&mut player, 100_000_000, &mut out).unwrap();
+    let mut trace: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    std::mem::take(trace["traceEvents"].as_array_mut().unwrap())
+}
+
+/// Start and length of each thread's track in `trace`, in milliseconds, with
+/// its name.
+fn tracks(trace: &[serde_json::Value]) -> Vec<(&str, f64, f64)> {
+    let ms = |e: &serde_json::Value, of: &str| e[of].as_f64().unwrap() / 1000.0;
+    let threads = trace.iter().filter(|e| e["ph"] == "X");
+    threads.map(|e| (e["name"].as_str().unwrap(), ms(e, "ts"), ms(e, "dur"))).collect()
+}
+
+/// The recording of the latest part of a run, or of a child, starts from a
+/// model: the threads that ran by then have their tracks, from its start.
+#[test]
+fn a_chrome_trace_of_a_later_part_has_the_threads_that_ran() {
+    let at = |ts_ms: u64, body| Event { ts_ns: ts_ms * 1_000_000, tid: 7, src: Source::Ebpf, body };
+    let start = |tid, name: &str| Body::ThreadStart { tid, name: name.into() };
+    let mut before = Model::default();
+    for (tid, name) in [(7, "main"), (8, "worker"), (9, "gone")] {
+        before.apply(at(1, start(tid, name)));
+    }
+    before.apply(at(2, Body::ThreadExit { tid: 9 }));
+    before.apply(at(1000, Body::Mark { label: "crash".into() }));
+    before.restart_count();
+    let path = temp_path("chrome-later");
+    let mut w = Writer::create(&path, &header(), WriterConfig::default()).unwrap();
+    w.start_from(before).unwrap();
+    for (ms, body) in
+        [(1010, start(10, "new")), (1020, Body::ThreadExit { tid: 8 }), (1050, Body::ThreadExit { tid: 10 })]
+    {
+        w.push(at(ms, body)).unwrap();
+    }
+    w.finish().unwrap();
+    assert_eq!(tracks(&traced(&path)), [("worker", 0.0, 20.0), ("new", 10.0, 40.0), ("main", 0.0, 50.0)]);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// The trace of a recording of snapshots has what each of them knew: the
+/// counters, the threads, and the marks and exits before it that it still has.
+#[test]
+fn a_chrome_trace_of_snapshots_has_what_they_knew() {
+    let at = |ts_ms: u64, body| Event { ts_ns: ts_ms * 1_000_000, tid: 7, src: Source::Ebpf, body };
+    let start = |tid, name: &str| Body::ThreadStart { tid, name: name.into() };
+    let alloc = |addr| Body::Alloc { addr, size: 64, stack: 0 };
+    let events = [
+        at(1000, start(7, "main")),
+        at(1100, Body::HeapTraced { from_start: true }),
+        at(1200, start(8, "worker")),
+        at(1300, alloc(0x1000)),
+        at(1500, Body::Mark { label: "loaded".into() }),
+        at(2000, alloc(0x2000)),
+        at(2500, Body::ThreadExit { tid: 8 }),
+        at(3000, alloc(0x3000)),
+        at(3500, alloc(0x4000)),
+    ];
+    let path = temp_path("chrome-snapshots");
+    let cfg = WriterConfig { snapshots_every: Some(Duration::from_secs(1)), ..Default::default() };
+    let mut w = Writer::create(&path, &header(), cfg).unwrap();
+    events.into_iter().try_for_each(|e| w.push(e)).unwrap();
+    w.finish().unwrap();
+    let trace = traced(&path);
+    assert_eq!(tracks(&trace), [("worker", 200.0, 1300.0), ("main", 0.0, 2500.0)]);
+    let live: Vec<(f64, u64)> = trace
+        .iter()
+        .filter(|e| e["name"] == "heap")
+        .map(|e| (e["ts"].as_f64().unwrap() / 1000.0, e["args"]["live blocks"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(live, [(1000.0, 2), (2000.0, 3), (2500.0, 4)]);
+    assert_eq!(trace.iter().filter(|e| e["name"] == "loaded" && e["ts"] == 500_000.0).count(), 1);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -1851,17 +1933,10 @@ fn a_chrome_trace_passes_over_quiet_time() {
     ];
     let path = temp_path("quiet");
     write(&path, &events);
-    let (done, traced) = mpsc::channel();
+    let (done, trace) = mpsc::channel();
     let from = path.clone();
-    std::thread::spawn(move || {
-        let mut out = Vec::new();
-        let mut player = Player::new(Reader::open(&from).unwrap());
-        mlv_format::export::chrome_trace(&mut player, 100_000_000, &mut out).unwrap();
-        done.send(out)
-    });
-    let out = traced.recv_timeout(Duration::from_secs(20)).expect("the trace never ends");
-    let trace: serde_json::Value = serde_json::from_slice(&out).unwrap();
-    let all = trace["traceEvents"].as_array().unwrap();
+    std::thread::spawn(move || done.send(traced(&from)));
+    let all = trace.recv_timeout(Duration::from_secs(20)).expect("the trace never ends");
     let live: Vec<u64> =
         all.iter().filter(|e| e["name"] == "heap").map(|e| e["args"]["live blocks"].as_u64().unwrap()).collect();
     assert_eq!(live, [0, 1, 3, 4, 5]);

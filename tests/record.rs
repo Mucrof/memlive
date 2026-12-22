@@ -217,3 +217,36 @@ fn the_processes_that_a_program_starts_are_said_to_be_left_out() {
     assert!(done && said.contains("memlive: the heap of pid "), "{said}");
     assert!(!said.contains("not counted") && !said.contains("only records one process"), "{said}");
 }
+
+/// The summary that `record` prints and the report of its recording tell the
+/// moment of the peak alike: both count from the first event.
+#[test]
+fn the_summary_counts_time_as_the_report_does() {
+    if !mlv_trace::agent::built_in() {
+        return skip(Need::Agent, "memlive was built without the preload agent");
+    }
+    let dir = Dir::new("peak");
+    let output = dir.0.join("peak.mlvr");
+    let started = Instant::now();
+    let (done, said) = ended(record(&[], &output, &["sh", "-c", "sleep 0.1; x=$(printf %20000d 1); exit 0"]));
+    let took = started.elapsed().as_secs_f64();
+    assert!(done, "{said}");
+    let line = said.lines().find_map(|l| l.strip_prefix("  peak: ")).unwrap_or_else(|| panic!("no peak: {said}"));
+    let out = Command::new(MEMLIVE).args(["export", "--format", "html", "-o", "-"]).arg(&output).output().unwrap();
+    let html = String::from_utf8_lossy(&out.stdout);
+    assert!(html.contains(&format!("Peak: {line}")), "{line}: {html}");
+    let at = line.split_once(" live at +").and_then(|(_, rest)| rest.split_once('s')?.0.parse::<f64>().ok());
+    assert!(at.is_some_and(|at| (0.1..took).contains(&at)), "{line}, in {took:.3} s");
+}
+
+/// The time that `record` says is the one asked for, to the tenth as in the
+/// report, without what stopping took.
+#[test]
+fn the_summary_says_for_how_long_it_recorded() {
+    let dir = Dir::new("long");
+    let (done, said) = ended(record(&["--duration", "1.2"], &dir.0.join("long.mlvr"), &["sleep", "4"]));
+    assert!(done, "{said}");
+    let line = said.lines().find_map(|l| l.strip_prefix("recorded for ")?.strip_suffix(" s"));
+    let seconds: f64 = line.and_then(|l| l.parse().ok()).unwrap_or_else(|| panic!("no time: {said}"));
+    assert!((1.2..2.0).contains(&seconds), "{said}");
+}

@@ -351,6 +351,12 @@ impl<'a> StackRef<'a> {
         self.stack.names.iter().filter_map(move |&place| table.function(place))
     }
 
+    /// The place of frame `i`'s source in the table, once named: frames of one
+    /// source have one place, and no other frames do.
+    pub fn source_id(&self, i: usize) -> Option<SourceId> {
+        self.stack.names.get(i).copied()
+    }
+
     /// The functions of frame `i`'s source, innermost first (see
     /// [`FrameName`]); none until named.
     pub fn source(&self, i: usize) -> impl Iterator<Item = SourceRef<'a>> + 'a {

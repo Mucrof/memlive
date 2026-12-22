@@ -32,11 +32,13 @@ pub(super) fn export(
     // All that is read from here on is: no format has to leave anything out.
     let mut player = Player::new(if redact { reader.redacted() } else { reader });
     let (first, last) = player.time_range().context("the recording is empty")?;
-    let moment = |s: f64| (first + (s.max(0.0) * 1e9) as u64).min(last);
-    let t = at.map_or(last, moment);
+    let rel = |t: u64| t.saturating_sub(first) as f64 / 1e9;
+    let moment = |s: f64| first.saturating_add((s.max(0.0) * 1e9) as u64).min(last);
+    let mut t = at.map_or(last, moment);
     // A window is (from, to]: from the first event on when it starts at the
     // start of the recording.
-    let window = range.map(|(a, b)| (a.map_or(first.saturating_sub(1), moment), b.map_or(last, moment)));
+    let from = |a: Option<f64>| a.filter(|&s| s > 0.0).map_or(first.saturating_sub(1), moment);
+    let window = range.map(|(a, b)| (from(a), b.map_or(last, moment)));
     if window.is_some() && !matches!(format, ExportFormat::Pprof | ExportFormat::Jsonl | ExportFormat::Cast) {
         bail!(
             "--range only works with pprof, jsonl and cast. chrome, html and recording always export the whole \
@@ -51,6 +53,22 @@ pub(super) fn export(
     }
     if at.is_some() && format == ExportFormat::Cast {
         bail!("--at does not work with a cast. To choose a part of the session, use --range T1..T2");
+    }
+    if window.is_some_and(|(from, _)| from >= last) {
+        bail!("the recording ends at +{:.3}s, before this range starts", rel(last));
+    }
+    let snapshots = player.snapshots_only();
+    if snapshots && format == ExportFormat::Jsonl {
+        bail!(
+            "this recording consists of snapshots, so it has no events to export. To export one snapshot, use \
+             --format csv or --format pprof, and choose its moment with --at"
+        );
+    }
+    if snapshots && format == ExportFormat::Pprof && window.is_some() {
+        bail!(
+            "this recording consists of snapshots, so it does not say what the program allocated in a time range. \
+             To export one snapshot, choose its moment with --at instead of --range"
+        );
     }
     let ext = match format {
         ExportFormat::Html => "html",
@@ -94,6 +112,11 @@ pub(super) fn export(
     if matches!(format, ExportFormat::Pprof | ExportFormat::Csv | ExportFormat::Jsonl) {
         let _ = player.go_to_named_end();
     }
+    if snapshots {
+        // What is exported is the last snapshot before.
+        player.seek_time(t)?;
+        t = player.model().last_ts_ns();
+    }
     // The recording's times count from the machine's boot; pprof wants
     // the Unix time.
     let boot = boot_time_ns(player.reader().header());
@@ -122,7 +145,7 @@ pub(super) fn export(
             let reader = player.reader();
             let unread = reader.was_recovered().then(|| reader.unread_bytes());
             let about = About { header: reader.header(), unread, redacted: reader.is_redacted() };
-            Some(report::html(&mut replaying(reader.reopen()?), &about, at.map(moment))?.into_bytes())
+            Some(report::html(&mut replaying(reader.reopen()?), &about, at.map(|_| t))?.into_bytes())
         }
         (ExportFormat::Csv, _) => {
             player.seek_time(t)?;
@@ -193,7 +216,6 @@ pub(super) fn export(
         }
     }
     let bytes = writer.get_ref().bytes;
-    let rel = |t: u64| t.saturating_sub(first) as f64 / 1e9;
     let when = match (format, window) {
         (ExportFormat::Chrome, _) => String::new(),
         (ExportFormat::Html, _) if at.is_none() => String::new(),
@@ -202,6 +224,7 @@ pub(super) fn export(
         }),
         (_, Some((from, to))) => format!(" from +{:.3}s to +{:.3}s", rel(from), rel(to)),
         (ExportFormat::Jsonl, None) => " for the whole recording".to_string(),
+        _ if snapshots => format!(" at the snapshot of +{:.1}s", rel(t)),
         _ => format!(" at +{:.1}s", rel(t)),
     };
     let size = mlv_core::units::format_size(bytes);

@@ -294,6 +294,9 @@ pub(super) fn record(
             );
         }
     }
+    // Without the time that it takes to stop: a last walk of the heap, and names
+    // from debug files.
+    let recorded = started.elapsed();
     if let Some(why) = signals::stopped_by(false) {
         stopped_by(why, &c.sender(), log.as_ref(), pid, &target.name);
         // Printed and logged here: the ledger holds it before it comes back
@@ -359,10 +362,11 @@ pub(super) fn record(
     if !said.losses().is_empty() {
         say!("lost: {}", said.summary());
     }
+    // Times count from where a replay's do, so that the summary, the report and
+    // an export tell one moment alike.
+    let start = Some(load(&stats.first_ns)).filter(|&t| t > 0).unwrap_or(header.monotonic_at_creation_ns);
     let only = header.filter.as_deref();
-    if let Some(heap) =
-        at_end.as_ref().and_then(|m| mlv_tui::heap_end::HeapEnd::of(m, header.monotonic_at_creation_ns, only))
-    {
+    if let Some(heap) = at_end.as_ref().and_then(|m| mlv_tui::heap_end::HeapEnd::of(m, start, only)) {
         let report = mlv_tui::messages::heap_report([(pid, &*what, &heap)]);
         say!("{}", report.trim_end());
         if heap.started_others {
@@ -379,7 +383,7 @@ pub(super) fn record(
     match exit {
         Some(info) => say!("the program {}", info.sentence()),
         None if stopped => say!("stopped"),
-        None => say!("recorded for {:.0?}", started.elapsed()),
+        None => say!("recorded for {:.1} s", recorded.as_secs_f64()),
     }
     let complete = kept.as_ref().is_none_or(|k| k.complete);
     match (kept, snapshots) {

@@ -59,6 +59,8 @@ pub struct RecordingStats {
     pub bytes: AtomicU64,
     pub raw_bytes: AtomicU64,
     pub events: AtomicU64,
+    /// The time of the first event, from which a replay counts (0 before it).
+    pub first_ns: AtomicU64,
     /// Once a size limit made the recording give back its oldest part:
     /// the time of the earliest moment it still holds (0 before that).
     pub kept_from_ns: AtomicU64,
@@ -379,6 +381,13 @@ fn run(
             };
             let exit: Vec<Event> = events.iter().filter(|e| said(&e.body)).cloned().collect();
             kept = Some(std::mem::replace(events, exit));
+        }
+        if stats.first_ns.load(Ordering::Relaxed) == 0 {
+            let batch = match (&kept, &msg) {
+                (Some(batch), _) | (None, Some(Message::Events(batch))) => batch.first(),
+                _ => None,
+            };
+            stats.first_ns.store(batch.map_or(0, |e| e.ts_ns), Ordering::Relaxed);
         }
         // The flight recorder sees the marks and the program's end in every
         // batch before it is recorded.

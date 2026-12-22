@@ -1180,6 +1180,9 @@ Use `--at` to choose the moment for `pprof` and `csv`, and the moment whose allo
 report shows (by default, the end). Use `--range` to choose a part of the recording for `pprof`,
 `jsonl` and `cast`. Both are in seconds from the start: `T1..T2`, `..T2` or `T1..`.
 
+A recording of snapshots (`--level snapshots`) has no events. So `jsonl` and `pprof --range` do
+not work with it, and `--at` takes the last snapshot before the moment that you choose.
+
 memlive writes the file next to the recording, with the same name and the ending of the format
 (`.html`, `.cast`, `.pb.gz`, `.json`, `.csv` or `.jsonl`). If there is such a file already,
 memlive keeps it and adds a number to the new name (`out-2.html`). With `-o`, you choose the name,

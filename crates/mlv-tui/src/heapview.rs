@@ -8,7 +8,9 @@ use std::sync::Arc;
 use mlv_core::Model;
 use mlv_core::arena::ArenaId;
 use mlv_core::chunks::ArenaUse;
-use mlv_core::heap::{Allocation, FastMap, Heap, HeapError, HeapErrorKind, HeldBy, Lifetimes, StackId, holding_thread};
+use mlv_core::heap::{
+    Allocation, FastMap, Heap, HeapError, HeapErrorKind, HeldBy, Lifetimes, StackId, holding_thread, stackless,
+};
 
 use crate::history::Trend;
 use mlv_core::site::SiteRule;
@@ -32,9 +34,7 @@ fn unnamed(heap: &Heap, stack: StackId) -> String {
 /// its lines is a site of its own (see `mlv_core::site`).
 pub fn site_name(heap: &Heap, stack: StackId) -> String {
     match heap.stack(stack) {
-        None if stack == mlv_core::heap::NO_STACK => "(no call stack)".into(),
-        None if stack == mlv_core::heap::WALKED => "(allocated before tracing)".into(),
-        None if stack == mlv_core::heap::TCACHE_STRUCT => "(glibc's per-thread caches)".into(),
+        None => stackless(stack).map_or_else(|| format!("(stack #{stack})"), String::from),
         Some(st) if st.site().is_some() => st.site_label().map(String::from).unwrap_or_default(),
         Some(st) if !st.frames.is_empty() && !st.is_named() => unnamed(heap, stack),
         _ => format!("(stack #{stack})"),

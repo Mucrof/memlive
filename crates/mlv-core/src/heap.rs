@@ -55,6 +55,17 @@ pub fn untraced(stack: StackId) -> bool {
     matches!(stack, WALKED | TCACHE_STRUCT)
 }
 
+/// What stands for the site of a block whose `stack` is none, on the screen and
+/// in every export; nothing for a call stack.
+pub fn stackless(stack: StackId) -> Option<&'static str> {
+    match stack {
+        NO_STACK => Some("(no call stack)"),
+        WALKED => Some("(allocated before tracing)"),
+        TCACHE_STRUCT => Some("(glibc's per-thread caches)"),
+        _ => None,
+    }
+}
+
 /// The thread a block counts under when blocks are told apart by thread:
 /// the thread that allocated it, or 0 for a block a heap walk found. glibc's
 /// per-thread caches count there too: the walk tells their thread, but no

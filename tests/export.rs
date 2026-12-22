@@ -176,6 +176,66 @@ fn an_export_of_a_moment_has_the_names_recorded_after_it() {
     assert!(html.contains("make_node") && !html.contains("looking up"), "{html}");
 }
 
+/// What `memlive export` wrote to standard output, if it did, and what it said.
+fn exported(recording: &Path, args: &[&str]) -> (Option<Vec<u8>>, String) {
+    let out = export(recording, &[args, &["-o", "-"]].concat());
+    (out.status.success().then_some(out.stdout), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+/// A moment after the end is the end, however far, and a range that starts
+/// after it is refused: there is nothing in it.
+#[test]
+fn a_moment_after_the_end_is_the_end() {
+    let dir = Dir::new("after-the-end");
+    let session = dir.0.join("s.mlvr");
+    write_session(&session);
+    let end = exported(&session, &["--format", "csv"]);
+    assert!(end.1.ends_with(" at +6.0s\n"), "{}", end.1);
+    for at in ["7", "1e11", "1e300", "inf"] {
+        assert_eq!(exported(&session, &["--format", "csv", "--at", at]), end, "--at {at}");
+    }
+    let all = exported(&session, &["--format", "jsonl"]);
+    assert_eq!(exported(&session, &["--format", "jsonl", "--range", "0.."]).0, all.0, "from the first event on");
+    let whole = exported(&session, &["--format", "pprof", "--range", "0.5.."]);
+    assert!(whole.0.is_some(), "{}", whole.1);
+    assert_eq!(exported(&session, &["--format", "pprof", "--range", "0.5..1e11"]), whole);
+    for range in ["6..", "1e11..", "7..9"] {
+        for format in ["pprof", "jsonl", "cast"] {
+            let (wrote, said) = exported(&session, &["--format", format, "--range", range]);
+            assert!(wrote.is_none() && said.contains("the recording ends at +6.000s, before this range"), "{said}");
+        }
+    }
+}
+
+/// A recording of snapshots has no events. What needs them is refused, and says
+/// what works instead; the others tell which snapshot they are of.
+#[test]
+fn an_export_of_snapshots_has_a_snapshot_or_says_why_not() {
+    let dir = Dir::new("snapshots");
+    let session = dir.0.join("s.mlvr");
+    let header = Header { version: mlv_format::file::VERSION, target_pid: 7, ..Header::default() };
+    let every = Some(std::time::Duration::from_secs(2));
+    let mut writer =
+        Writer::create(&session, &header, WriterConfig { snapshots_every: every, ..WriterConfig::default() }).unwrap();
+    writer.push(Event::new(1_000_000_000, Source::Agent, Body::HeapTraced { from_start: true })).unwrap();
+    for i in 1..=10u64 {
+        let body = Body::Alloc { addr: 0x1000 * i, size: 100, stack: 0 };
+        writer.push(Event::new(1_000_000_000 + i * 500_000_000, Source::Agent, body)).unwrap();
+    }
+    writer.finish().unwrap();
+    for args in [&["--format", "jsonl"][..], &["--format", "pprof", "--range", "1..3"]] {
+        let (wrote, said) = exported(&session, args);
+        assert!(wrote.is_none() && said.contains("this recording consists of snapshots"), "{said}");
+        assert!(said.contains("--at"), "{said}");
+    }
+    let (table, said) = exported(&session, &["--format", "csv", "--at", "3.2"]);
+    assert_eq!(String::from_utf8(table.unwrap()).unwrap().matches("\nblock,").count(), 4, "those by +2 s");
+    assert!(said.ends_with(" at the snapshot of +2.0s\n"), "{said}");
+    let (trace, said) = exported(&session, &["--format", "chrome"]);
+    let trace = String::from_utf8(trace.unwrap_or_else(|| panic!("{said}"))).unwrap();
+    assert!(trace.contains(r#""live blocks":4"#) && trace.contains(r#""live blocks":10"#), "{trace}");
+}
+
 #[test]
 fn a_redacted_export_names_nobody() {
     let dir = Dir::new("redact");

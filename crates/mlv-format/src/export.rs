@@ -15,7 +15,7 @@
 //!   is redacted, or damaged (see [`mod@crate::repair`]).
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::Write;
 use std::path::Path;
@@ -23,7 +23,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use mlv_core::heap::{StackId, TCACHE_STRUCT, WALKED};
+use mlv_core::heap::{StackId, TCACHE_STRUCT, WALKED, stackless};
+use mlv_core::stacks::SourceId;
 use mlv_core::{Body, Collector, Event, Model};
 
 use crate::file::{ChunkKind, ChunkMeta, Header, Reader, Writer, WriterConfig};
@@ -223,11 +224,12 @@ impl Strings {
 /// one value of each; names of frames from `model`'s heap, the files they
 /// lie in from its mappings.
 ///
-/// - One location per distinct frame address. Its lines are the functions
-///   of the frame's source, innermost first, each at its line: pprof's own
-///   order for functions inlined at an address, in which "the last entry
-///   represents the caller into which the preceding entries were inlined".
-///   A frame not named stands as its address.
+/// - One location per distinct frame address and source: an address has
+///   another source once the program executes another, or loads a library
+///   where another was. Its lines are the functions of the source, innermost
+///   first, each at its line: pprof's own order for functions inlined at an
+///   address, in which "the last entry represents the caller into which the
+///   preceding entries were inlined". A frame not named stands as its address.
 /// - One function per name and file, with its file's path.
 /// - One mapping per file mapping that holds a frame, as the model has it
 ///   at the profile's moment, marked as having functions, file names, line
@@ -235,10 +237,11 @@ impl Strings {
 ///   Its build ID is read from the file at its path if that file is still
 ///   the one mapped (see [`build_id`]). A program that executed another
 ///   while watched gets none: the stacks of the program before would be
-///   given the files of the one after.
+///   given the files of the one after. Nor does an address of two sources.
 /// - A stack cut at the frames kept ends in a location of its own, with no
 ///   address, named "[cut at N frames]": pprof shows the cut where the
-///   missing callers would be.
+///   missing callers would be. Blocks without a call stack have such a
+///   location alone, which says what they are (see [`stackless`]).
 fn profile(
     model: &Model,
     types: &[(&str, &str)],
@@ -257,11 +260,20 @@ fn profile(
         bytes_field(&mut out, 1, &vt);
     }
     let mut ids = Ids { with_mappings: model.execs().is_empty(), ..Ids::default() };
+    for st in samples.iter().filter_map(|(id, _)| heap.stack(*id)) {
+        for (i, &addr) in st.frames.iter().enumerate() {
+            let Some(source) = st.source_id(i) else { continue };
+            if *ids.sources.entry(addr).or_insert(source) != source {
+                ids.reused.insert(addr);
+            }
+        }
+    }
     for (id, values) in samples {
         let mut loc_ids = Vec::new();
         if let Some(st) = heap.stack(*id) {
             for (i, &addr) in st.frames.iter().enumerate() {
-                if let Some(&loc) = ids.at.get(&addr) {
+                let at = (addr, st.source_id(i));
+                if let Some(&loc) = ids.at.get(&at) {
                     loc_ids.push(loc);
                     continue;
                 }
@@ -271,20 +283,15 @@ fn profile(
                     lines.push((ids.function(&format!("{addr:#x}"), None), 0));
                 }
                 let mapping = ids.mapping(model, addr);
-                loc_ids.push(ids.location(addr, mapping, lines));
-            }
-            if st.cut {
-                let loc = match ids.cuts.get(&st.frames.len()) {
-                    Some(&loc) => loc,
-                    None => {
-                        let lines = vec![(ids.function(&format!("[cut at {} frames]", st.frames.len()), None), 0)];
-                        let loc = ids.location(0, 0, lines);
-                        ids.cuts.insert(st.frames.len(), loc);
-                        loc
-                    }
-                };
+                let loc = ids.location(addr, mapping, lines);
+                ids.at.insert(at, loc);
                 loc_ids.push(loc);
             }
+            if st.cut {
+                loc_ids.push(ids.said(format!("[cut at {} frames]", st.frames.len())));
+            }
+        } else {
+            loc_ids.push(ids.said(stackless(*id).map_or_else(|| format!("(stack #{id})"), String::from)));
         }
         let mut sample = Vec::new();
         packed_field(&mut sample, 1, &loc_ids);
@@ -353,10 +360,13 @@ fn profile(
 struct Ids {
     /// Whether frames get the mappings that hold them (see [`profile`]).
     with_mappings: bool,
-    /// The location of each frame address, and of each stack cut at so many
-    /// frames.
-    at: BTreeMap<u64, u64>,
-    cuts: BTreeMap<usize, u64>,
+    /// A source of each frame address, and the addresses that have several.
+    sources: HashMap<u64, SourceId>,
+    reused: HashSet<u64>,
+    /// The location of each frame address and source, and of each text that
+    /// stands for frames.
+    at: HashMap<(u64, Option<SourceId>), u64>,
+    texts: HashMap<String, u64>,
     locations: Vec<Location>,
     functions: HashMap<(String, Option<String>), u64>,
     /// The mapping of each mapping's start.
@@ -387,10 +397,18 @@ struct Mapping {
 impl Ids {
     fn location(&mut self, addr: u64, mapping: u64, lines: Vec<(u64, u64)>) -> u64 {
         let id = self.locations.len() as u64 + 1;
-        if addr != 0 {
-            self.at.insert(addr, id);
-        }
         self.locations.push(Location { id, addr, mapping, lines });
+        id
+    }
+
+    /// The location of `text`, which stands for frames that are not known.
+    fn said(&mut self, text: String) -> u64 {
+        if let Some(&id) = self.texts.get(&text) {
+            return id;
+        }
+        let lines = vec![(self.function(&text, None), 0)];
+        let id = self.location(0, 0, lines);
+        self.texts.insert(text, id);
         id
     }
 
@@ -402,7 +420,7 @@ impl Ids {
     /// The mapping of the file mapping that holds the return address
     /// `addr` in `model`, or 0.
     fn mapping(&mut self, model: &Model, addr: u64) -> u64 {
-        if !self.with_mappings {
+        if !self.with_mappings || self.reused.contains(&addr) {
             return 0;
         }
         let Some(v) = model.vma_at(addr.saturating_sub(1)) else { return 0 };
@@ -785,8 +803,10 @@ fn csv_field(s: &str) -> Cow<'_, str> {
     }
 }
 
-/// Mappings and live blocks, one per line, written as they are made. Names
-/// that would start a formula are written after a `'` (see `csv_field`).
+/// Mappings and live blocks, one per line, written as they are made. The site
+/// of a block without a call stack says what it is (see [`stackless`]), and one
+/// without a name is the number of its stack. Names that would start a formula
+/// are written after a `'` (see `csv_field`).
 pub fn csv(model: &Model, out: &mut impl Write) -> Result<()> {
     out.write_all(b"type,start,end,size,perms,kind,name,tid,site\n")?;
     for v in model.vmas() {
@@ -803,8 +823,9 @@ pub fn csv(model: &Model, out: &mut impl Write) -> Result<()> {
     }
     let heap = model.heap();
     for (a, al) in heap.allocations() {
-        let site = heap.stack(al.stack).and_then(|s| s.site()).unwrap_or("");
-        writeln!(out, "block,{a:#x},{:#x},{},,,,{},{}", a + al.size, al.size, al.tid, csv_field(site))?;
+        let site = heap.stack(al.stack).map_or_else(|| stackless(al.stack), |s| s.site());
+        let site = site.map_or_else(|| Cow::Owned(format!("(stack #{})", al.stack)), Cow::Borrowed);
+        writeln!(out, "block,{a:#x},{:#x},{},,,,{},{}", a + al.size, al.size, al.tid, csv_field(&site))?;
     }
     Ok(())
 }
@@ -843,112 +864,171 @@ impl<W: Write> Elements<'_, W> {
     }
 }
 
+/// A Chrome trace as it is written.
+struct Trace<'a, W: Write> {
+    events: Elements<'a, W>,
+    /// Where the recording starts, from which a trace counts.
+    first: u64,
+    /// The threads that run, each with its start and its name.
+    threads: HashMap<u32, (u64, String)>,
+    /// The counters written last: a trace holds each value until the next.
+    memory: Option<[u64; 4]>,
+    heap: Option<(u64, u64)>,
+}
+
+/// The process of every element of a trace.
+const TRACED_PID: u32 = 1;
+
+impl<W: Write> Trace<'_, W> {
+    /// `t` in microseconds from the start.
+    fn us(&self, t: u64) -> f64 {
+        t.saturating_sub(self.first) as f64 / 1000.0
+    }
+
+    /// Takes in `e`: the start and the end of threads, marks and forks.
+    fn event(&mut self, e: &Event) -> std::io::Result<()> {
+        let at = self.us(e.ts_ns);
+        match &e.body {
+            // A thread can be told again, under the name that it has since
+            // given itself.
+            Body::ThreadStart { tid, name } => {
+                self.threads.entry(*tid).or_insert((e.ts_ns, String::new())).1 = name.to_string();
+                Ok(())
+            }
+            Body::ThreadRename { tid, name } => {
+                if let Some(thread) = self.threads.get_mut(tid) {
+                    thread.1 = name.to_string();
+                }
+                Ok(())
+            }
+            Body::ThreadExit { tid } => self.thread_ended(*tid, e.ts_ns),
+            Body::Mark { label } => self.events.push(format_args!(
+                r#"{{"name":{},"ph":"i","s":"g","pid":{TRACED_PID},"tid":0,"ts":{at:.3}}}"#,
+                json_str(label)
+            )),
+            Body::Fork { child, name } => self.events.push(format_args!(
+                r#"{{"name":{},"ph":"i","s":"p","pid":{TRACED_PID},"tid":{},"ts":{at:.3}}}"#,
+                json_str(&format!("child process {child} ({name})")),
+                e.tid
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// The track of thread `tid`, which ran until `end`.
+    fn thread_ended(&mut self, tid: u32, end: u64) -> std::io::Result<()> {
+        let Some((start, name)) = self.threads.remove(&tid) else { return Ok(()) };
+        let (start, end) = (self.us(start), self.us(end));
+        self.events.push(format_args!(
+            r#"{{"name":{},"ph":"X","pid":{TRACED_PID},"tid":{tid},"ts":{start:.3},"dur":{:.3}}}"#,
+            json_str(&name),
+            (end - start).max(0.0)
+        ))
+    }
+
+    /// Ends the threads that `ended` picks at `t`, in the order of their start:
+    /// a map's order would change from one export to the next.
+    fn threads_ended(&mut self, t: u64, ended: impl Fn(u32) -> bool) -> std::io::Result<()> {
+        let mut tids: Vec<(u64, u32)> = self.threads.iter().map(|(&tid, (start, _))| (*start, tid)).collect();
+        tids.retain(|&(_, tid)| ended(tid));
+        tids.sort_unstable();
+        tids.into_iter().try_for_each(|(_, tid)| self.thread_ended(tid, t))
+    }
+
+    /// Takes the threads from `model`, as it was at `t`, where no event tells
+    /// which of them started or ended before.
+    fn threads_of(&mut self, model: &Model, t: u64) -> std::io::Result<()> {
+        let now = model.threads();
+        self.threads_ended(t, |tid| !now.contains_key(&tid))?;
+        for (&tid, thread) in now {
+            self.threads.entry(tid).or_insert((thread.first_seen_ns, String::new())).1 = thread.name.to_string();
+        }
+        Ok(())
+    }
+
+    /// The counters of `model` at `t`, where they changed since those written
+    /// last, or in any case at the `end`: a track ends at its last value.
+    fn counters(&mut self, model: &Model, t: u64, end: bool) -> std::io::Result<()> {
+        let at = self.us(t);
+        let c = model.counters();
+        let now = Some([c.rss, c.rss_anon, c.rss_file, c.swap]);
+        if self.memory != now || end {
+            self.memory = now;
+            self.events.push(format_args!(
+                r#"{{"name":"memory","ph":"C","pid":{TRACED_PID},"ts":{at:.3},"args":{{"rss":{},"anon":{},"file":{},"swap":{}}}}}"#,
+                c.rss, c.rss_anon, c.rss_file, c.swap
+            ))?;
+        }
+        let h = model.heap().total();
+        let now = model.heap().since_ns.map(|_| (h.live_bytes, h.live_count));
+        if now.is_some() && (self.heap != now || end) {
+            self.heap = now;
+            self.events.push(format_args!(
+                r#"{{"name":"heap","ph":"C","pid":{TRACED_PID},"ts":{at:.3},"args":{{"live bytes":{},"live blocks":{}}}}}"#,
+                h.live_bytes, h.live_count
+            ))?;
+        }
+        Ok(())
+    }
+}
+
 /// The whole recording as a Chrome trace: RSS and live heap counters
 /// (sampled every `step_ns` of recorded time, and written where they changed),
 /// a track per thread from its start to its exit, and the marks. Written as it
 /// is made.
+///
+/// A recording that starts later than the program (the latest part of a run, a
+/// child's) knows the threads that ran by then from its first snapshot. One of
+/// snapshots alone has the counters of each of them, and what each still knows
+/// of the events before it: a thread that no snapshot saw is missing.
 pub fn chrome_trace(player: &mut Player, step_ns: u64, out: &mut impl Write) -> Result<()> {
     let (first, last) = player.time_range().context("the recording is empty")?;
-    let us = |t: u64| t.saturating_sub(first) as f64 / 1000.0;
-    let pid = 1;
-    let mut thread_start: HashMap<u32, (u64, String)> = HashMap::new();
     player.seek_index(0)?;
     out.write_all(b"{\"traceEvents\":[\n")?;
-    let mut events = Elements { out, first: true };
-    let mut t = first;
-    // The counters written last: a trace holds each value until the next.
-    let (mut memory, mut heap) = (None, None);
-    loop {
-        let mut failed = None;
-        player.advance_to(t, |_, e| {
-            let written = match &e.body {
-                Body::ThreadStart { tid, name } => {
-                    thread_start.entry(*tid).or_insert((e.ts_ns, name.to_string()));
-                    Ok(())
-                }
-                Body::ThreadRename { tid, name } => {
-                    if let Some(s) = thread_start.get_mut(tid) {
-                        s.1 = name.to_string();
-                    }
-                    Ok(())
-                }
-                Body::ThreadExit { tid } => match thread_start.remove(tid) {
-                    Some((start, name)) => events.push(format_args!(
-                        r#"{{"name":{},"ph":"X","pid":{pid},"tid":{tid},"ts":{:.3},"dur":{:.3}}}"#,
-                        json_str(&name),
-                        us(start),
-                        us(e.ts_ns) - us(start)
-                    )),
-                    None => Ok(()),
-                },
-                Body::Mark { label } => events.push(format_args!(
-                    r#"{{"name":{},"ph":"i","s":"g","pid":{pid},"tid":0,"ts":{:.3}}}"#,
-                    json_str(label),
-                    us(e.ts_ns)
-                )),
-                Body::Fork { child, name } => events.push(format_args!(
-                    r#"{{"name":{},"ph":"i","s":"p","pid":{pid},"tid":{},"ts":{:.3}}}"#,
-                    json_str(&format!("child process {child} ({name})")),
-                    e.tid,
-                    us(e.ts_ns)
-                )),
-                _ => Ok(()),
-            };
-            match written {
-                Ok(()) => false,
-                Err(err) => {
-                    failed = Some(err);
-                    true
-                }
+    let events = Elements { out, first: true };
+    let mut trace = Trace { events, first, threads: HashMap::new(), memory: None, heap: None };
+    if player.snapshots_only() {
+        let mut told = first.saturating_sub(1);
+        loop {
+            let model = player.model();
+            let t = model.last_ts_ns();
+            for e in model.event_log().iter().filter(|e| e.ts_ns > told && e.ts_ns <= t) {
+                trace.event(e)?;
             }
-        })?;
-        if let Some(e) = failed {
-            return Err(e.into());
+            trace.threads_of(model, t)?;
+            trace.counters(model, t, t >= last)?;
+            told = t;
+            if !player.step_forward()? {
+                break;
+            }
         }
-        let m = player.model();
-        let c = m.counters();
-        // The end is always written: a counter's track ends at its last value.
-        let now = Some((c.rss, c.rss_anon, c.rss_file, c.swap));
-        if memory != now || t >= last {
-            memory = now;
-            events.push(format_args!(
-                r#"{{"name":"memory","ph":"C","pid":{pid},"ts":{:.3},"args":{{"rss":{},"anon":{},"file":{},"swap":{}}}}}"#,
-                us(t),
-                c.rss,
-                c.rss_anon,
-                c.rss_file,
-                c.swap
-            ))?;
+    } else {
+        let mut t = first;
+        trace.threads_of(player.model(), first)?;
+        // What happened where events are missing is not known, until a
+        // snapshot made with them.
+        let mut missing = false;
+        loop {
+            let mut written = Ok(());
+            player.advance_to(t, |_, e| {
+                written = trace.event(e);
+                written.is_err()
+            })?;
+            written?;
+            let model = player.model();
+            let was_missing = std::mem::replace(&mut missing, model.ledger().in_gap().is_some());
+            if was_missing && !missing {
+                trace.threads_of(model, t)?;
+            }
+            trace.counters(model, t, t >= last)?;
+            if t >= last {
+                break;
+            }
+            t = player.next_step(t, step_ns, last)?;
         }
-        let h = m.heap().total();
-        let now = m.heap().since_ns.map(|_| (h.live_bytes, h.live_count));
-        if now.is_some() && (heap != now || t >= last) {
-            heap = now;
-            events.push(format_args!(
-                r#"{{"name":"heap","ph":"C","pid":{pid},"ts":{:.3},"args":{{"live bytes":{},"live blocks":{}}}}}"#,
-                us(t),
-                h.live_bytes,
-                h.live_count
-            ))?;
-        }
-        if t >= last {
-            break;
-        }
-        t = player.next_step(t, step_ns, last)?;
     }
-    // Threads still running at the end, by their start (a map's order
-    // would change from one export to the next).
-    let mut running: Vec<_> = thread_start.into_iter().collect();
-    running.sort_by_key(|(tid, (start, _))| (*start, *tid));
-    for (tid, (start, name)) in running {
-        events.push(format_args!(
-            r#"{{"name":{},"ph":"X","pid":{pid},"tid":{tid},"ts":{:.3},"dur":{:.3}}}"#,
-            json_str(&name),
-            us(start),
-            us(last) - us(start)
-        ))?;
-    }
-    events.out.write_all(b"\n]}\n")?;
+    trace.threads_ended(last, |_| true)?;
+    trace.events.out.write_all(b"\n]}\n")?;
     Ok(())
 }
 
@@ -1222,5 +1302,138 @@ mod tests {
         csv(&m, &mut csv_out).unwrap();
         let csv = String::from_utf8(csv_out).unwrap();
         assert!(csv.contains("block,0x10,0x74,100,,,,9,make_thing"), "{csv}");
+    }
+
+    /// The fields of a protocol buffer message: each one's number, with its
+    /// value, or with its bytes.
+    fn fields(mut message: &[u8]) -> Vec<(u64, u64, &[u8])> {
+        let mut out = Vec::new();
+        while !message.is_empty() {
+            let (key, value) = (varint_of(&mut message), varint_of(&mut message));
+            let bytes = if key & 7 == 2 { message.split_off(..value as usize).unwrap() } else { &[] };
+            out.push((key >> 3, value, bytes));
+        }
+        out
+    }
+
+    fn varint_of(bytes: &mut &[u8]) -> u64 {
+        let mut value = 0;
+        for shift in (0..).step_by(7) {
+            let byte = *bytes.split_off_first().unwrap();
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte < 0x80 {
+                break;
+            }
+        }
+        value
+    }
+
+    /// A sample of a profile: the function of each of its locations, innermost
+    /// first, with the number of the location's mapping, and its values.
+    type Sample = (Vec<(String, u64)>, Vec<u64>);
+
+    fn samples_of(profile: &[u8]) -> Vec<Sample> {
+        let all = fields(profile);
+        let of = |number| all.iter().filter(move |f| f.0 == number).map(|f| fields(f.2));
+        let value =
+            |message: &[(u64, u64, &[u8])], number| message.iter().find(|f| f.0 == number).map_or(0, |f| f.1) as usize;
+        let strings: Vec<&[u8]> = all.iter().filter(|f| f.0 == 6).map(|f| f.2).collect();
+        let functions: HashMap<usize, usize> = of(5).map(|f| (value(&f, 1), value(&f, 2))).collect();
+        let locations: HashMap<usize, (String, u64)> = of(4)
+            .map(|l| {
+                let line = fields(l.iter().find(|f| f.0 == 4).unwrap().2);
+                let name = String::from_utf8_lossy(strings[functions[&value(&line, 1)]]).into_owned();
+                (value(&l, 1), (name, value(&l, 2) as u64))
+            })
+            .collect();
+        let packed = |message: &[(u64, u64, &[u8])], number| {
+            let mut bytes = message.iter().find(|f| f.0 == number).unwrap().2;
+            let mut out = Vec::new();
+            while !bytes.is_empty() {
+                out.push(varint_of(&mut bytes));
+            }
+            out
+        };
+        of(2)
+            .map(|s| (packed(&s, 1).iter().map(|&l| locations[&(l as usize)].clone()).collect(), packed(&s, 2)))
+            .collect()
+    }
+
+    /// Blocks that no call stack is known for are in a profile and in a table
+    /// under the name that the screen has for them, not under none, and so are
+    /// those of a stack that nothing named.
+    #[test]
+    fn blocks_without_a_call_stack_say_what_they_are() {
+        use mlv_core::walk::{Chunk, ChunkState, HeapWalk};
+        let mut m = Model::default();
+        let ev = |ts_ns, body| Event { ts_ns, tid: 9, src: Source::Ebpf, body };
+        m.apply(ev(5, Body::HeapTraced { from_start: false }));
+        let chunk = |addr, size, state| Chunk { addr, size, state };
+        let caches = ChunkState::TcacheStruct { tid: 9 };
+        m.apply(ev(
+            6,
+            Body::HeapWalk(Arc::new(HeapWalk {
+                regions: vec![(0x1000, 0x1300)],
+                chunks: vec![chunk(0x1000, 0x290, caches), chunk(0x1290, 0x70, ChunkState::InUse)],
+                ..HeapWalk::default()
+            })),
+        ));
+        m.apply(ev(7, Body::Alloc { addr: 0x2000, size: 100, stack: 0 }));
+        m.apply(ev(8, Body::Stack { id: 4, frames: vec![0x40_1000], cut: false }));
+        m.apply(ev(8, Body::Alloc { addr: 0x3000, size: 100, stack: 4 }));
+        let names: Vec<_> = samples_of(&pprof_profile(&m, 5)).into_iter().map(|(at, _)| at).collect();
+        let said = |text: &str| vec![(text.to_string(), 0)];
+        assert_eq!(
+            names,
+            [
+                said("(no call stack)"),
+                said("0x401000"),
+                said("(glibc's per-thread caches)"),
+                said("(allocated before tracing)")
+            ]
+        );
+        let mut table = Vec::new();
+        csv(&m, &mut table).unwrap();
+        let table = String::from_utf8(table).unwrap();
+        let sites: Vec<&str> =
+            table.lines().filter(|l| l.starts_with("block")).map(|l| l.rsplit(',').next().unwrap()).collect();
+        assert_eq!(
+            sites,
+            ["(glibc's per-thread caches)", "(allocated before tracing)", "(no call stack)", "(stack #4)"],
+            "{table}"
+        );
+    }
+
+    /// One address is in two functions once the program has executed another,
+    /// or has loaded a library where another was: each stack keeps its own. The
+    /// file mapped there now is that of one of them alone, so neither gets it.
+    #[test]
+    fn an_address_of_two_functions_is_two_locations() {
+        let mut m = Model::default();
+        let ev = |body| Event { ts_ns: 5, tid: 9, src: Source::Ebpf, body };
+        m.apply(ev(Body::map(mlv_core::Vma {
+            start: 0x1000,
+            end: 0x5000,
+            perms: mlv_core::Perms::parse("r-xp").unwrap(),
+            offset: 0,
+            dev: (0, 0),
+            inode: 5,
+            name: Some("/lib/of_the_second.so".into()),
+            kind: mlv_core::VmaKind::Code,
+        })));
+        for (id, caller, names) in [(1, 0x2000, ["first_make", "first"]), (3, 0x3000, ["second_make", "second"])] {
+            m.apply(ev(Body::Stack { id, frames: vec![0x1010, caller, 0x4000], cut: false }));
+            let names = names.into_iter().chain(["main"]).map(|n| n.into()).collect();
+            m.apply(ev(Body::StackNames { id, names }));
+        }
+        let samples = samples_of(&profile(&m, &[("count", "count")], &[(1, vec![50]), (3, vec![7])], 0, 0));
+        let at = |name: &str, mapping| (name.to_string(), mapping);
+        assert_eq!(
+            samples,
+            [
+                (vec![at("first_make", 0), at("first", 1), at("main", 1)], vec![50]),
+                (vec![at("second_make", 0), at("second", 1), at("main", 1)], vec![7]),
+            ]
+        );
     }
 }
