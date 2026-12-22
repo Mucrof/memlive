@@ -20,6 +20,9 @@
 //! - work done beside the interface, and playback, have it come back every
 //!   frame's time while under way ([`App::tick_at`]).
 //!
+//! A terminal that has not taken the last frame yet gets no other until it
+//! has. The loop never waits for it (see the module `terminal`).
+//!
 //! Most of a frame's work is the map tab's body: the map, or the hex view in
 //! its place. A frame for what lies around it alone, a clock's next second,
 //! a message, a sample the header or the inspector shows, memlive's
@@ -49,22 +52,19 @@ pub mod picker;
 pub mod sessions;
 pub mod share;
 pub(crate) mod spots;
+mod terminal;
 pub mod timeview;
 mod tmux;
 pub mod tour;
 pub mod ui;
 
-use std::io::Write;
-use std::panic::PanicHookInfo;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use mlv_core::Message;
-use ratatui::DefaultTerminal;
-use ratatui::crossterm::event::{DisableMouseCapture, EnableMouseCapture, Event as TermEvent};
+use ratatui::crossterm::event::Event as TermEvent;
 
 pub use app::{App, TargetSummary};
 pub use bell::wake;
@@ -73,6 +73,7 @@ pub use sessions::{Follow, Processes, ShownKey};
 
 use crate::app::BodyPlan;
 use crate::input::{Next, TermInput};
+use crate::terminal::Screen;
 
 /// Longest time spent applying events between two frames.
 const APPLY_BUDGET: Duration = Duration::from_millis(40);
@@ -93,8 +94,9 @@ const FRAME: Duration = Duration::from_millis(33);
 /// messages not read).
 const SOON: Duration = Duration::from_secs(1);
 
-/// Runs the interface, configured by the caller, until the user quits. The terminal is restored even
-/// when drawing fails, and when the interface panics (see [`take_terminal`]).
+/// Runs the interface, configured by the caller, until the user quits. The
+/// terminal is given back even when drawing fails, and when the interface
+/// panics.
 pub fn run(app: App, rx: Receiver<Message>) -> Result<()> {
     run_processes(vec![(app, rx)], None)
 }
@@ -115,31 +117,15 @@ pub fn run_with(procs: Processes, follow: Option<&mut dyn Follow>) -> Result<()>
 }
 
 /// The terminal after the user quit, kept showing "stopping…" while the
-/// caller stops the collectors and closes the recordings: given back when
-/// dropped. It holds the interface's result and what each session's ledger said
-/// at the end.
+/// caller stops the collectors and closes the recordings, and given back when
+/// this is dropped. That waits for a terminal that has stopped reading, until a
+/// signal asks memlive to leave: whatever the program being watched may wait
+/// for has to be stopped by then. It holds the interface's result and what each
+/// session's ledger said at the end.
 pub struct Stopping {
-    hook: Option<Arc<Hook>>,
-    mouse: bool,
+    _screen: Screen,
     pub result: Option<Result<()>>,
     pub ends: Vec<messages::SessionEnd>,
-}
-
-impl Drop for Stopping {
-    fn drop(&mut self) {
-        if self.mouse {
-            let _ = ratatui::crossterm::execute!(std::io::stdout(), DisableMouseCapture);
-        }
-        graphics::forget();
-        // ratatui::restore prints its error with eprintln!, which panics when
-        // the terminal has hung up.
-        if let Err(e) = ratatui::try_restore() {
-            let _ = writeln!(std::io::stderr(), "could not restore the terminal: {e}");
-        }
-        if let Some(hook) = self.hook.take() {
-            give_back_hook(hook);
-        }
-    }
 }
 
 /// As [`run_with`], keeping the terminal once the user quits: the
@@ -147,98 +133,24 @@ impl Drop for Stopping {
 /// that are kept, and the terminal is given back when the [`Stopping`]
 /// returned is dropped.
 pub fn run_holding(mut procs: Processes, follow: Option<&mut dyn Follow>) -> Result<Stopping> {
-    let (mut terminal, hook) = take_terminal()?;
+    let mut screen = Screen::take()?;
     // Whether the terminal shows images (the pixel minimap), asked before
     // its input is read; a terminal that knows none of the questions may
     // have printed them.
-    graphics::detect();
-    // Cleared through the backend: the terminal's own clear first asks the
-    // terminal where its cursor is (ratatui-core 0.1), and crossterm waits
-    // for the answer for ever, at full speed, when the terminal hangs up
-    // meanwhile: it retries on the error the dead terminal gives, so that
-    // memlive never left. The alternate screen has no cursor worth keeping.
-    let _ = ratatui::backend::Backend::clear(terminal.backend_mut());
-    let mouse = take_mouse();
-    let result = event_loop(&mut terminal, &mut procs, follow);
-    let mut stopping = Stopping { hook: Some(hook), mouse, result: Some(result), ends: Vec::new() };
+    graphics::detect(screen.output());
+    screen.clear();
+    screen.take_mouse();
+    let result = event_loop(&mut screen, &mut procs, follow);
     procs.stopping();
-    let _ = terminal.draw(|f| procs.draw(f));
+    let _ = screen.draw(|f| procs.draw(f));
     procs.end_program();
     // Recordings that are kept go on until the collectors stop, from the
     // interface's models.
     procs.leave();
-    stopping.ends = procs.ends();
-    Ok(stopping)
+    Ok(Stopping { _screen: screen, result: Some(result), ends: procs.ends() })
 }
 
-/// A panic hook.
-type Hook = Box<dyn Fn(&PanicHookInfo<'_>) + Sync + Send + 'static>;
-
-/// Takes the terminal as `ratatui::init` does (raw mode, the alternate
-/// screen), with a panic hook of the interface's own. ratatui's restored the
-/// terminal whichever thread panicked, so that a collector's panic left the
-/// interface drawing on a terminal out of raw mode, with the panic printed over
-/// the screen. This one restores it only when the interface's own thread
-/// panics, and then tells the panic as the hook before it would; a collector's
-/// panic is its guard's to report, and any other thread's is kept for after
-/// exit. The hook before is returned, for [`give_back_hook`].
-pub(crate) fn take_terminal() -> Result<(DefaultTerminal, Arc<Hook>)> {
-    let before: Arc<Hook> = Arc::new(std::panic::take_hook());
-    let ui = std::thread::current().id();
-    let tell = before.clone();
-    std::panic::set_hook(Box::new(move |info| {
-        if mlv_core::fault::noted_by_guard(info) {
-            return;
-        }
-        if std::thread::current().id() == ui {
-            let _ = ratatui::crossterm::execute!(std::io::stdout(), DisableMouseCapture);
-            ratatui::restore();
-            tell(info);
-        } else {
-            mlv_core::fault::keep(info);
-        }
-    }));
-    let taken = (|| -> std::io::Result<DefaultTerminal> {
-        ratatui::crossterm::terminal::enable_raw_mode()?;
-        ratatui::crossterm::execute!(std::io::stdout(), ratatui::crossterm::terminal::EnterAlternateScreen)?;
-        ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout()))
-    })();
-    match taken {
-        Ok(terminal) => Ok((terminal, before)),
-        Err(e) => {
-            ratatui::restore();
-            give_back_hook(before);
-            Err(anyhow::Error::new(e).context("cannot prepare the terminal"))
-        }
-    }
-}
-
-/// Has the terminal report what the mouse does, unless `MEMLIVE_NO_MOUSE` is
-/// set. Returns whether it was asked to.
-pub(crate) fn take_mouse() -> bool {
-    let mouse = std::env::var_os("MEMLIVE_NO_MOUSE").is_none();
-    if mouse {
-        let _ = ratatui::crossterm::execute!(std::io::stdout(), EnableMouseCapture);
-    }
-    mouse
-}
-
-/// Puts back the panic hook [`take_terminal`] replaced, unless this thread
-/// panics: the hook cannot be changed then, and the attempt, a second
-/// panic while unwinding, would abort memlive.
-pub(crate) fn give_back_hook(before: Arc<Hook>) {
-    if std::thread::panicking() {
-        return;
-    }
-    let _ = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| before(info)));
-}
-
-fn event_loop(
-    terminal: &mut DefaultTerminal,
-    procs: &mut Processes,
-    mut follow: Option<&mut dyn Follow>,
-) -> Result<()> {
+fn event_loop(screen: &mut Screen, procs: &mut Processes, mut follow: Option<&mut dyn Follow>) -> Result<()> {
     let bell = bell::Bell::get().context("cannot set up the interface")?;
     procs.relay().context("cannot connect the collectors to the interface")?;
     let mut drawn: Option<Drawn> = None;
@@ -278,7 +190,7 @@ fn event_loop(
         }
         // A terminal that takes nothing any more fails the next frame too.
         if let Some(text) = procs.shown().take_copied()
-            && let Ok(Some(but)) = clipboard::copy(terminal.backend_mut(), &text)
+            && let Ok(Some(but)) = clipboard::copy(screen.output(), &text)
         {
             procs.shown().say_of_copy(but);
         }
@@ -298,12 +210,15 @@ fn event_loop(
         let since = last_draw.map(|t| now.duration_since(t));
         let news = News::since(&drawn, procs);
         let body_due = procs.redraw_at().is_some_and(|t| t <= now);
-        let due = body_due
+        let due = dirty
+            || body_due
             || news.chrome
             || procs.chrome_at().is_some_and(|t| t <= now)
             || (news.changed && since.is_none_or(|s| s >= FRAME))
             || (news.unseen && since.is_none_or(|s| s >= SOON));
-        if dirty || due {
+        // The bell rings once a terminal that has not taken the last frame has.
+        let held_up = due && !screen.ready();
+        if due && !held_up {
             // A frame for time, samples or the footprint alone draws the map
             // tab's body only when it said it would go stale by then, and
             // keeps what it draws for the next such frame.
@@ -312,7 +227,7 @@ fn event_loop(
                 (false, true) => BodyPlan::DrawAndKeep,
                 (false, false) => BodyPlan::Reuse,
             });
-            if let Err(e) = terminal.draw(|f| procs.draw(f)) {
+            if let Err(e) = screen.draw(|f| procs.draw(f)) {
                 // A terminal that hung up takes nothing, and its SIGHUP
                 // asked to leave (see LEAVE). Where SIGHUP is ignored
                 // (`nohup`), the terminal itself says it hung up.
@@ -337,13 +252,15 @@ fn event_loop(
         }
         // Otherwise it sleeps until the bell rings (a key, data, a signal),
         // the terminal hangs up, or the next moment something shown changes
-        // with time, or a change held back is due.
+        // with time, or a change held back is due. No moment asks for a frame
+        // that the terminal cannot take yet.
         let now = Instant::now();
-        let mut wake = [procs.redraw_at(), procs.chrome_at(), procs.tick_at(now)].into_iter().flatten().min();
-        if let Some(last) = last_draw {
+        let mut wake = procs.tick_at(now);
+        if !held_up {
             let news = News::since(&drawn, procs);
-            let held = [news.changed.then_some(last + FRAME), news.unseen.then_some(last + SOON)];
-            wake = wake.into_iter().chain(held.into_iter().flatten()).min();
+            let late = last_draw.map(|t| [news.changed.then_some(t + FRAME), news.unseen.then_some(t + SOON)]);
+            let frames = [procs.redraw_at(), procs.chrome_at()].into_iter().chain(late.into_iter().flatten());
+            wake = wake.into_iter().chain(frames.flatten()).min();
         }
         bell.wait(wake.map(|t| t.saturating_duration_since(now)), input.fd());
     }
@@ -385,32 +302,5 @@ impl News {
             },
             None => News { changed: true, unseen: true, chrome: true },
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A panic that unwinds through the terminal held while memlive stops
-    /// gives the panic hook back on its way, which a panicking thread may
-    /// not do: the hook stays as it is. The attempt, a second panic while
-    /// unwinding, would abort memlive and leave its program running.
-    #[test]
-    fn a_panic_unwinds_through_the_hook_given_back() {
-        struct GivenBack(Option<Arc<Hook>>);
-        impl Drop for GivenBack {
-            fn drop(&mut self) {
-                if let Some(hook) = self.0.take() {
-                    give_back_hook(hook);
-                }
-            }
-        }
-        let before: Arc<Hook> = Arc::new(Box::new(|_| {}));
-        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            let _held = GivenBack(Some(before));
-            panic!("memlive failed as it stopped");
-        }));
-        assert!(unwound.is_err());
     }
 }

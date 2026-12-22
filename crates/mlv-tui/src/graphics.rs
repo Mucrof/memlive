@@ -50,12 +50,12 @@ pub struct Graphics {
 
 static GRAPHICS: OnceLock<Option<Graphics>> = OnceLock::new();
 
-/// Asks the terminal whether it shows images, once. Call it with the
-/// terminal in raw mode on the alternate screen, before its input is read,
-/// and clear the screen after: a terminal that knows none of the questions
-/// may print them.
-pub fn detect() -> Option<Graphics> {
-    *GRAPHICS.get_or_init(ask)
+/// Asks the terminal, which `out` writes to, whether it shows images, once.
+/// Call it with the terminal in raw mode on the alternate screen, before its
+/// input is read, and clear the screen after: a terminal that knows none of
+/// the questions may print them.
+pub fn detect(out: &mut impl Write) -> Option<Graphics> {
+    *GRAPHICS.get_or_init(|| ask(out))
 }
 
 thread_local! {
@@ -86,7 +86,7 @@ fn set(var: &str) -> bool {
     std::env::var_os(var).is_some_and(|v| !v.is_empty())
 }
 
-fn ask() -> Option<Graphics> {
+fn ask(out: &mut impl Write) -> Option<Graphics> {
     if std::env::var("MEMLIVE_GRAPHICS").is_ok_and(|v| v == "off") {
         return None;
     }
@@ -115,7 +115,7 @@ fn ask() -> Option<Graphics> {
     // The device attributes (4: sixel), the cell's size in pixels, and the
     // status report, which every terminal answers, last.
     questions.push_str("\x1b[c\x1b[16t\x1b[5n");
-    let (images, cell) = choose(&query(&questions, Duration::from_secs(2))?)?;
+    let (images, cell) = choose(&query(out, &questions, Duration::from_secs(2))?)?;
     // xterm does not say the cell's size (window reports are off there by
     // default) but fills in the window's.
     let cell = cell.or_else(cell_from_window).filter(|&(w, h)| (2..=200).contains(&w) && (4..=400).contains(&h))?;
@@ -145,10 +145,9 @@ fn choose(answers: &[Response]) -> Option<(Images, Option<(u16, u16)>)> {
     Some((images, cell))
 }
 
-/// Writes `questions` to the terminal and reads the answers until the
-/// status report's, or for `timeout`.
-fn query(questions: &str, timeout: Duration) -> Option<Vec<Response>> {
-    let mut out = std::io::stdout().lock();
+/// Writes `questions` to the terminal through `out`, and reads the answers
+/// until the status report's, or for `timeout`.
+fn query(out: &mut impl Write, questions: &str, timeout: Duration) -> Option<Vec<Response>> {
     out.write_all(questions.as_bytes()).ok()?;
     out.flush().ok()?;
     let deadline = Instant::now() + timeout;
@@ -214,12 +213,11 @@ fn kitty_id() -> u32 {
     0x6d00_0000 | (std::process::id() & 0x00ff_ffff)
 }
 
-/// Frees memlive's image in a kitty terminal, before leaving.
-pub fn forget() {
+/// Has a kitty terminal, which `out` writes to, free memlive's image, before
+/// leaving.
+pub fn forget(out: &mut impl Write) {
     if let Some(Graphics { images: Images::Kitty { .. }, .. }) = graphics() {
-        let mut out = std::io::stdout().lock();
         let _ = write!(out, "\x1b_Ga=d,d=I,i={},q=2\x1b\\", kitty_id());
-        let _ = out.flush();
     }
 }
 

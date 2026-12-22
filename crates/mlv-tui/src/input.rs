@@ -40,8 +40,12 @@
 //! when a write fails, and a second panic in the panic hook would abort
 //! memlive, its program left running and its recording unfinished.
 
+use std::ffi::{CStr, OsStr};
+use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -166,19 +170,72 @@ impl TermInput {
 /// macros panic when a write fails. Async-signal-safe: SIGHUP's handler
 /// calls it too.
 pub fn quiet_if_hung_up() {
+    // Asked for, since macOS tells of it only then.
+    quiet_if(|fd| polled(fd, libc::POLLHUP) & libc::POLLHUP != 0);
+}
+
+/// Has nothing that memlive prints from here on wait for a terminal that has
+/// stopped reading: what it has no room for is lost.
+pub(crate) fn print_without_waiting() {
     for fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
-        // Asked for, since macOS tells of it only then.
-        let mut p = libc::pollfd { fd, events: libc::POLLHUP, revents: 0 };
-        // SAFETY: poll, open, dup2 and close on descriptors and a path that
-        // are valid; all four are async-signal-safe.
-        unsafe {
-            if libc::poll(&mut p, 1, 0) == 1 && p.revents & libc::POLLHUP != 0 {
-                let null = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-                if null >= 0 {
-                    libc::dup2(null, fd);
-                    libc::close(null);
-                }
+        // SAFETY: isatty on a descriptor number.
+        if unsafe { libc::isatty(fd) } != 1 {
+            continue;
+        }
+        match opened_anew(fd) {
+            Some(terminal) => {
+                // SAFETY: dup2 on two descriptors that are open.
+                unsafe { libc::dup2(terminal.as_raw_fd(), fd) };
             }
+            None => point_at_null(fd),
+        }
+    }
+}
+
+/// The terminal that `fd` is, opened anew for writes that never wait. Whoever
+/// else has the terminal, as the shell does, shares the settings of the
+/// descriptor that memlive was given. None if `fd` is no terminal, or one that
+/// memlive may not open or cannot see (another user's, or a container's).
+pub(crate) fn opened_anew(fd: RawFd) -> Option<File> {
+    let mut name = [0u8; 256];
+    // SAFETY: writes the terminal's name into `name`, of the length given.
+    let failed = unsafe { libc::ttyname_r(fd, name.as_mut_ptr().cast::<libc::c_char>(), name.len()) };
+    if failed != 0 {
+        return None;
+    }
+    let path = OsStr::from_bytes(CStr::from_bytes_until_nul(&name).ok()?.to_bytes());
+    OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(path).ok()
+}
+
+/// What a poll of `fd` for `events` says at once.
+fn polled(fd: RawFd, events: libc::c_short) -> libc::c_short {
+    let mut p = libc::pollfd { fd, events, revents: 0 };
+    // SAFETY: polls one descriptor; `p` is a valid buffer.
+    match unsafe { libc::poll(&mut p, 1, 0) } {
+        1 => p.revents,
+        _ => 0,
+    }
+}
+
+/// Points those of standard output and error that are `dead` at `/dev/null`.
+/// Async-signal-safe if `dead` is.
+fn quiet_if(dead: impl Fn(RawFd) -> bool) {
+    for fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+        if dead(fd) {
+            point_at_null(fd);
+        }
+    }
+}
+
+/// Has what is written to `fd` go nowhere. Async-signal-safe.
+fn point_at_null(fd: RawFd) {
+    // SAFETY: open, dup2 and close on a path and descriptors that are valid;
+    // all three are async-signal-safe.
+    unsafe {
+        let null = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+        if null >= 0 {
+            libc::dup2(null, fd);
+            libc::close(null);
         }
     }
 }
@@ -368,10 +425,7 @@ impl InputFd {
     /// Whether the terminal's other end has closed. A poll for nothing else
     /// reports only that (or an error), and reads nothing.
     fn hung_up(&self) -> bool {
-        let mut p = libc::pollfd { fd: self.raw(), events: libc::POLLHUP, revents: 0 };
-        // SAFETY: polls one descriptor; `p` is a valid buffer.
-        let n = unsafe { libc::poll(&mut p, 1, 0) };
-        n == 1 && p.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+        polled(self.raw(), libc::POLLHUP) & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
     }
 
     /// How many bytes the terminal holds that nobody has read.

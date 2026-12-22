@@ -1149,6 +1149,7 @@ pub(super) fn watch(
     launch: Option<Launch>,
 ) -> Result<()> {
     let (result, report) = watch_with(pid, poll, session, target, launch, None)?;
+    signals::end_at_once(&[libc::SIGTERM, libc::SIGHUP, libc::SIGINT]);
     // The terminal may hang up after it was looked at, as the collectors
     // stop: a write that fails is no panic.
     {

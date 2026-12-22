@@ -603,21 +603,25 @@ pub fn view(serve: Reached, record: Option<PathBuf>, no_dvr: bool, rewind_limit:
     } else {
         mlv_tui::run_holding(procs, None)
     };
-    // What the programs left in their heaps, and the copies saved with
-    // Ctrl+S, told once the terminal is given back.
-    let (result, ends) = match held {
-        Ok(mut stopping) => (stopping.result.take().unwrap_or(Ok(())), std::mem::take(&mut stopping.ends)),
-        Err(e) => (Err(e), Vec::new()),
-    };
     done.store(true, Ordering::Relaxed);
     // Closing the connection ends the reader, and with the senders of the
     // routes, the streams the recorders read: they finish their files.
     let _ = stream.shutdown(std::net::Shutdown::Both);
     lock(&routes).clear();
+    let kept = ctx.finish();
+    // What the programs left in their heaps, and the copies saved with
+    // Ctrl+S, told once the terminal is given back. That waits for a terminal
+    // that has stopped reading, as the program at the other end would for a
+    // connection still open.
+    let (result, ends) = match held {
+        Ok(mut stopping) => (stopping.result.take().unwrap_or(Ok(())), std::mem::take(&mut stopping.ends)),
+        Err(e) => (Err(e), Vec::new()),
+    };
+    #[cfg(feature = "collect")]
+    crate::signals::end_at_once(&[libc::SIGTERM, libc::SIGHUP]);
     if let Some(carrier) = &carrier {
         carrier.speak();
     }
-    let kept = ctx.finish();
     let heaps = mlv_tui::messages::heap_reports(&ends);
     if !heaps.is_empty() {
         say!("{}", heaps.trim_end_matches('\n'));

@@ -96,6 +96,25 @@ pub fn asked_to_leave() -> bool {
     RECEIVED.load(Ordering::SeqCst) != 0
 }
 
+/// Gives `signals` their default action back, which ends memlive at once. For
+/// when nothing is left that memlive must not leave behind, only its last words
+/// to print: on a terminal that has stopped reading, that waits, and never
+/// looks at a flag.
+pub fn end_at_once(signals: &[libc::c_int]) {
+    for &signal in signals {
+        // SAFETY: sigaction and signal with valid arguments.
+        unsafe {
+            let mut now: libc::sigaction = std::mem::zeroed();
+            // One that is ignored stays ignored.
+            if libc::sigaction(signal, std::ptr::null(), &mut now) == 0
+                && now.sa_sigaction == on_signal as *const () as libc::sighandler_t
+            {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+        }
+    }
+}
+
 /// Why memlive stopped, when it was not its user's choice: a terminal that
 /// hung up (`hung_up`, when the interface found it so, or SIGHUP) or SIGTERM.
 /// Nobody may be there to read what memlive prints then, so the session's

@@ -1,9 +1,10 @@
 //! A program in a terminal of its own, for the tests of memlive's interface:
 //! the screen it draws, and the keys typed at it.
 
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::process::{Child, Command, ExitStatus};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -137,6 +138,27 @@ impl Terminal {
         let program = cmd.spawn().expect("starting the program");
         drop(spawning);
         Terminal { program, terminal, screen: Screen::new(size), written: Vec::new(), patience }
+    }
+
+    /// Leaves no room for what the program writes, as a terminal does that has
+    /// stopped reading: its next write waits until [`Terminal::read`]. What fills
+    /// the room shows nothing.
+    pub fn stop_reading(&mut self) {
+        let mut name = [0; 128];
+        // SAFETY: writes the name of the terminal's other end into `name`, of
+        // the length given.
+        let named = unsafe { libc::ptsname_r(self.terminal.as_raw_fd(), name.as_mut_ptr().cast(), name.len()) };
+        let name = std::ffi::CStr::from_bytes_until_nul(&name).ok().and_then(|n| n.to_str().ok());
+        let Some(name) = name.filter(|_| named == 0) else { panic!("the terminal has no name") };
+        let flags = libc::O_NOCTTY | libc::O_NONBLOCK;
+        let mut end = OpenOptions::new().write(true).custom_flags(flags).open(name).expect("the terminal's other end");
+        // The kernel makes room once more as it hands over what it was given,
+        // which it does a little later.
+        let mut full = 0;
+        while full < 5 {
+            full = if end.write(&[0; 4096]).is_ok() { 0 } else { full + 1 };
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     pub fn read(&mut self) {

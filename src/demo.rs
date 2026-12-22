@@ -45,6 +45,7 @@ pub(super) fn demo(name: Option<&str>) -> Result<()> {
         // Nobody is there to read the list, or wants to.
         if signals::asked_to_leave() || mlv_tui::HUNG_UP.load(Ordering::Relaxed) {
             mlv_tui::quiet_if_hung_up();
+            signals::end_at_once(&[libc::SIGTERM, libc::SIGHUP, libc::SIGINT]);
             let _ = write!(std::io::stderr(), "{report}");
             return Ok(());
         }

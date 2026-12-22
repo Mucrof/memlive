@@ -294,6 +294,12 @@ pub mod programs {
         crate::built!("MLV_GROWS")
     }
 
+    /// `allocates.c`: a program that allocates and frees blocks nearly all the
+    /// time, and says how many it had.
+    pub fn allocates() -> Option<&'static str> {
+        crate::built!("MLV_ALLOCATES")
+    }
+
     /// `held_calls.c`: a program whose system calls stay in progress until
     /// it is told to let them return, for the tests of tracing them in
     /// mlv-testbed.

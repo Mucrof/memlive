@@ -7,18 +7,18 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use ratatui::Frame;
 use ratatui::crossterm::event::{
-    DisableMouseCapture, Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
-    MouseEventKind,
+    Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Paragraph, Row, Table, TableState, Wrap};
-use ratatui::{DefaultTerminal, Frame};
 
 use crate::app::mouse::Presses;
 use crate::input::{Next, TermInput};
+use crate::terminal::Screen;
 use crate::tour::Scenario;
 use crate::ui::dim;
 use crate::ui::fit::indented;
@@ -79,43 +79,39 @@ impl List {
 
     /// Shows the list until the user chooses a scenario, or leaves (`None`).
     pub fn choose(&mut self) -> Result<Option<&'static Scenario>> {
-        let (mut terminal, hook) = crate::take_terminal()?;
-        let mouse = crate::take_mouse();
-        let chosen = self.run(&mut terminal);
-        if mouse {
-            let _ = ratatui::crossterm::execute!(std::io::stdout(), DisableMouseCapture);
-        }
-        let _ = ratatui::try_restore();
-        crate::give_back_hook(hook);
-        chosen
+        let mut screen = Screen::take()?;
+        screen.take_mouse();
+        self.run(&mut screen)
     }
 
-    fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<Option<&'static Scenario>> {
+    fn run(&mut self, screen: &mut Screen) -> Result<Option<&'static Scenario>> {
         let mut input = TermInput::start()?;
         let mut dirty = true;
         loop {
             if LEAVE.load(Ordering::Relaxed) {
                 return Ok(None);
             }
-            if dirty && let Err(e) = terminal.draw(|f| self.draw(f)) {
-                return if input.hung_up() { Ok(None) } else { Err(e.into()) };
+            // A terminal that has not taken the last frame gets the next one later.
+            if dirty && screen.ready_within(LOOK) {
+                if let Err(e) = screen.draw(|f| self.draw(f)) {
+                    return if input.hung_up() { Ok(None) } else { Err(e.into()) };
+                }
+                dirty = false;
             }
-            dirty = true;
-            let asked = match input.next(LOOK)? {
+            let next = input.next(LOOK)?;
+            dirty |= match &next {
+                Next::Event(TermEvent::Mouse(ev)) => ev.kind != MouseEventKind::Moved,
+                Next::Event(_) => true,
+                Next::Idle | Next::HungUp => false,
+            };
+            let asked = match next {
                 Next::HungUp => {
                     HUNG_UP.store(true, Ordering::Relaxed);
                     return Ok(None);
                 }
-                Next::Idle => {
-                    dirty = false;
-                    Asked::Nothing
-                }
                 Next::Event(TermEvent::Key(key)) => self.key(key),
-                Next::Event(TermEvent::Mouse(ev)) => {
-                    dirty = ev.kind != MouseEventKind::Moved;
-                    self.mouse(ev, Instant::now())
-                }
-                Next::Event(_) => Asked::Nothing,
+                Next::Event(TermEvent::Mouse(ev)) => self.mouse(ev, Instant::now()),
+                Next::Event(_) | Next::Idle => Asked::Nothing,
             };
             match asked {
                 Asked::Nothing => {}

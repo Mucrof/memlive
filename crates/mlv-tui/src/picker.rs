@@ -11,23 +11,26 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use mlv_core::units::format_size_short;
+use ratatui::Frame;
 use ratatui::crossterm::event::{
-    DisableMouseCapture, Event as TermEvent, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
-    MouseEventKind,
+    Event as TermEvent, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState};
-use ratatui::{DefaultTerminal, Frame};
 
 use crate::app::mouse::Presses;
 use crate::input::{Next, TermInput};
+use crate::terminal::Screen;
 
 /// How far back growth is measured.
 const GROWTH_OVER: Duration = Duration::from_secs(10);
 /// How often /proc is read again.
 const REFRESH: Duration = Duration::from_secs(1);
+/// How long a frame waits for a terminal that has not taken the last one,
+/// before the keys pressed meanwhile are looked at.
+const BUSY: Duration = Duration::from_millis(250);
 
 /// A process as one read of /proc saw it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -281,18 +284,12 @@ impl Picker {
 /// Runs the picker on its own terminal: the pid chosen, or None if the
 /// user left. `uid` is whose processes are listed (0: everyone's).
 pub fn pick(uid: u32) -> Result<Option<u32>> {
-    let (mut terminal, hook) = crate::take_terminal()?;
-    let mouse = crate::take_mouse();
-    let chosen = run(&mut terminal, uid);
-    if mouse {
-        let _ = ratatui::crossterm::execute!(std::io::stdout(), DisableMouseCapture);
-    }
-    ratatui::restore();
-    crate::give_back_hook(hook);
-    chosen
+    let mut screen = Screen::take()?;
+    screen.take_mouse();
+    run(&mut screen, uid)
 }
 
-fn run(terminal: &mut DefaultTerminal, uid: u32) -> Result<Option<u32>> {
+fn run(screen: &mut Screen, uid: u32) -> Result<Option<u32>> {
     let mut p = Picker::default();
     p.refresh(uid);
     p.place();
@@ -302,7 +299,10 @@ fn run(terminal: &mut DefaultTerminal, uid: u32) -> Result<Option<u32>> {
     // before the session asks the terminal what it can draw.
     let mut input = TermInput::start()?;
     loop {
-        if let Err(e) = terminal.draw(|f| p.draw(f)) {
+        // A terminal that has not taken the last frame gets the next one later.
+        if screen.ready_within(BUSY)
+            && let Err(e) = screen.draw(|f| p.draw(f))
+        {
             // A terminal that hung up takes nothing, and no one is left to
             // choose.
             if input.hung_up() {
