@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use mlv_core::arena::ArenaId;
+use mlv_core::arena::{ArenaId, Arenas};
 use mlv_core::cells::CellSummary;
 use mlv_core::chunks::fills;
 use mlv_core::heap::StackId;
@@ -224,7 +224,10 @@ pub struct Painter<'a> {
     call_sites: HashMap<StackId, Option<Arc<str>>>,
     /// Each pool's name as the legend shows it.
     pool_names: HashMap<Arc<str>, Arc<str>>,
+    /// The arena of each mapping whose cells were drawn, by its start.
     arenas: HashMap<u64, ArenaId>,
+    /// What tells them.
+    finder: Arenas<'a>,
     /// The moment shown, against which write heat is measured.
     now: u64,
     /// The moment shown follows the present, which moves with time: the
@@ -261,6 +264,7 @@ impl<'a> Painter<'a> {
             call_sites: HashMap::new(),
             pool_names: HashMap::new(),
             arenas: HashMap::new(),
+            finder: view.arenas(),
             now: app.playhead(),
             moving: app.following() && app.time_moves(),
             next_step: std::cell::Cell::new(None),
@@ -304,7 +308,7 @@ impl<'a> Painter<'a> {
     /// asked once per mapping in a frame, since finding out can mean looking
     /// for a live block in all of a large mapping.
     pub fn is_allocator(&self, vma: &Vma) -> bool {
-        *self.allocator.borrow_mut().entry(vma.start).or_insert_with(|| self.view.arena_of(vma).is_some())
+        *self.allocator.borrow_mut().entry(vma.start).or_insert_with(|| self.finder.of(vma).is_some())
     }
 
     /// The look of the cell at `addr`, or `None` if nothing is mapped there.
@@ -562,11 +566,11 @@ impl<'a> Painter<'a> {
     /// arena count as mapped on their own.
     fn arena(&mut self, owner: Option<u64>) -> ArenaId {
         let Some(start) = owner else { return ArenaId::OnTheirOwn };
-        let view = self.view;
+        let (view, finder) = (self.view, &self.finder);
         *self
             .arenas
             .entry(start)
-            .or_insert_with(|| view.vma_at(start).and_then(|v| view.arena_of(v)).unwrap_or(ArenaId::OnTheirOwn))
+            .or_insert_with(|| view.vma_at(start).and_then(|v| finder.of(v)).unwrap_or(ArenaId::OnTheirOwn))
     }
 }
 

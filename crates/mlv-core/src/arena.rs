@@ -13,6 +13,8 @@
 //! system calls), are plain anonymous memory in `/proc/<pid>/maps`, so arenas
 //! are also recognized by their shape.
 
+use std::cell::Cell;
+
 use crate::model::Model;
 use crate::vma::{Vma, VmaKind};
 
@@ -46,11 +48,20 @@ fn plain_anonymous(v: &Vma) -> bool {
     matches!(v.kind, VmaKind::Anon | VmaKind::Guard | VmaKind::Malloc)
 }
 
-impl Model {
+/// The arenas of a model's mappings, to be asked of many of them one after the
+/// other: whether a region is an arena takes a look at each of its mappings,
+/// and the answer for the region asked of last is kept for the next of them.
+pub struct Arenas<'m> {
+    model: &'m Model,
+    /// The start of that region, and whether it is an arena.
+    last: Cell<Option<(u64, bool)>>,
+}
+
+impl Arenas<'_> {
     /// The arena `vma` belongs to, or `None` if it is not allocator memory
     /// as far as can be told: neither the brk heap, nor an arena region,
     /// nor labelled as made by the allocator, nor holding a traced block.
-    pub fn arena_of(&self, vma: &Vma) -> Option<ArenaId> {
+    pub fn of(&self, vma: &Vma) -> Option<ArenaId> {
         if vma.name.as_deref() == Some("[heap]") {
             return Some(ArenaId::Main);
         }
@@ -58,11 +69,28 @@ impl Model {
             return None;
         }
         let base = vma.start & !(ARENA_SIZE - 1);
-        if self.is_arena_region(base) {
+        let is_arena = match self.last.get() {
+            Some((of, is_arena)) if of == base => is_arena,
+            _ => self.model.is_arena_region(base),
+        };
+        self.last.set(Some((base, is_arena)));
+        if is_arena {
             return Some(ArenaId::At(base));
         }
-        let blocks = self.heap().overlapping(vma.start, vma.end).next().is_some();
+        let blocks = self.model.heap().overlapping(vma.start, vma.end).next().is_some();
         (vma.kind == VmaKind::Malloc || blocks).then_some(ArenaId::OnTheirOwn)
+    }
+}
+
+impl Model {
+    /// To ask for the arenas of many mappings.
+    pub fn arenas(&self) -> Arenas<'_> {
+        Arenas { model: self, last: Cell::new(None) }
+    }
+
+    /// The arena of one mapping (see [`Arenas::of`]).
+    pub fn arena_of(&self, vma: &Vma) -> Option<ArenaId> {
+        self.arenas().of(vma)
     }
 
     /// Whether the region of [`ARENA_SIZE`] bytes at `base` has the shape of
@@ -128,5 +156,24 @@ mod tests {
         map(&mut m, base, base + 0x1000, "rw-p", None);
         map(&mut m, base + 0x1000, base + ARENA_SIZE, "r--p", Some("/usr/lib/data.bin"));
         assert_eq!(m.arena_of(m.vma_at(base).unwrap()), None);
+    }
+
+    /// A region full of small mappings, as a program with thousands of guard
+    /// pages has, is looked at once for all of them, not once for each.
+    #[test]
+    fn many_mappings_in_one_region_are_told_in_one_look() {
+        let mut m = Model::default();
+        let base = 0x7f00_0000_0000u64;
+        let pages = ARENA_SIZE / 0x1000;
+        for i in 0..pages {
+            let perms = if i % 2 == 0 { "rw-p" } else { "---p" };
+            map(&mut m, base + i * 0x1000, base + (i + 1) * 0x1000, perms, None);
+        }
+        let arenas = m.arenas();
+        let started = std::time::Instant::now();
+        assert!(m.vmas().all(|v| arenas.of(v) == Some(ArenaId::At(base))));
+        // Looking at the region anew for each mapping takes seconds.
+        assert!(started.elapsed().as_millis() < 500, "{:?} for {pages} mappings", started.elapsed());
+        assert_eq!(m.arena_of(m.vma_at(base).unwrap()), Some(ArenaId::At(base)));
     }
 }

@@ -230,9 +230,10 @@ impl Model {
             return by_blocks(start, end);
         }
         let (mut overhead, mut free) = (0, 0);
+        let arenas = self.arenas();
         for v in self.overlapping(start, end).filter(|v| !v.perms.is_none()) {
             let (from, to) = (v.start.max(start), v.end.min(end));
-            let arena = matches!(self.arena_of(v), Some(ArenaId::Main | ArenaId::At(_)));
+            let arena = matches!(arenas.of(v), Some(ArenaId::Main | ArenaId::At(_)));
             let (more, left) = if arena && heap.is_fresh(from, to) {
                 let first_live = heap.overlapping(v.start, v.end).next().map_or(v.end, |(addr, _)| addr);
                 let records_end = self.first_given_out(v, first_live).unwrap_or(v.start);

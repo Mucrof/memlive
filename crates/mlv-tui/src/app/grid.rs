@@ -774,13 +774,14 @@ impl App {
             }
         }
         let traced = heap.since_ns.is_some();
+        let arenas = view.arenas();
         for v in view.overlapping(start, end) {
             let (s, e) = (v.start.max(start), v.end.min(end));
             if traced {
                 if let Some((a, _)) = heap.overlapping(s, e).next() {
                     return Some((a.max(s), LandedOn::Block));
                 }
-                if view.arena_of(v).is_some() {
+                if arenas.of(v).is_some() {
                     continue;
                 }
             }

@@ -700,15 +700,16 @@ impl ArenaRow {
 }
 
 /// Arenas of the allocator: the brk heap, each per-thread arena, and all
-/// blocks mapped on their own, together, as [`Model::arena_of`] tells them
+/// blocks mapped on their own, together, as [`Model::arenas`] tells them
 /// apart (the map's arena colors use the same).
 pub fn arena_rows(model: &Model) -> Vec<ArenaRow> {
     let heap = model.heap();
     let chunks = heap.in_glibc_chunks();
     let mut rows: Vec<ArenaRow> = Vec::new();
     let mut large = ArenaRow::new(ArenaId::OnTheirOwn, chunks);
+    let arenas = model.arenas();
     for v in model.vmas() {
-        let Some(id) = model.arena_of(v) else { continue };
+        let Some(id) = arenas.of(v) else { continue };
         let row = if id == ArenaId::OnTheirOwn {
             &mut large
         } else {
@@ -759,8 +760,9 @@ pub type ThreadArenas = HashMap<u32, (ArenaId, f64)>;
 /// too. Blocks mapped on their own count as a place of their own.
 pub fn thread_arenas(model: &Model) -> ThreadArenas {
     let mut bytes: HashMap<u32, HashMap<ArenaId, u64>> = HashMap::new();
+    let arenas = model.arenas();
     for v in model.vmas() {
-        let Some(id) = model.arena_of(v) else { continue };
+        let Some(id) = arenas.of(v) else { continue };
         for (_, al) in model.heap().overlapping(v.start, v.end) {
             *bytes.entry(al.tid).or_default().entry(id).or_default() += al.size;
         }
