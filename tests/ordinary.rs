@@ -301,3 +301,74 @@ fn a_python_program_ends_in_an_exception() {
     assert_eq!((did.output.as_str(), did.status), ("{'a': [1, 2]}\n", 1));
     assert!(did.errors.ends_with("KeyError: 'b'\n"), "{}", did.errors);
 }
+
+// ----- errno ---------------------------------------------------------------------
+
+/// A program that looks at errno after each call of free, and after each call
+/// of malloc that fails. It works for a second and a half, resting in between,
+/// and says how long its longest thousand calls took, in milliseconds.
+const ERRNO: &str = r#"
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+static double now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+}
+int main(void) {
+    int in_free = 0, in_malloc = 0;
+    double start = now(), longest = 0;
+    while (now() - start < 1500) {
+        double before = now();
+        for (int i = 0; i < 333; i++) {
+            void *p = malloc(16);
+            errno = 0;
+            free(p);
+            in_free += errno != 0;
+            errno = 0;
+            in_malloc += malloc(PTRDIFF_MAX + (size_t)i + 1) != NULL || errno != ENOMEM;
+        }
+        double took = now() - before;
+        if (took > longest) longest = took;
+        nanosleep(&(struct timespec){0, 1000000}, NULL);
+    }
+    printf("%d %d %d\n", in_free, in_malloc, (int)longest);
+    return 0;
+}
+"#;
+
+/// The agent's own system calls leave the program's errno alone. A program
+/// reads it after a malloc that failed, and may look at that of an earlier call
+/// after a free. memlive is held up for a quarter of a second at a time here,
+/// as on a busy machine, until the program waits for room to write its records:
+/// that wait times out.
+#[test]
+fn errno_is_the_programs_own() {
+    let dir = Dir::new("errno");
+    let source = dir.file("errno.c", ERRNO);
+    if !dir.build("gcc", &["-O1", "-fno-builtin", "-o", "errno", &source]) {
+        return skip(Need::Gcc, "gcc could not build the program");
+    }
+    let files = Files::new(&dir);
+    let mut cmd = Command::new(MEMLIVE);
+    files.shell(cmd.arg("record").arg("-o").arg(&files.recording).arg("--"), EXEC, &[&dir.path("errno")]);
+    let mut memlive = Reap(cmd.stdin(Stdio::null()).stderr(Stdio::null()).spawn().expect("starting memlive"));
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_millis(200));
+        let pid = memlive.0.id() as i32;
+        // SAFETY: signals to the test's own child, which it has not reaped.
+        unsafe { libc::kill(pid, libc::SIGSTOP) };
+        std::thread::sleep(Duration::from_millis(250));
+        // SAFETY: the same.
+        unsafe { libc::kill(pid, libc::SIGCONT) };
+    }
+    assert!(memlive.wait("memlive").success());
+    let said = files.did(0).output;
+    let counts: Vec<u32> = said.split_whitespace().filter_map(|n| n.parse().ok()).collect();
+    let [in_free, in_malloc, longest] = counts[..] else { panic!("the program said {said:?}") };
+    assert!(longest >= 50, "the program never waited for memlive (its longest calls took {longest} ms)");
+    assert_eq!((in_free, in_malloc), (0, 0), "calls of free that changed errno, and failed mallocs that lost it");
+}

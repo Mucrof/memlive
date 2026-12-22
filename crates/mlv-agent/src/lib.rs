@@ -233,6 +233,29 @@ fn now() -> u64 {
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }
 
+/// Keeps the program's `errno` as it is now until it is dropped.
+///
+/// The agent runs inside calls that leave `errno` alone, such as free, and
+/// inside calls whose `errno` the program reads next, such as a malloc that
+/// fails. Its own system calls can set it: a wait for room in a ring times
+/// out, for one. Each function that makes such calls holds one of these. None
+/// is made by a call that only writes a record.
+struct KeepErrno(c_int);
+
+impl KeepErrno {
+    fn new() -> KeepErrno {
+        // SAFETY: the calling thread's own errno.
+        KeepErrno(unsafe { *libc::__errno_location() })
+    }
+}
+
+impl Drop for KeepErrno {
+    fn drop(&mut self) {
+        // SAFETY: the same thread's errno.
+        unsafe { *libc::__errno_location() = self.0 };
+    }
+}
+
 // ----- starting --------------------------------------------------------------
 
 /// Whether calls are recorded, starting the agent on the first call.
@@ -362,6 +385,7 @@ fn start() -> bool {
         // this does not happen in practice.
         return STATE.load(Ordering::Acquire) == ACTIVE;
     }
+    let _errno = KeepErrno::new();
     // SAFETY: runs once, before anything is recorded.
     let ok = unsafe { setup() };
     STATE.store(if ok { ACTIVE } else { OFF }, Ordering::Release);
@@ -589,6 +613,7 @@ unsafe fn note_first_record(t: &ThreadState) {
 /// Wakes memlive's reader, which may be sleeping on the `wake` word (a
 /// futex in shared memory, hence not process-private).
 fn wake_reader() {
+    let _errno = KeepErrno::new();
     let wake = &header().wake;
     wake.fetch_add(1, Ordering::Release);
     // SAFETY: a futex wake on a valid, aligned word of the shared mapping.
@@ -625,6 +650,7 @@ fn wait_for_room(r: &RingHeader, tail: u64) {
         return;
     }
     let ts = libc::timespec { tv_sec: 0, tv_nsec: ROOM_WAIT_NS as libc::c_long };
+    let _errno = KeepErrno::new();
     // SAFETY: a futex wait on a valid, aligned word of the shared mapping,
     // with a valid timespec. An early return (a signal, the word changed) is
     // harmless: the caller looks again.
@@ -772,6 +798,7 @@ unsafe fn ring_data(index: u32) -> *mut u8 {
 /// its own, so that a thread that starts while thousands of others hold rings
 /// would read thousands of pages looking from the first ring.
 unsafe fn claim(tid: u32) -> u32 {
+    let _errno = KeepErrno::new();
     let slots = SLOTS.load(Ordering::Relaxed);
     let hint = &header().free_hint;
     let from = hint.load(Ordering::Relaxed).min(slots);
@@ -941,6 +968,7 @@ fn wake_sleeping_reader() {
 /// its parent reaps it, and `tkill` still finds it). Reads its state from
 /// /proc with system calls and a buffer on the stack: nothing allocates.
 unsafe fn thread_gone(tid: u32) -> bool {
+    let _errno = KeepErrno::new();
     if libc::syscall(libc::SYS_tkill, tid as libc::c_long, 0) == -1 {
         return *libc::__errno_location() == libc::ESRCH;
     }
@@ -2059,6 +2087,7 @@ pub unsafe extern "C" fn memlive_agent_detach() -> c_int {
 /// back.
 #[cold]
 unsafe fn stop(silent: bool) -> usize {
+    let _errno = KeepErrno::new();
     if STATE.compare_exchange(ACTIVE, STOPPING, Ordering::AcqRel, Ordering::Acquire).is_err() {
         // Stopped already, or being stopped by another thread: this one's
         // access to the shared memory may have brought a page back.
@@ -2159,6 +2188,7 @@ fn after_writing() {
 /// thread gives the pages back after this access.
 #[cold]
 unsafe fn released_meanwhile() {
+    let _errno = KeepErrno::new();
     if STATE.load(Ordering::Acquire) == INERT {
         release();
     }

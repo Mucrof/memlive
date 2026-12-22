@@ -312,6 +312,7 @@ unsafe extern "C" fn dlopen_hook(name: *const c_char, flags: c_int) -> *mut c_vo
     // takes those it bound to the program's definition all the same (its
     // symbol sealed, say), and counts those bound to another.
     if !h.is_null() && ATTACHED.load(Ordering::Acquire) != 0 {
+        let _errno = crate::KeepErrno::new();
         patch();
     }
     h

@@ -56,6 +56,7 @@ static GLIBC: AtomicBool = AtomicBool::new(true);
 pub fn look_up() -> bool {
     match STATE.compare_exchange(UNKNOWN, LOOKING, Ordering::AcqRel, Ordering::Acquire) {
         Ok(_) => {
+            let _errno = crate::KeepErrno::new();
             for (slot, name) in NEXT.iter().zip(NAMES) {
                 // SAFETY: a valid name; RTLD_NEXT from a function of this library.
                 slot.store(unsafe { libc::dlsym(libc::RTLD_NEXT, name.as_ptr()) } as usize, Ordering::Relaxed);
