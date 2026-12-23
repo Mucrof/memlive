@@ -809,9 +809,8 @@ fn page_lines(app: &App, start: u64, end: u64) -> Vec<Line<'static>> {
     out
 }
 
-/// Allocation sites by live bytes: every stack whose first frame outside the
-/// allocator is the same function, together. The latest wrong free at an
-/// address in `[start, end)`, with the stacks of the frees, for the inspector.
+/// The latest wrong free at an address in `[start, end)`, with the stacks of the
+/// frees, for the inspector.
 fn error_lines(app: &App, start: u64, end: u64, width: usize) -> Vec<Line<'static>> {
     let heap = app.view().heap();
     let Some(e) = settled_errors(heap, app.errors_now()).filter(|e| (start..end).contains(&e.addr)).last() else {

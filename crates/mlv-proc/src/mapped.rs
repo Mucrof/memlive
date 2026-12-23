@@ -269,7 +269,11 @@ fn refused(why: impl Into<String>) -> io::Error {
 }
 
 /// Why a device, a FIFO or a directory is refused.
-const NOT_REGULAR: &str = "not a regular file";
+pub const NOT_REGULAR: &str = "not a regular file";
+
+/// Why a file is refused that is not the mapped one: the path names another by now, as
+/// after an update or a build, or it is another one here than it is for the program.
+pub const ANOTHER_FILE: &str = "the file at this path is not the one that the program mapped";
 
 /// Whether `e` refused a file for not being a regular file: a device or a
 /// FIFO, which readers skip without a word.
@@ -344,11 +348,11 @@ fn take(fd: OwnedFd, dev: Option<(u32, u32)>, inode: Option<u64>, max_bytes: u64
         return Err(io::Error::new(io::ErrorKind::InvalidInput, NOT_REGULAR));
     }
     if inode.is_some_and(|i| i != st.st_ino) {
-        return Err(refused("not the file mapped (another inode)"));
+        return Err(refused(ANOTHER_FILE));
     }
     let here = (libc::major(st.st_dev), libc::minor(st.st_dev));
     if dev.is_some_and(|d| d != here) && !device_differs(&fd) {
-        return Err(refused("not the file mapped (another device)"));
+        return Err(refused(ANOTHER_FILE));
     }
     if st.st_size as u64 > max_bytes {
         return Err(refused(format!("larger than {} MiB", max_bytes >> 20)));
@@ -666,7 +670,7 @@ mod tests {
             let t0 = std::time::Instant::now();
             let e = open(me, &fake, MAX_FILE_BYTES).unwrap_err().to_string();
             assert!(t0.elapsed() < std::time::Duration::from_secs(1));
-            assert!(e.contains("not a regular file") || e.contains("not the file mapped"), "{name}: {e}");
+            assert!(e == NOT_REGULAR || e == ANOTHER_FILE, "{name}: {e}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

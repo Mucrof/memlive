@@ -240,6 +240,12 @@ fn method_for(
     })
 }
 
+/// Whether memlive finds the pages in RAM with `PAGEMAP_SCAN` here: a kernel can have
+/// it and yet not tell enough by it (see [`method_for`]).
+pub fn scans_quickly() -> bool {
+    PageScanner::open(std::process::id()).is_ok_and(|scanner| scanner.method() == Method::Scan)
+}
+
 pub struct PageScanner {
     file: File,
     method: Method,

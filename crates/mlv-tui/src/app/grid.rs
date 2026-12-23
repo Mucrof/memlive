@@ -848,7 +848,6 @@ impl App {
         self.set_status("the whole address space now fits on the screen");
     }
 
-    /// Zooms so that the mapping under the cursor fills the grid.
     /// The selected range, `[start, end)`: from the anchor's cell to the
     /// cursor's, both included, at the current granularity.
     pub fn selected_range(&self) -> Option<(u64, u64)> {
@@ -927,6 +926,7 @@ impl App {
         !self.grid.fit && self.mapping_in_cell().is_some_and(|v| self.grid.bytes_per_cell == fitting(v))
     }
 
+    /// `Z` without a selection: the mapping under the cursor fills the screen.
     pub(super) fn fit_vma(&mut self) {
         let Some(vma) = self.mapping_in_cell().cloned() else {
             self.set_status("there is no mapping under the cursor");

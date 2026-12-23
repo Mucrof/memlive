@@ -450,6 +450,6 @@ mod tests {
         files.iter_mut().for_each(|f| f.inode += 1);
         let f = ElfSymbols::new(None).find("mlv_inspect_test_function", &files);
         assert!(f.found.is_empty());
-        assert!(f.skipped.iter().any(|(_, why)| why.contains("not the file")), "{f:?}");
+        assert!(f.skipped.iter().any(|(_, why)| why == mapped::ANOTHER_FILE), "{f:?}");
     }
 }

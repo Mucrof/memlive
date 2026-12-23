@@ -966,6 +966,7 @@ fn links_put_in_place_of_a_mapped_c_library_are_never_followed() {
     let pid = child.0.id();
     let mapping = c_library(pid).expect("the program maps a C library");
     assert!(mapping.path().starts_with(&dir), "the program maps {}, not the copy", mapping.name());
+    let refusals = [mapped::NOT_REGULAR, mapped::ANOTHER_FILE];
     for (what, target) in [("/dev/zero", PathBuf::from("/dev/zero")), ("a FIFO", fifo), ("a large file", large)] {
         replace_with_link(&library, &target);
         let (before, _) = memory();
@@ -992,10 +993,10 @@ fn links_put_in_place_of_a_mapped_c_library_are_never_followed() {
         assert!(grown < 50 << 20, "{what}: memlive grew by {} MiB", grown >> 20);
         match opened {
             Ok(inode) => assert_eq!(inode, mapping.inode, "{what}: another file than the one mapped was read"),
-            Err(e) => assert!(e.to_string().starts_with("not "), "{what}: {e}"),
+            Err(e) => assert!(refusals.contains(&&*e.to_string()), "{what}: {e}"),
         }
         if let Err(e) = &checked {
-            assert!(format!("{e:#}").contains(": not "), "{what}: {e:#}");
+            assert!(refusals.iter().any(|why| format!("{e:#}").contains(why)), "{what}: {e:#}");
         }
         assert!(child.0.try_wait().unwrap().is_none(), "the program ended");
     }

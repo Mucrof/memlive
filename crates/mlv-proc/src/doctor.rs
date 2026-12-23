@@ -134,8 +134,8 @@ pub fn run(pid: Option<u32>) -> Report {
             check("uprobes", by_config("UPROBES"), "to trace malloc in a running program"),
             check(
                 "PAGEMAP_SCAN ioctl",
-                by_version(at_least(6, 7)),
-                "to see quickly which pages are in RAM (based on the kernel version)",
+                yes_no(crate::pagemap::scans_quickly()),
+                "to see quickly which pages are in RAM",
             ),
             check(
                 "PROCMAP_QUERY ioctl",

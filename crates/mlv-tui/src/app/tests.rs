@@ -1354,6 +1354,23 @@ fn a_key_with_ctrl_or_alt_is_another_key() {
     assert_eq!(app.prompt.as_ref().map(|p| p.input.as_str()), Some(""));
 }
 
+/// A heap walk finds the blocks of one moment. That is no tracing, and Help does not
+/// call it that.
+#[test]
+fn a_heap_walk_alone_is_not_called_tracing() {
+    use mlv_core::walk::{Chunk, ChunkState, HeapWalk};
+    let mut app = app_with_mappings(&[(0x5555_0000, 0x5557_1000, "rw-p", "[heap]")]);
+    let block = Chunk { addr: 0x5555_0290, size: 0x40, state: ChunkState::InUse };
+    let walk = HeapWalk { regions: vec![(0x5555_0000, 0x5557_1000)], chunks: vec![block], ..HeapWalk::default() };
+    app.ingest(Message::Events(vec![Event::new(2, Source::Walker, Body::HeapWalk(Arc::new(walk)))]));
+    assert_eq!(app.view().heap().len(), 1);
+    app.tab = Tab::Help;
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 44)).unwrap();
+    term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+    let help = term.backend().to_string();
+    assert!(help.contains("not traced. memlive can trace them only if it starts the program, or as root"), "{help}");
+}
+
 /// Of a program whose allocations are not traced, memlive knows no block. It
 /// says so, where it would otherwise look as if the program had none.
 #[test]

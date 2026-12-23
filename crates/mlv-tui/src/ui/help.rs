@@ -46,7 +46,8 @@ fn session_lines(app: &App) -> Vec<Line<'static>> {
     let heap = app.view().heap();
     lines.push(field(
         "allocations",
-        match (heap.since_ns, untraced_program(app.view())) {
+        // A heap walk alone also gives the heap a time.
+        match (heap.since_ns.filter(|_| heap.is_traced()), untraced_program(app.view())) {
             (_, Some((at, name))) => {
                 format!("not traced since the program executed {name} at {} (see the messages below)", rel(*at))
             }
