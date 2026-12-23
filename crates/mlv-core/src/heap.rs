@@ -606,10 +606,10 @@ fn check_summary(page: &RichPage) -> Result<(), String> {
 }
 
 /// Pages in a group of [`PageMap`].
-const GROUP_PAGES: u64 = 64;
+pub(crate) const GROUP_PAGES: u64 = 64;
 
 /// Bytes a group of pages covers.
-const GROUP_BYTES: u64 = GROUP_PAGES * PAGE_SIZE;
+pub(crate) const GROUP_BYTES: u64 = GROUP_PAGES * PAGE_SIZE;
 
 /// Live bytes by call stack and by thread, of the blocks of one group of
 /// pages: kept for a group's page records ([`PageGroup`]), and for the
@@ -856,6 +856,36 @@ impl PageGroup {
         }
         (self.sums.top, self.sums.top_slot) = top;
     }
+}
+
+/// What the heap knows of one page ([`Heap::pages_of_group`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PageUse<'h> {
+    /// Its place in its group.
+    pub(crate) slot: usize,
+    /// The live blocks that lie wholly in the page, in address order.
+    pub(crate) blocks: &'h [(u64, Allocation)],
+    /// Their bytes, and what malloc takes for them ([`page_taken`]).
+    pub(crate) bytes: u32,
+    pub(crate) taken: u32,
+    /// The ranges known to be free, as offsets in the page.
+    pub(crate) free: &'h [(u16, u16)],
+}
+
+/// A bit for each of the pages `first..last` of a group.
+pub(crate) fn pages_between(first: u64, last: u64) -> u64 {
+    let below = |n: u64| if n >= GROUP_PAGES { u64::MAX } else { (1 << n) - 1 };
+    below(last) & !below(first)
+}
+
+/// The pages of group `n` that `set` holds from end to end: a bit each.
+fn whole_pages(set: &RangeSet, n: u64) -> u64 {
+    if set.is_empty() {
+        return 0;
+    }
+    let base = n * GROUP_BYTES;
+    let bits = |(s, e): (u64, u64)| pages_between((s - base).div_ceil(PAGE_SIZE), (e - base) / PAGE_SIZE);
+    set.within(base, base + GROUP_BYTES).fold(0, |all, range| all | bits(range))
 }
 
 /// The units of `unit` bytes that `[start, end)` covers from end to end:
@@ -2374,6 +2404,39 @@ impl Heap {
     pub fn allocations(&self) -> impl Iterator<Item = (u64, &Allocation)> {
         let local = self.pages.values_of_blocks().flat_map(|p| p.blocks().iter().map(|(a, al)| (*a, al)));
         by_address(local, self.large.iter().map(|(a, al)| (*a, al)))
+    }
+
+    /// What the heap knows of the pages of group `n`, in order: of those that a
+    /// block lies wholly in, and of those with a range known to be free. The
+    /// blocks that cross into another page are told by
+    /// [`Heap::across_pages`], and the pages that are free from end to end by
+    /// [`Heap::free_pages_of_group`].
+    pub(crate) fn pages_of_group(&self, n: u64) -> impl Iterator<Item = PageUse<'_>> {
+        self.pages.groups_in(n..=n).flat_map(|(_, group)| &group.pages).map(|page| PageUse {
+            slot: usize::from(page.meta().slot),
+            blocks: page.blocks(),
+            bytes: page.bytes(),
+            taken: page.taken(),
+            free: page.free(),
+        })
+    }
+
+    /// The pages of group `n` known to be free from end to end: a bit each, the
+    /// lowest for the first page.
+    pub(crate) fn free_pages_of_group(&self, n: u64) -> u64 {
+        whole_pages(&self.free_pages, n)
+    }
+
+    /// The pages of group `n` of which everything is known, as
+    /// [`Heap::is_fresh`] tells it: a bit each, the lowest for the first page.
+    pub(crate) fn fresh_pages_of_group(&self, n: u64) -> u64 {
+        if self.all_known { u64::MAX } else { whole_pages(&self.fresh, n) }
+    }
+
+    /// The live blocks that cross from one page into another and intersect
+    /// `[start, end)`, in address order.
+    pub(crate) fn across_pages(&self, start: u64, end: u64) -> impl Iterator<Item = (u64, &Allocation)> {
+        self.large_overlapping(start, end)
     }
 
     /// Summary of `[start, end)`. Ranges of a page or more are answered from
