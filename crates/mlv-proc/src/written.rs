@@ -158,10 +158,7 @@ pub(crate) fn areas(maps: &[Vma]) -> impl Iterator<Item = (Area, &Vma)> {
 /// What mapping `v` is to the scan; `follows` is the mapping it lies right
 /// after.
 fn kind_of(v: &Vma, follows: Option<&Vma>) -> AreaKind {
-    let is_libcs = |v: &Vma| {
-        let file = v.name.as_deref().and_then(|n| n.rsplit('/').next()).unwrap_or_default();
-        v.inode != 0 && crate::mapped::is_libc(file.as_bytes())
-    };
+    let is_libcs = |v: &Vma| v.inode != 0 && v.file_name().is_some_and(|file| crate::mapped::is_libc(file.as_bytes()));
     match v.name.as_deref() {
         Some("[heap]") => AreaKind::Brk,
         Some("[stack]") => AreaKind::MainStack,
@@ -407,8 +404,8 @@ mod tests {
     }
 
     /// What each mapping is to a scan. The C library's data goes on in the
-    /// memory right after its file, and memory without a file is what it is under
-    /// any name the program gave it.
+    /// memory right after its file, also once an upgrade has replaced the file.
+    /// Memory without a file is what it is under any name the program gave it.
     #[test]
     fn mappings_are_told_apart() {
         let maps = parse_maps(
@@ -417,12 +414,14 @@ mod tests {
              50000-60000 rw-p 00000000 00:00 0 [anon: glibc: malloc arena]\n\
              70000-80000 rw-p 00000000 08:01 8 /usr/lib/libc.so.6\n\
              80000-90000 rw-p 00000000 00:00 0 \n\
-             a0000-b0000 rw-s 00000000 00:01 9 /dev/zero (deleted)\n",
+             a0000-b0000 rw-s 00000000 00:01 9 /dev/zero (deleted)\n\
+             c0000-d0000 rw-p 00000000 08:01 8 /usr/lib/libc-2.31.so (deleted)\n\
+             d0000-e0000 rw-p 00000000 00:00 0 \n",
         )
         .unwrap();
         let kinds: Vec<AreaKind> = areas(&maps).map(|(area, _)| area.kind).collect();
         use AreaKind::*;
-        assert_eq!(kinds, [Brk, Anonymous, Anonymous, CLibrary, CLibrary, Other]);
+        assert_eq!(kinds, [Brk, Anonymous, Anonymous, CLibrary, CLibrary, Other, CLibrary, CLibrary]);
     }
 
     /// Parts are taken in order by several threads, and none before a part

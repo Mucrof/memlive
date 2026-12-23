@@ -30,7 +30,7 @@ use crate::heap::{NO_STACK, StackId};
 use crate::leaks::ExitScan;
 use crate::symbols::{MappedFile, SymbolFinder, SymbolKind};
 use crate::units::format_size;
-use crate::vma::Vma;
+use crate::vma::{Vma, file_path};
 
 /// What a filtered recording keeps of the allocator's calls.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -362,7 +362,7 @@ impl Filtering {
         if vma.inode == 0 {
             return;
         }
-        let path = path.trim_end_matches(" (deleted)").to_string();
+        let path = file_path(path).to_string();
         self.files.push(MappedFile {
             path: path.clone(),
             start: vma.start,

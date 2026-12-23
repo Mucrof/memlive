@@ -367,7 +367,7 @@ fn untraced(name: &str, why: &str) -> String {
 /// Why the agent cannot be in a program with the mappings `vmas`, as far as they
 /// tell it.
 fn why_no_agent(vmas: &[Vma]) -> &'static str {
-    let mut files = vmas.iter().filter_map(|v| v.name.as_deref()?.rsplit('/').next()).map(str::as_bytes);
+    let mut files = vmas.iter().filter_map(Vma::file_name).map(str::as_bytes);
     match files.find(|file| crate::mapped::is_libc(file)) {
         Some(libc) if crate::mapped::is_musl(libc) => ", because it uses the C library musl",
         Some(_) => "",
@@ -1010,6 +1010,20 @@ mod tests {
         let (pause, throttled) = next_pause(Duration::from_millis(100), Duration::from_millis(2));
         assert_eq!(pause, Duration::from_millis(98));
         assert!(!throttled);
+    }
+
+    /// Why the agent is not in a program is told by its C library, also once an
+    /// upgrade has replaced that file.
+    #[test]
+    fn a_program_without_the_agent_is_told_by_its_c_library() {
+        let why = |file: &str| {
+            let line = format!("7f0000000000-7f0000001000 r-xp 00000000 08:01 7 /usr/lib/{file}\n");
+            why_no_agent(&crate::parse::parse_maps(&line).unwrap())
+        };
+        assert_eq!(why("libz.so.1"), ", because it is statically linked");
+        assert_eq!(why("libc-2.31.so"), "");
+        assert_eq!(why("libc-2.31.so (deleted)"), "");
+        assert_eq!(why("ld-musl-x86_64.so.1 (deleted)"), ", because it uses the C library musl");
     }
 
     /// The threads whose files a tick reads: every one at first, all being

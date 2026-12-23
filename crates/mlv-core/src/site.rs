@@ -67,6 +67,7 @@ use std::sync::{Arc, LazyLock, OnceLock};
 use crate::heap::is_system_library;
 use crate::stacks::SourceRef;
 use crate::symbols::{Parts, after_bracket, find_outside, parts};
+use crate::vma::file_path;
 
 /// Whether `file`, the source file of a function, is one of a library whose
 /// functions are no sites:
@@ -131,6 +132,7 @@ fn is_in_agent(file: &str) -> bool {
 /// library, the dynamic loader or memlive's agent (see [`is_system_library`]),
 /// C++'s library or Rust's.
 pub fn is_library_file(path: &str) -> bool {
+    let path = file_path(path);
     let file = path.rsplit('/').next().unwrap_or(path);
     is_system_library(path)
         || ["libstdc++.so", "libc++.so", "libc++abi.so", "libgcc_s"].iter().any(|p| file.starts_with(p))
@@ -635,6 +637,7 @@ mod tests {
             "/usr/lib/x86_64-linux-gnu/libc-2.31.so",
             "/lib64/ld-linux-x86-64.so.2",
             "/usr/lib/libstd-0123456789abcdef.so",
+            "/usr/lib/libstd-0123456789abcdef.so (deleted)",
             "libstdc++.so.6/usr/include/c++/15/bits/basic_string.h",
         ] {
             assert!(is_library_source(file), "{file}");

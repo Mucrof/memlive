@@ -217,8 +217,8 @@ impl App {
     /// The name of the file mapped at `addr`, or of the mapping: `libc.so.6`,
     /// `[vdso]`.
     pub fn file_text(&self, addr: u64) -> String {
-        let name = self.view().vma_at(addr).map_or("no mapping", Vma::display_name);
-        name.trim_end_matches(" (deleted)").rsplit('/').next().unwrap_or(name).to_string()
+        let name = |v| Vma::file_name(v).unwrap_or(v.display_name());
+        self.view().vma_at(addr).map_or("no mapping", name).to_string()
     }
 
     /// Where `addr` is in the file mapped there, by the file's own addresses,

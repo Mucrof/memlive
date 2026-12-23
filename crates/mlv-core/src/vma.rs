@@ -176,6 +176,12 @@ impl Vma {
         self.name.as_deref().is_some_and(|n| n.starts_with("/SYSV")).then(|| self.start.checked_sub(self.offset))?
     }
 
+    /// The name of the file, without its directories (see [`file_path`]). Of a
+    /// mapping without a file, the bracketed name.
+    pub fn file_name(&self) -> Option<&str> {
+        file_path(self.name.as_deref()?).rsplit('/').next()
+    }
+
     /// Display name: the path, the bracketed pseudo-name, or `[anon]`.
     pub fn display_name(&self) -> &str {
         self.name.as_deref().unwrap_or("[anon]")
@@ -259,6 +265,12 @@ impl Vma {
         let same_file = self.inode != 0 && (self.dev, self.inode) == (other.dev, other.inode);
         self.name == other.name || same_file && is_path(self) && is_path(other)
     }
+}
+
+/// The path of the file that a mapping is named after. The kernel adds
+/// ` (deleted)` to it once another file has its place, or none.
+pub fn file_path(name: &str) -> &str {
+    name.strip_suffix(" (deleted)").unwrap_or(name)
 }
 
 /// Classifies a mapping from its permissions and name.

@@ -9,6 +9,7 @@ use mlv_core::layout::{Fold, Geometry, Layout, Line, MAX_BYTES_PER_CELL, MIN_BYT
 use mlv_core::search::Pattern;
 use mlv_core::symbols::MappedFile;
 use mlv_core::units::{format_size, parse_addr, parse_size};
+use mlv_core::vma::file_path;
 
 use crate::app::{App, Query, Search, Tab};
 use crate::heapview::{self, Baseline, CellBlock, CountBy, Holder, Holders, Solo};
@@ -991,7 +992,7 @@ impl App {
                 if v.inode == 0 {
                     return None;
                 }
-                let path = path.trim_end_matches(" (deleted)").to_string();
+                let path = file_path(path).to_string();
                 Some(MappedFile { path, start: v.start, end: v.end, offset: v.offset, inode: v.inode })
             })
             .collect();

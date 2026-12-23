@@ -174,8 +174,7 @@ impl CoreMapping {
     /// The last part of its name, as messages have it: `libc.so.6`, `[vdso]`,
     /// `[anon]`.
     pub fn file_name(&self) -> &str {
-        let name = self.vma.display_name();
-        name.trim_end_matches(" (deleted)").rsplit('/').next().unwrap_or(name)
+        self.vma.file_name().unwrap_or(self.vma.display_name())
     }
 }
 
