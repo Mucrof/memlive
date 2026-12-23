@@ -127,8 +127,10 @@ pub(super) fn draw_mappings(f: &mut Frame, area: Rect, app: &mut App) {
     let selected = app.mappings.selected.min(total.saturating_sub(1));
     let first = app.lists.borrow_mut().first_row(List::Mappings, selected, rows_visible, total);
     let size = |bytes: u64| if bytes == 0 { "-".to_string() } else { format_size_short(bytes) };
+    let arenas = app.view().arenas();
     let row = |v: &mlv_core::Vma| {
-        let color = to_color(kind_rgb(v.kind), app.truecolor);
+        let kind = arenas.kind_of(v);
+        let color = to_color(kind_rgb(kind), app.truecolor);
         let m = core.mapping(v.start);
         let of = |bytes: fn(&crate::coreview::CoreMap) -> u64| size(m.map_or(0, bytes));
         let unknown = of(|m| if m.no_access() { 0 } else { m.unknown() });
@@ -137,7 +139,7 @@ pub(super) fn draw_mappings(f: &mut Frame, area: Rect, app: &mut App) {
             Line::from(addr_text(v.end, digits)),
             Line::from(format_size_short(v.len())),
             Line::from(app.access_text(v)),
-            Line::from(Span::styled(v.kind.label(), Style::new().fg(color))),
+            Line::from(Span::styled(kind.label(), Style::new().fg(color))),
             Line::from(of(|m| m.held)),
             Line::from(of(|m| m.from_file)),
             Line::from(Span::styled(unknown, Style::new().fg(Color::Yellow))),

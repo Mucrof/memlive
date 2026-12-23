@@ -1552,6 +1552,30 @@ fn true_scale_draws_unmapped_memory_at_its_size() {
     assert!((0..layout.total_lines()).all(|l| matches!(layout.line(l), Some(Line::Row { .. }))));
 }
 
+/// The heap of a thread: 132 KiB in use of the 64 MiB that glibc reserves for
+/// it. Nothing but its shape tells what it is when memlive runs without root.
+#[test]
+fn the_heap_of_a_thread_is_called_the_same_everywhere() {
+    let mut app = sample_app();
+    let arena = 0x7f00_0000_0000u64;
+    app.jump_to(arena);
+    app.grid.bytes_per_cell = 1 << 20;
+    let screen = render(&mut app, 160, 48);
+    let line = |what: &str| screen.lines().find(|l| l.contains(what)).unwrap_or_else(|| panic!("no {what}"));
+    assert!(line("looks ").contains("malloc arena"), "the cell is not colored by the reservation");
+    assert!(line("132 KiB  rw-p").contains("malloc arena"), "the mapping");
+    assert!(line("███ malloc arena").contains('│'), "the legend");
+    assert!(!screen.contains("anonymous"));
+    // The lines under the map of a narrow screen.
+    let narrow = render(&mut app, 80, 24);
+    assert!(narrow.contains("malloc arena") && !narrow.contains("anonymous"));
+    app.tab = Tab::Mappings;
+    let table = render(&mut app, 160, 48);
+    let row = |perms: &str| table.lines().find(|l| l.contains("7f0000") && l.contains(perms)).unwrap().to_string();
+    assert!(row("rw-p").contains("malloc arena"));
+    assert!(row("---p").contains("guard/reserve"), "address space kept for later is not in use");
+}
+
 /// What holds nothing of the program's takes a line each, however large: an
 /// arena's reservation, and the rings of memlive's agent, whose line says
 /// how little of them is in RAM. A click on such a line puts the cursor

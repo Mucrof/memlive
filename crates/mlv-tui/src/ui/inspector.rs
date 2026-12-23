@@ -227,7 +227,8 @@ fn description(app: &App, seen: &Seen, width: usize, height: usize, limits: Limi
                 lines.push(kv("range", format!("{:#x}", v.start)));
                 lines.push(kv("", format!("…{:#x}", v.end)));
                 let access = app.access_text(v);
-                lines.push(kv("size", format!("{}  {access}  {}", format_size(v.len()), v.kind.label())));
+                let kind = app.view().kind_of(v);
+                lines.push(kv("size", format!("{}  {access}  {}", format_size(v.len()), kind.label())));
                 let room = left(&lines);
                 let frames = if no_blocks { limits.origin_frames } else { 0 };
                 lines.extend(origin_lines(app, cursor, cell_end, frames, width, room));

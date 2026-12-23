@@ -599,6 +599,13 @@ the map by permissions, file, page state, recent writes, recent accesses or
 sharing. In the heap you can also color it by allocation site, thread, arena, block
 age or block size.
 
+glibc gives most threads a heap of their own. memlive calls the memory of these
+heaps *malloc arena*, and only the heap of the main thread *heap*.
+
+If a cell holds several kinds of memory, it gets the color of the kind with the most
+bytes. Reserved memory, which the program cannot access, counts only in a cell that
+holds nothing else.
+
 If a cell holds blocks of several sites, it gets the color of the site with the
 most bytes in it. For example, thirty 64-byte blocks of one site count more than a
 single 1 KiB block of another. The inspector shows how large that share is

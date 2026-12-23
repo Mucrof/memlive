@@ -73,7 +73,9 @@ pub enum VmaKind {
     Kernel,
     /// Memory the allocator mapped for itself: glibc's arenas of other
     /// threads, and blocks too large for an arena (known from tracing: the
-    /// mapping was made while a thread was inside malloc).
+    /// mapping was made while a thread was inside malloc). What is shown as
+    /// an arena follows from its shape too (see
+    /// [`crate::arena::Arenas::kind_of`]).
     Malloc,
 }
 

@@ -267,10 +267,10 @@ fn a_narrow_map_describes_the_cursors_cell_under_it() {
     let mut app = with_blocks().with_memory(Box::new(Text));
     let press = |app: &mut App, keys: &str| keys.chars().for_each(|c| app.handle_key(KeyEvent::from(KeyCode::Char(c))));
     let [place, contents] = strip(&mut app, 80);
-    assert_eq!(place, ["0x7f0000001000", "[anon]", "2 MiB rw-p", "64K in RAM", "anonymous"]);
-    assert_eq!(contents, ["looks ▂▂ anonymous", "all in RAM", "block 1 of 2 (i) 96B make_buffer"]);
+    assert_eq!(place, ["0x7f0000001000", "[anon]", "2 MiB rw-p", "64K in RAM", "malloc arena"]);
+    assert_eq!(contents, ["looks ▂▂ malloc arena", "all in RAM", "block 1 of 2 (i) 96B make_buffer"]);
     let legend = rows(&mut app, 80, 24)[16].clone();
-    assert!(legend.starts_with("└ kind (c)  ███ code  ███ anonymous  ─"), "{legend}");
+    assert!(legend.starts_with("└ kind (c)  ███ code  ███ malloc arena  ─"), "{legend}");
     press(&mut app, "i");
     assert!(strip(&mut app, 80)[1].contains(&"block 2 of 2 (i) 192B make_vector".to_string()), "the block i picks");
     // A selection, then a cell without a mapping.

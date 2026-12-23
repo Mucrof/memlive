@@ -10,7 +10,7 @@ use mlv_core::cells::CellSummary;
 use mlv_core::chunks::fills;
 use mlv_core::heap::StackId;
 use mlv_core::pages::{PAGE_SIZE, PageCounts};
-use mlv_core::{Model, Vma};
+use mlv_core::{Model, Vma, VmaKind};
 use ratatui::style::Color;
 
 use crate::app::App;
@@ -296,6 +296,9 @@ impl<'a> Painter<'a> {
         {
             return core_perms_key(vma.perms, m.access_known());
         }
+        if self.app.color_mode == ColorMode::Kind {
+            return self.finder.kind_of(vma) as u64;
+        }
         let key = self.app.color_mode.class_of(vma);
         if self.app.color_mode == ColorMode::Object
             && let Some(name) = &vma.name
@@ -320,7 +323,7 @@ impl<'a> Painter<'a> {
         let mapped_pages = cell.mapped_pages();
         let mut kept = None;
         let hue = match self.app.color_mode {
-            ColorMode::Kind => Hue::Kind(kind_from_key(class)),
+            ColorMode::Kind => Hue::Kind(self.kind_shown(kind_from_key(class), cell)),
             ColorMode::Perms => Hue::Perms(class),
             ColorMode::Object => match self.objects.borrow().get(&class).cloned() {
                 Some(name) => Hue::Object { slot: self.slot(Family::Object, class), name },
@@ -548,6 +551,19 @@ impl<'a> Painter<'a> {
         self.app.keyed.borrow_mut().slot(family, key)
     }
 
+    /// The kind that colors `cell`, whose mappings are mostly of `kind`. Without
+    /// eBPF, an arena grows unseen until /proc is read again, usually a tenth of
+    /// a second later, while the agent tells of a new block at once. A block in
+    /// the reserved rest of an arena therefore says that the program uses it by
+    /// now.
+    fn kind_shown(&self, kind: VmaKind, cell: &CellSummary) -> VmaKind {
+        let is_arena = |v: &Vma| matches!(self.finder.of(v), Some(ArenaId::At(_)));
+        let grew = kind == VmaKind::Guard
+            && cell.heap.allocated > 0
+            && cell.owner.and_then(|at| self.view.vma_at(at)).is_some_and(is_arena);
+        if grew { VmaKind::Malloc } else { kind }
+    }
+
     /// The state of most pages of the cell at `addr`. Memory without access
     /// counts only in a cell that holds nothing else, as for its kind.
     fn page_state(&self, addr: u64, cell: &CellSummary) -> PageState {
@@ -607,7 +623,7 @@ mod tests {
     use mlv_core::layout::Geometry;
     use mlv_core::pages::{PageFlags, PageRun};
     use mlv_core::vma::classify;
-    use mlv_core::{Body, Event, Perms, Source, VmaKind};
+    use mlv_core::{Body, Event, Perms, Source};
 
     fn app() -> App {
         let mut app = App::new(TargetSummary::default());
@@ -921,6 +937,33 @@ mod tests {
         assert_eq!(hue(ColorMode::Kind, 0x1000), Hue::Kind(VmaKind::Guard));
         assert_eq!(hue(ColorMode::Pages, 0x1000), Hue::Page(PageState::Absent));
         assert_eq!(hue(ColorMode::Site, 0x1000), Hue::NoBlock);
+    }
+
+    /// An arena in use for 132 KiB when /proc was read, and a block that the agent
+    /// has reported since, behind these.
+    #[test]
+    fn a_block_in_the_reserved_rest_of_an_arena_says_that_it_grew() {
+        let mut app = App::new(TargetSummary::default());
+        let (rest, end) = (ARENA + 0x2_1000, ARENA + mlv_core::arena::ARENA_SIZE);
+        let map = |start, end, perms: &str| {
+            let perms = Perms::parse(perms).unwrap();
+            let kind = classify(perms, 0, None);
+            Body::map(Vma { start, end, perms, offset: 0, dev: (0, 0), inode: 0, name: None, kind })
+        };
+        for (source, body) in [
+            (Source::Agent, Body::HeapTraced { from_start: true }),
+            (Source::ProcPoll, map(ARENA, rest, "rw-p")),
+            (Source::ProcPoll, map(rest, end, "---p")),
+            (Source::Agent, Body::Alloc { addr: rest + 0x10, size: 0x800, stack: 1 }),
+        ] {
+            app.apply_live(Event::new(1, source, body));
+        }
+        app.grid.bytes_per_cell = 0x1000;
+        let mut painter = Painter::new(&app);
+        let (geom, mut cells) = (Geometry::new(0x1000, 2), Vec::new());
+        summarize_row(app.view(), rest, geom, |v| painter.class_of(v), |v| painter.is_allocator(v), &mut cells);
+        let hues = [0, 1].map(|i| painter.look(rest + i * 0x1000, &cells[i as usize]).unwrap().hue);
+        assert_eq!(hues, [VmaKind::Malloc, VmaKind::Guard].map(Hue::Kind));
     }
 
     #[test]

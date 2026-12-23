@@ -49,19 +49,21 @@ pub(super) fn draw_mappings(f: &mut Frame, area: Rect, app: &mut App) {
     // One that grew downwards, as a stack does, begins below where it did.
     let find = |start: &u64| mappings.iter().position(|v| (v.start..v.end).contains(start));
     let row = app.mappings.chosen.row_now(selected, find);
+    let arenas = app.view().arenas();
     let rows: Vec<ListRow> = mappings
         .iter()
         .map(|&v| {
             let u = app.view().usage(v);
             let num =
                 |f: fn(&mlv_core::VmaUsage) -> u64| u.map(|u| format_size_short(f(u))).unwrap_or_else(|| "-".into());
-            let color = to_color(kind_rgb(v.kind), app.truecolor);
+            let kind = arenas.kind_of(v);
+            let color = to_color(kind_rgb(kind), app.truecolor);
             let mut cells = vec![
                 Line::from(addr_text(v.start, digits)),
                 Line::from(addr_text(v.end, digits)),
                 Line::from(format_size_short(v.len())),
                 Line::from(v.perms.to_string()),
-                Line::from(Span::styled(v.kind.label(), Style::new().fg(color))),
+                Line::from(Span::styled(kind.label(), Style::new().fg(color))),
                 Line::from(num(|u| u.rss)),
                 Line::from(num(|u| u.pss)),
                 Line::from(num(|u| u.swap)),

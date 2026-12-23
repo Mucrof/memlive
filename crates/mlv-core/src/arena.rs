@@ -11,7 +11,8 @@
 //! labelled [`VmaKind::Malloc`]. Arenas created before tracing started, and
 //! every arena of a program traced by the preload agent (which sees no
 //! system calls), are plain anonymous memory in `/proc/<pid>/maps`, so arenas
-//! are also recognized by their shape.
+//! are also recognized by their shape. [`Arenas::kind_of`] calls them the same
+//! either way.
 
 use std::cell::Cell;
 
@@ -71,17 +72,35 @@ impl Arenas<'_> {
         if !plain_anonymous(vma) {
             return None;
         }
+        if let Some(base) = self.region_around(vma) {
+            return Some(ArenaId::At(base));
+        }
+        let blocks = self.model.heap().overlapping(vma.start, vma.end).next().is_some();
+        (vma.kind == VmaKind::Malloc || blocks).then_some(ArenaId::OnTheirOwn)
+    }
+
+    /// The kind of `vma` that is shown everywhere: the one in the model, except
+    /// in the arenas of threads. Their memory is [`VmaKind::Malloc`] whether or
+    /// not tracing saw malloc map it, and the rest that they reserve is
+    /// [`VmaKind::Guard`], as in /proc.
+    pub fn kind_of(&self, vma: &Vma) -> VmaKind {
+        match vma.kind {
+            VmaKind::Malloc if vma.perms.is_none() => VmaKind::Guard,
+            VmaKind::Anon if self.region_around(vma).is_some() => VmaKind::Malloc,
+            kind => kind,
+        }
+    }
+
+    /// The start of the arena region that `vma`, private anonymous memory,
+    /// begins in, if it is one.
+    fn region_around(&self, vma: &Vma) -> Option<u64> {
         let base = vma.start & !(ARENA_SIZE - 1);
         let is_arena = match self.last.get() {
             Some((of, is_arena)) if of == base => is_arena,
             _ => self.model.is_arena_region(base),
         };
         self.last.set(Some((base, is_arena)));
-        if is_arena {
-            return Some(ArenaId::At(base));
-        }
-        let blocks = self.model.heap().overlapping(vma.start, vma.end).next().is_some();
-        (vma.kind == VmaKind::Malloc || blocks).then_some(ArenaId::OnTheirOwn)
+        is_arena.then_some(base)
     }
 }
 
@@ -94,6 +113,11 @@ impl Model {
     /// The arena of one mapping (see [`Arenas::of`]).
     pub fn arena_of(&self, vma: &Vma) -> Option<ArenaId> {
         self.arenas().of(vma)
+    }
+
+    /// The kind of one mapping that is shown (see [`Arenas::kind_of`]).
+    pub fn kind_of(&self, vma: &Vma) -> VmaKind {
+        self.arenas().kind_of(vma)
     }
 
     /// Whether the region of [`ARENA_SIZE`] bytes at `base` has the shape of
@@ -173,6 +197,29 @@ mod tests {
         let last = u64::MAX - ARENA_SIZE + 1;
         map(&mut m, last, last + 0x1000, "rw-p", None);
         assert_eq!(m.arena_of(m.vma_at(last).unwrap()), None);
+    }
+
+    /// /proc shows an arena as anonymous memory and a reservation. Tracing
+    /// labels all 64 MiB when malloc maps them, and the part in use stays
+    /// labelled when malloc makes it accessible.
+    #[test]
+    fn the_memory_of_an_arena_is_malloc_s_with_and_without_tracing() {
+        let base = 0x7f00_0000_0000u64;
+        let kinds = |m: &Model| m.vmas().map(|v| m.kind_of(v)).collect::<Vec<_>>();
+        let mut polled = Model::default();
+        map(&mut polled, base, base + 0x21000, "rw-p", None);
+        map(&mut polled, base + 0x21000, base + ARENA_SIZE, "---p", None);
+        map(&mut polled, base + ARENA_SIZE, base + ARENA_SIZE + 0x1000, "rw-p", None);
+        assert_eq!(kinds(&polled), [VmaKind::Malloc, VmaKind::Guard, VmaKind::Anon]);
+        let mut traced = Model::default();
+        let (none, usable) = (Perms::parse("---p").unwrap(), Perms::parse("rw-p").unwrap());
+        let (kind, dev) = (VmaKind::Malloc, (0, 0));
+        let whole =
+            Vma { start: base, end: base + ARENA_SIZE, perms: none, offset: 0, dev, inode: 0, name: None, kind };
+        traced.apply(Event::new(1, Source::Ebpf, Body::map(whole)));
+        let stack = crate::heap::NO_STACK;
+        traced.apply(Event::new(2, Source::Ebpf, Body::Protect { start: base, len: 0x21000, perms: usable, stack }));
+        assert_eq!(kinds(&traced), [VmaKind::Malloc, VmaKind::Guard]);
     }
 
     /// The heap of a program written in Go, as /proc showed it. Its regions

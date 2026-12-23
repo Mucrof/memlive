@@ -51,15 +51,17 @@ pub(super) fn draw_minimap_braille(f: &mut Frame, area: Rect, app: &App) {
     let mut kinds = vec![[0u64; mlv_core::VmaKind::ALL.len()]; width * rows];
     let mut in_view = vec![false; width * rows];
     let shown = app.shown.get();
+    let arenas = view.arenas();
     let (mut d, mut left) = (0usize, per_dot);
     for v in vmas {
+        let kind = arenas.kind_of(v);
         let mut pos = v.start;
         while pos < v.end && d < pw * ph {
             let take = (v.end - pos).min(left);
             let (s, e) = (pos, pos + take);
             let c = (d / pw / 4) * width + (d % pw) / 2;
             lit[d] |= !scanned || view.residency().counts(s, e).resident() > 0;
-            kinds[c][v.kind as usize] += take;
+            kinds[c][kind as usize] += take;
             in_view[c] |= shown.is_some_and(|(vs, ve)| s < ve && e > vs);
             pos = e;
             left -= take;
@@ -170,13 +172,15 @@ pub(super) fn draw_minimap_image(f: &mut Frame, area: Rect, app: &App, g: crate:
             };
             img.put_pixel((d % w as u64) as u32, (d / w as u64) as u32, pixel(c));
         };
+        let arenas = view.arenas();
         for v in &vmas {
+            let kind = arenas.kind_of(v);
             let mut pos = v.start;
             while pos < v.end && d < last {
                 let take = (v.end - pos).min(left);
                 let (s, e) = (pos, pos + take);
                 if take > best_bytes {
-                    (best, best_bytes) = (Some(v.kind), take);
+                    (best, best_bytes) = (Some(kind), take);
                 }
                 lit |= !scanned || view.residency().counts(s, e).resident() > 0;
                 looked |= shown.is_some_and(|(vs, ve)| s < ve && e > vs);

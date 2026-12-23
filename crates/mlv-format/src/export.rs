@@ -811,6 +811,7 @@ fn csv_field(s: &str) -> Cow<'_, str> {
 /// are written after a `'` (see `csv_field`).
 pub fn csv(model: &Model, out: &mut impl Write) -> Result<()> {
     out.write_all(b"type,start,end,size,perms,kind,name,tid,site\n")?;
+    let arenas = model.arenas();
     for v in model.vmas() {
         writeln!(
             out,
@@ -819,7 +820,7 @@ pub fn csv(model: &Model, out: &mut impl Write) -> Result<()> {
             v.end,
             v.len(),
             v.perms,
-            v.kind.label(),
+            arenas.kind_of(v).label(),
             csv_field(v.display_name())
         )?;
     }

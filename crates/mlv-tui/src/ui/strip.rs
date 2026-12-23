@@ -84,7 +84,7 @@ fn cell_place(app: &App, cursor: u64) -> Vec<Part> {
             if pages.known > 0 {
                 parts.push(part(3, "", format!("{} in RAM", format_size_short(pages.resident() * PAGE_SIZE))));
             }
-            parts.push(part(4, "", v.kind.label()));
+            parts.push(part(4, "", view.kind_of(v).label()));
         }
         None => parts.push(part(1, "", format!("nothing is {} in this cell", app.mapped()))),
     }

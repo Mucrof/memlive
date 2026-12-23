@@ -105,7 +105,7 @@ styles, 256 colors:
 16|└ site (c)  ███ Parser::token  ╱╱╱ before tracing  ███ no live block  +3 (e) ──┘
   24  50a4×1 3e3c×11 1211×1 30bb×1 9e85×1 82f8×16 b7b8×3 82f8×17 5b20×3 82f8×23 50a4×3
   256 50a4×1 3e3c×11 8899×1 7580×1 491b×1 82f8×16 0c0c×3 82f8×17 7c07×3 82f8×23 50a4×3
-17| 0x7f0000000000 · [anon] · 132 KiB rw-p · 96K in RAM · anonymous
+17| 0x7f0000000000 · [anon] · 132 KiB rw-p · 96K in RAM · malloc arena
   24  7a69×1 31a5×14 7a69×3 d245×6 7a69×3 d245×12 7a69×3 d245×10 7a69×3 d245×25
   256 7a69×1 31a5×14 7a69×3 d245×6 7a69×3 d245×12 7a69×3 d245×10 7a69×3 d245×25
 18| looks ▂▂ Cache::grow · all in RAM · block 96B Cache::grow
