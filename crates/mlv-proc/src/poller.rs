@@ -736,9 +736,8 @@ impl State {
     /// `remapped`. A sample like the last one sent is not sent again while
     /// the model keeps it whole: it drops a mapping's usage as the mapping
     /// changes, which only the program's own calls do, or what the mappings
-    /// read show (a file mapped renamed or deleted, a correction of what
-    /// eBPF missed). The model takes the sample before the corrections of
-    /// the same tick, which are stamped later.
+    /// read show (a correction of what eBPF missed). The model takes the
+    /// sample before the corrections of the same tick, which are stamped later.
     fn usage_due(&mut self, sample: &[VmaUsage], cpu: Option<u64>, remapped: bool) -> bool {
         let same = self.usage.as_ref().is_some_and(|(last, at)| last == sample && cpu.is_some() && *at == cpu);
         if same && !self.remapped {

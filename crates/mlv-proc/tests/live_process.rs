@@ -515,11 +515,9 @@ for line in sys.stdin:
 
 /// A program asleep reads no file, but others change what the poller reads
 /// of it: another process mapping the pages of a file it maps shares them,
-/// which halves its proportional share; a file renamed renames its mapping,
-/// which the model replaces, dropping its usage. A usage sample like the last
-/// one is not sent again while the model keeps it whole: each change reaches
-/// the model all the same, the last with a sample like the one before. Of a
-/// program at rest, smaps is read only as a whole read comes due, here every
+/// which halves its proportional share. A file renamed is still the one mapped:
+/// its mapping stays as it is in the model, and its usage goes on being told. Of
+/// a program at rest, smaps is read only as a whole read comes due, here every
 /// half second: the shares change then.
 #[test]
 fn the_usage_of_a_program_asleep_follows_what_others_do_to_it() {
@@ -543,15 +541,11 @@ fn the_usage_of_a_program_asleep_follows_what_others_do_to_it() {
     // The usage of the file's mapping in the model, once `want` takes it,
     // within 3 s; the events are applied in time order, as the sequencer
     // gives them.
-    let mut usage_until = |want: &dyn Fn(&mlv_core::Vma, Option<&mlv_core::VmaUsage>) -> bool| {
+    let mut usage_until = |want: &dyn Fn(&mlv_core::VmaUsage) -> bool| {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            let file =
-                |n: &str| n.starts_with(dir.to_str().unwrap()) && (n.ends_with("/pages") || n.ends_with("/renamed"));
-            let found = model.vmas().find(|v| v.name.as_deref().is_some_and(file));
-            if let Some(v) = found
-                && want(v, model.usage(v))
-            {
+            let found = model.vmas().find(|v| v.name.as_deref() == path.to_str());
+            if found.and_then(|v| model.usage(v)).is_some_and(want) {
                 return true;
             }
             if Instant::now() >= deadline {
@@ -564,7 +558,7 @@ fn the_usage_of_a_program_asleep_follows_what_others_do_to_it() {
         }
     };
     let pages = 64 * PAGE_SIZE;
-    let alone = usage_until(&|_, u| u.is_some_and(|u| u.rss == pages && u.pss == pages));
+    let alone = usage_until(&|u| u.rss == pages && u.pss == pages);
     asleep(pid, Duration::from_millis(300));
     let cpu = target::cpu_time(pid);
     // Another process maps the pages too: this one.
@@ -585,19 +579,18 @@ fn the_usage_of_a_program_asleep_follows_what_others_do_to_it() {
         // SAFETY: inside the mapping.
         unsafe { std::ptr::read_volatile(ours.cast::<u8>().add(page * PAGE_SIZE as usize)) };
     }
-    let shared = usage_until(&|_, u| u.is_some_and(|u| u.rss == pages && u.pss == pages / 2));
-    // The file renamed: the program's mapping is named anew.
-    let renamed_path = dir.join("renamed");
-    std::fs::rename(&path, &renamed_path).unwrap();
-    let renamed = usage_until(&|v, u| v.name.as_deref().is_some_and(|n| n.ends_with("/renamed")) && u.is_some());
-    let still = target::cpu_time(pid) == cpu;
-    drop(poller);
+    let shared = usage_until(&|u| u.rss == pages && u.pss == pages / 2);
+    // The file renamed, and this process gone from it.
+    std::fs::rename(&path, dir.join("renamed")).unwrap();
     // SAFETY: the mapping made above.
     unsafe { libc::munmap(ours, pages as usize) };
+    let renamed = usage_until(&|u| u.rss == pages && u.pss == pages);
+    let still = target::cpu_time(pid) == cpu;
+    drop(poller);
     std::fs::remove_dir_all(&dir).ok();
     assert!(alone, "the program's usage of the file was not told");
     assert!(shared, "the pages shared with another process were not told");
-    assert!(renamed, "the renamed mapping had no usage");
+    assert!(renamed, "the usage of the mapping was not told once its file was renamed");
     assert!(still, "the program ran meanwhile, which says nothing of a program asleep");
 }
 

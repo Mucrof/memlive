@@ -218,13 +218,25 @@ fn lacking(model: &Model, start: u64, end: u64, has: impl Fn(&Vma) -> bool) -> V
 fn consistent(model: &Model, want: &Vma) -> bool {
     let mut pos = want.start;
     for p in model.overlapping(want.start, want.end) {
-        let same = p.perms == want.perms && p.inode == want.inode && p.dev == want.dev && p.name == want.name;
+        let same = p.perms == want.perms && p.inode == want.inode && p.dev == want.dev && p.named_as(want);
         if p.start > pos || !same {
             return false;
         }
         pos = p.end;
     }
     pos >= want.end
+}
+
+/// What tells the model of `v`, a mapping of a snapshot. Where the model has the
+/// same file, `v` keeps the name that it has there (see [`Vma::named_as`]): a file
+/// has one name in the model, whichever part of it changes.
+fn told(model: &Model, v: Vma) -> Body {
+    let same_file = |p: &&Vma| (p.dev, p.inode) == (v.dev, v.inode) && p.named_as(&v);
+    let name = match model.overlapping(v.start, v.end).find(same_file) {
+        Some(known) => known.name.clone(),
+        None => v.name.clone(),
+    };
+    Body::map(Vma { name, ..v })
 }
 
 /// Whether the snapshot's mapping `v` is what a range of `skip` left of the
@@ -383,7 +395,7 @@ pub fn reconcile(model: &Model, snapshot: &[Vma], skip: &[(u64, u64)], unknown: 
                 if counts(v) {
                     drift += wrong_bytes(model, v, unknown);
                 }
-                maps.push(Body::map(v.clone()));
+                maps.push(told(model, v.clone()));
             }
             continue;
         }
@@ -394,7 +406,7 @@ pub fn reconcile(model: &Model, snapshot: &[Vma], skip: &[(u64, u64)], unknown: 
                 if counts(v) {
                     drift += wrong_bytes(model, &part, unknown);
                 }
-                maps.push(Body::map(part));
+                maps.push(told(model, part));
             }
         }
     }
@@ -712,6 +724,53 @@ mod reconcile_tests {
         assert_eq!(ranges(&model), vec![(0x1000, 0x5000, "rw-p".into())]);
         assert_eq!(model.residency().counts(0x1000, 0x5000).present, 4, "pages kept");
         assert_eq!((model.syncs(), model.drift_bytes()), (2, 0));
+    }
+
+    /// The file that a program maps can be moved, deleted or replaced on the disk,
+    /// as every build replaces the program that runs. /proc then gives it another
+    /// name. Told as mappings, the program would seem to map its own code again.
+    #[test]
+    fn a_file_that_moves_on_the_disk_changes_no_mapping() {
+        let file = |start: u64, end: u64, perms: &str, inode: u64, name: &str| {
+            let v = anon(start, end, perms);
+            let kind = classify(v.perms, inode, Some(name));
+            Vma { offset: start - 0x1000, dev: (8, 1), inode, name: Some(name.into()), kind, ..v }
+        };
+        let mut rec = Reconciler::default();
+        let mut told = |ts: u64, vmas: Vec<Vma>| {
+            let mut out = Vec::new();
+            rec.pass(sync(ts, ts - 1, vmas), &mut out);
+            out.retain(|e| !matches!(e.body, Body::Synced { .. }));
+            out.into_iter().map(|e| e.body).collect::<Vec<_>>()
+        };
+        let program = |name: &str| vec![file(0x1000, 0x3000, "r-xp", 7, name), file(0x3000, 0x5000, "rw-p", 7, name)];
+        assert_eq!(told(10, program("/bin/prog")).len(), 2, "both parts of the program");
+        assert_eq!(told(20, program("/bin/prog.old")), [], "moved");
+        assert_eq!(told(30, program("/bin/prog.old (deleted)")), [], "and deleted");
+        // What does change keeps the name that the rest has.
+        let deleted = "/bin/prog (deleted)";
+        let split = vec![
+            file(0x1000, 0x3000, "r-xp", 7, deleted),
+            file(0x3000, 0x4000, "r--p", 7, deleted),
+            file(0x4000, 0x5000, "rw-p", 7, deleted),
+        ];
+        let want = [file(0x3000, 0x4000, "r--p", 7, "/bin/prog"), file(0x4000, 0x5000, "rw-p", 7, "/bin/prog")];
+        assert_eq!(told(40, split.clone()), want.map(Body::map), "protected");
+        assert_eq!(told(50, split.clone()), []);
+        // The program executed the new file, which lies at the same address.
+        let new = file(0x1000, 0x3000, "r-xp", 8, "/bin/prog");
+        assert_eq!(told(60, [vec![new.clone()], split[1..].to_vec()].concat()), [Body::map(new)], "another file");
+    }
+
+    /// A file that tracing could not look up, as its descriptor was closed, gets
+    /// its name from the snapshot.
+    #[test]
+    fn a_file_without_a_name_gets_the_one_in_proc() {
+        let mut model = Model::default();
+        let file = |inode: u64, name: &str| Vma { inode, name: Some(name.into()), ..anon(0x1000, 0x3000, "r--p") };
+        model.apply(traced(10, Body::map(file(0, "[file, fd 3]"))));
+        let named = file(7, "/lib/x");
+        assert_eq!(reconcile(&model, std::slice::from_ref(&named), &[], &[]).bodies, [Body::map(named)]);
     }
 
     /// Where the reconciler says the pages are to be sent again is where

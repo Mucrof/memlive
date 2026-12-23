@@ -246,7 +246,18 @@ impl Vma {
             && self.offset == other.offset
             && self.dev == other.dev
             && self.inode == other.inode
-            && self.name == other.name
+            && self.named_as(other)
+    }
+
+    /// Whether the name of `other` makes it no other mapping than this one: it is
+    /// the same, or both are paths of the same file. The path in /proc is where the
+    /// file is now, with ` (deleted)` once it has no name any more. It changes
+    /// when the file is moved, or when a build puts another file in its place. The
+    /// program keeps the file it mapped.
+    pub fn named_as(&self, other: &Vma) -> bool {
+        let is_path = |v: &Vma| v.name.as_deref().is_some_and(|name| name.starts_with('/'));
+        let same_file = self.inode != 0 && (self.dev, self.inode) == (other.dev, other.inode);
+        self.name == other.name || same_file && is_path(self) && is_path(other)
     }
 }
 
