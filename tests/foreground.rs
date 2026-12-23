@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use mlv_core::ExitInfo;
 use mlv_testkit::terminal::Terminal;
+use mlv_testkit::{Need, skip};
 
 const MEMLIVE: &str = env!("CARGO_BIN_EXE_memlive");
 
@@ -369,4 +370,35 @@ fn memlive_does_not_write_over_what_the_program_shows() {
     let (_, after) = said.split_once("ready\r\n").expect(&said);
     let (during, after) = after.split_once("done\r\n").expect(&said);
     assert!(during.is_empty() && after.contains("the page scanner failed"), "{said}");
+}
+
+/// Ctrl-Z stops memlive and its program, for as long as the user likes. When they go on,
+/// the program may run before memlive does, and finds that memlive has not read anything
+/// for longer than the agent waits. It records on all the same, and loses nothing.
+#[test]
+fn a_recording_goes_on_after_ctrl_z() {
+    let dir = Dir::new("ctrl-z");
+    let recording = dir.file("r.mlvr");
+    let script = "import time\nprint('ready', flush=True)\nend = time.monotonic() + 8\n\
+                  while time.monotonic() < end: bytearray(3000)";
+    let program = ["python3", "-S", "-c", script];
+    if Command::new(program[0]).arg("--version").output().is_err() {
+        return skip(Need::Python3, "python3 does not run");
+    }
+    let mut memlive = start(&mut record(&["--level", "snapshots"], &recording, &program));
+    until_printed(&mut memlive, "ready");
+    let leader = memlive.program.id() as libc::pid_t;
+    let said = written(&memlive);
+    let (_, pid) = said.split_once("recording pid ").expect(&said);
+    let program: libc::pid_t = pid.split(' ').next().unwrap().parse().expect(&said);
+    // SAFETY: signals to the processes that this test started.
+    let send = |pid, signal| assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+    send(-leader, libc::SIGSTOP);
+    sleep(5500);
+    send(program, libc::SIGCONT);
+    sleep(50);
+    send(leader, libc::SIGCONT);
+    memlive.ends();
+    let said = written(&memlive);
+    assert!(!said.contains("stopped recording by itself") && !said.contains("lost"), "{said}");
 }

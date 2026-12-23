@@ -171,6 +171,8 @@ static EXIT_KEY: AtomicU32 = AtomicU32::new(u32::MAX);
 /// was seen to move (see [`check_heartbeat`]).
 static BEAT_SEEN: AtomicU64 = AtomicU64::new(0);
 static BEAT_MOVED_NS: AtomicU64 = AtomicU64::new(0);
+/// The heartbeat that a thread has found late (see [`late_beat`]).
+static BEAT_LATE: AtomicU64 = AtomicU64::new(0);
 
 /// Where the process's first record lies, the one that says it started a
 /// program or was forked, which memlive reads the program's mappings for
@@ -1340,6 +1342,32 @@ fn beat_still_ns(beat: u64, now: u64) -> u64 {
         BEAT_MOVED_NS.store(now, Ordering::Relaxed);
         BEAT_SEEN.store(beat, Ordering::Release);
         return 0;
+    }
+    let still = now.saturating_sub(BEAT_MOVED_NS.load(Ordering::Relaxed));
+    if still < BEAT_LATE_NS { still } else { late_beat(beat, now, still) }
+}
+
+/// From when on memlive's heartbeat is late: longer than the reader sleeps
+/// between rounds at most (half a second). Shorter than [`MEMLIVE_THERE_NS`] by
+/// more than [`ROOM_WAIT_NS`], so that a thread that waits for room looks in
+/// between.
+const BEAT_LATE_NS: u64 = 900_000_000;
+
+/// What [`beat_still_ns`] says of a heartbeat that is late.
+///
+/// Ctrl-Z in a terminal stops memlive and the program that it started, and a
+/// container that is frozen stops both too. When both go on, the program's threads
+/// may run first, and memlive needs a moment. So a silence that no thread has seen
+/// grow counts as one that is late only now: it says as much of this process as of
+/// memlive.
+#[cold]
+fn late_beat(beat: u64, now: u64, still: u64) -> u64 {
+    if BEAT_LATE.load(Ordering::Acquire) != beat {
+        if still >= MEMLIVE_THERE_NS {
+            BEAT_MOVED_NS.store(now.saturating_sub(BEAT_LATE_NS), Ordering::Relaxed);
+        }
+        // Stored last: a thread that sees it sees the time that counts.
+        BEAT_LATE.store(beat, Ordering::Release);
     }
     now.saturating_sub(BEAT_MOVED_NS.load(Ordering::Relaxed))
 }
