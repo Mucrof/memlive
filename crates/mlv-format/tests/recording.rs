@@ -517,7 +517,7 @@ fn seeking_by_time_applies_exactly_the_events_up_to_that_time() {
 /// must not start from it when it seeks to a time before them.
 #[test]
 fn a_keyframe_after_a_late_event_is_not_taken_for_an_earlier_one() {
-    let path = temp_path("late");
+    let path = temp_path("late-event");
     let cfg = WriterConfig { keyframe_every_events: 3, ..WriterConfig::default() };
     let mut w = Writer::create(&path, &header(), cfg).unwrap();
     let times = [100, 200, 300, 150, 400, 500];

@@ -643,8 +643,9 @@ mod tests {
         assert!(elsewhere.requests().is_empty(), "sent on to a server over plain HTTP");
         // Port 1, where nobody is.
         let nobody = Server { url: "http://127.0.0.1:1".into(), asked: elsewhere.asked };
-        let (outcome, _) = fetch("nobody", &nobody, &id);
+        let (outcome, cache) = fetch("nobody", &nobody, &id);
         assert_eq!(outcome, Outcome::Failed("debuginfod cannot be reached (curl: 7)".into()));
+        let _ = std::fs::remove_dir_all(cache);
     }
 
     /// Ending takes curl along, and what it had written.
