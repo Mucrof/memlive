@@ -200,7 +200,8 @@ two cases:
   options of `serve` before the PID or the program: everything after the name of
   a program belongs to that program.
 - **The program is interactive**, such as a shell or Python. `memlive serve CMD
-  ARGS` starts it in this terminal, and `memlive view` shows it in another one.
+  ARGS` starts it in this terminal, and `memlive view SOCKET` shows it in
+  another one.
   You don't need sudo for this. The program starts when the first viewer
   connects.
 

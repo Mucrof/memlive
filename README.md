@@ -110,7 +110,8 @@ memlive doctor [PID]         # check what memlive can do on this machine
 every allocation. memlive needs the terminal for its interface, so the program
 gets no input, and what it prints is thrown away unless you use
 `--program-output FILE`. For an interactive program, such as a shell or Python,
-run `memlive serve cmd` in one terminal and `memlive view` in another.
+run `memlive serve cmd` in one terminal. It prints the `memlive view` command
+that you then run in another terminal.
 
 To watch a program on another machine or in a container, install memlive on both
 sides and run:
