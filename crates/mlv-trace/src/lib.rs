@@ -919,9 +919,7 @@ fn fill_frameless(ebpf: &mut Ebpf, pid: u32, program: &str, done: &mut Vec<FileI
     // The program's own code, once per executable file.
     let program = FileId::of(program).filter(|id| !done.contains(id)).is_some_and(|id| {
         done.push(id);
-        mapped::open_in(None, Path::new(program), 0, mapped::MAX_FILE_BYTES)
-            .and_then(|f| f.read())
-            .is_ok_and(|data| frameless::functions(&data).frameless > 0)
+        has_frameless(program)
     });
     if !entries.is_empty()
         && let Some(Ok(mut map)) = ebpf.map_mut("FRAMELESS").map(HashMap::<_, u64, u32>::try_from)
@@ -943,6 +941,19 @@ fn fill_frameless(ebpf: &mut Ebpf, pid: u32, program: &str, done: &mut Vec<FileI
         c.stack_window = 1;
         let _ = config.set(0, &c, 0);
     }
+}
+
+/// Whether functions of the program's file at `path` keep no frame pointer.
+/// The file is mapped, so that only the part that tells is read. Reading all
+/// of a large one takes a tenth of a second, and the reader takes no records
+/// meanwhile.
+fn has_frameless(path: &str) -> bool {
+    let Ok(file) = mapped::open_in(None, Path::new(path), 0, mapped::MAX_FILE_BYTES) else { return false };
+    // SAFETY: the mapping is only read. Who may write the file can change it
+    // meanwhile: what is read is checked as it is read, and `reading` takes a
+    // file that is cut short.
+    let Ok(map) = (unsafe { memmap2::Mmap::map(file.file()) }) else { return false };
+    reading(|| frameless::functions(&map).frameless > 0).unwrap_or(false)
 }
 
 /// A file, as the kernel tells files apart: uprobes are placed on one.
@@ -2022,8 +2033,9 @@ struct Reader {
     /// Until when the C library the program maps is to be compared with
     /// the one probed (after a launch, and after an exec).
     verify_until: Option<Instant>,
-    /// A launched program is traced from before its exec, which is its
-    /// start rather than a new program: that first exec is no epoch.
+    /// The program is launched and has not executed yet: that first exec is
+    /// its start rather than a new program, no epoch. Until then it is a copy
+    /// of memlive, and its pid shows memlive's files.
     launch_exec: bool,
     /// How the target ends.
     exits: exits::Exits,
@@ -2269,11 +2281,13 @@ impl Reader {
                 if std::mem::take(&mut self.launch_exec) {
                     let batch = &mut self.target().batch;
                     batch.retain(|e| e.ts_ns != ts || !matches!(e.body, Body::Exec { .. }));
+                    self.verify_until = self.verify_until.map(|_| Instant::now() + VERIFY_FOR);
                 } else {
                     self.after_exec(ts);
                 }
             }
             if let Some(until) = self.verify_until
+                && !self.launch_exec
                 && (until.saturating_duration_since(Instant::now()) > VERIFY_FOR - VERIFY_SOON
                     || last_verify.elapsed() >= VERIFY_EVERY)
             {

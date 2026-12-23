@@ -24,8 +24,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use common::{Pipeline, memlive};
-use mlv_core::{Message, Model};
-use mlv_testkit::{Need, built_part, skip};
+use mlv_core::{Event, Message, Model};
+use mlv_testkit::{Need, built, built_part, skip};
 use mlv_trace::agent::{Agent, AgentConfig};
 use mlv_trace::{AllocMode, TraceConfig, Tracer};
 
@@ -258,6 +258,41 @@ fn uprobes_trace_programs_on_other_allocators_from_the_start() {
         drop(t);
         drop(tracer);
     }
+}
+
+/// Until a launched program has executed, its pid shows the files of the process
+/// that launches it. memlive compares the program's files with those it has
+/// probed only after that, also if the program is held for a while. Here it
+/// maps a malloc library that was not foreseen.
+#[test]
+fn a_launched_program_is_compared_once_it_has_executed() {
+    if !common::is_root() {
+        return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
+    }
+    let Some(program) = built!("MLV_HEAP_WORKERS_JEMALLOC") else { return };
+    let objects = mlv_proc::launch::loaded_objects(Path::new(program));
+    let libc = objects.iter().find(|(n, _)| n.starts_with("libc.so")).map(|(_, p)| p.to_string_lossy().into_owned());
+    let held = mlv_proc::launch::spawn_held(command(program), Vec::new()).expect("forking the program");
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
+    let cfg = TraceConfig {
+        allocator_objects: libc.into_iter().collect(),
+        program: Some(program.to_string()),
+        from_start: true,
+        ..TraceConfig::default()
+    };
+    let tracer = Tracer::start(held.pid(), cfg, tx, None).expect("starting eBPF tracing");
+    // The tracer looks at the process every 10 ms.
+    std::thread::sleep(Duration::from_millis(300));
+    let mut t = Testbed::new(held.release().expect("starting the program"));
+    assert!(t.line().starts_with("early "));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let found = |batch: &[Event]| common::said(batch).is_some_and(|text| text.contains("another malloc library"));
+    while !matches!(rx.recv_timeout(Duration::from_millis(100)), Ok(Message::Events(batch)) if found(&batch)) {
+        assert!(Instant::now() < deadline, "memlive did not find jemalloc in the program");
+    }
+    phases("jemalloc", &mut t, &rx, false, false);
+    drop(t);
+    drop(tracer);
 }
 
 /// Launches `program` with uprobes on its allocators, as `cfg` has the rest.
