@@ -3,17 +3,24 @@
 //! A mapped file's path, as `/proc/PID/maps` prints it, names what was
 //! there when the program mapped it, in the program's mount namespace: the
 //! file may have been replaced since (a library upgraded under a running
-//! daemon), and the program can put anything at that path, such as a link
-//! to `/dev/zero`, to a FIFO, or to a file of memlive's machine outside
-//! its container. Every reader of the program's files opens them here:
-//! through `/proc/PID/map_files` when it may (root), which is the mapped
-//! file itself; otherwise by path inside the program's root, links
-//! resolved there too (`openat2` with `RESOLVE_IN_ROOT`); and, for a
-//! program in memlive's mount namespace (a chrooted one, whose maps give
-//! paths from memlive's root) or one that has ended, by path in memlive's
-//! own namespace. Only a regular file of a bounded size whose device and
-//! inode are the mapping's is taken, and it is read through the descriptor
-//! opened here, never through its path again.
+//! daemon, a program built again while it runs), and the program can put
+//! anything at that path, such as a link to `/dev/zero`, to a FIFO, or to a
+//! file of memlive's machine outside its container. Every reader of the
+//! program's files opens them here:
+//!
+//! - through `/proc/PID/map_files` when it may (root), which is the mapped
+//!   file itself;
+//! - otherwise by path inside the program's root, links resolved there too
+//!   (`openat2` with `RESOLVE_IN_ROOT`);
+//! - for a program in memlive's mount namespace (a chrooted one, whose maps
+//!   give paths from memlive's root) or one that has ended, by path in
+//!   memlive's own namespace;
+//! - and the program's own file by the link to its executable, which leads to
+//!   the file that runs, whatever has its path now.
+//!
+//! Only a regular file of a bounded size whose device and inode are the
+//! mapping's is taken, and it is read through the descriptor opened here,
+//! never through its path again.
 //!
 //! The maps are read as bytes: a path need not be UTF-8, and is kept as
 //! bytes to open, with a lossy text for names.
@@ -362,11 +369,12 @@ fn take(fd: OwnedFd, dev: Option<(u32, u32)>, inode: Option<u64>, max_bytes: u64
 /// root, then by its path here, for a program in memlive's mount namespace
 /// (a chrooted one, whose maps give paths from memlive's root) or one that
 /// has ended, never for one in another mount namespace (see
-/// [`shares_mounts`]); each of the last two only if the file there has the
-/// mapping's device and inode. The root and the namespace are read through
-/// a thread that has them (see [`crate::target::memory_thread`]): a main
-/// thread that exited while others run on has neither, and then no
-/// `map_files` either, which only the process's directory holds.
+/// [`shares_mounts`]), and at last as the program's executable; each of the
+/// last three only if the file there has the mapping's device and inode. The
+/// root, the namespace and the executable are read through a thread that has
+/// them (see [`crate::target::memory_thread`]): a main thread that exited
+/// while others run on has none of them, and then no `map_files` either,
+/// which only the process's directory holds.
 pub fn open(pid: u32, m: &Mapping, max_bytes: u64) -> io::Result<MappedFile> {
     if !m.is_file() {
         return Err(refused("not a file"));
@@ -418,6 +426,13 @@ pub fn open(pid: u32, m: &Mapping, max_bytes: u64) -> io::Result<MappedFile> {
     if shares_mounts(&dir)
         && let Some(f) = attempt(open_path(None, &m.path, 0), dev, inode)
     {
+        return Ok(f);
+    }
+    // A build puts another file at the path of the program that runs. The link to
+    // the executable still leads to the right one. What it says of a mapping of
+    // another file is no reason why that file is not opened.
+    let own = open_path(None, dir.join("exe").as_os_str().as_bytes(), 0);
+    if let Ok(f) = own.and_then(|fd| take(fd, dev, inode, max_bytes)) {
         return Ok(f);
     }
     Err(refusal.or(failure).unwrap_or_else(|| refused("not found")))
@@ -576,6 +591,50 @@ mod tests {
         assert!(refused.is_some(), "a file opened by its path here for a program in another mount namespace");
         assert_eq!(opened.ok(), Some(st.ino()), "a program in memlive's mount namespace");
         assert_eq!(ended.ok(), Some(st.ino()), "a program that has ended");
+    }
+
+    /// A build puts another file in the place of the program that runs, or only
+    /// deletes it. The program's own file is still opened, never the new one, by the
+    /// path that /proc gives now and by the one it gave before. A library is not
+    /// taken for the program.
+    #[test]
+    fn a_program_s_own_file_is_opened_after_another_took_its_place() {
+        use std::process::{Command, Stdio};
+        let dir = std::env::temp_dir().join(format!("mlv-own-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (program, new) = (dir.join("program"), dir.join("new"));
+        // With `cp`: see `a_program_runs_on_when_its_file_is_replaced_or_moved`.
+        let copy = |to: &Path| assert!(Command::new("cp").arg("/bin/sh").arg(to).status().unwrap().success());
+        copy(&program);
+        let mut child = Command::new(&program).args(["-c", "read line"]).stdin(Stdio::piped()).spawn().unwrap();
+        let pid = child.id();
+        // Once it reads, it has mapped its C library.
+        let mapped = || {
+            let maps = read(pid).unwrap();
+            let own = maps.iter().find(|m| m.is_file() && m.path() == program).cloned();
+            own.zip(maps.into_iter().find(|m| m.is_file() && is_libc(m.file_name())))
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let (before, libc) = loop {
+            match mapped() {
+                Some(found) => break found,
+                None => assert!(std::time::Instant::now() < deadline, "the program did not start"),
+            }
+        };
+        let opened = |m: &Mapping| open(pid, m, MAX_FILE_BYTES).map(|f| f.id().1).map_err(|e| e.to_string());
+        copy(&new);
+        std::fs::rename(&new, &program).unwrap();
+        let after = mapped().expect("the program runs on").0;
+        assert!(after.deleted, "{after:?}");
+        assert_eq!([opened(&before), opened(&after)], [Ok(before.inode), Ok(before.inode)], "replaced");
+        std::fs::remove_file(&program).unwrap();
+        assert_eq!([opened(&before), opened(&after)], [Ok(before.inode), Ok(before.inode)], "deleted");
+        assert_eq!(opened(&libc), Ok(libc.inode));
+        let other = Mapping { path: program.as_os_str().as_bytes().to_vec(), start: 1 << 40, end: 1 << 41, ..libc };
+        let refused = opened(&other).unwrap_err();
+        assert!(refused.starts_with("No such file"), "why another file is not opened: {refused}");
+        let _ = (child.kill(), child.wait());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// This process's own C library opens as the file it maps; its path

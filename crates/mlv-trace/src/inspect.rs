@@ -54,18 +54,24 @@ impl ElfSymbols {
         ElfSymbols::new(Some(pid))
     }
 
-    /// The file at `path` with inode `inode` (unless 0), opened inside the
-    /// program's root (links resolved there too) while it runs, else here.
-    /// The root is read through a thread that has not exited (see
-    /// `mlv_proc::target::memory_thread`): a main thread that exited while
-    /// others run on has none.
-    fn open(&self, path: &str, inode: u64) -> std::io::Result<mlv_proc::mapped::MappedFile> {
-        use mlv_proc::mapped::{MAX_FILE_BYTES, open_in};
+    /// The file of `wanted`, a mapping, as the very file mapped. The live program's
+    /// mappings `now` tell where it is: its path can have changed since memlive read
+    /// `wanted`. Without them, as in a replay, it is the file at the path of `wanted`,
+    /// if that has the same inode (unless 0): inside the program's root (links
+    /// resolved there too) while it runs, else here. The root is read through a
+    /// thread that has not exited (see `mlv_proc::target::memory_thread`): a main
+    /// thread that exited while others run on has none.
+    fn open(&self, wanted: &MappedFile, now: &[mapped::Mapping]) -> std::io::Result<mapped::MappedFile> {
+        use mapped::MAX_FILE_BYTES;
         if let Some(core) = &self.core {
-            return core.file(inode);
+            return core.file(wanted.inode);
+        }
+        let mapping = now.iter().find(|m| m.contains(wanted.start) && m.inode == wanted.inode);
+        if let Some((pid, mapping)) = self.pid.zip(mapping) {
+            return mapped::open(pid, mapping, MAX_FILE_BYTES);
         }
         let root = self.pid.map(|pid| mlv_proc::target::memory_file(pid, "root")).filter(|r| r.exists());
-        open_in(root.as_deref(), Path::new(path), inode, MAX_FILE_BYTES)
+        mapped::open_in(root.as_deref(), Path::new(&wanted.path), wanted.inode, MAX_FILE_BYTES)
     }
 }
 
@@ -86,6 +92,7 @@ impl SymbolFinder for ElfSymbols {
         }
         let (mut exact, mut partial) = (Vec::new(), Vec::new());
         let inspector = Inspector::new();
+        let now = self.pid.and_then(|pid| mapped::read(pid).ok()).unwrap_or_default();
         let debug_files = match &self.core {
             Some(core) => places_of_core(core),
             None => places(self.pid),
@@ -96,7 +103,7 @@ impl SymbolFinder for ElfSymbols {
             if info.is_some_and(|f| f.on_disk == OnDisk::Data) {
                 continue;
             }
-            let opened = match self.open(path, maps[0].inode) {
+            let opened = match self.open(maps[0], &now) {
                 Ok(f) => f,
                 // Devices and other special files the program maps are not
                 // opened: reading one can block or change it.
@@ -239,6 +246,11 @@ mod tests {
             .collect()
     }
 
+    /// A mapping as the interface asks about it.
+    fn file_of(m: &mapped::Mapping) -> MappedFile {
+        MappedFile { path: m.name().into_owned(), start: m.start, end: m.end, offset: m.offset, inode: m.inode }
+    }
+
     #[test]
     fn functions_and_variables_are_found_where_the_program_has_them() {
         let finder = ElfSymbols::new(None);
@@ -299,6 +311,41 @@ mod tests {
         }
         assert!(find(&write("bare", &bare)).found.is_empty());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The functions of a program are found while it runs, though a build has put
+    /// another file in its place, or somebody moved its file. The path that memlive
+    /// knows is the one from before.
+    #[test]
+    fn a_program_that_runs_is_searched_wherever_its_file_is() {
+        use std::process::{Command, Stdio};
+        let Some(built) = programs::leader_exits() else { return };
+        let dir = std::env::temp_dir().join(format!("mlv-inspect-own-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("program");
+        // A process of its own copies it: the file would stay open for writing in
+        // what other tests start meanwhile, and could not be executed until then.
+        let copy = |from: &str| assert!(Command::new("cp").arg(from).arg(&program).status().unwrap().success());
+        copy(built);
+        let mut child = Command::new(&program).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(child.stdout.as_mut().unwrap()), &mut line).unwrap();
+        let maps = mapped::read(child.id()).unwrap();
+        let own = |m: &&mapped::Mapping| m.is_file() && m.path() == program;
+        let files: Vec<MappedFile> = maps.iter().filter(own).map(file_of).collect();
+        let finder = ElfSymbols::of_process(child.id());
+        let main = || finder.find("main", &files).found.iter().map(|f| f.addr).collect::<Vec<u64>>();
+        let before = main();
+        assert_eq!(before.len(), 1);
+        std::fs::rename(&program, dir.join("old")).unwrap();
+        let moved = main();
+        copy("/bin/sh");
+        let replaced = main();
+        std::fs::remove_file(dir.join("old")).unwrap();
+        let deleted = main();
+        let _ = (child.kill(), child.wait());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!([moved, replaced, deleted], [before.clone(), before.clone(), before]);
     }
 
     #[test]
