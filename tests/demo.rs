@@ -80,6 +80,7 @@ const SHOWN: &[(&str, &[&[Seen]])] = &[
             &[Text("by growth rate"), Text("↗"), Text("start_session")],
             &[Text("by growth rate"), Text("start_session")],
             &[Text("serve_visitor")],
+            &[Row(&["9.4M", "catalog"]), Text("nothing: these blocks leaked")],
             &[Text("leak scan"), Text("start_session")],
         ],
     ),

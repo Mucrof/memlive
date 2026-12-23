@@ -16,13 +16,16 @@ use crate::lists::List;
 use crate::ui::events::{Places, event_line, filter_label, rel_secs};
 use crate::ui::inspector::free_chunk_place;
 use crate::ui::{
-    MIN_WIDTH_FOR_INSPECTOR, addr_text, address_digits, dim, draw_lines, fit, message, note_rows, thread_label,
+    MIN_WIDTH_FOR_INSPECTOR, addr_text, address_digits, dim, draw_lines, fit, keepers, message, note_rows, thread_label,
 };
 
 /// The result of a pointer scan: who points into a range, or the blocks a leak
 /// scan found unreachable.
 pub(super) fn draw_findings(f: &mut Frame, area: Rect, app: &App) {
     let Some(view) = &app.findings else { return };
+    if let Some(r) = view.kept() {
+        return keepers::draw(f, area, app, view, r);
+    }
     let height = area.height.saturating_sub(2) as usize;
     let heap = app.live().heap();
     let (own, all) = address_digits(app.live());
@@ -30,7 +33,7 @@ pub(super) fn draw_findings(f: &mut Frame, area: Rect, app: &App) {
     let keys = "j k: select · Enter: go there · Esc: back";
     let what = match view.what {
         FindingsKind::WhoPoints { start, end } => format!("pointers into {start:#x}-{end:#x}"),
-        FindingsKind::Leaks => "leak scan".to_string(),
+        FindingsKind::Keepers | FindingsKind::Leaks => "leak scan".to_string(),
     };
     let (title, lines): (String, Vec<Line>) = match &view.state {
         FindingsState::Working(_) if app.core.is_some() => (

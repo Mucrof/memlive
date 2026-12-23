@@ -147,6 +147,14 @@ fn hints_of_a_program(app: &App, width: u16) -> Vec<Hint> {
                 (3, "q", "quit"),
             ]
         }
+        Tab::Events if app.findings.as_ref().is_some_and(|f| f.kept().is_some()) => vec![
+            (1, "j k", "select"),
+            (2, "Enter", "go there"),
+            (3, "Esc", "back"),
+            (6, "y", "copy"),
+            (5, "Tab", "next tab"),
+            (4, "q", "quit"),
+        ],
         Tab::Events if app.findings.is_some() => vec![
             (1, "j k", "select"),
             (2, "Enter", "go there"),

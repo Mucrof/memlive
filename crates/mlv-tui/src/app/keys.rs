@@ -107,7 +107,7 @@ impl App {
                 self.minimap = !self.minimap;
                 self.set_status(if self.minimap { "minimap on (M)" } else { "minimap off (M)" });
             }
-            KeyCode::Char('R') => self.scan_pointers(FindingsKind::Leaks),
+            KeyCode::Char('R') => self.scan_pointers(FindingsKind::Keepers),
             KeyCode::Char('E') => self.show_latest_error(),
             KeyCode::Char(k @ ('c' | 'C')) => self.step_color_mode(k == 'c'),
             KeyCode::Char('d') => self.toggle_diff(),
@@ -117,7 +117,7 @@ impl App {
             KeyCode::Char('y') => self.offer_copies(),
             KeyCode::Char('n') => self.next_match(true),
             KeyCode::Char('N') => self.next_match(false),
-            KeyCode::Esc if self.tab == Tab::Events && self.findings.is_some() => self.findings = None,
+            KeyCode::Esc if self.tab == Tab::Events && self.findings.is_some() => self.close_findings(),
             KeyCode::Esc if self.tab == Tab::Events && self.biography.is_some() => self.biography = None,
             KeyCode::Esc if self.tab == Tab::Events && !self.events.filter.is_empty() => {
                 self.events.filter = EventFilter::default();
@@ -449,6 +449,7 @@ impl App {
         }
         let page = self.grid.rows_visible as usize;
         if let Some(view) = self.findings.as_mut() {
+            let page = self.lists.borrow().room(List::Findings).max(1);
             match key.code {
                 KeyCode::Enter => self.show_finding(),
                 _ if !is_scroll_key(key) => self.unbound(key),

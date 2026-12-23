@@ -1,6 +1,6 @@
 //! A leak, found by the function that allocates it.
 
-use mlv_tui::app::{App, FindingsKind, FindingsState, Tab};
+use mlv_tui::app::{App, FindingsKind, FindingsState, Found, Tab};
 use mlv_tui::heapview::{SiteSort, SitesLine};
 use mlv_tui::tour::{Ends, Scenario, Step, View};
 
@@ -40,14 +40,20 @@ pub const SCENARIO: Scenario = Scenario {
             ends: Ends::Done(|app| app.sites.open.as_deref().is_some_and(is_the_leak)),
         },
         Step {
-            hint: "Does the program still need this memory? Press `R` to search for pointers to it. If nothing \
+            hint: "Does the program still need this memory? Press `R` to see what keeps it alive. If nothing \
                    points to a block any more, that block has leaked.",
             view: View::Tab(Tab::Sites),
-            ends: Ends::Done(leaks_found),
+            ends: Ends::Done(|app| shows(app, FindingsKind::Keepers)),
         },
         Step {
-            hint: "These sessions have leaked: the visitors are gone and nothing points to them any more. Press `q` \
-                   to quit, and memlive will show a summary of the leaks.",
+            hint: "The shop keeps its catalog in a variable. But nothing keeps the sessions: the visitors are gone. \
+                   Press `j` and `Enter` to list these blocks.",
+            view: View::Tab(Tab::Events),
+            ends: Ends::Done(|app| shows(app, FindingsKind::Leaks)),
+        },
+        Step {
+            hint: "These sessions have leaked: nothing points to them any more. Press `q` to quit, and memlive will \
+                   show a summary of the leaks.",
             view: View::Tab(Tab::Events),
             ends: Ends::Done(|app| app.quit),
         },
@@ -66,6 +72,10 @@ fn leak_is_marked(app: &App) -> bool {
     is_the_leak(&first.name) && first.trend.is_some_and(|t| t.only_grows)
 }
 
-fn leaks_found(app: &App) -> bool {
-    app.findings.as_ref().is_some_and(|f| f.what == FindingsKind::Leaks && matches!(f.state, FindingsState::Done(_)))
+/// Whether a scan found leaks, and this one of its lists is shown: a scan from
+/// before the visitors came has found none.
+fn shows(app: &App, list: FindingsKind) -> bool {
+    app.findings.as_ref().is_some_and(|f| {
+        f.what == list && matches!(&f.state, FindingsState::Done(Found::Leaks(found)) if !found.unreachable.is_empty())
+    })
 }

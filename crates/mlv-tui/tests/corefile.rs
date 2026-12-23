@@ -9,6 +9,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use mlv_core::leaks::keepers::Keepers;
 use mlv_core::leaks::moment::HeapAsker;
 use mlv_core::leaks::{self, KnownHeap};
 use mlv_core::memory::MemoryReader;
@@ -111,7 +112,11 @@ impl PointerScanner for Scans {
     fn reachability(&self, heap: &KnownHeap, _: Option<&HeapAsker>) -> Result<Reachability, String> {
         let (unreachable, with_them) = (heap.blocks[..1].to_vec(), vec![leaks::Held::default()]);
         let blocks = heap.blocks.len();
-        Ok(Reachability { unreachable, with_them, blocks, left_out: NOT_HELD, ..Reachability::default() })
+        let mut keepers = Keepers::default();
+        keepers.live = leaks::Held { bytes: 112, blocks: 2 };
+        keepers.leaked = leaks::Held { bytes: 24, blocks: 1 };
+        let keepers = Arc::new(keepers);
+        Ok(Reachability { unreachable, with_them, blocks, left_out: NOT_HELD, keepers, ..Reachability::default() })
     }
 }
 
@@ -1239,8 +1244,8 @@ fn scans_say_what_they_could_not_read() {
     let mut app = session();
     app.ingest(walk());
     render(&mut app, 120, 44);
-    let mut done = |key: char, what: &str| {
-        press(&mut app, KeyCode::Char(key));
+    let mut done = |key: KeyCode, what: &str| {
+        press(&mut app, key);
         for _ in 0..1000 {
             app.tick(std::time::Duration::ZERO);
             let s = render(&mut app, 200, 44);
@@ -1251,11 +1256,14 @@ fn scans_say_what_they_could_not_read() {
         }
         panic!("{key:?} did not end with {what:?}");
     };
-    let s = done('R', "nothing points to");
-    assert!(s.contains("nothing points to 1 of 2 blocks (24B)"), "{s}");
+    let s = done(KeyCode::Char('R'), "what keeps the memory");
     let not_known = "memlive did not search 8 MiB that the core file does not have. ";
+    assert!(s.contains("in 2 blocks, 1 leaked") && s.contains("nothing: these blocks leaked"), "{s}");
+    assert!(s.contains(&format!("{not_known}If only that memory points to a block, it counts as leaked")), "{s}");
+    let s = done(KeyCode::Enter, "nothing points to");
+    assert!(s.contains("nothing points to 1 of 2 blocks (24B)"), "{s}");
     assert!(s.contains(&format!("{not_known}If only that memory points to a block, the block is in this")), "{s}");
-    let s = done('p', " found");
+    let s = done(KeyCode::Char('p'), " found");
     assert!(s.contains("· 1 found ·"), "{s}");
     assert!(s.contains(&format!("{not_known}There may be more there.")), "{s}");
     assert!(s.contains("in block 0x555555570010 (+0x0)"), "{s}");

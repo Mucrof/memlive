@@ -36,9 +36,10 @@ impl App {
                 self.selected_arena().map_or_else(|| Err(self.why_nothing().into()), |at| self.mapping_at(at))
             }
             Tab::Events => match (&self.findings, &self.biography) {
-                (Some(view), _) => match view.selected_address() {
-                    Some(at) => Ok(self.block_at(at)),
-                    None => Err("there is no address in this row".into()),
+                (Some(view), _) => match (view.kept_row().and_then(|row| row.place()), view.selected_address()) {
+                    (Some(place), _) => Ok(place),
+                    (None, Some(at)) => Ok(self.block_at(at)),
+                    (None, None) => Err("there is no address in this row".into()),
                 },
                 (None, Some(BiographyView { start, end, .. })) => Ok((*start, *end)),
                 (None, None) => self.events.filter.range_with(self.cursor_cell()).ok_or_else(|| {

@@ -51,6 +51,7 @@ mod exit_scan;
 mod grid;
 mod hex;
 mod jobs;
+pub(crate) mod keepers;
 mod keys;
 pub(crate) mod mouse;
 mod place;
