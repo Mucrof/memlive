@@ -135,12 +135,13 @@ only this build works.
 | Command | What it does |
 |---|---|
 | `demo [LESSON]` | Teaches you memlive step by step, with small example programs (see [The guided tour](#the-guided-tour-demo)). |
-| `attach [PID]` | Watches a running process. Without a PID, you can pick one from the list that `top` shows. |
+| `attach PID` | Watches a running process. Without a PID, you can pick one from the list that `top` shows. |
+| `attach NAME` | Watches the process whose program or program file has this name, for example `firefox`. If there is none, an argument with this name counts, for example the script in `python3 server.py`. If several processes match, or if the name is only a part of a command line, you can pick the process from a list. As root, memlive looks at the processes of all users. |
 | `top` | Lists your processes (or all processes, as root) with their memory and how much it grew in the last ten seconds. `s` sorts by memory or by growth, `/` filters the list, Enter watches the selected process. |
 | `run -- CMD ARGS` | Starts a program and watches it from the beginning. The program gets no input, and what it prints is thrown away unless you use `--program-output FILE`. When you quit memlive, the program ends, but not the processes that it started. |
 | `record` | Records without the interface (see [Recording](#recording-replay-and-export)). |
 | `serve PID`, `serve CMD ARGS` | Collects data for a viewer in another terminal (see [serve and view](#serve-and-view)). |
-| `view SOCKET` | Shows what `serve` collects. |
+| `view` | Shows what `serve` collects. If several `serve` are running, use `view SOCKET`. |
 | `view -- COMMAND` | Shows a program on another machine or in a container, for example through ssh (see [A program on another machine](#a-program-on-another-machine)). |
 | `replay FILE...` | Opens recordings and plays them. |
 | `repair FILE` | Repairs a damaged recording (see [A damaged recording](#a-damaged-recording)). |
@@ -184,8 +185,8 @@ get back. Press `q` to leave the lesson. You then see the list again, with the
 report that memlive prints when a program ends. `memlive demo LESSON` starts a
 lesson directly.
 
-The example program is built into memlive. memlive writes it to a private
-directory and deletes it when you quit. It uses the first of these places that
+The example program is built into memlive. memlive writes it to a directory of
+its own and deletes it when you quit. It uses the first of these places that
 allows programs to run: your runtime directory (`/run/user/UID`), the temporary
 directory, your home directory.
 
@@ -195,19 +196,21 @@ directory, your home directory.
 two cases:
 
 - **You want to watch a process as root, but not run the interface as root.**
-  Start `sudo memlive serve PID`. Then run `memlive view SOCKET` as yourself in
+  Start `sudo memlive serve PID`. Then run `memlive view` as yourself in
   another terminal. You can also give the process with `-p PID`. Write the
   options of `serve` before the PID or the program: everything after the name of
   a program belongs to that program.
 - **The program is interactive**, such as a shell or Python. `memlive serve CMD
-  ARGS` starts it in this terminal, and `memlive view SOCKET` shows it in
-  another one.
+  ARGS` starts it in this terminal, and `memlive view` shows it in another one.
   You don't need sudo for this. The program starts when the first viewer
   connects.
 
-`serve` prints the `memlive view` command that you have to run. It creates its
-socket, `memlive-PID.sock`, in your runtime directory (`/run/user/UID`) or in the
-temporary directory. You can choose another place with `--socket PATH`.
+`serve` creates its socket, `memlive-PID.sock`, in your runtime directory
+(`/run/user/UID`) or in the temporary directory. `memlive view` looks for it there,
+and only uses a socket that belongs to you or to root. If there are several,
+`memlive view` lists them, and you run it again with the one that you want:
+`memlive view SOCKET`. You also need this form if you chose another place with
+`serve --socket PATH`. `serve` prints the whole command when it starts.
 
 - Up to eight viewers can connect, also at the same time. A viewer that connects
   later starts with the current state of the program.
@@ -320,7 +323,7 @@ a password because it has no terminal. There are two ways:
   /usr/local/sbin/memlive-pid PID`.
 
 Don't allow `memlive` itself in sudo this way, unless the user may be root on
-that machine anyway: memlive can start programs, and with sudo they run as root.
+that machine anyway: with `--as-root`, memlive starts programs that run as root.
 Also remember that anyone who may run the script can read the memory of every
 process there (see [SECURITY.md](SECURITY.md#through-ssh-or-into-a-container)).
 Giving capabilities to the memlive file (`setcap`) is not a replacement for sudo:
@@ -946,6 +949,18 @@ Some words in this table:
   when it starts the program). It records every allocation from inside the program.
 - **pagemap** is the file of the kernel that says which pages are in RAM.
 
+**Programs that you start with sudo.** With `sudo memlive run`, `record` or `serve`, only
+memlive runs as root. The program runs as you, as if you had started it yourself: with your
+user and groups, and your own `HOME`, `USER`, `LOGNAME` and `SHELL`. It is the same with doas
+and pkexec. A few things are not as in your shell, because sudo doesn't tell memlive about them:
+`PATH` is the one that sudo sets, and most other variables are missing. You can give the program
+a variable with `sudo memlive run -- env NAME=VALUE CMD`.
+
+Some programs need root for their own work. Start those with `--as-root`, but only if you trust
+them: as root, a program can change everything on the machine. You also need this option in a
+root shell that you opened with `sudo -i` or `sudo -s`. If you logged in as root, without sudo,
+the programs that you start are root's anyway.
+
 **The file of the agent.** Programs load the agent from a file that memlive keeps in
 `~/.cache/memlive`, or in `/run/memlive` if you run memlive as root. The file stays there
 when memlive ends, because a program that you started with memlive can still name it to
@@ -1175,11 +1190,28 @@ memlive export out.mlvr --format html|cast
 memlive export out.mlvr --format pprof|chrome|csv|jsonl [--at SECONDS | --range T1..T2]
 ```
 
-`memlive record` records until the program ends, until the `--duration` is over, or until you
-press Ctrl-C. If it started the program (after `--`), the program ends with the recording.
-memlive prints its progress every ten seconds, and at the end it prints what the program left in
-its heap (see [Leaks at the end of a run](#leaks-at-the-end-of-a-run)). If it could not finish
-the recording, its exit status is not 0.
+`memlive record -p PID` records until the program ends, until the `--duration` is over, or until
+you press Ctrl-C. memlive prints its progress every ten seconds. At the end it prints what the
+program left in its heap (see [Leaks at the end of a run](#leaks-at-the-end-of-a-run)). If it
+could not finish the recording, its exit status is not 0.
+
+**A program that `memlive record` starts** (after `--`) runs as it does without memlive:
+
+- The program keeps its input, its output and the terminal. memlive prints its own messages to
+  standard error, so `memlive record -o out.mlvr -- cmd | wc -l` only counts the lines that the
+  program prints. While the program uses the whole screen, as an editor does, memlive keeps its
+  messages back.
+- Ctrl-C goes to the program. Many programs need a moment to end after that, and memlive records
+  until they have ended. If the program still runs two seconds later, memlive tells you so, and
+  the next Ctrl-C ends the program. memlive doesn't do this for programs that react to single
+  keys, such as an editor, a shell or Python's prompt: end these as you always do.
+- memlive ends with the exit status of the program. If a signal ended the program, the same
+  signal ends memlive.
+- When the `--duration` is over, memlive ends the program. Its own exit status is then 0.
+
+If memlive itself fails, it prints an error, and its exit status is one that programs rarely use:
+127 if there is no such program, 126 if the program cannot be executed, and 125 for everything
+else, such as a recording that is incomplete. `env` and `timeout` use the same numbers.
 
 `memlive record` records one process. If this process starts others, as a shell script or `make`
 does, memlive tells you at the end. To record all of them, each in a file of its own, use
@@ -1221,7 +1253,9 @@ file.
 The last minutes are kept in a hidden file next to the output (`.leak.mlvr.rolling-PID`, with the
 ID of memlive). memlive deletes it at the end. If it could not save, for example because the disk
 is full, it keeps this file under the name of the next save, tells you where it is, and its exit
-status is not 0. If memlive itself was killed, or the computer went down, the file is still there.
+status is not 0. If everything was saved, memlive ends like the program that it started, so that
+a service manager sees a crash and can start both again.
+If memlive itself was killed, or the computer went down, the file is still there.
 The next flight recorder with the same `-o` then keeps it in the same way, and `memlive repair`
 makes a whole recording of it.
 
@@ -1370,8 +1404,9 @@ replay and export it like any other.
 ### Ending
 
 If you send memlive SIGTERM or close its terminal, it ends as if you had pressed `q`: it finishes
-its recordings and ends the program if it started it. With `nohup`, `memlive record` keeps
-running after you close the terminal.
+its recordings and ends the program if it started it. A program that `memlive record` started
+notices too that the terminal was closed, and has two seconds to end by itself. With `nohup`,
+`memlive record` keeps running after you close the terminal.
 
 If you press Ctrl-C while `run` or `record` still prepares the program, memlive never starts it
 and records nothing. It prints that it was interrupted, also to the file from `--log`.
@@ -1565,7 +1600,8 @@ You can use these with `run`, `record` and `serve`:
 | `--on-full drop` | if the agent has data that memlive has not read yet, drop it instead of making the program wait. memlive then counts the lost calls, and the heap view can be wrong. By default, the program waits and nothing is lost |
 | `--unwind fp` | only use frame pointers for call stacks. See [Call stacks](#call-stacks) |
 | `--no-free-stacks` | don't record the call stack of frees. This makes the agent about a tenth faster, but a double free then shows only one call stack |
-| `--program-output FILE` (`run`, `record`) | write what the program prints to this file. memlive adds to the end of an existing file. You can also use a terminal, `/dev/null` or a named pipe. `run` doesn't have `-o` (`record` does), and memlive tells you which option you need instead |
+| `--as-root` | with sudo, run the program as root too. By default, it runs as you (see [With or without root](#with-or-without-root)) |
+| `--program-output FILE` (`run`, `record`) | write what the program prints to this file. memlive adds to the end of an existing file. You can also use a terminal, `/dev/null` or a named pipe. Without this option, `run` throws the program's output away, and `record` doesn't touch it. `run` doesn't have `-o` (`record` does), and memlive tells you which option you need instead |
 
 ### Environment variables
 
@@ -1611,6 +1647,8 @@ what was lost and why. Some common problems:
 
 - **`sudo: memlive: command not found`.** Install memlive where sudo looks for programs (see [Building
   and installing](#building-and-installing)), or use its path.
+- **A program that needs root doesn't work with `sudo memlive run`.** memlive runs it as you, not as
+  root. Add `--as-root` before the `--` if you trust the program.
 - **You don't see any allocations without root.** `attach` can only trace allocations as root. Use
   `memlive run` to start the program instead. If `run` cannot trace them either, memlive tells you why:
   - a statically linked program cannot load the agent;

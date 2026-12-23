@@ -6,13 +6,14 @@ where the limits are.
 
 ## In short
 
-- **Never use `sudo memlive run`, `sudo memlive record` or `sudo memlive
-  serve` to start a program that you don't trust.** The program would run as
-  root. memlive does not yet give up root where it doesn't need it.
-- **With `sudo memlive attach`, the interface and the code that reads the
-  program's files run as root.** To run only the collecting part as root, use
-  `sudo memlive serve PID`, and `memlive view SOCKET` as yourself. The
-  collecting part still reads the program's files as root.
+- **A program that you start with `sudo memlive` runs as you, not as root** (see
+  [Programs that memlive starts](#programs-that-memlive-starts-with-sudo)). Only
+  `--as-root` runs it as root. Never use that option for a program that you don't
+  trust.
+- **memlive itself is root then**, also its interface and the code that reads the
+  program's files. To run only the collecting part as root, use `sudo memlive
+  serve`, and `memlive view` as yourself. The collecting part still reads
+  the program's files as root.
 - **memlive does not connect to other machines**, with two exceptions:
   `--debuginfod` (see [What memlive sends](#what-memlive-sends-and-to-whom)),
   and `memlive view` with a command that connects, such as ssh (see [Through
@@ -201,6 +202,35 @@ the names of functions and files, but removes home directories from paths.
 send wrong names and lines for that build ID, so only use servers that you would also
 use with your debugger. memlive reads downloaded debug files as carefully as all others.
 
+## Programs that memlive starts with sudo
+
+`sudo memlive run`, `record`, `serve` and `demo` start the program as the user who ran
+sudo. It is the same with doas and pkexec.
+
+- The program has the user ID, the group and all other groups of that user, and no
+  capabilities. It has them before any of its code runs, and it cannot get root back. As
+  always, a setuid program runs with the rights of its owner.
+- memlive asks the program's dynamic loader which libraries the program will load. The
+  program chooses that loader, so memlive runs it as the user too.
+- `HOME`, `USER`, `LOGNAME` and `SHELL` are the user's, unless you set them yourself. The
+  variables in which sudo, doas or pkexec names the user are removed. All others stay as
+  they are, for example the `PATH` that sudo sets.
+- From memlive, the program only inherits its input and output, and the open file with the
+  agent's data. If no file can hold the agent's library, it inherits that one too.
+- memlive also starts a small process as the user, a shell that only waits. It keeps the
+  agent's files open, for the programs that your program executes. The kernel doesn't let
+  them look for those files in memlive, which is root's. The process has nothing else of
+  memlive's, and it ends when memlive does.
+- sudo often makes a new terminal for the command that it runs, and gives it to root. While
+  the program runs, this terminal belongs to the user, as the one that you typed the command
+  in does.
+- If memlive cannot make sense of the variable that names the user, or cannot become that
+  user, it doesn't start the program.
+
+The program is root in two cases: if you use `--as-root`, and if no such variable is there,
+as after a login as root. `memlive view -- COMMAND` is different: it runs its command as the
+user that memlive runs as, so with sudo as root.
+
 ## The agent's library
 
 Programs that memlive traces load the agent, a small library, from a file in
@@ -230,6 +260,10 @@ The socket belongs to the user who started `memlive serve`, with mode 0600, so o
 user and root can connect. But this includes every program of that user, not only
 `memlive view`. Any program of that user can connect and do everything that a viewer can
 do, even if `ptrace_scope` does not allow it to trace the watched program itself.
+
+All users share the temporary directory, so another user could put a socket there and
+show you something false. Without a path, `memlive view` therefore only connects to a socket
+that belongs to you or to root, and checks that the program at the other end does too.
 
 ### What a viewer can do
 
@@ -306,7 +340,7 @@ only has one viewer: the one that started the command.
   there.** Without root, that is the same as if they ran memlive on that machine
   themselves.
 - **If sudo allows a user to run `memlive`, the user is root on that machine**, because
-  `memlive serve --stdio -- CMD` starts CMD as root. The script in [the
+  `memlive serve --stdio --as-root -- CMD` starts CMD as root. The script in [the
   manual](MANUAL.md#root-on-the-other-machine) only accepts a process ID and starts
   nothing. But it can still read the memory of every process on that machine, including
   keys and passwords. Only allow it for people who may see those.
@@ -330,7 +364,7 @@ memlive can be killed at any moment, for example with `kill -9`, by the out-of-m
 killer, or when you close its terminal. These things protect your program:
 
 - **An agent that is left behind stops by itself.** memlive sends the agent a heartbeat.
-  When the program next allocates or frees something, and there was no heartbeat for five
+  If the program goes on allocating or freeing memory, and there is no heartbeat for five
   seconds, the agent stops recording and gives its memory back. If the agent was loaded
   into a running program, it also removes its hooks, so that no call goes through it any
   more.

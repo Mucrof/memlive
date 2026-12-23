@@ -19,6 +19,7 @@ use crate::cli::{Cli, Command, Level, ServeTarget, serve_target};
 use crate::collectors::{ProgramIo, cancel_launch, launched_summary, prepare_launch, summary, watch};
 #[cfg(feature = "collect")]
 use crate::doctor::{agent_checks, ebpf_checks};
+use crate::ending::Ending;
 #[cfg(feature = "collect")]
 use crate::record::record;
 use crate::record::{FlightArgs, RecordArgs};
@@ -39,6 +40,8 @@ macro_rules! say {
     }};
 }
 
+#[cfg(feature = "collect")]
+mod attach;
 mod cli;
 #[cfg(feature = "collect")]
 mod collectors;
@@ -50,10 +53,14 @@ mod debuginfod;
 mod demo;
 #[cfg(feature = "collect")]
 mod doctor;
+mod ending;
 #[cfg(feature = "collect")]
 mod family;
 #[cfg(feature = "collect")]
 mod follow;
+#[cfg(feature = "collect")]
+mod foreground;
+mod full_command;
 #[cfg(feature = "collect")]
 mod left_running;
 mod record;
@@ -61,6 +68,8 @@ mod remote;
 mod repair;
 mod replay;
 mod rewind;
+#[cfg(feature = "collect")]
+mod run_as;
 #[cfg(feature = "collect")]
 mod signals;
 
@@ -82,15 +91,6 @@ fn needs_terminal(instead: &str) -> Result<()> {
 /// What does without a terminal what `attach`, `top` and `run` do.
 const RECORD: &str = "`memlive record`, which saves everything to a file";
 
-/// The process the user picks from a list of those memlive may watch (all
-/// of them as root), or None if they leave.
-#[cfg(feature = "collect")]
-fn pick_process() -> Result<Option<u32>> {
-    // SAFETY: geteuid has no preconditions.
-    let uid = unsafe { libc::geteuid() };
-    mlv_tui::picker::pick(uid)
-}
-
 /// Runs the command, and prints its error as Rust prints one returned by
 /// `main`, through [`mlv_core::text::printable_lines`]: an error's context
 /// may hold the program's text, such as its name or a file it maps, whose
@@ -101,17 +101,20 @@ fn main() -> std::process::ExitCode {
     // the terminal, kept for after it.
     mlv_core::fault::install_hook();
     fail_writes_past_the_file_size_limit();
-    let result = run_command();
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let cli = Cli::try_parse_from(&args).unwrap_or_else(|e| cli::refuse(e, &args));
+    let records_a_program = cli.command.records_a_program();
+    let result = run_command(cli);
     #[cfg(feature = "collect")]
     debuginfod::stop();
     for kept in mlv_core::fault::kept() {
         say!("memlive: {}", mlv_core::text::printable_lines(&kept));
     }
     match result {
-        Ok(()) => std::process::ExitCode::SUCCESS,
+        Ok(ending) => ending.leave(),
         Err(e) => {
             say!("Error: {}", mlv_core::text::printable_lines(&format!("{e:#}")));
-            std::process::ExitCode::FAILURE
+            if records_a_program { ending::beside_a_program(&e).into() } else { std::process::ExitCode::FAILURE }
         }
     }
 }
@@ -139,9 +142,7 @@ fn fail_writes_past_the_file_size_limit() {
     }
 }
 
-fn run_command() -> Result<()> {
-    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    let cli = Cli::try_parse_from(&args).unwrap_or_else(|e| cli::with_tip(e, &args).exit());
+fn run_command(cli: Cli) -> Result<Ending> {
     #[cfg(feature = "collect")]
     launch::raise_open_files_limit();
     remove_stale_rewind_files();
@@ -154,20 +155,18 @@ fn run_command() -> Result<()> {
         let awaited = matches!(cli.command, Command::Record { .. }).then(record::awaited);
         debuginfod::set_up(servers.unwrap_or_default(), awaited)?;
     }
-    match cli.command {
+    let done = match cli.command {
         #[cfg(feature = "collect")]
-        Command::Attach { pid, poll, session, site_rule: _ } => {
+        Command::Attach { process, poll, session, site_rule: _ } => {
             poll.config()?;
-            needs_terminal(RECORD)?;
-            let Some(pid) = pid.map_or_else(pick_process, |pid| Ok(Some(pid)))? else { return Ok(()) };
+            let Some(pid) = attach::process(process)? else { return Ok(Ending::Done) };
             let info = target::inspect(pid)?;
             watch(pid, &poll, &session, summary(&info, false), None)
         }
         #[cfg(feature = "collect")]
         Command::Top { poll, session, site_rule: _ } => {
             poll.config()?;
-            needs_terminal(RECORD)?;
-            let Some(pid) = pick_process()? else { return Ok(()) };
+            let Some(pid) = attach::process(None)? else { return Ok(Ending::Done) };
             let info = target::inspect(pid)?;
             watch(pid, &poll, &session, summary(&info, false), None)
         }
@@ -179,9 +178,13 @@ fn run_command() -> Result<()> {
             let held = prepare_launch(&command, ProgramIo::Away(program_output.as_deref()), &poll, &launch)?;
             // Told to leave meanwhile: the program never runs.
             if signals::asked_to_leave() {
-                return cancel_launch(held, &command, session.log.as_deref());
+                return cancel_launch(held, &command, session.log.as_deref()).map(|()| Ending::Done);
             }
             let pid = held.held.pid();
+            // The line is still in the terminal once the interface has closed.
+            if let Some(person) = &held.person {
+                say!("{}", person.runs_it());
+            }
             watch(pid, &poll, &session, launched_summary(pid, &command), Some(held))
         }
         #[cfg(feature = "collect")]
@@ -227,23 +230,25 @@ fn run_command() -> Result<()> {
                 }
                 _ => None,
             };
-            let args = RecordArgs { path: &output, duration, snapshots, filter, flight, log: log.as_deref() };
-            match pid {
+            let (log, program_prints) = (log.as_deref(), pid.is_none() && program_output.is_none());
+            let args = RecordArgs { path: &output, duration, snapshots, filter, flight, log, program_prints };
+            return match pid {
                 Some(pid) => {
                     let info = target::inspect(pid)?;
                     record(pid, &poll, summary(&info, false), None, args)
                 }
                 None => {
                     signals::from_the_start();
-                    let held = prepare_launch(&command, ProgramIo::Away(program_output.as_deref()), &poll, &launch)?;
+                    let held = prepare_launch(&command, ProgramIo::Own(program_output.as_deref()), &poll, &launch)?;
                     // Told to leave meanwhile: the program never runs.
                     if signals::asked_to_leave() {
-                        return cancel_launch(held, &command, args.log);
+                        cancel_launch(held, &command, args.log)?;
+                        return Ok(Ending::BySignal(signals::received()));
                     }
                     let pid = held.held.pid();
                     record(pid, &poll, launched_summary(pid, &command), Some(held), args)
                 }
-            }
+            };
         }
         #[cfg(feature = "collect")]
         Command::Serve { pid, serve, poll, launch, command } => {
@@ -265,7 +270,11 @@ fn run_command() -> Result<()> {
             }
         }
         Command::View { socket, record, no_dvr, rewind_limit, site_rule: _, command } => {
-            let serve = socket.as_deref().map_or(remote::Reached::By(&command), remote::Reached::At);
+            let serve = match &socket {
+                Some(socket) => remote::Reached::At(socket),
+                None if command.is_empty() => remote::Reached::Found,
+                None => remote::Reached::By(&command),
+            };
             remote::view(serve, record, no_dvr, rewind_limit)
         }
         #[cfg(feature = "collect")]
@@ -310,5 +319,6 @@ fn run_command() -> Result<()> {
             print!("{report}");
             Ok(())
         }
-    }
+    };
+    done.map(|()| Ending::Done)
 }

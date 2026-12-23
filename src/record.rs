@@ -13,9 +13,13 @@ use mlv_tui::{App, TargetSummary};
 
 use crate::cli::{PollArgs, SessionArgs};
 #[cfg(feature = "collect")]
-use crate::collectors::{Collectors, Launch};
+use crate::collectors::{Collectors, Launch, NeverRan, say_it_never_ran};
 #[cfg(feature = "collect")]
 use crate::debuginfod::Awaited;
+#[cfg(feature = "collect")]
+use crate::ending::Ending;
+#[cfg(feature = "collect")]
+use crate::foreground::{self, Asked, Foreground};
 #[cfg(feature = "collect")]
 use crate::left_running::Descendants;
 use crate::monotonic_ns;
@@ -30,11 +34,47 @@ static STOP_RECORDING: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// still waits for is not waited for.
 static ENOUGH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-extern "C" fn stop_recording(_: libc::c_int) {
-    #[cfg(feature = "collect")]
+/// Takes Ctrl-C, and SIGINT from elsewhere.
+#[cfg(feature = "collect")]
+extern "C" fn stop_recording(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
+    if foreground::is_the_programs(signal, info) {
+        return;
+    }
     signals::stop_waiting_to_print();
     if STOP_RECORDING.swap(true, std::sync::atomic::Ordering::Relaxed) {
         ENOUGH.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Takes SIGQUIT, which ends memlive at once unless it was typed for the program.
+#[cfg(feature = "collect")]
+extern "C" fn quit(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
+    if !foreground::is_the_programs(signal, info) {
+        // SAFETY: async-signal-safe calls. The signal comes again, with its default
+        // action, once this handler has returned.
+        unsafe {
+            libc::signal(signal, libc::SIG_DFL);
+            libc::raise(signal);
+        }
+    }
+}
+
+/// Has `handler` take `signal`. A SIGQUIT that memlive was started to ignore stays
+/// ignored: its default action would end memlive.
+#[cfg(feature = "collect")]
+fn take(signal: libc::c_int, handler: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void)) {
+    // SAFETY: sigaction with valid structures. The handlers above only store into
+    // atomics and make async-signal-safe calls.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(signal, std::ptr::null(), &mut action);
+        if signal == libc::SIGQUIT && action.sa_sigaction == libc::SIG_IGN {
+            return;
+        }
+        action.sa_sigaction = handler as *const () as libc::sighandler_t;
+        action.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
+        libc::sigemptyset(&mut action.sa_mask);
+        libc::sigaction(signal, &action, std::ptr::null_mut());
     }
 }
 
@@ -57,6 +97,9 @@ pub(super) struct RecordArgs<'a> {
     pub(super) flight: Option<FlightArgs>,
     /// `--log`: where to append each message as it comes.
     pub(super) log: Option<&'a Path>,
+    /// The program that memlive starts prints where memlive does. memlive says
+    /// nothing then that can wait for the end.
+    pub(super) program_prints: bool,
 }
 
 /// What `--keep-last`, `--save-on` and `--after` asked for.
@@ -172,16 +215,17 @@ pub(super) fn check_recording_path(path: &Path) -> Result<()> {
 
 /// Records `pid` into `path` without the interface (`memlive record`), until
 /// the program exits, `duration` is over, or the user interrupts; with
-/// `--keep-last`, as a flight recorder.
+/// `--keep-last`, as a flight recorder. A program that memlive starts has
+/// memlive's terminal (see [`foreground`]). Returns how memlive is to end.
 #[cfg(feature = "collect")]
 pub(super) fn record(
     pid: u32,
     poll: &PollArgs,
     mut target: TargetSummary,
-    launch: Option<Launch>,
+    mut launch: Option<Launch>,
     args: RecordArgs,
-) -> Result<()> {
-    let RecordArgs { path, duration, snapshots, filter, flight, log } = args;
+) -> Result<Ending> {
+    let RecordArgs { path, duration, snapshots, filter, flight, log: log_path, program_prints } = args;
     // The flight recorder rolls in a file next to where it saves.
     let rolling = flight.as_ref().map(|_| rolling_path(path));
     if rolling.is_some() {
@@ -190,25 +234,69 @@ pub(super) fn record(
     } else {
         check_recording_path(path)?;
     }
-    // SAFETY: the handlers only store into atomics, which is
-    // async-signal-safe.
-    unsafe {
-        libc::signal(libc::SIGINT, stop_recording as *const () as libc::sighandler_t);
-        if flight.is_some() {
-            libc::signal(libc::SIGUSR1, flight_signal as *const () as libc::sighandler_t);
-        }
+    let log = crate::cli::message_log(log_path)?;
+    if flight.is_some() {
+        // SAFETY: the handler only stores into an atomic, which is async-signal-safe.
+        unsafe { libc::signal(libc::SIGUSR1, flight_signal as *const () as libc::sighandler_t) };
     }
     // A closed terminal stops the recording too.
     signals::printing();
     signals::leave_on(&STOP_RECORDING, &[libc::SIGTERM, libc::SIGHUP]);
-    let mut c = Collectors::start(pid, poll, &mut target, launch, false, None, None)?;
+    let mut foreground = launch.is_some().then(|| Foreground::beside(pid));
+    // What collection says, printed as it comes: each message once, the
+    // losses at the end.
+    let mut said = mlv_core::Ledger::default();
+    let mut lines = Vec::new();
+    let filtered = filter.as_ref().map(|f| f.describe());
+    // The program's own text, which may hold escape sequences.
+    let what = mlv_core::text::printable(if target.cmdline.is_empty() { &target.name } else { &target.cmdline });
+    let what = what.into_owned();
+    let mut opening = Opening {
+        recording: opening(pid, &what, path, flight.as_ref()),
+        kept: filtered.clone(),
+        notes: Vec::new(),
+        how: match snapshots {
+            Some(every) => format!("takes a snapshot every {every:.0?}"),
+            None => "records".to_string(),
+        },
+        until: duration.map_or("until the program exits".to_string(), |d| format!("for {d:.0?}")),
+    };
+    let opening = match &mut launch {
+        // Before the program prints anything, or reads anything that is typed.
+        Some(launch) => {
+            opening.recording.extend(launch.person.as_ref().map(|person| person.runs_it()));
+            for note in &launch.notes {
+                let note = Message::warning(monotonic_ns(), mlv_core::Collector::Setup, note.clone());
+                record_message(&mut said, note, log.as_ref(), pid, &target.name, &mut opening.notes);
+            }
+            launch.before_it_runs = Some(Box::new(move |events| {
+                opening.say(events, "Press Ctrl-C to interrupt the program");
+                Foreground::begins();
+                take(libc::SIGINT, stop_recording);
+                take(libc::SIGQUIT, quit);
+                !signals::asked_to_leave()
+            }));
+            None
+        }
+        None => {
+            take(libc::SIGINT, stop_recording);
+            Some(opening)
+        }
+    };
+    let mut c = match Collectors::start(pid, poll, &mut target, launch, false, None, None) {
+        Err(e) if e.is::<NeverRan>() => {
+            say_it_never_ran(pid, &target.name, log_path)?;
+            return Ok(Ending::BySignal(signals::received()));
+        }
+        started => started?,
+    };
     let collected = c.collected.take().expect("not taken yet");
     // At the filtered level, a thread between the sequencer and the
     // recorder leaves out the blocks not asked for.
     let mut header = recording_header(&target);
+    header.filter = filtered;
     let (collected, filtering) = match filter {
         Some(filter) => {
-            header.filter = Some(filter.describe());
             let finder = Arc::new(mlv_trace::inspect::ElfSymbols::of_process(pid));
             let mut filtering = mlv_core::filter::Filtering::new(filter, Some(finder));
             let (tx, rx) = mlv_core::pipeline();
@@ -244,7 +332,6 @@ pub(super) fn record(
         summarizer: flight.is_none().then_some(mlv_tui::history::summarizer as mlv_format::SummarizerFactory),
         ..WriterConfig::default()
     };
-    let replaces = path.exists();
     let recorder = match (&flight, &rolling) {
         (Some(f), Some(rolling)) => {
             let config = mlv_format::flight::FlightConfig {
@@ -260,65 +347,38 @@ pub(super) fn record(
     }
     .with_context(|| format!("cannot start the recording at {}", path.display()))?;
     let stats = recorder.stats();
-    // The program's own text, which may hold escape sequences.
-    let what = mlv_core::text::printable(if target.cmdline.is_empty() { &target.name } else { &target.cmdline });
-    match &flight {
-        Some(f) => {
-            let triggers: Vec<String> = f.triggers.iter().map(|t| t.describe()).collect();
-            let next = match replaces {
-                false => "the next time to a file with -2 in its name, and so on".to_string(),
-                true => format!("{} exists already; the next time to a file with the next number", path.display()),
-            };
-            say!(
-                "flight recorder for pid {pid} ({what}): memlive keeps the last {:.0?} and saves them to {} ({next}) \
-                 when one of these happens: {}",
-                f.keep,
-                output::free_path(path, 1).display(),
-                triggers.join(", ")
-            );
-            if f.triggers.contains(&mlv_format::flight::Trigger::Signal) {
-                say!("to save now: kill -USR1 {}", std::process::id());
-            }
-        }
-        None => {
-            let older = if replaces { ". This replaces the older file" } else { "" };
-            say!("recording pid {pid} ({what}) to {}{older}", path.display())
-        }
+    if let Some(opening) = opening {
+        opening.say(&target.events, "Press Ctrl-C to stop");
     }
-    say!("data from: {}", target.events);
-    if let Some(kept) = &header.filter {
-        say!("heap blocks: memlive only records {kept}");
-    }
-    let records = match snapshots {
-        Some(every) => format!("takes a snapshot every {every:.0?}"),
-        None => "records".to_string(),
-    };
-    let until = duration.map_or("until the program exits".to_string(), |d| format!("for {d:.0?}"));
-    say!("memlive {records} {until}. Press Ctrl-C to stop");
     let started = std::time::Instant::now();
     let mut last_report = started;
     let mut exit = None;
     let load = |a: &std::sync::atomic::AtomicU64| a.load(std::sync::atomic::Ordering::Relaxed);
-    // What collection says, printed as it comes: each message once, the
-    // losses at the end.
-    let mut said = mlv_core::Ledger::default();
-    let log = crate::cli::message_log(log)?;
+    let notes = || stats.take_notes().into_iter().map(|note| mlv_core::text::printable_lines(&note).into_owned());
     loop {
         match rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(msg) => exit = exit.or(record_message(&mut said, msg, log.as_ref(), pid, &target.name)),
+            Ok(msg) => {
+                exit = exit.or(record_message(&mut said, msg, log.as_ref(), pid, &target.name, &mut lines));
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
-        for note in stats.take_notes() {
-            say!("{}", mlv_core::text::printable_lines(&note));
+        lines.extend(notes());
+        print_unless_drawn_over(&mut lines, foreground.as_ref());
+        let mut stop = STOP_RECORDING.load(std::sync::atomic::Ordering::Relaxed);
+        if let Some(foreground) = &mut foreground {
+            match foreground.look() {
+                Asked::Nothing => {}
+                Asked::Offer => say!("{}", Asked::OFFER),
+                Asked::Stop => STOP_RECORDING.store(true, std::sync::atomic::Ordering::Relaxed),
+            }
+            stop = STOP_RECORDING.load(std::sync::atomic::Ordering::Relaxed)
+                && !foreground.may_end_by_itself(signals::received() == libc::SIGHUP, c.pin.as_deref());
         }
-        if exit.is_some()
-            || STOP_RECORDING.load(std::sync::atomic::Ordering::Relaxed)
-            || duration.is_some_and(|d| started.elapsed() >= d)
-        {
+        if exit.is_some() || stop || duration.is_some_and(|d| started.elapsed() >= d) {
             break;
         }
-        if last_report.elapsed() >= Duration::from_secs(10) {
+        if !program_prints && last_report.elapsed() >= Duration::from_secs(10) {
             last_report = std::time::Instant::now();
             say!(
                 "  {:.0} s: {} events, {}",
@@ -331,12 +391,16 @@ pub(super) fn record(
     // Without the time that it takes to stop: a last walk of the heap, and names
     // from debug files.
     let recorded = started.elapsed();
+    if let Some(foreground) = &mut foreground {
+        foreground.ends();
+    }
     if let Some(why) = signals::stopped_by(false) {
         stopped_by(why, &c.sender(), log.as_ref(), pid, &target.name);
         // Printed and logged here: the ledger holds it before it comes back
         // from the recorder below.
         said.warning(monotonic_ns(), mlv_core::Collector::Interface, why.into());
-        say!("{why}");
+        lines.push(why.to_string());
+        print_unless_drawn_over(&mut lines, foreground.as_ref());
     }
     // From here on a signal ends the waiting for debug files, and one that asks
     // memlive to leave has none of it.
@@ -359,10 +423,9 @@ pub(super) fn record(
         };
         if std::thread::Builder::new().name("mlv-stop".into()).spawn_scoped(s, stop).is_ok() {
             for msg in &rx {
-                record_message(&mut said, msg, log.as_ref(), pid, &target.name);
-                for note in stats.take_notes() {
-                    say!("{}", mlv_core::text::printable_lines(&note));
-                }
+                record_message(&mut said, msg, log.as_ref(), pid, &target.name, &mut lines);
+                lines.extend(notes());
+                print_unless_drawn_over(&mut lines, foreground.as_ref());
             }
         }
     });
@@ -373,6 +436,14 @@ pub(super) fn record(
         drop(rx);
         c.stop();
     }
+    // A shell does that for a program that a signal ended by itself, but only once
+    // memlive has printed what follows.
+    if let Some(foreground) = &foreground
+        && exit.is_none_or(|exit| exit.signal.is_some())
+    {
+        foreground.give_back();
+    }
+    lines.drain(..).for_each(|line| say!("{line}"));
     let mut all_saved = true;
     let (kept, at_end) = match &rolling {
         // The flight recorder's saves are made, and its rolling file goes,
@@ -481,7 +552,80 @@ pub(super) fn record(
     if mlv_core::Layer::ALL.into_iter().all(|l| said.layer(l).is_some_and(|st| st.stopped.is_some())) {
         bail!("every collector failed, so memlive could not collect any data");
     }
-    Ok(())
+    // A program that memlive ended says nothing by the way in which it ended.
+    Ok(match exit {
+        Some(info) if foreground.is_some() => Ending::AsProgram(info),
+        _ => Ending::Done,
+    })
+}
+
+/// What `record` says before anything else.
+#[cfg(feature = "collect")]
+struct Opening {
+    /// What is recorded, and where to.
+    recording: Vec<String>,
+    /// At the filtered level, which blocks are kept.
+    kept: Option<String>,
+    /// What there is to know about how the program is traced.
+    notes: Vec<String>,
+    /// What memlive does, and for how long.
+    how: String,
+    until: String,
+}
+
+#[cfg(feature = "collect")]
+impl Opening {
+    /// Says it, with `events`, how memlive collects from the program, and what
+    /// Ctrl-C does.
+    fn say(&self, events: &str, ctrl_c: &str) {
+        for line in &self.recording {
+            say!("{line}");
+        }
+        say!("data from: {events}");
+        if let Some(kept) = &self.kept {
+            say!("heap blocks: memlive only records {kept}");
+        }
+        for note in &self.notes {
+            say!("{note}");
+        }
+        say!("memlive {} {}. {ctrl_c}", self.how, self.until);
+    }
+}
+
+/// Prints `lines`, unless they would land in the middle of what the program draws:
+/// then they wait until it has ended, or lets the terminal write whole lines again.
+#[cfg(feature = "collect")]
+fn print_unless_drawn_over(lines: &mut Vec<String>, foreground: Option<&Foreground>) {
+    if !lines.is_empty() && !foreground.is_some_and(Foreground::program_draws) {
+        lines.drain(..).for_each(|line| say!("{line}"));
+    }
+}
+
+/// What `record` says of the recording of process `pid`, which runs `what`, to
+/// `path`.
+#[cfg(feature = "collect")]
+fn opening(pid: u32, what: &str, path: &Path, flight: Option<&FlightArgs>) -> Vec<String> {
+    let replaces = path.exists();
+    let Some(f) = flight else {
+        let older = if replaces { ". This replaces the older file" } else { "" };
+        return vec![format!("recording pid {pid} ({what}) to {}{older}", path.display())];
+    };
+    let triggers: Vec<String> = f.triggers.iter().map(|t| t.describe()).collect();
+    let next = match replaces {
+        false => "the next time to a file with -2 in its name, and so on".to_string(),
+        true => format!("{} exists already; the next time to a file with the next number", path.display()),
+    };
+    let mut lines = vec![format!(
+        "flight recorder for pid {pid} ({what}): memlive keeps the last {:.0?} and saves them to {} ({next}) when one \
+         of these happens: {}",
+        f.keep,
+        output::free_path(path, 1).display(),
+        triggers.join(", ")
+    )];
+    if f.triggers.contains(&mlv_format::flight::Trigger::Signal) {
+        lines.push(format!("to save now: kill -USR1 {}", std::process::id()));
+    }
+    lines
 }
 
 /// What `record` prints of `e` as it comes: the messages the ledger `said` did
@@ -513,8 +657,8 @@ fn record_says(said: &mut mlv_core::Ledger, e: &mlv_core::Event) -> Vec<String> 
         .collect()
 }
 
-/// Prints, and logs, what collection says in `msg` that the ledger `said`
-/// did not hold yet (see [`record_says`]); returns the program's end, if
+/// Adds to `lines`, and logs, what collection says in `msg` that the ledger
+/// `said` did not hold yet (see [`record_says`]); returns the program's end, if
 /// `msg` holds it.
 #[cfg(feature = "collect")]
 fn record_message(
@@ -523,12 +667,13 @@ fn record_message(
     log: Option<&mlv_tui::messages::MessageLog>,
     pid: u32,
     name: &str,
+    lines: &mut Vec<String>,
 ) -> Option<mlv_core::ExitInfo> {
     match msg {
         Message::Events(events) => {
             for e in &events {
                 for text in record_says(said, e) {
-                    say!("{}", mlv_core::text::printable_lines(&text));
+                    lines.push(mlv_core::text::printable_lines(&text).into_owned());
                     if let Some(log) = log {
                         log.write(e, pid, name, &text);
                     }
@@ -540,7 +685,7 @@ fn record_message(
             })
         }
         Message::Warning(w) => {
-            say!("warning: {}", mlv_core::text::printable_lines(&w));
+            lines.push(format!("warning: {}", mlv_core::text::printable_lines(&w)));
             None
         }
         // Only a recorder without a model asks it, which this one has.

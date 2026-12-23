@@ -16,6 +16,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use mlv_testkit::person::keeps_files;
+
 /// Held while a test makes its terminal and starts memlive in it. openpty's
 /// descriptors are inherited until marked close-on-exec, and a memlive that
 /// another test started in between would keep this terminal's other end
@@ -50,13 +52,14 @@ fn runs(pid: u32) -> bool {
         .is_ok_and(|s| s.rsplit_once(')').is_some_and(|(_, rest)| !rest.trim_start().starts_with(['Z', 'X'])))
 }
 
-/// The children of process `pid`.
+/// The children of process `pid`, without the one that only keeps files open.
 fn children(pid: u32) -> Vec<u32> {
     let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else { return Vec::new() };
     tasks
         .flatten()
         .filter_map(|t| std::fs::read_to_string(t.path().join("children")).ok())
         .flat_map(|c| c.split_whitespace().filter_map(|p| p.parse().ok()).collect::<Vec<u32>>())
+        .filter(|&child| !keeps_files(child))
         .collect()
 }
 

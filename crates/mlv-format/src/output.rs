@@ -33,7 +33,7 @@
 //! Without root none of this changes what the kernel allows; the checks
 //! hold all the same, so that every case behaves alike.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
@@ -374,9 +374,34 @@ fn user_ids(user: User) -> Option<(u32, u32)> {
 
 /// The home directory of the user `uid`, from the user database.
 pub fn home_of(uid: u32) -> Option<String> {
-    // SAFETY: the strings of an entry that was found end with a zero, and
-    // stay while it is read.
-    from_entry(User::Id(uid), |pw| unsafe { std::ffi::CStr::from_ptr(pw.pw_dir) }.to_str().ok().map(String::from))?
+    account(uid)?.home.into_string().ok()
+}
+
+/// What the user database says of a user, besides their IDs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Account {
+    pub name: OsString,
+    pub home: OsString,
+    pub shell: OsString,
+}
+
+/// The account of the user `uid`; `None` if the user database has no such user.
+pub fn account(uid: u32) -> Option<Account> {
+    from_entry(User::Id(uid), |pw| {
+        let [name, home, shell] = [pw.pw_name, pw.pw_dir, pw.pw_shell].map(|text| {
+            // SAFETY: the strings of an entry that was found end with a zero, and
+            // stay while it is read.
+            OsStr::from_bytes(unsafe { std::ffi::CStr::from_ptr(text) }.to_bytes()).to_os_string()
+        });
+        Account { name, home, shell }
+    })
+}
+
+/// All groups of the user `uid`, whose own group is `gid`, from the user database;
+/// `gid` alone if it has no such user.
+#[cfg(target_os = "linux")]
+pub fn groups_of(uid: u32, gid: u32) -> Vec<u32> {
+    identity::user_groups(uid, gid)
 }
 
 /// What `read` takes from the entry of `user` in the user database; `None`
@@ -495,7 +520,7 @@ mod identity {
 
     /// The groups of user `uid`, whose own group is `gid`: from the user
     /// database, looked up once per user; `gid` alone if it has no entry.
-    fn user_groups(uid: libc::uid_t, gid: libc::gid_t) -> Vec<libc::gid_t> {
+    pub(super) fn user_groups(uid: libc::uid_t, gid: libc::gid_t) -> Vec<libc::gid_t> {
         static KNOWN: Mutex<Vec<(libc::uid_t, Vec<libc::gid_t>)>> = Mutex::new(Vec::new());
         let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, list)) = known.iter().find(|(u, _)| *u == uid) {
@@ -542,6 +567,7 @@ mod tests {
     fn the_user_database_knows_home_directories() {
         assert!(home_of(0).is_some_and(|home| home.starts_with('/')), "root's");
         assert_eq!(home_of(4_123_456_789), None, "nobody has this ID");
+        assert_eq!(account(0).unwrap().name, "root");
     }
 
     /// A directory of the test's own, removed when dropped.

@@ -3,9 +3,9 @@
 //! memory shows (see [`mlv_demo`]).
 
 use std::ffi::{CString, OsString};
-use std::fs::{DirBuilder, OpenOptions};
+use std::fs::{DirBuilder, OpenOptions, Permissions};
 use std::io::{PipeWriter, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
@@ -93,7 +93,9 @@ fn ask(mut acts: &PipeWriter) {
 }
 
 /// The program's file, in a directory of its own that only this user may enter.
-/// It is removed when memlive is done with it.
+/// With sudo, the file is root's, and anyone may run it but nobody can put another in
+/// its place: the program runs as the person who ran sudo. It is removed when memlive
+/// is done with it.
 ///
 /// A file rather than one in memory, which a program can run from as well:
 /// memlive reads a program's functions from its file, by the path that
@@ -121,12 +123,17 @@ impl Program {
         if !may_execute(parent) {
             bail!("programs cannot run from there (it is mounted noexec)");
         }
+        let mode = if is_root() { 0o755 } else { 0o700 };
         let dir = parent.join(format!("{PREFIX}{}", std::process::id()));
-        DirBuilder::new().mode(0o700).create(&dir).context("cannot create a directory")?;
+        DirBuilder::new().mode(mode).create(&dir).context("cannot create a directory")?;
         // Removed again if writing the file fails.
         let program = Program { path: dir.join("demo"), dir };
-        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o700).open(&program.path)?;
+        let mut file = OpenOptions::new().write(true).create_new(true).mode(mode).open(&program.path)?;
         file.write_all(mlv_demo::PROGRAM).context("cannot write the program")?;
+        // Whatever the umask took away.
+        for path in [&program.dir, &program.path] {
+            std::fs::set_permissions(path, Permissions::from_mode(mode)).context("cannot let the program run")?;
+        }
         Ok(program)
     }
 
@@ -151,13 +158,17 @@ impl Drop for Program {
 /// place of this one.
 fn parents() -> Vec<PathBuf> {
     let temporary = std::env::temp_dir();
-    // SAFETY: geteuid has no preconditions.
-    if unsafe { libc::geteuid() } == 0 {
+    if is_root() {
         return vec![temporary];
     }
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
     runtime.into_iter().chain([temporary]).chain(home).collect()
+}
+
+fn is_root() -> bool {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() == 0 }
 }
 
 /// Whether the file system that holds `dir` lets programs be run.

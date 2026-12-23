@@ -5,6 +5,9 @@
 //! ten seconds, read from /proc once a second without root or ptrace, and
 //! gives back the one chosen. It runs before the session, on a terminal of
 //! its own, which it restores before returning.
+//!
+//! `memlive attach NAME` lists only the processes that the name means, until the user
+//! types another filter.
 
 use std::collections::{HashMap, VecDeque};
 use std::ops::ControlFlow;
@@ -26,6 +29,10 @@ use crate::input::{Next, TermInput};
 use crate::terminal::Screen;
 use crate::typing::{Typed, alone, ctrl, edit};
 
+mod by_name;
+
+pub use by_name::{ByName, Has, find};
+
 /// How far back growth is measured.
 const GROWTH_OVER: Duration = Duration::from_secs(10);
 /// How often /proc is read again.
@@ -35,7 +42,7 @@ const REFRESH: Duration = Duration::from_secs(1);
 const BUSY: Duration = Duration::from_millis(250);
 
 /// A process as one read of /proc saw it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Proc {
     pub pid: u32,
     /// Start time in clock ticks since boot (`stat` field 22): with the pid,
@@ -44,7 +51,13 @@ pub struct Proc {
     pub uid: u32,
     pub rss: u64,
     pub threads: u32,
+    /// The program's name, as the kernel has it.
+    pub name: String,
+    /// The name of the program's file; empty if this user may not see it.
+    pub file: String,
     pub command: String,
+    /// The arguments in `command`, with what the program was started as first.
+    pub args: Vec<String>,
 }
 
 /// The fields of `/proc/PID/status` the list needs: (real uid, RSS in
@@ -78,11 +91,13 @@ pub fn parse_start(stat: &str) -> Option<u64> {
     rest.split_whitespace().nth(19)?.parse().ok()
 }
 
-/// A command line from `/proc/PID/cmdline` (arguments separated by zero
-/// bytes), or the name in brackets when it is empty.
-pub fn command_line(raw: &[u8], name: &str) -> String {
-    let args: Vec<String> =
-        raw.split(|&b| b == 0).filter(|a| !a.is_empty()).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+/// The arguments in `/proc/PID/cmdline`, which separates them by zero bytes.
+fn arguments(raw: &[u8]) -> Vec<String> {
+    raw.split(|&b| b == 0).filter(|a| !a.is_empty()).map(|a| String::from_utf8_lossy(a).into_owned()).collect()
+}
+
+/// `args` as a command line, or the name in brackets when there are none.
+fn command_line(args: &[String], name: &str) -> String {
     if args.is_empty() { format!("[{name}]") } else { args.join(" ") }
 }
 
@@ -96,19 +111,22 @@ fn read_processes(uid: u32, own: u32) -> Vec<Proc> {
             continue;
         }
         let base = entry.path();
-        let Some((owner, rss, threads, name)) =
-            std::fs::read_to_string(base.join("status")).ok().as_deref().and_then(parse_status)
-        else {
-            continue;
-        };
+        // The kernel cuts a long name, also in the middle of a character.
+        let status = std::fs::read(base.join("status")).unwrap_or_default();
+        let Some((owner, rss, threads, name)) = parse_status(&String::from_utf8_lossy(&status)) else { continue };
         if uid != 0 && owner != uid {
             continue;
         }
         let Some(start) = std::fs::read_to_string(base.join("stat")).ok().as_deref().and_then(parse_start) else {
             continue;
         };
-        let command = command_line(&std::fs::read(base.join("cmdline")).unwrap_or_default(), &name);
-        out.push(Proc { pid, start, uid: owner, rss, threads, command });
+        let args = arguments(&std::fs::read(base.join("cmdline")).unwrap_or_default());
+        let command = command_line(&args, &name);
+        let file = std::fs::read_link(base.join("exe")).unwrap_or_default();
+        let file = file.file_name().unwrap_or_default().to_string_lossy();
+        // What the kernel adds once the file is gone, as after an update.
+        let file = file.strip_suffix(" (deleted)").unwrap_or(&file).to_string();
+        out.push(Proc { pid, start, uid: owner, rss, threads, name, file, command, args });
     }
     out
 }
@@ -157,6 +175,11 @@ struct Picker {
     procs: Vec<Proc>,
     growth: Growth,
     order: Order,
+    /// Only the processes with this name are shown, until the filter is typed.
+    named: Option<ByName>,
+    /// `memlive attach NAME` shows the list. The title says so, also once the filter is
+    /// typed.
+    for_attach: bool,
     filter: String,
     typing: bool,
     state: TableState,
@@ -170,7 +193,10 @@ struct Picker {
 impl Picker {
     /// The rows shown, in order.
     fn shown(&self) -> Vec<&Proc> {
-        let mut rows: Vec<&Proc> = self.procs.iter().filter(|p| p.command.contains(self.filter.as_str())).collect();
+        let mut rows = match &self.named {
+            Some(named) => named.among(&self.procs),
+            None => self.procs.iter().filter(|p| p.command.contains(self.filter.as_str())).collect(),
+        };
         match self.order {
             Order::Memory => rows.sort_by_key(|p| (std::cmp::Reverse(p.rss), p.pid)),
             Order::Growth => rows.sort_by_key(|p| (std::cmp::Reverse(self.growth.of(p).0), p.pid)),
@@ -228,7 +254,13 @@ impl Picker {
                 self.order = if self.order == Order::Memory { Order::Growth } else { Order::Memory };
                 self.place();
             }
-            KeyCode::Char('/') => self.typing = true,
+            KeyCode::Char('/') => {
+                self.typing = true;
+                if let Some(named) = self.named.take() {
+                    self.filter = named.name;
+                    self.place();
+                }
+            }
             _ => {}
         }
         ControlFlow::Continue(())
@@ -282,7 +314,12 @@ impl Picker {
             Order::Memory => "by memory",
             Order::Growth => "by growth",
         };
-        let title = format!(" memlive top · {} processes · {order} ", shown.len());
+        let command = if self.for_attach { "attach" } else { "top" };
+        let processes = match &self.named {
+            Some(named) => named.count(shown.len()),
+            None => counted(shown.len()),
+        };
+        let title = format!(" memlive {command} · {processes} · {order} ");
         let block = Block::bordered().title(title);
         let [_, below_titles] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(block.inner(list));
         let table = Table::new(
@@ -314,16 +351,22 @@ impl Picker {
     }
 }
 
-/// Runs the picker on its own terminal: the pid chosen, or None if the
-/// user left. `uid` is whose processes are listed (0: everyone's).
-pub fn pick(uid: u32) -> Result<Option<u32>> {
-    let mut screen = Screen::take()?;
-    screen.take_mouse();
-    run(&mut screen, uid)
+/// "1 process", "12 processes".
+fn counted(n: usize) -> String {
+    format!("{n} {}", if n == 1 { "process" } else { "processes" })
 }
 
-fn run(screen: &mut Screen, uid: u32) -> Result<Option<u32>> {
-    let mut p = Picker::default();
+/// Runs the picker on its own terminal: the pid chosen, or None if the
+/// user left. `uid` is whose processes are listed (0: everyone's), at first only
+/// those with a name if there is one.
+pub fn pick(uid: u32, named: Option<ByName>) -> Result<Option<u32>> {
+    let mut screen = Screen::take()?;
+    screen.take_mouse();
+    run(&mut screen, uid, named)
+}
+
+fn run(screen: &mut Screen, uid: u32, named: Option<ByName>) -> Result<Option<u32>> {
+    let mut p = Picker { for_attach: named.is_some(), named, ..Picker::default() };
     p.refresh(uid);
     p.place();
     let mut last = Instant::now();
@@ -382,10 +425,8 @@ mod tests {
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
         let command = "./x \u{1b}]0;title\u{7} \u{1b}]52;c;cHduZWQ=\u{7} \u{202e}txt.exe \u{2067}y";
-        let mut p = Picker {
-            procs: vec![Proc { pid: 7, start: 1, uid: 1000, rss: 1 << 20, threads: 1, command: command.into() }],
-            ..Picker::default()
-        };
+        let process = Proc { pid: 7, start: 1, rss: 1 << 20, threads: 1, command: command.into(), ..Proc::default() };
+        let mut p = Picker { procs: vec![process], ..Picker::default() };
         p.place();
         let mut term = Terminal::new(TestBackend::new(100, 6)).unwrap();
         term.draw(|f| p.draw(f)).unwrap();
@@ -428,6 +469,7 @@ mod tests {
             rss: u64::from(100 - pid) << 20,
             threads: 1,
             command: format!("worker{pid}"),
+            ..Proc::default()
         };
         let mut p = Picker { procs: (10..50).map(of).collect(), ..Picker::default() };
         p.place();
@@ -467,6 +509,45 @@ mod tests {
         }
     }
 
+    /// A list by name shows the processes with the name, not those that only have it in
+    /// their command line, and says what it shows. The filter that is typed goes on from
+    /// the name, and then goes by the command lines.
+    #[test]
+    fn a_list_by_name_is_what_it_says_until_the_filter_is_typed() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let of = |pid, name: &str, command: &str| Proc {
+            pid,
+            rss: 1 << 20,
+            name: name.into(),
+            command: command.into(),
+            ..Proc::default()
+        };
+        let procs = vec![of(10, "server", "./server"), of(11, "vim", "vim server.c"), of(12, "server", "./server -v")];
+        let mut named = ByName::default();
+        named.name = "server".into();
+        let mut p = Picker { procs, named: Some(named), for_attach: true, ..Picker::default() };
+        p.place();
+        let mut term = Terminal::new(TestBackend::new(80, 8)).unwrap();
+        let mut screen = |p: &mut Picker| {
+            term.draw(|f| p.draw(f)).unwrap();
+            term.backend().buffer().content.iter().map(|c| c.symbol()).collect::<String>()
+        };
+        let shown = |p: &Picker| p.shown().iter().map(|p| p.pid).collect::<Vec<_>>();
+        assert_eq!(shown(&p), [10, 12]);
+        let list = screen(&mut p);
+        assert!(list.contains("memlive attach · 2 processes named server · by memory"), "{list}");
+        for c in "/ -v".chars() {
+            let _ = p.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+            assert_eq!(shown(&p), if c == '/' { vec![10, 11, 12] } else { vec![12] }, "{c}");
+        }
+        let list = screen(&mut p);
+        assert!(
+            list.contains("memlive attach · 1 process · by memory") && list.contains("filter: server -v"),
+            "{list}"
+        );
+    }
+
     #[test]
     fn status_gives_owner_memory_and_threads() {
         let text = "Name:\tbash\nUmask:\t0002\nState:\tS (sleeping)\nUid:\t1000\t1000\t1000\t1000\n\
@@ -484,14 +565,15 @@ mod tests {
 
     #[test]
     fn command_lines_are_joined_and_kernel_names_bracketed() {
-        assert_eq!(command_line(b"python3\0-m\0http.server\0", "python3"), "python3 -m http.server");
-        assert_eq!(command_line(b"", "kthreadd"), "[kthreadd]");
+        let joined = |raw: &[u8], name: &str| command_line(&arguments(raw), name);
+        assert_eq!(joined(b"python3\0-m\0http.server\0", "python3"), "python3 -m http.server");
+        assert_eq!(joined(b"", "kthreadd"), "[kthreadd]");
     }
 
     #[test]
     fn growth_is_measured_over_ten_seconds_and_restarts_for_a_reused_pid() {
         let t0 = Instant::now();
-        let p = |rss, start| Proc { pid: 7, start, uid: 1, rss, threads: 1, command: "x".into() };
+        let p = |rss, start| Proc { pid: 7, start, rss, ..Proc::default() };
         let mut g = Growth::default();
         g.add(&[p(100, 1)], t0);
         g.add(&[p(150, 1)], t0 + Duration::from_secs(4));

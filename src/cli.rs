@@ -12,6 +12,8 @@ use mlv_tui::app::Tab;
 use mlv_tui::palette::ColorMode;
 use mlv_tui::share::cast::SIZES;
 
+#[cfg(feature = "collect")]
+use crate::attach::Given;
 use crate::monotonic_ns;
 use crate::rewind::invoking_user;
 
@@ -83,11 +85,17 @@ pub(super) enum Command {
 Examples:
   memlive attach 1234                     show the mappings and pages of process 1234
   sudo memlive attach 1234                show its allocations too
+  memlive attach firefox                  watch the process with this name
   memlive attach --record s.mlvr 1234     save the session in a recording")]
     Attach {
-        /// The process to watch. Without it, memlive shows a list to pick from,
-        /// like `top`.
-        pid: Option<u32>,
+        /// The process to watch: its ID, or the name of its program. Without it,
+        /// memlive shows a list to pick from, like `top`.
+        ///
+        /// If no program has the name, memlive looks for it in the command lines,
+        /// for example for server.py. If several processes match, memlive shows
+        /// them in a list to pick from.
+        #[arg(value_name = "PID|NAME")]
+        process: Option<Given>,
         #[command(flatten)]
         poll: PollArgs,
         #[command(flatten)]
@@ -148,13 +156,21 @@ Examples:
     #[cfg(feature = "collect")]
     /// Record a process without showing the interface.
     ///
+    /// Use -p to record a running process, or give a program to start after `--`.
     /// Records until the process ends, until --duration is over, or until you press
-    /// Ctrl-C. Use -p to record a running process, or give a program to start after
-    /// `--`. If memlive started the program, it stops it when the recording ends.
-    /// Open the file with `memlive replay`.
+    /// Ctrl-C. Open the file with `memlive replay`.
+    ///
+    /// A program that memlive starts runs as it does without memlive. It keeps its
+    /// input, its output and the terminal, and memlive prints its own messages to
+    /// standard error. Ctrl-C goes to the program, and memlive records until the
+    /// program has ended. memlive then ends with the program's exit status. If
+    /// memlive itself fails, its exit status is 125, or 126 if the program cannot be
+    /// executed, or 127 if there is no such program. When --duration is over,
+    /// memlive ends the program.
     #[command(after_help = "\
 Examples:
   memlive record -o s.mlvr -- ./prog               record a program from its start
+  memlive record -o s.mlvr -- ./prog | less        the pipe only gets the program's output
   sudo memlive record -p 1234 -o s.mlvr --duration 10m
                                                    record a running process for ten minutes
   memlive record -o s.mlvr --keep-last 5m --save-on rss>2G -- ./prog
@@ -171,7 +187,8 @@ Examples:
         /// Stop after this time, for example 90s, 10m or 1h.
         #[arg(long, value_name = "DURATION", value_parser = parse_duration_arg)]
         duration: Option<Duration>,
-        /// Append everything the program prints to this file.
+        /// Append everything the program prints to this file, instead of printing it
+        /// here.
         ///
         /// It can also be a terminal, /dev/null or a named pipe.
         #[arg(long, value_name = "FILE")]
@@ -238,8 +255,8 @@ Examples:
     /// Collect data for a viewer in another terminal.
     ///
     /// Use this to watch a process as root without running the interface as root.
-    /// Start `memlive serve` with sudo. It prints a `memlive view` command, which
-    /// you run as yourself in another terminal.
+    /// Start `memlive serve` with sudo, and then run `memlive view` as yourself in
+    /// another terminal.
     ///
     /// You can also give a program to start. The program then uses this terminal,
     /// which is useful for interactive programs such as a shell or Python. It
@@ -252,8 +269,8 @@ Examples:
     /// `memlive view --help`.
     #[command(after_help = "\
 Examples:
-  sudo memlive serve 1234     collect from process 1234 as root, and print the
-                              `memlive view` command for the other terminal
+  sudo memlive serve 1234     collect from process 1234 as root, for `memlive view`
+                              in another terminal
   memlive serve python3       start an interactive program in this terminal
   memlive view -- ssh HOST memlive serve --stdio 1234
                               watch a process on another machine")]
@@ -279,16 +296,20 @@ Examples:
     },
     /// Show what `memlive serve` collects, on this machine or another.
     ///
-    /// Give the socket that `memlive serve` printed. To watch a process on another
-    /// machine, in a container or as another user, give a command after `--` that
-    /// starts `memlive serve --stdio` there. memlive runs this command, without a
-    /// shell, and talks to it directly. If ssh needs a password, it asks for it
-    /// first.
+    /// memlive finds a `memlive serve` of yours on this machine by itself, also one
+    /// that you started with sudo. If there are several, or if you chose the socket
+    /// yourself, give the socket that `memlive serve` printed.
+    ///
+    /// To watch a process on another machine, in a container or as another user, give
+    /// a command after `--` that starts `memlive serve --stdio` there. memlive runs
+    /// this command, without a shell, and talks to it directly. If ssh needs a
+    /// password, it asks for it first.
     ///
     /// memlive must be installed on both sides, in the same version. When you quit,
     /// the other side stops too, and so does the program if memlive started it.
     #[command(after_help = "\
 Examples:
+  memlive view                show what your `memlive serve` collects
   memlive view -- ssh HOST memlive serve --stdio 1234
                               watch one of your processes on another machine
   memlive view -- ssh HOST sudo -n memlive serve --stdio 1234
@@ -300,8 +321,9 @@ Examples:
                               watch a process in a container (works with docker
                               and kubectl too)")]
     View {
-        /// The socket that `memlive serve` printed.
-        #[arg(required_unless_present = "command", conflicts_with = "command")]
+        /// The socket that `memlive serve` printed. Give it if several `memlive serve`
+        /// are running, or if you chose the socket yourself.
+        #[arg(conflicts_with = "command")]
         socket: Option<PathBuf>,
         /// Save the session to this file. Open it with `memlive replay`.
         ///
@@ -530,6 +552,14 @@ pub(super) struct LaunchArgs {
     /// agent costs about a tenth less.
     #[arg(long)]
     pub(super) no_free_stacks: bool,
+    /// With sudo, run the program as root too, and not only memlive.
+    ///
+    /// By default, `sudo memlive` runs the program as you: with your user, your
+    /// groups and your home directory. Some programs need root for their work. As
+    /// root, a program can change everything on this machine, so only use this
+    /// option for a program that you trust.
+    #[arg(long)]
+    pub(super) as_root: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -913,6 +943,16 @@ impl Command {
         }
     }
 
+    /// Whether the command starts a program and records it without the interface:
+    /// memlive then ends as the program does (see [`crate::ending`]).
+    pub(super) fn records_a_program(&self) -> bool {
+        match self {
+            #[cfg(feature = "collect")]
+            Command::Record { pid, .. } => pid.is_none(),
+            _ => false,
+        }
+    }
+
     /// The prefixes given with `--site-skip`.
     pub(super) fn site_skip(&self) -> &[String] {
         match self {
@@ -973,18 +1013,22 @@ fn belongs(command: &str, option: &str) -> Option<&'static str> {
 }
 
 /// `e`, with a tip saying where an option belongs when `args` gave it to a
-/// command that does not take it (see [`belongs`]).
+/// command that does not take it (see [`belongs`]), or what the full command is
+/// when they begin with none.
 pub(super) fn with_tip(mut e: clap::Error, args: &[OsString]) -> clap::Error {
     use clap::error::{ContextKind, ContextValue, ErrorKind};
-    if e.kind() != ErrorKind::UnknownArgument {
-        return e;
-    }
     // The command: the first argument that is not an option.
     let command = args.iter().skip(1).map(|a| a.to_string_lossy()).find(|a| !a.starts_with('-'));
-    let tip = match (command, e.get(ContextKind::InvalidArg)) {
-        (Some(command), Some(ContextValue::String(option))) => belongs(&command, option),
+    let command = command.unwrap_or_default();
+    let tip = match (e.kind(), e.get(ContextKind::InvalidArg)) {
+        (ErrorKind::InvalidSubcommand, _) => crate::full_command::tip(args.get(1..).unwrap_or_default()),
+        (ErrorKind::UnknownArgument, Some(ContextValue::String(option))) => belongs(&command, option).map(String::from),
         _ => None,
     };
+    // clap guesses that `./server` is a slip for `serve`. The name of a file is none.
+    if command.contains(['/', '.']) {
+        e.remove(ContextKind::SuggestedSubcommand);
+    }
     if let Some(tip) = tip {
         let mut tips = match e.get(ContextKind::Suggested) {
             Some(ContextValue::StyledStrs(tips)) => tips.clone(),
@@ -994,6 +1038,26 @@ pub(super) fn with_tip(mut e: clap::Error, args: &[OsString]) -> clap::Error {
         e.insert(ContextKind::Suggested, ContextValue::StyledStrs(tips));
     }
     e
+}
+
+/// Prints `e`, an error in the command line `args` or the help that they ask for,
+/// and ends memlive.
+pub(super) fn refuse(e: clap::Error, args: &[OsString]) -> ! {
+    let e = with_tip(e, args);
+    let _ = e.print();
+    let status = match e.use_stderr() && was_to_record_a_program(args) {
+        true => crate::ending::OWN_FAILURE.into(),
+        false => e.exit_code(),
+    };
+    std::process::exit(status)
+}
+
+/// Whether `args`, which clap did not accept, were to record a program that memlive
+/// starts, and not a process with -p.
+fn was_to_record_a_program(args: &[OsString]) -> bool {
+    let mut words = args.iter().skip(1).map(|a| a.to_string_lossy()).take_while(|a| a != "--");
+    words.next().is_some_and(|command| command == "record")
+        && !words.any(|a| a.starts_with("-p") || a.starts_with("--pid"))
 }
 
 /// `run -o`: refused, with where to go instead. `-o` names the file a
@@ -1175,7 +1239,7 @@ mod tests {
         let args = ["record", "-o", "x.mlvr", "--log", "l", "--", "true"];
         assert!(matches!(parsed(&args), Ok(Command::Record { log: Some(_), .. })));
         let args = ["attach", "--record", "s.mlvr", "-f", "--log", "l", "1234"];
-        assert!(matches!(parsed(&args), Ok(Command::Attach { pid: Some(1234), .. })));
+        assert!(matches!(parsed(&args), Ok(Command::Attach { process: Some(Given::Id(1234)), .. })));
         let args = ["attach", "--rewind-limit", "1G", "1234"];
         assert!(matches!(
             parsed(&args),
@@ -1191,7 +1255,7 @@ mod tests {
     }
 
     /// `view` takes a socket, or after `--` a command, whose own options and
-    /// `--` are left to it. Without `--` it says where the command goes.
+    /// `--` are left to it, or neither. Without `--` it says where the command goes.
     #[test]
     fn view_takes_a_socket_or_a_command() {
         let view = |args: &[&str]| match parsed(&[&["view"][..], args].concat()) {
@@ -1205,7 +1269,7 @@ mod tests {
         let command = ["kubectl", "exec", "-i", "pod", "--", "memlive", "serve", "--stdio", "--record", "1"];
         let given = view(&[&["--record", "r.mlvr", "--"][..], &command].concat()).unwrap();
         assert_eq!(given, (None, Some("r.mlvr".into()), command.map(String::from).to_vec()));
-        assert!(view(&[]).is_err(), "a socket or a command is needed");
+        assert_eq!(view(&[]).unwrap(), (None, None, vec![]));
         assert!(view(&["s.sock", "--", "ssh"]).is_err(), "not both");
         let text = view(&["ssh", "box", "memlive", "serve", "--stdio", "1"]).unwrap_err();
         assert!(text.contains("tip: to start `memlive serve --stdio` with a command, put it after `--`"), "{text}");

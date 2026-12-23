@@ -34,6 +34,7 @@ pub mod search;
 pub mod segments;
 pub mod sequencer;
 pub mod sharing;
+pub mod stand_in;
 pub mod stop;
 pub mod stored;
 pub mod target;

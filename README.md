@@ -103,6 +103,7 @@ cannot trace the allocator of a program, it says so. The
 memlive demo                 # learn memlive step by step, with example programs
 memlive run -- cmd args      # start a program and watch it from the beginning
 memlive attach PID           # watch one of your running processes
+memlive attach firefox       # the same, by the name of the program
 memlive top                  # pick a process from a list
 sudo memlive attach PID      # watch a process with all its allocations
 memlive core FILE            # look at a core file after a crash
@@ -113,8 +114,7 @@ memlive doctor [PID]         # check what memlive can do on this machine
 every allocation. memlive needs the terminal for its interface, so the program
 gets no input, and what it prints is thrown away unless you use
 `--program-output FILE`. For an interactive program, such as a shell or Python,
-run `memlive serve cmd` in one terminal. It prints the `memlive view` command
-that you then run in another terminal.
+run `memlive serve cmd` in one terminal and `memlive view` in another.
 
 To watch a program on another machine or in a container, install memlive on both
 sides and run:
@@ -139,8 +139,9 @@ root, how to start a program there, and how to use podman, docker and kubectl.
 ¹ Or any of your processes, if `kernel.yama.ptrace_scope` is 0.
 
 So without root, use `memlive run` to see the allocations of a program. With
-`sudo memlive run`, the program itself runs as root too. Never do that with a
-program that you don't trust (see [SECURITY.md](SECURITY.md)).
+`sudo memlive run`, only memlive runs as root, and the program runs as you. With
+`--as-root`, the program runs as root too: never use that for a program that you
+don't trust (see [SECURITY.md](SECURITY.md)).
 
 ## The screen
 

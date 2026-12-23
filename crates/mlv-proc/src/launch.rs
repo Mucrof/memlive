@@ -118,12 +118,76 @@ pub fn launch(program: &OsString, args: &[OsString], output: Option<File>) -> Re
     cmd.spawn().with_context(|| format!("cannot start {}", program.to_string_lossy()))
 }
 
+/// The error of a program that could not be executed.
+#[derive(Debug)]
+pub struct NotExecuted {
+    /// There is no such file. Otherwise the kernel did not take the one that is
+    /// there.
+    pub missing: bool,
+    why: String,
+}
+
+impl NotExecuted {
+    fn new(program: &str, e: &io::Error) -> NotExecuted {
+        NotExecuted { missing: e.kind() == io::ErrorKind::NotFound, why: format!("cannot start {program}: {e}") }
+    }
+
+    /// The same error, which goes on to say `more`.
+    pub fn and_say(self, more: &str) -> NotExecuted {
+        NotExecuted { why: format!("{}. {more}", self.why), ..self }
+    }
+}
+
+impl std::fmt::Display for NotExecuted {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl std::error::Error for NotExecuted {}
+
+/// The user as whom a program runs that memlive starts for them as root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Identity {
+    pub uid: u32,
+    pub gid: u32,
+    /// All of the user's groups. They are looked up before the fork: the user
+    /// database takes locks, and may ask another machine.
+    pub groups: Vec<u32>,
+}
+
+impl Identity {
+    /// Gives this process the identity, for good: with the real, the effective and
+    /// the saved IDs all changed, nothing in it can become root again. For a child
+    /// between fork and exec.
+    fn take(&self) -> io::Result<()> {
+        // The C library's functions change every thread of the process and take locks
+        // for that, so these are the system calls. The user comes last: without root,
+        // the groups cannot be changed.
+        // SAFETY: plain system calls with IDs, and a list with its length.
+        let refused = unsafe {
+            libc::syscall(libc::SYS_setgroups, self.groups.len(), self.groups.as_ptr()) != 0
+                || libc::syscall(libc::SYS_setresgid, self.gid, self.gid, self.gid) != 0
+                || libc::syscall(libc::SYS_setresuid, self.uid, self.uid, self.uid) != 0
+        };
+        if refused { Err(io::Error::last_os_error()) } else { Ok(()) }
+    }
+
+    /// Has the child that `cmd` starts take the identity before it executes anything.
+    pub(crate) fn given_to(self, cmd: &mut Command) {
+        // SAFETY: `take` only makes system calls.
+        unsafe { cmd.pre_exec(move || self.take()) };
+    }
+}
+
 /// A child that has been forked but not yet executed its program: its pid is
 /// known, so tracing can be set up for it, and it waits until [`Held::release`]
 /// lets it call `execve`. Dropping it without releasing makes the child exit
 /// instead.
 pub struct Held {
     pid: u32,
+    /// It has taken another user's [`Identity`].
+    another_user: bool,
     /// Writing a byte releases the child; closing it unreleased stops it.
     release: OwnedFd,
     /// The thread inside `Command::spawn`, which returns once the child has
@@ -144,7 +208,14 @@ fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
 /// Forks `cmd` and holds the child before `execve`. `inherit` are descriptors
 /// of memlive's that the program inherits, each with the number that it has
 /// there (see [`high_numbers`]).
-pub fn spawn_held(mut cmd: Command, inherit: Vec<(RawFd, RawFd)>) -> Result<Held> {
+pub fn spawn_held(cmd: Command, inherit: Vec<(RawFd, RawFd)>) -> Result<Held> {
+    spawn_held_as(None, cmd, inherit)
+}
+
+/// The same for a program that runs as another user than memlive, root. The child
+/// is that user's from the start: if it cannot be, the program never runs.
+pub fn spawn_held_as(user: Option<Identity>, mut cmd: Command, inherit: Vec<(RawFd, RawFd)>) -> Result<Held> {
+    let another_user = user.is_some();
     let (pid_r, pid_w) = pipe().context("cannot create a pipe")?;
     let (hold_r, hold_w) = pipe().context("cannot create a pipe")?;
     let (pid_w_raw, hold_r_raw) = (pid_w.as_raw_fd(), hold_r.as_raw_fd());
@@ -160,8 +231,11 @@ pub fn spawn_held(mut cmd: Command, inherit: Vec<(RawFd, RawFd)>) -> Result<Held
             for &(fd, number) in &inherit {
                 pass_on(fd, number)?;
             }
-            let pid = libc::getpid() as u32;
+            let taken = user.as_ref().map_or(Ok(()), Identity::take);
+            // No process has the pid 0, which says that there will be none.
+            let pid = if taken.is_ok() { libc::getpid() as u32 } else { 0 };
             libc::write(pid_w_raw, (&pid as *const u32).cast(), 4);
+            taken?;
             let mut byte = 0u8;
             if libc::read(hold_r_raw, (&mut byte as *mut u8).cast(), 1) != 1 {
                 return Err(io::Error::other("memlive stopped before the program was started"));
@@ -178,14 +252,19 @@ pub fn spawn_held(mut cmd: Command, inherit: Vec<(RawFd, RawFd)>) -> Result<Held
     })?;
     let mut buf = [0u8; 4];
     let mut file = std::fs::File::from(pid_r);
-    if file.read_exact(&mut buf).is_err() {
+    let told = file.read_exact(&mut buf).is_ok();
+    let pid = u32::from_ne_bytes(buf);
+    if pid == 0 {
         let err = match spawner.join() {
             Ok(Err(e)) => anyhow::Error::from(e),
             _ => anyhow::anyhow!("the child did not report its pid"),
         };
-        return Err(err.context("cannot start the program"));
+        return Err(err.context(match told {
+            true => "memlive could not become the user who is to run it",
+            false => "cannot start the program",
+        }));
     }
-    Ok(Held { pid: u32::from_ne_bytes(buf), release: hold_w, spawner })
+    Ok(Held { pid, another_user, release: hold_w, spawner })
 }
 
 /// Gives descriptor `fd` of this process the number `number` too, where it stays
@@ -212,10 +291,26 @@ impl Held {
         let mut file = std::fs::File::from(self.release);
         file.write_all(&[1]).context("cannot release the program")?;
         drop(file);
-        match self.spawner.join() {
-            Ok(result) => result.context("cannot start the program"),
+        let child = match self.spawner.join() {
+            Ok(result) => result.map_err(|e| NotExecuted::new("the program", &e))?,
             Err(_) => bail!("the launcher thread panicked"),
+        };
+        if self.another_user {
+            wait_for_its_owner(self.pid);
         }
+        Ok(child)
+    }
+}
+
+/// Waits until /proc says to whom process `pid` belongs, which executes a program
+/// after it has become another user. Its files there are root's until the kernel has
+/// decided who may read the new program (see `target::owner`). `spawn` returns a
+/// moment before that. The program's arguments come after it.
+fn wait_for_its_owner(pid: u32) {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let begins = || std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|args| args.is_empty());
+    while begins() && crate::target::is_alive(pid) && Instant::now() < deadline {
+        thread::sleep(Duration::from_micros(200));
     }
 }
 
@@ -249,18 +344,38 @@ pub fn terminate(child: &mut Child) {
     let _ = child.wait();
 }
 
-/// Where `program` is found, as `execvp` would find it: as given if it
-/// contains a slash, else in the first directory of PATH that has it.
-pub fn resolve(program: &OsString) -> Option<PathBuf> {
+/// The file of `program`, as `execvp` would find it: as given if it contains a
+/// slash, else in the first directory of PATH that has it. An error if this user
+/// cannot execute it, which is better known before memlive prepares anything.
+pub fn resolve(program: &OsString) -> Result<PathBuf, NotExecuted> {
     use std::os::unix::fs::PermissionsExt;
     let p = Path::new(program);
+    let name = program.to_string_lossy();
     if program.as_encoded_bytes().contains(&b'/') {
-        return Some(p.to_path_buf());
+        return match p.metadata() {
+            Ok(m) if m.is_dir() => {
+                Err(NotExecuted { missing: false, why: format!("cannot start {name}: it is a directory") })
+            }
+            Ok(_) => executable(p).map_err(|e| NotExecuted::new(&name, &e)),
+            Err(e) => Err(NotExecuted::new(&name, &e)),
+        }
+        .map(|()| p.to_path_buf());
     }
-    let path = std::env::var_os("PATH")?;
+    let path = std::env::var_os("PATH").unwrap_or_default();
     std::env::split_paths(&path)
         .map(|dir| dir.join(p))
         .find(|c| c.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+        .ok_or_else(|| NotExecuted { missing: true, why: format!("{name}: command not found") })
+}
+
+/// Whether this user may execute the file `path`.
+fn executable(path: &Path) -> io::Result<()> {
+    let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+    // SAFETY: a plain system call with a valid path.
+    match unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
 }
 
 /// The value of LD_PRELOAD for a program that is to load `library` before any that
@@ -297,30 +412,40 @@ pub fn c_library(program: &Path) -> Option<PathBuf> {
 /// capabilities, nor for one whose dynamic loader is not glibc's (see
 /// [`is_glibc_loader`]): asking would run it.
 pub fn loaded_objects(program: &Path) -> Vec<(String, PathBuf)> {
-    loaded_with(program, None).0
+    loaded_with(program, None, None).0
 }
 
 /// The same for `program` started with `library` in LD_PRELOAD, which is among
 /// them if the program can open it. A program under a profile of AppArmor may open
 /// only some files. And why the program would not start with it, if so: it can bring
 /// a C library of its own that is too old for `library`, or have none of GCC's.
-pub fn loaded_with(program: &Path, library: Option<&Path>) -> (Vec<(String, PathBuf)>, Option<String>) {
+///
+/// The loader is code of the program's choice, so it runs as `user`, who will run
+/// the program, if that is not memlive's own.
+pub fn loaded_with(
+    program: &Path,
+    library: Option<&Path>,
+    user: Option<&Identity>,
+) -> (Vec<(String, PathBuf)>, Option<String>) {
     match inspect_program(program) {
         Ok(f) if f.dynamic && !f.privileged && f.glibc_loader() => {}
         _ => return Default::default(),
     }
-    let Some((list, errors)) = ask_loader(program, library) else { return Default::default() };
-    let alone = || ask_loader(program, None).map_or(String::new(), |(list, _)| list);
+    let Some((list, errors)) = ask_loader(program, library, user) else { return Default::default() };
+    let alone = || ask_loader(program, None, user).map_or(String::new(), |(list, _)| list);
     let lacks = library.and_then(|library| lacking(library, &list, &errors, alone));
     (listed(&list), lacks)
 }
 
 /// What the loader of `program` lists that it would load, with `library` in
 /// LD_PRELOAD, and what it complains of.
-fn ask_loader(program: &Path, library: Option<&Path>) -> Option<(String, String)> {
+fn ask_loader(program: &Path, library: Option<&Path>, user: Option<&Identity>) -> Option<(String, String)> {
     let mut cmd = Command::new(program);
     if let Some(library) = library {
         cmd.env("LD_PRELOAD", preloading(library));
+    }
+    if let Some(user) = user {
+        user.clone().given_to(&mut cmd);
     }
     cmd.env("LD_TRACE_LOADED_OBJECTS", "1").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().ok()?;
@@ -543,7 +668,7 @@ fn has_capabilities(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mlv_testkit::{Need, skip};
+    use mlv_testkit::{Need, is_root, skip};
 
     /// The loader names the C library a program will map, without running
     /// the program.
@@ -567,6 +692,51 @@ mod tests {
         let mut child = held.release().unwrap();
         assert_eq!(child.id(), pid, "the pid survives exec");
         assert_eq!(child.wait().unwrap().code(), Some(7));
+    }
+
+    /// A program that memlive starts for another user is theirs, with their groups, as
+    /// soon as it runs. Until then its files in /proc are root's, and then the kernel
+    /// closes many descriptors first, as here: `release` waits for that.
+    #[test]
+    fn a_program_of_another_user_is_theirs_once_released() {
+        if !is_root() {
+            return skip(Need::Root, "it starts programs as another user");
+        }
+        let nobody = Identity { uid: 65534, gid: 65533, groups: vec![65533, 100] };
+        let _many: Vec<File> = (0..900).map_while(|_| File::open("/dev/null").ok()).collect();
+        for _ in 0..50 {
+            let mut cmd = Command::new("sleep");
+            cmd.arg("30");
+            let held = spawn_held_as(Some(nobody.clone()), cmd, Vec::new()).unwrap();
+            let pin = crate::target::Pin::held(held.pid(), nobody.uid).unwrap();
+            assert_eq!(pin.owner(), Some(nobody.uid));
+            let mut child = held.release().unwrap();
+            assert!(!pin.changed_owner(), "its files in /proc are still root's");
+            let status = crate::target::read_text(format!("/proc/{}/status", child.id())).unwrap();
+            let has = |line: &str| status.lines().any(|l| l.trim_end() == line);
+            assert!(has("Uid:\t65534\t65534\t65534\t65534") && has("Gid:\t65533\t65533\t65533\t65533"), "{status}");
+            assert!(has("Groups:\t100 65533") && has("CapPrm:\t0000000000000000"), "{status}");
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    /// A program that cannot run as the user it is for does not run.
+    #[test]
+    fn a_program_that_cannot_become_its_user_never_runs() {
+        if is_root() {
+            return skip(Need::User, "root can become anyone");
+        }
+        let nobody = Identity { uid: 65534, gid: 65534, groups: vec![65534] };
+        let marker = std::env::temp_dir().join(format!("mlv-not-its-user-{}", std::process::id()));
+        let mut cmd = Command::new("touch");
+        cmd.arg(&marker);
+        let refused = spawn_held_as(Some(nobody), cmd, Vec::new()).err().expect("no program without root");
+        assert_eq!(
+            format!("{refused:#}"),
+            "memlive could not become the user who is to run it: Operation not permitted (os error 1)"
+        );
+        assert!(!marker.exists());
     }
 
     #[test]

@@ -19,6 +19,7 @@ use crate::cli::{LaunchArgs, PollArgs, ServeArgs};
 use crate::collectors::{Collectors, Launch, ProgramIo, launched_summary, prepare_launch, summary};
 use crate::family::{Claim, Family};
 use crate::follow::{NO_ROOM, may_follow_alone};
+use crate::foreground::Terminal;
 use crate::left_running::Descendants;
 use crate::monotonic_ns;
 use crate::remote::serve::first::{first_to_connect, greet};
@@ -52,14 +53,6 @@ pub enum Served<'a> {
 static PROGRAM_RUNS: AtomicBool = AtomicBool::new(false);
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
-
-/// The settings of the terminal on standard input, if it is one.
-fn saved_terminal() -> Option<libc::termios> {
-    // SAFETY: termios is plain data, which tcgetattr fills on success.
-    let mut t: libc::termios = unsafe { std::mem::zeroed() };
-    // SAFETY: a valid descriptor number and out-parameter.
-    (unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut t) } == 0).then_some(t)
-}
 
 extern "C" fn on_interrupt(_: libc::c_int) {
     if !PROGRAM_RUNS.load(Ordering::Relaxed) {
@@ -401,8 +394,8 @@ fn collect(
         bail!("process {pid} ended before memlive could collect anything");
     }
     // Nor for one that came to run as another user meanwhile, which its own may
-    // not read.
-    if pin.changed_owner() {
+    // not read. A program that serve holds has not run yet.
+    if launch.is_none() && pin.changed_owner() {
         bail!("process {pid} changed to another user before memlive could collect anything: {ANOTHER_USER}");
     }
     let c = Collectors::start(pid, poll, target, launch, false, family, None)?;
@@ -444,19 +437,25 @@ fn serve_on(wire: Option<Wire>, what: Served, poll: &PollArgs, args: ServeArgs) 
     }
     // Told to stop, or its terminal closed, serve stops in any case.
     crate::signals::leave_on(&INTERRUPTED, &[libc::SIGTERM, libc::SIGHUP]);
+    let mut runs_as = None;
     let (pid, mut target, launch) = match what {
         Served::Running(pid, target) => (pid, target, None),
         Served::Started(command, args) => {
-            let io = if on_terminal { ProgramIo::Terminal } else { ProgramIo::Away(program_output.as_deref()) };
+            let io = if on_terminal { ProgramIo::Own(None) } else { ProgramIo::Away(program_output.as_deref()) };
             let held = prepare_launch(command, io, poll, args)?;
             let pid = held.held.pid();
+            runs_as = held.person.clone();
             (pid, launched_summary(pid, command), Some(held))
         }
     };
     // Pinned from now on: the pid names another process once this one has
     // ended and been reaped, and the first viewer may take a while. Nothing
     // stops a thread by the pid once it has ended (see `Pin::guard`).
-    let pin = Arc::new(target::Pin::new(pid).with_context(|| format!("cannot hold process {pid}"))?);
+    let pin = match &runs_as {
+        Some(person) => target::Pin::held(pid, person.identity.uid),
+        None => target::Pin::new(pid),
+    };
+    let pin = Arc::new(pin.with_context(|| format!("cannot hold process {pid}"))?);
     pin.guard();
     // Until the first viewer is there, or serve is told to stop, a program
     // serve starts is held still, and one that runs is left alone.
@@ -486,6 +485,9 @@ fn serve_on(wire: Option<Wire>, what: Served, poll: &PollArgs, args: ServeArgs) 
         None => {
             let path = socket.unwrap_or_else(|| default_socket(pid));
             let socket = listen(&path).with_context(|| format!("cannot listen on {}", path.display()))?;
+            if let Some(person) = &runs_as {
+                say!("{}", person.runs_it());
+            }
             if started {
                 say!(
                     "memlive starts {} in this terminal as soon as a viewer connects. In another terminal, run:\n  \
@@ -513,7 +515,7 @@ fn serve_on(wire: Option<Wire>, what: Served, poll: &PollArgs, args: ServeArgs) 
     }
     // The terminal's settings, to put back once the program is gone: an
     // interactive one stopped while it reads a line leaves it raw.
-    let terminal = on_terminal.then(saved_terminal).flatten();
+    let terminal = on_terminal.then(Terminal::ours).flatten();
     // With -f, the tracer and the agent follow children from their fork.
     let family = follow_forks.then(|| Arc::new(Family::default()));
     let c = match collect(&pin, poll, &mut target, launch, family.as_ref()) {
@@ -594,9 +596,8 @@ fn serve_on(wire: Option<Wire>, what: Served, poll: &PollArgs, args: ServeArgs) 
     for c in children {
         let _ = c.join();
     }
-    if let Some(settings) = terminal {
-        // SAFETY: settings read from the same descriptor by tcgetattr.
-        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &settings) };
+    if let Some(terminal) = terminal {
+        terminal.restore();
     }
     match (INTERRUPTED.load(Ordering::Relaxed), running) {
         (true, _) => say!("interrupted, so memlive serve stopped"),

@@ -20,6 +20,7 @@ use crate::left_running::Descendants;
 use crate::monotonic_ns;
 use crate::record::{finish_recording, record_path, start_recording, stopped_by};
 use crate::rewind::{Buffers, RewindSize, invoking_user};
+use crate::run_as::{self, Lent, Person};
 use crate::signals;
 
 pub(super) fn summary(info: &target::TargetInfo, launched: bool) -> TargetSummary {
@@ -447,8 +448,32 @@ pub(super) struct Launch {
     /// For uprobes: the program's file, for the allocators linked into it.
     program: Option<String>,
     /// Things the user should know about how the program is traced.
-    notes: Vec<String>,
+    pub(super) notes: Vec<String>,
+    /// As whom the program runs, if not as memlive.
+    pub(super) person: Option<Person>,
+    /// The terminal that the program runs in, if it was root's.
+    lent: Option<Lent>,
+    /// Called right before the program runs (see [`BeforeItRuns`]).
+    pub(super) before_it_runs: Option<BeforeItRuns>,
 }
+
+/// What a mode does right before its program runs, given how memlive collects
+/// from it ([`TargetSummary::events`]): what it prints then comes before anything
+/// that the program prints. False has the program never run (see [`NeverRan`]).
+pub(super) type BeforeItRuns = Box<dyn FnOnce(&str) -> bool>;
+
+/// The error of [`Collectors::start`] when the program that memlive held was not to
+/// run any more.
+#[derive(Debug)]
+pub(super) struct NeverRan;
+
+impl std::fmt::Display for NeverRan {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("the program was never started")
+    }
+}
+
+impl std::error::Error for NeverRan {}
 
 impl Launch {
     /// Why the preload agent does not trace the program, if it does not.
@@ -482,9 +507,11 @@ pub(super) enum ProgramIo<'a> {
     /// Away from the terminal, which the interface owns: input from
     /// /dev/null, output appended to the file or discarded.
     Away(Option<&'a Path>),
-    /// The terminal memlive was started from, which the program keeps:
-    /// `memlive serve`, whose interface runs elsewhere.
-    Terminal,
+    /// What memlive was started with, as if the shell had started the program:
+    /// its terminal, or the shell's pipes and files. For `memlive serve`, whose
+    /// interface runs elsewhere, and for `memlive record`, which has none. The
+    /// output is appended to the file instead, if one is given.
+    Own(Option<&'a Path>),
     /// Input from this pipe, output discarded: the program of `memlive demo`,
     /// which reads from it what it is asked to do.
     Asked(&'a std::io::PipeReader),
@@ -499,7 +526,9 @@ pub(super) fn prepare_launch(
     args: &LaunchArgs,
 ) -> Result<Launch> {
     let (program, rest) = command.split_first().context("there is no program to start")?;
-    let path = launch::resolve(program).with_context(|| format!("{}: command not found", program.to_string_lossy()))?;
+    let person = Person::for_a_program(args.as_root)?;
+    let user = person.as_ref().map(|person| &person.identity);
+    let path = run_as::resolve(program, person.as_ref())?;
     let file = launch::inspect_program(&path).ok();
     // SAFETY: geteuid has no preconditions.
     let root = unsafe { libc::geteuid() } == 0;
@@ -508,7 +537,9 @@ pub(super) fn prepare_launch(
     // loader, or glibc's in secure mode, would run the program.
     let library = mlv_trace::agent::library_on_disk();
     let (mut objects, lacks) = match &file {
-        Some(f) if f.dynamic && !f.privileged && f.glibc_loader() => launch::loaded_with(&path, library.as_deref()),
+        Some(f) if f.dynamic && !f.privileged && f.glibc_loader() => {
+            launch::loaded_with(&path, library.as_deref(), user)
+        }
         _ => Default::default(),
     };
     // The agent's library is one of them, or the program may not open it: a
@@ -628,6 +659,7 @@ pub(super) fn prepare_launch(
             max_frames: poll.frames,
             exit_scan: !poll.no_leak_scan,
             library_inherited,
+            user: user.cloned(),
             ..Default::default()
         };
         Some(mlv_trace::agent::Agent::create(&cfg)?)
@@ -654,18 +686,23 @@ pub(super) fn prepare_launch(
     // Allocators linked into the program are probed in its file, which
     // /proc does not show as the program's until it has executed.
     let program_file = (!use_agent).then(|| path.to_string_lossy().into_owned());
+    // Appended to, if it is a file of the user's, or written as it is if it is a
+    // terminal, /dev/null or a named pipe the user may write.
+    let opened = |output: Option<&Path>| {
+        output
+            .map(|path| mlv_format::output::open_program_output(path, invoking_user()))
+            .transpose()
+            .context("cannot open the file for the program's output")
+    };
     let mut cmd = match io {
-        ProgramIo::Away(output) => {
-            // Appended to, if it is a file of the user's, or written as it is
-            // if it is a terminal, /dev/null or a named pipe the user may
-            // write.
-            let file = output
-                .map(|path| mlv_format::output::open_program_output(path, invoking_user()))
-                .transpose()
-                .context("cannot open the file for the program's output")?;
-            launch::command(program, rest, file)?
+        ProgramIo::Away(output) => launch::command(program, rest, opened(output)?)?,
+        ProgramIo::Own(output) => {
+            let mut cmd = launch::command_on_terminal(program, rest);
+            if let Some(file) = opened(output)? {
+                cmd.stdout(file.try_clone()?).stderr(file);
+            }
+            cmd
         }
-        ProgramIo::Terminal => launch::command_on_terminal(program, rest),
         ProgramIo::Asked(input) => {
             let mut cmd = launch::command(program, rest, None)?;
             cmd.stdin(input.try_clone().context("cannot give the program its input")?);
@@ -675,17 +712,24 @@ pub(super) fn prepare_launch(
             cmd
         }
     };
+    let mut lent = None;
+    if let Some(person) = &person {
+        person.dress(&mut cmd);
+        if let ProgramIo::Own(_) = io {
+            lent = Lent::to(person);
+        }
+    }
     let mut inherit = Vec::new();
     if let Some(a) = &agent {
         cmd.envs(a.env());
         inherit = a.fds();
     }
-    let held =
-        launch::spawn_held(cmd, inherit).with_context(|| format!("cannot start {}", program.to_string_lossy()))?;
+    let held = launch::spawn_held_as(user.cloned(), cmd, inherit)
+        .with_context(|| format!("cannot start {}", program.to_string_lossy()))?;
     if let Some(a) = &agent {
         a.set_target(held.pid());
     }
-    Ok(Launch { held, agent, allocator_objects, program: program_file, notes })
+    Ok(Launch { held, agent, allocator_objects, program: program_file, notes, person, lent, before_it_runs: None })
 }
 
 /// Ends the program `launch` holds without letting it run, a signal having
@@ -697,14 +741,19 @@ pub(super) fn cancel_launch(launch: Launch, command: &[OsString], log: Option<&P
     let pid = launch.held.pid();
     let name = launched_summary(pid, command).name;
     drop(launch);
+    say_it_never_ran(pid, &name, log)
+}
+
+/// Says that a signal came before the program `name`, held as `pid`, was started.
+pub(super) fn say_it_never_ran(pid: u32, name: &str, log: Option<&Path>) -> Result<()> {
     let said = format!("interrupted before {name} was started");
     say!("{}", mlv_core::text::printable(&said));
     if let Some(log) = crate::cli::message_log(log)? {
         let interface = mlv_core::Collector::Interface;
         let note = mlv_core::Event::warning(monotonic_ns(), interface, said.as_str());
-        log.write(&note, pid, &name, &format!("warning: {}: {said}", interface.describe()));
+        log.write(&note, pid, name, &format!("warning: {}: {said}", interface.describe()));
         if let Some(why) = signals::stopped_by(false) {
-            log.write(&note, pid, &name, &format!("warning: {}: {why}", interface.describe()));
+            log.write(&note, pid, name, &format!("warning: {}: {why}", interface.describe()));
         }
     }
     Ok(())
@@ -740,6 +789,8 @@ pub(super) struct Collectors {
     /// The program's pin, which guards its pid for as long as anything
     /// here may stop the program's threads (see `Pin::guard`).
     pub(super) pin: Option<Arc<mlv_proc::target::Pin>>,
+    /// The terminal that the program runs in, given back when the collectors stop.
+    _lent: Option<Lent>,
 }
 
 impl Collectors {
@@ -889,7 +940,8 @@ impl Collectors {
         if agent_injected {
             sources.push("agent (malloc), loaded into the program".to_string());
         }
-        let mut child = ChildGuard(match launch {
+        let mut lent = None;
+        let held = match launch {
             Some(mut l) => {
                 if let Some(agent) = l.agent.take() {
                     // Without eBPF, the agent also sees the program's own
@@ -918,10 +970,11 @@ impl Collectors {
                 for note in l.notes.drain(..) {
                     send_unblocked(&tx, Message::warning(monotonic_ns(), mlv_core::Collector::Setup, note));
                 }
-                Some(l.held.release()?)
+                lent = l.lent;
+                Some((l.held, l.before_it_runs))
             }
             None => None,
-        });
+        };
         if let Some((ebpf, agent)) = fed {
             cfg.agent = family.filter(|_| agent).and_then(|f| f.agent());
             if ebpf {
@@ -1003,6 +1056,16 @@ impl Collectors {
         let source = if cfg.fallback.is_some() { mlv_core::Source::Ebpf } else { mlv_core::Source::Launcher };
         let method = mlv_core::Body::Collection { method: target.events.as_str().into() };
         send_unblocked(&tx, Message::Events(vec![mlv_core::Event::new(monotonic_ns(), source, method)]));
+        // All that watches a launched program from its first instruction is there.
+        let mut child = ChildGuard(match held {
+            Some((held, before)) => {
+                if before.is_some_and(|before| !before(&target.events)) {
+                    return Err(NeverRan.into());
+                }
+                Some(held.release()?)
+            }
+            None => None,
+        });
         let focus = Arc::new(Focus::default());
         cfg.publish_maps = Some(maps.clone());
         // Residency first: it opens pagemap now, so a permission problem is
@@ -1083,6 +1146,7 @@ impl Collectors {
             family: family.filter(|_| fed.is_some()).map(|f| (f.clone(), pid)),
             traced_only: false,
             pin,
+            _lent: lent,
         })
     }
 
@@ -1137,6 +1201,7 @@ impl Collectors {
             family: Some((family.clone(), pid)),
             traced_only: true,
             pin: None,
+            _lent: None,
         }
     }
 

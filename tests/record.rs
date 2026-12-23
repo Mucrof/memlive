@@ -5,8 +5,9 @@
 #![cfg(feature = "collect")]
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use mlv_core::Body;
@@ -81,9 +82,14 @@ fn record(args: &[&str], output: &Path, program: &[&str]) -> Recording {
 }
 
 /// Waits for `memlive` to end: whether it went well, and what it said.
-fn ended(mut memlive: Recording) -> (bool, String) {
+fn ended(memlive: Recording) -> (bool, String) {
+    let (status, said) = ended_with(memlive);
+    (status.success(), said)
+}
+
+fn ended_with(mut memlive: Recording) -> (ExitStatus, String) {
     let out = memlive.0.take().unwrap().wait_with_output().unwrap();
-    (out.status.success(), String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned())
+    (out.status, String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned())
 }
 
 fn wait_until(what: &str, mut is: impl FnMut() -> bool) {
@@ -104,8 +110,9 @@ fn holds_a_crash(path: &Path) -> bool {
     crashed
 }
 
-/// A supervisor starts the flight recorder again after each crash, always with
-/// the same `-o`: every crash is kept, in a file that memlive names.
+/// A supervisor starts the flight recorder again after each crash, which it sees
+/// by how memlive ends, and always with the same `-o`: every crash is kept, in a
+/// file that memlive names.
 #[test]
 fn the_flight_recorder_keeps_every_crash() {
     let dir = Dir::new("crashes");
@@ -118,8 +125,8 @@ fn the_flight_recorder_keeps_every_crash() {
         let kept: Vec<Vec<u8>> =
             (1..=n).map(|n| std::fs::read(mlv_format::output::numbered(&output, n as u32)).unwrap()).collect();
         let program = [victim.to_str().unwrap(), "-c", "kill -SEGV $$"];
-        let (done, said) = ended(record(&["--keep-last", "30s"], &output, &program));
-        assert!(done, "{said}");
+        let (status, said) = ended_with(record(&["--keep-last", "30s"], &output, &program));
+        assert_eq!(status.signal(), Some(libc::SIGSEGV), "{said}");
         let saved = dir.0.join(name);
         assert!(said.contains(&format!("saves them to {} (", saved.display())), "{said}");
         assert!(said.contains(&format!("memlive replay {} (the program was killed", saved.display())), "{said}");
@@ -150,11 +157,12 @@ fn a_crash_that_cannot_be_saved_is_no_success() {
     // SAFETY: geteuid has no preconditions.
     let anywhere = unsafe { libc::geteuid() } == 0 && std::env::var_os("SUDO_UID").is_none();
     std::fs::write(&go, b"").unwrap();
-    let (done, said) = ended(memlive);
+    let (status, said) = ended_with(memlive);
     if anywhere {
-        return assert!(done, "root writes where it likes: {said}");
+        return assert_eq!(status.signal(), Some(libc::SIGSEGV), "root writes where it likes: {said}");
     }
-    assert!(!done && said.contains("Error: the flight recorder could not save everything"), "{said}");
+    assert_eq!(status.code(), Some(125), "{said}");
+    assert!(said.contains("Error: the flight recorder could not save everything"), "{said}");
     assert!(said.contains("crash.mlvr failed: cannot open"), "{said}");
     let hidden = dir.0.join(hidden);
     assert!(said.contains(&format!("To replay it: memlive replay {}\n", hidden.display())), "{said}");

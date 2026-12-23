@@ -25,7 +25,7 @@ use crate::monotonic_ns;
 use crate::record::{Kept, finish_recording, record_path_for, start_recording, without_recording};
 use crate::remote::carrier::Carrier;
 use crate::remote::memory::RemoteMemory;
-use crate::remote::{Reached, lock};
+use crate::remote::{Reached, described, lock};
 use crate::rewind::Buffers;
 
 /// Why no answer comes once the connection closed.
@@ -418,18 +418,33 @@ pub fn view(serve: Reached, record: Option<PathBuf>, no_dvr: bool, rewind_limit:
     if let Some(path) = &record {
         crate::record::check_recording_path(path)?;
     }
-    let (carrier, stream) = match serve {
+    // The socket is there for `Reached::Found` alone.
+    let (carrier, stream, found): (_, _, Option<PathBuf>) = match serve {
         Reached::At(socket) => {
             let stream =
                 UnixStream::connect(socket).with_context(|| format!("cannot connect to {}", socket.display()))?;
-            (None, stream)
+            (None, stream, None)
         }
+        #[cfg(target_os = "linux")]
+        Reached::Found => {
+            let (stream, socket) = crate::remote::found::connect()?;
+            (None, stream, Some(socket))
+        }
+        #[cfg(not(target_os = "linux"))]
+        Reached::Found => bail!(
+            "`memlive serve` only runs on Linux. To watch a program on another machine, run: memlive view -- ssh HOST \
+             memlive serve --stdio PID"
+        ),
         Reached::By(command) => {
             let (carrier, stream) = Carrier::start(command)?;
-            (Some(carrier), stream)
+            (Some(carrier), stream, None)
         }
     };
-    let hello = greeting(&stream, carrier.as_ref())?;
+    let hello = greeting(&stream, carrier.as_ref());
+    let hello = match &found {
+        Some(socket) => hello.with_context(|| format!("cannot show the session at {}", socket.display()))?,
+        None => hello?,
+    };
     // Before serve starts a program, and after what a command that failed says.
     mlv_tui::check_terminal()?;
     // The present is the collector's: on another machine, its clock differs
@@ -461,6 +476,9 @@ pub fn view(serve: Reached, record: Option<PathBuf>, no_dvr: bool, rewind_limit:
             ToViewer::Warning { text, .. } => bail!("{}", mlv_core::text::printable(&text)),
             _ => bail!("memlive serve did not say which process it collects from"),
         }
+    }
+    if let (Some(socket), Some((p, _))) = (&found, initial.first()) {
+        say!("watching {} through {}", described(p.pid, &p.cmdline), socket.display());
     }
     let client = Arc::new(Client {
         writer: Mutex::new(stream.try_clone()?),
