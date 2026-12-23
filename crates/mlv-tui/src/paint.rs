@@ -9,6 +9,7 @@ use mlv_core::arena::{ArenaId, Arenas};
 use mlv_core::cells::CellSummary;
 use mlv_core::chunks::fills;
 use mlv_core::heap::StackId;
+use mlv_core::pages::{PAGE_SIZE, PageCounts};
 use mlv_core::{Model, Vma};
 use ratatui::style::Color;
 
@@ -325,7 +326,7 @@ impl<'a> Painter<'a> {
                 Some(name) => Hue::Object { slot: self.slot(Family::Object, class), name },
                 None => Hue::Anonymous,
             },
-            ColorMode::Pages => Hue::Page(PageState::dominant(&cell.pages, mapped_pages)),
+            ColorMode::Pages => Hue::Page(self.page_state(addr, cell)),
             ColorMode::Writes => {
                 self.note_step(cell.written, HeatAge::HEAT_RECENT_NS);
                 Hue::Written(HeatAge::of(cell.written, self.now))
@@ -547,6 +548,20 @@ impl<'a> Painter<'a> {
         self.app.keyed.borrow_mut().slot(family, key)
     }
 
+    /// The state of most pages of the cell at `addr`. Memory without access
+    /// counts only in a cell that holds nothing else, as for its kind.
+    fn page_state(&self, addr: u64, cell: &CellSummary) -> PageState {
+        if cell.usable == 0 || cell.usable == cell.mapped {
+            return PageState::dominant(&cell.pages, cell.mapped_pages());
+        }
+        let end = addr.saturating_add(self.bytes_per_cell);
+        let mut pages = PageCounts::default();
+        for v in self.view.overlapping(addr, end).filter(|v| !v.perms.is_none()) {
+            pages.add(&self.view.residency().counts(v.start.max(addr), v.end.min(end)));
+        }
+        PageState::dominant(&pages, cell.usable.div_ceil(PAGE_SIZE))
+    }
+
     /// The function that mapped the first memory of the cell at `addr`
     /// that a traced call made, if its call site is known. Only memory the
     /// program can use counts: not a reservation without access (glibc
@@ -554,11 +569,11 @@ impl<'a> Painter<'a> {
     /// grows), nor memlive's own rings in a launched program.
     fn mapped_by(&mut self, addr: u64) -> Option<Arc<str>> {
         let view = self.view;
-        let o = view.origins_in(addr, addr.saturating_add(self.bytes_per_cell)).next()?;
-        let v = view.vma_at(o.start.max(addr))?;
-        if v.perms.is_none() || v.is_the_agents() {
-            return None;
-        }
+        let end = addr.saturating_add(self.bytes_per_cell);
+        // Most cells hold nothing that a traced call made.
+        view.origins_in(addr, end).next()?;
+        let mut usable = view.overlapping(addr, end).filter(|v| !v.perms.is_none() && !v.is_the_agents());
+        let o = usable.find_map(|v| view.origins_in(v.start.max(addr), v.end.min(end)).next())?;
         self.call_sites.entry(o.stack).or_insert_with(|| call_site_key(view, o.stack).map(Arc::from)).clone()
     }
 
@@ -588,9 +603,11 @@ pub fn bars_shown(app: &App) -> bool {
 mod tests {
     use super::*;
     use crate::TargetSummary;
-    use mlv_core::pages::{PageCounts, PageFlags, PageRun};
+    use mlv_core::cells::summarize_row;
+    use mlv_core::layout::Geometry;
+    use mlv_core::pages::{PageFlags, PageRun};
     use mlv_core::vma::classify;
-    use mlv_core::{Body, Event, Perms, Source};
+    use mlv_core::{Body, Event, Perms, Source, VmaKind};
 
     fn app() -> App {
         let mut app = App::new(TargetSummary::default());
@@ -863,6 +880,47 @@ mod tests {
         // A chunk of 32 bytes in the place of one of 64: the rest is free.
         let look = drawn_among_blocks(8, 64, ARENA + 0x1030, 16);
         assert_eq!(look.hue, Hue::Bloat);
+    }
+
+    /// Two pages in use between a guard page and address space kept for
+    /// later, all of it mapped by one function of the program.
+    #[test]
+    fn memory_without_access_colors_only_a_cell_that_holds_nothing_else() {
+        let mut app = App::new(TargetSummary::default());
+        let traced = |body| Event::new(1, Source::Ebpf, body);
+        let map = |start, end, perms: &str| {
+            let perms = Perms::parse(perms).unwrap();
+            let kind = classify(perms, 0, None);
+            let vma = Vma { start, end, perms, offset: 0, dev: (0, 0), inode: 0, name: None, kind };
+            traced(Body::Map { vma: Box::new(vma), stack: 1 })
+        };
+        let (used, kept, end) = (ARENA + 0x1000, ARENA + 0x3000, ARENA + 0x10_0000);
+        let runs = vec![PageRun { start: used, end: kept, flags: PageFlags(PageFlags::PRESENT) }];
+        for event in [
+            traced(Body::HeapTraced { from_start: true }),
+            traced(Body::StackNames { id: 1, names: vec!["make_pool()".into()] }),
+            map(ARENA, used, "---p"),
+            map(used, kept, "rw-p"),
+            map(kept, end, "---p"),
+            Event::new(2, Source::PageScan, Body::PageRuns { start: ARENA, end, runs }),
+        ] {
+            app.apply_live(event);
+        }
+        let mut hue = |mode, bytes| {
+            (app.color_mode, app.grid.bytes_per_cell) = (mode, bytes);
+            let mut painter = Painter::new(&app);
+            let (geom, mut cells) = (Geometry::new(bytes, 1), Vec::new());
+            summarize_row(app.view(), ARENA, geom, |v| painter.class_of(v), |v| painter.is_allocator(v), &mut cells);
+            painter.look(ARENA, &cells[0]).unwrap().hue
+        };
+        let all = end - ARENA;
+        assert_eq!(hue(ColorMode::Kind, all), Hue::Kind(VmaKind::Anon));
+        assert_eq!(hue(ColorMode::Pages, all), Hue::Page(PageState::Anon));
+        assert_eq!(site_of(&hue(ColorMode::Site, all)), "make_pool()");
+        // The guard page alone.
+        assert_eq!(hue(ColorMode::Kind, 0x1000), Hue::Kind(VmaKind::Guard));
+        assert_eq!(hue(ColorMode::Pages, 0x1000), Hue::Page(PageState::Absent));
+        assert_eq!(hue(ColorMode::Site, 0x1000), Hue::NoBlock);
     }
 
     #[test]

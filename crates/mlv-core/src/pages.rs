@@ -174,7 +174,7 @@ impl PageCounts {
         self.guard += bit(PageFlags::GUARD);
     }
 
-    fn add(&mut self, o: &PageCounts) {
+    pub fn add(&mut self, o: &PageCounts) {
         self.known += o.known;
         self.present += o.present;
         self.swapped += o.swapped;

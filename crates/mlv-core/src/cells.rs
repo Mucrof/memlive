@@ -19,6 +19,12 @@ pub const BLOCK_EDGE_MAX_BYTES: u64 = 16;
 pub struct CellSummary {
     /// Bytes of the cell covered by mappings, `0..=bytes_per_cell`.
     pub mapped: u64,
+    /// The bytes of those that the program can use. The others are mapped
+    /// without access: a guard page, or address space kept for later. An arena
+    /// of glibc's keeps 64 MiB for the megabytes it uses, so memory without
+    /// access decides on `dominant` and `owner` only in a cell that holds
+    /// nothing else.
+    pub usable: u64,
     /// Class covering the most bytes, as returned by the classifier.
     pub dominant: Option<u64>,
     /// Number of distinct mappings touching the cell.
@@ -74,7 +80,8 @@ impl CellSummary {
 ///
 /// `class_of` assigns each mapping to a color class (its kind, its
 /// permissions, its backing file, ...). When several mappings share a cell
-/// at coarse zoom, the class covering the most bytes wins. `allocator`
+/// at coarse zoom, the class covering the most bytes wins, but one that the
+/// program can use always wins over one without access. `allocator`
 /// tells whether a mapping is allocator memory ([`Model::arena_of`]):
 /// finding out can mean looking for a block in a whole mapping, so a
 /// caller drawing many rows answers it once per mapping.
@@ -99,13 +106,16 @@ pub fn summarize_row(
     // an arena holds none: it is reserved address space, not free memory.
     let allocator: Vec<bool> = vmas.iter().map(|v| traced && !v.perms.is_none() && allocator(v)).collect();
     let mut first = 0;
-    let mut tally: Vec<(u64, u64)> = Vec::new();
+    // Bytes that the program can use, then those without access: compared in
+    // this order, the second decide only where there are none of the first.
+    type Bytes = (u64, u64);
+    let mut tally: Vec<(u64, Bytes)> = Vec::new();
     for c in 0..geom.cells_per_row() {
         let cs = base + c * b;
         let ce = cs.saturating_add(b);
         tally.clear();
         let mut summary = CellSummary::default();
-        let mut owner_bytes = 0;
+        let mut owner_bytes: Bytes = (0, 0);
         let mut owner_index = 0;
         for (i, v) in vmas.iter().enumerate().skip(first) {
             if v.start >= ce {
@@ -115,24 +125,26 @@ pub fn summarize_row(
             if overlap == 0 {
                 continue;
             }
+            let bytes: Bytes = if v.perms.is_none() { (0, overlap) } else { (overlap, 0) };
             summary.mapped += overlap;
+            summary.usable += bytes.0;
             summary.mappings += 1;
-            if overlap > owner_bytes {
-                owner_bytes = overlap;
+            if bytes > owner_bytes {
+                owner_bytes = bytes;
                 summary.owner = Some(v.start);
                 owner_index = i;
             }
             let class = class_of(v);
             match tally.iter_mut().find(|(k, _)| *k == class) {
-                Some(entry) => entry.1 += overlap,
-                None => tally.push((class, overlap)),
+                Some((_, sum)) => *sum = (sum.0 + bytes.0, sum.1 + bytes.1),
+                None => tally.push((class, bytes)),
             }
         }
         // Mappings that end inside this cell cannot reach the next one.
         while first < vmas.len() && vmas[first].end <= ce {
             first += 1;
         }
-        let mut best: Option<(u64, u64)> = None;
+        let mut best: Option<(u64, Bytes)> = None;
         for &(k, bytes) in &tally {
             if best.is_none_or(|(_, top)| bytes > top) {
                 best = Some((k, bytes));
@@ -207,6 +219,32 @@ mod tests {
         // The anonymous mapping owns the first cell (12 of its 16 KiB).
         assert_eq!(out[0].owner, Some(0x0000));
         assert_eq!(out[2].owner, Some(0x9000));
+    }
+
+    /// An arena in use for 132 KiB of its 64 MiB: whatever the size of the
+    /// cells, the reservation hides none of it.
+    #[test]
+    fn memory_in_use_wins_over_a_reservation_of_any_size() {
+        let mut m = Model::default();
+        let arena = 0x7f00_0000_0000u64;
+        add(&mut m, arena, arena + 0x21000, "rw-p");
+        add(&mut m, arena + 0x21000, arena + 0x400_0000, "---p");
+        m.apply(Event::new(1, Source::Ebpf, Body::HeapTraced { from_start: true }));
+        for bytes in [0x10_0000, 0x400_0000] {
+            let mut out = Vec::new();
+            let geom = Geometry::new(bytes, 4);
+            summarize_row(&m, arena, geom, |v| v.kind as u64, |v| m.arena_of(v).is_some(), &mut out);
+            let cell = out[0];
+            assert_eq!((cell.mapped, cell.usable), (bytes, 0x21000));
+            assert_eq!((cell.dominant, cell.owner), (Some(VmaKind::Anon as u64), Some(arena)), "{bytes:#x} a cell");
+            assert!(cell.heap_like, "the arena decides on that too");
+            if bytes < 0x400_0000 {
+                let rest = out[1];
+                assert_eq!((rest.mapped, rest.usable), (bytes, 0));
+                assert_eq!((rest.dominant, rest.owner), (Some(VmaKind::Guard as u64), Some(arena + 0x21000)));
+                assert!(!rest.heap_like, "the rest holds no block");
+            }
+        }
     }
 
     #[test]
