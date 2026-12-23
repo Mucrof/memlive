@@ -346,8 +346,8 @@ From top to bottom:
   - the color mode, where the data comes from, and what tracing costs the program
     for each call;
   - `drift`, with eBPF: every two seconds, memlive compares its map with `/proc`.
-    Drift is the number of bytes that differ. It stays at 0 unless memlive missed
-    something;
+    Drift is the number of bytes that it had to correct so far. It stays at 0
+    unless memlive missed a change;
   - at the right end, if there is room, what memlive itself uses: its CPU time as
     a share of one core, and its memory in RAM. In `memlive view`, this is what
     the viewer uses.
@@ -660,9 +660,12 @@ memlive records every malloc, free and realloc with its call stack and its threa
 - **Sites.** The site of a block is the code that allocated it: the first function
   in its call stack that is not part of malloc. For each site, memlive shows how
   much memory it holds and how that changed over time, how long its blocks live,
-  how many of them are temporary, and how much of it leaked. Threads have their own
-  tab. If your program has its own function that calls malloc, all blocks seem to
-  come from that function: see [Allocation sites](#allocation-sites).
+  how many of the allocations are temporary (`temp`: the thread frees the block again
+  before it allocates another one), and how much of it leaked. If your program has its
+  own function that calls malloc, all blocks seem to come from that function: see
+  [Allocation sites](#allocation-sites).
+- **Threads** have their own tab. The column `x-free` shows how many of a thread's
+  blocks another thread freed.
 - **Growth.** ↗ marks a site whose memory keeps growing. The mark disappears when the
   site has stopped growing for about as long as it grew before. The sort order
   "growth rate" (`s` in the Sites tab) puts these sites first. This is often a leak.

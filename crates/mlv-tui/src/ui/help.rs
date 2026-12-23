@@ -1,6 +1,7 @@
 //! The Help tab: this session (what is collected, each layer's state, the
 //! losses and the messages), how to read the map, then the keys.
 
+use mlv_core::units::format_size_short;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
@@ -56,6 +57,16 @@ fn session_lines(app: &App) -> Vec<Line<'static>> {
             (None, None) => "not traced (see the messages below)".to_string(),
         },
     ));
+    if app.view().is_traced() && app.view().syncs() > 0 {
+        lines.push(field(
+            "drift",
+            format!(
+                "{}. Every two seconds, memlive compares its map with /proc. The drift is how many bytes it had to \
+                 correct so far. It stays at 0 unless memlive missed a change",
+                format_size_short(app.view().drift_bytes())
+            ),
+        ));
+    }
     let skip = app.view().site_rule().added();
     if !skip.is_empty() {
         let names: Vec<String> = skip.iter().map(|p| format!("{p}…")).collect();
@@ -365,6 +376,10 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
             "s sorts by live bytes, blocks, allocations, temporary allocations, growth or growth rate. Enter shows \
              the site on the map. ↗ marks a site whose memory keeps growing, which can be a leak.",
         ),
+        also(
+            "\"temp\" is how many of the allocations were temporary: the thread freed the block again before it \
+             allocated another one. Reusing one block instead can make the program faster.",
+        ),
         key(
             "Sites tab: l  h",
             "Open a site to see its call paths (who called it, starting with the innermost function), or close it. \
@@ -374,6 +389,11 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
             "Sites tab: L",
             "Split the sites by line, so that every line that allocates is a site of its own. This needs a program \
              with debug information (-g). Press L again to join them. Growth is always shown per function.",
+        ),
+        key(
+            "Threads tab",
+            "\"x-free\" is how many of a thread's blocks another thread freed. \"sp depth\" is how much of its stack \
+             a thread uses now, and \"deepest\" is the most that memlive has seen.",
         ),
         key(
             "names",
