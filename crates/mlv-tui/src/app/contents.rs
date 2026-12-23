@@ -30,7 +30,7 @@ use mlv_core::search::{ContentSearcher, Hit, LeftOut, MAX_HITS, Pattern, Step};
 use mlv_core::units::format_size;
 use mlv_format::Player;
 
-use crate::app::hex::{NOTHING_KEPT, read_resident};
+use crate::app::hex::read_resident;
 use crate::app::{App, Query, Search};
 use crate::history::Mode;
 
@@ -156,7 +156,7 @@ impl App {
         let searched = self.searched_now();
         let (tx, rx) = channel();
         let started = match &searched {
-            Searched::Kept(times) if times.is_empty() => return self.set_status(NOTHING_KEPT),
+            Searched::Kept(times) if times.is_empty() => return self.set_status(self.nothing_kept()),
             Searched::Kept(_) => self.search_kept(pattern.clone(), tx),
             Searched::Present => {
                 if self.refused_at_end(

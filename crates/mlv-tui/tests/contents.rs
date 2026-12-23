@@ -625,7 +625,7 @@ fn a_replay_searches_what_was_kept() {
     );
 }
 
-/// Where nothing was kept, a search in the past says so, and how to keep it.
+/// Where nothing was kept, a search in the past says so.
 #[test]
 fn a_replay_without_contents_says_so() {
     let (mut app, _file) = replay("none", Vec::new());
@@ -633,6 +633,29 @@ fn a_replay_without_contents_says_so() {
     assert!(found.starts_with("no memory contents were saved before this moment"), "{found}");
     press(&mut app, KeyCode::Char('n'));
     assert!(said(&app).starts_with("no memory contents were saved"), "{}", said(&app));
+}
+
+/// What needs the running program says that a replay has none. `$` goes to the
+/// end of the recording there, where the same key is refused again.
+#[test]
+fn a_replay_sends_nobody_back_to_the_present() {
+    let (mut app, _file) = replay("no-present", Vec::new());
+    app.jump_to(ARENA);
+    let refused = [
+        ('X', "you can only save the contents of a running program, not of a replay"),
+        ('W', "memlive can only walk the heap of a running program, not of a replay"),
+        ('R', "memlive can only search for pointers in a running program, not in a replay"),
+        ('p', "memlive can only search for pointers in a running program, not in a replay"),
+        (
+            'x',
+            "no memory contents were saved before this moment. A replay only has the contents that were saved with X \
+             while the program ran",
+        ),
+    ];
+    for (key, why) in refused {
+        press(&mut app, KeyCode::Char(key));
+        assert_eq!(said(&app), why, "{key}");
+    }
 }
 
 /// What was typed goes nowhere else: into no recording, into no file of

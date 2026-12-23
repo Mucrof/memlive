@@ -152,11 +152,11 @@ impl App {
             self.set_status("you can only save the contents of a running program, not of a replay");
             return;
         }
-        if !self.following() {
-            self.set_status("you can only save contents while live. Press $ to go back to live");
+        if self.refused_at_end("memlive can no longer save its memory") {
             return;
         }
-        if self.refused_at_end("memlive can no longer save its memory") {
+        if !self.following() {
+            self.set_status("you can only save contents while live. Press $ to go back to live");
             return;
         }
         if self.capturer.is_none() {
@@ -373,11 +373,15 @@ impl App {
     /// Starts a pointer scan in a thread of its own; the result shows in
     /// the Events tab.
     pub(super) fn scan_pointers(&mut self, what: FindingsKind) {
-        if self.replay || !self.following() {
-            self.set_status("memlive can only search for pointers while live. Press $ to go back to live");
+        if self.replay {
+            self.set_status("memlive can only search for pointers in a running program, not in a replay");
             return;
         }
         if self.refused_at_end("memlive can no longer search its memory for pointers") {
+            return;
+        }
+        if !self.following() {
+            self.set_status("memlive can only search for pointers while live. Press $ to go back to live");
             return;
         }
         let Some(scanner) = self.pointers.clone() else {

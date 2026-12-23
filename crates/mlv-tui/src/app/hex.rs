@@ -17,11 +17,6 @@ use crate::history::Mode;
 /// Bytes per line of the hex view.
 pub const HEX_ROW_BYTES: u64 = 16;
 
-/// What a look at contents says at a moment of the recording before any were
-/// kept.
-pub(super) const NOTHING_KEPT: &str =
-    "no memory contents were saved before this moment. Press $ to go back to live, where you can save them with X";
-
 /// The highest line the hex view's window may start at, for `rows` rows:
 /// it stops a page short of the end of the address space (kernel memory,
 /// never a process's), so that no address the view computes overflows.
@@ -56,12 +51,25 @@ pub enum HexSource {
 }
 
 impl App {
+    /// What a look at contents says at a moment of the recording before any were
+    /// kept.
+    pub(super) fn nothing_kept(&self) -> String {
+        let what_now = if self.replay {
+            "A replay only has the contents that were saved with X while the program ran"
+        } else if self.live.exited().is_some() {
+            "The program has ended, so memlive can no longer save them"
+        } else {
+            "Press $ to go back to live, where you can save them with X"
+        };
+        format!("no memory contents were saved before this moment. {what_now}")
+    }
+
     /// Opens the hex view at the cursor's cell.
     pub(super) fn open_hex(&mut self) {
         let Some(cursor) = self.grid.cursor else { return };
         let past = matches!(self.mode, Mode::History { .. });
         if past && self.view().captures().is_empty() {
-            self.set_status(NOTHING_KEPT);
+            self.set_status(self.nothing_kept());
             return;
         }
         if !past && self.memory.is_none() {
