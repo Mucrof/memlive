@@ -99,6 +99,13 @@ impl Child {
             libc::close(ready[0]);
         }
         assert_eq!(made, [1], "the child could not map its memory");
+        // Its first call of `pause` brings the code of that into RAM.
+        let sleeps = || std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap().contains(") S ");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !sleeps() {
+            assert!(Instant::now() < deadline, "the child did not go to sleep");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         child
     }
 
