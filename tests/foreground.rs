@@ -8,12 +8,14 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use mlv_core::ExitInfo;
+use mlv_format::wire;
 use mlv_testkit::terminal::Terminal;
 use mlv_testkit::{Need, skip};
 
@@ -401,4 +403,29 @@ fn a_recording_goes_on_after_ctrl_z() {
     memlive.ends();
     let said = written(&memlive);
     assert!(!said.contains("stopped recording by itself") && !said.contains("lost"), "{said}");
+}
+
+/// `memlive serve` starts its program in the terminal too, and ends it with the last
+/// viewer. An interactive shell has put itself into the terminal's foreground by then,
+/// and the kernel stops a program that changes the terminal from the background.
+#[test]
+fn serve_gives_the_terminal_back_from_the_background() {
+    if Command::new("bash").arg("--version").stdout(Stdio::null()).status().is_err() {
+        return skip(Need::System, "there is no bash here");
+    }
+    let dir = Dir::new("serve");
+    let socket = dir.file("serve.sock");
+    // The outer shell starts jobs, as one at a prompt does.
+    let script = r#""$0" serve --socket "$1" -- env PS1='prompt: ' bash --norc -i
+        echo "status $?"; stty -a | grep -o -- '-\?icanon'"#;
+    let mut cmd = Command::new("bash");
+    let mut shell = start(cmd.args(["--norc", "-mc", script, MEMLIVE]).arg(&socket));
+    shell.until("serve waits for a viewer", |_| socket.exists());
+    let mut viewer = UnixStream::connect(&socket).unwrap();
+    wire::write_frame(&mut viewer, &wire::go_ahead()).unwrap();
+    until_printed(&mut shell, "prompt:");
+    drop(viewer);
+    shell.ends();
+    let written = written(&shell);
+    assert!(written.contains("status 0\r\nicanon\r\n"), "{written}");
 }

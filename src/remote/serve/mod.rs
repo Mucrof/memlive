@@ -19,6 +19,7 @@ use crate::cli::{LaunchArgs, PollArgs, ServeArgs};
 use crate::collectors::{Collectors, Launch, ProgramIo, launched_summary, prepare_launch, summary};
 use crate::family::{Claim, Family};
 use crate::follow::{NO_ROOM, may_follow_alone};
+use crate::foreground::Terminal;
 use crate::left_running::Descendants;
 use crate::monotonic_ns;
 use crate::remote::serve::first::{first_to_connect, greet};
@@ -52,14 +53,6 @@ pub enum Served<'a> {
 static PROGRAM_RUNS: AtomicBool = AtomicBool::new(false);
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
-
-/// The settings of the terminal on standard input, if it is one.
-fn saved_terminal() -> Option<libc::termios> {
-    // SAFETY: termios is plain data, which tcgetattr fills on success.
-    let mut t: libc::termios = unsafe { std::mem::zeroed() };
-    // SAFETY: a valid descriptor number and out-parameter.
-    (unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut t) } == 0).then_some(t)
-}
 
 extern "C" fn on_interrupt(_: libc::c_int) {
     if !PROGRAM_RUNS.load(Ordering::Relaxed) {
@@ -522,7 +515,7 @@ fn serve_on(wire: Option<Wire>, what: Served, poll: &PollArgs, args: ServeArgs) 
     }
     // The terminal's settings, to put back once the program is gone: an
     // interactive one stopped while it reads a line leaves it raw.
-    let terminal = on_terminal.then(saved_terminal).flatten();
+    let terminal = on_terminal.then(Terminal::ours).flatten();
     // With -f, the tracer and the agent follow children from their fork.
     let family = follow_forks.then(|| Arc::new(Family::default()));
     let c = match collect(&pin, poll, &mut target, launch, family.as_ref()) {
@@ -603,9 +596,8 @@ fn serve_on(wire: Option<Wire>, what: Served, poll: &PollArgs, args: ServeArgs) 
     for c in children {
         let _ = c.join();
     }
-    if let Some(settings) = terminal {
-        // SAFETY: settings read from the same descriptor by tcgetattr.
-        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &settings) };
+    if let Some(terminal) = terminal {
+        terminal.restore();
     }
     match (INTERRUPTED.load(Ordering::Relaxed), running) {
         (true, _) => say!("interrupted, so memlive serve stopped"),

@@ -36,7 +36,8 @@
 //!
 //! A program that memlive ends cannot give the terminal back as it was. A shell takes
 //! care of that for a program that a signal ended, but not for one that exits, as
-//! memlive does then ([`Foreground::give_back`]).
+//! memlive does then ([`Foreground::give_back`]). `memlive serve` does the same
+//! ([`Terminal`]).
 
 use std::fs::File;
 use std::io::IsTerminal;
@@ -211,14 +212,14 @@ impl Foreground {
 }
 
 /// The terminal that memlive was started in.
-struct Terminal {
+pub(super) struct Terminal {
     file: File,
     /// Its settings before the program ran, if it was memlive's then.
     before: Option<libc::termios>,
 }
 
 impl Terminal {
-    fn ours() -> Option<Terminal> {
+    pub(super) fn ours() -> Option<Terminal> {
         let file = File::options().read(true).write(true).custom_flags(libc::O_NOCTTY).open("/dev/tty").ok()?;
         let mut terminal = Terminal { file, before: None };
         terminal.before = terminal.settings();
@@ -248,7 +249,7 @@ impl Terminal {
 
     /// Gives it back its settings. An interactive shell takes the terminal for a
     /// group of its own, and nobody has it when that shell is gone.
-    fn restore(&self) {
+    pub(super) fn restore(&self) {
         let Some(before) = &self.before else { return };
         // SAFETY: plain system calls with valid arguments.
         unsafe {
