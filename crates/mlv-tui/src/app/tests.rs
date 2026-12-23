@@ -443,6 +443,37 @@ fn goto_prefers_a_mapping_s_own_name_to_that_of_its_directory() {
     assert_eq!(goes_to("visitor"), kit, "no function has this name");
 }
 
+/// Until it is moved, the cursor stands on the first mapping, so that the
+/// inspector has something to describe. A larger terminal has smaller cells: the
+/// one at the start of the larger cell may hold nothing.
+#[test]
+fn the_cursor_stays_on_the_first_mapping_until_it_is_moved() {
+    let start = 0x5555_5555_4000;
+    let mut app = app_with(&[(start, start + (1 << 30), "")]);
+    let holds_the_first = |app: &App| {
+        let cell = app.grid.cursor.unwrap();
+        (cell..cell + app.grid.bytes_per_cell).contains(&start)
+    };
+    let fit = |app: &mut App, columns: u64, rows: u64| {
+        app.prepare_grid(columns, rows);
+        app.grid.bytes_per_cell
+    };
+    let (large, small) = (fit(&mut app, 16, 4), fit(&mut app, 128, 40));
+    assert!(large > small && start % large > small, "{large:#x} {small:#x}");
+    assert!(holds_the_first(&app), "{:#x?}", app.grid.cursor);
+    // A mapping that comes to lie before it is the first from then on.
+    let before = Vma { start: start - (4 << 20), end: start - (3 << 20), ..app.view().vma_at(start).unwrap().clone() };
+    app.apply_live(Event::new(1, Source::ProcPoll, Body::map(before.clone())));
+    fit(&mut app, 128, 40);
+    assert!((before.start..before.end).contains(&(app.grid.cursor.unwrap() + small - 1)), "{:#x?}", app.grid.cursor);
+    // Moved, it keeps its place.
+    app.handle_key(key(KeyCode::Right));
+    let moved = app.grid.cursor;
+    app.apply_live(Event::new(2, Source::ProcPoll, Body::unmap(before.start, before.len())));
+    fit(&mut app, 128, 40);
+    assert_eq!(app.grid.cursor, moved);
+}
+
 #[test]
 fn zooming_in_after_goto_closes_in_on_the_address() {
     let mut app = app_with(&[(0x100000, 0x200000, "")]);

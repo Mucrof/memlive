@@ -224,6 +224,9 @@ pub struct GridState {
     pub fit: bool,
     /// Cell-aligned address under the cursor; `None` until data arrives.
     pub cursor: Option<u64>,
+    /// Where memlive put the cursor itself, on the first mapping. While the
+    /// cursor is there, the user has not moved it.
+    placed: Option<u64>,
     /// The exact address the cursor was sent to (`g`, Enter in a list):
     /// while the cursor is on its cell, zooming in goes towards it rather
     /// than to the cell's start.
@@ -272,6 +275,7 @@ impl Default for GridState {
             bytes_per_cell: 16 * 1024,
             fit: true,
             cursor: None,
+            placed: None,
             aim: None,
             top_line: 0,
             top_addr: None,
@@ -546,27 +550,34 @@ impl App {
     }
 
     /// Called by the renderer with the space it has, before drawing the grid.
-    /// Re-fits the overview if needed, places the cursor once data exists,
-    /// scrolls so that the cursor stays visible and tells the residency
-    /// scanner what is on screen. Returns the layout to draw.
+    /// Re-fits the overview if needed, places the cursor once data exists (see
+    /// [`App::place_cursor`]), scrolls so that the cursor stays visible and tells
+    /// the residency scanner what is on screen. Returns the layout to draw.
     pub fn prepare_grid(&mut self, columns: u64, term_rows: u64) -> Rc<Layout> {
         self.grid.columns = columns.max(1);
         self.grid.term_rows = term_rows.max(1);
         if self.grid.fit {
             self.grid.bytes_per_cell = self.overview_granularity();
         }
-        if self.grid.cursor.is_none() {
-            self.grid.cursor = self.view().first_vma().map(|v| v.start);
-        }
-        if let Some(c) = self.grid.cursor {
-            self.grid.cursor = Some(self.geometry().cell_base(c));
-        }
+        self.place_cursor();
         let layout = self.layout();
         self.scroll_to_cursor(&layout);
         if self.hex.is_none() {
             self.publish_focus(&layout);
         }
         layout
+    }
+
+    /// Keeps the cursor at the start of a cell. Until the user moves it, or
+    /// chooses something in its cell, that is the cell in which the first mapping
+    /// begins. Cells get smaller as the overview is fitted again, and the one at
+    /// the start of a larger cell may lie before every mapping.
+    fn place_cursor(&mut self) {
+        let chosen = self.picked.is_some() || self.selection.is_some() || self.hex.is_some();
+        let unmoved = self.grid.cursor == self.grid.placed && !chosen;
+        let first = self.view().first_vma().map(|v| v.start).filter(|_| unmoved);
+        self.grid.cursor = first.or(self.grid.cursor).map(|at| self.geometry().cell_base(at));
+        self.grid.placed = self.grid.cursor.filter(|_| unmoved);
     }
 
     /// Tells the residency scanner which address range is on screen, and
