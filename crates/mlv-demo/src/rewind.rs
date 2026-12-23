@@ -1,8 +1,7 @@
 //! A memory spike that is over, and how to go back to it.
 
-use mlv_tui::app::Tab;
-use mlv_tui::history::Mode;
-use mlv_tui::tour::{Ends, Scenario, Step, View};
+use mlv_tui::app::{App, Tab};
+use mlv_tui::tour::{Ends, Scenario, Step, Thing, View, latest_mark};
 
 pub const SCENARIO: Scenario = Scenario {
     name: "rewind",
@@ -25,24 +24,24 @@ pub const SCENARIO: Scenario = Scenario {
             hint: "When the report was ready, the program set a mark in the timeline, using MLV_MARK from memlive.h. \
                    Press `\"` to move the cursor to that mark.",
             view: View::Timeline,
-            ends: Ends::Done(|app| app.time_view.as_ref().is_some_and(|v| v.cursor.is_some())),
+            ends: Ends::Until(|app| Thing::Mark.has_cursor(app, None)),
         },
         Step {
             hint: "memlive records everything as it happens. Press `Enter` to go back to the moment under the \
                    cursor. Every tab will show the program as it was then.",
-            view: View::Timeline,
-            ends: Ends::Done(|app| matches!(app.mode, Mode::History { .. })),
+            view: View::On(&View::Timeline, Thing::Mark),
+            ends: Ends::Done(mark_is_shown),
         },
         Step {
             hint: "What was using all that memory? Press `3` to open the Sites tab, which lists the functions that \
                    allocated it.",
-            view: View::Past(None),
+            view: View::On(&View::Past(None), Thing::Mark),
             ends: Ends::Done(|app| app.tab == Tab::Sites && app.time_view.is_none()),
         },
         Step {
             hint: "make_report was using 60 MiB, allocated 1 MiB at a time. Press `,` to step back by one event. The \
                    message above will say what that event was.",
-            view: View::Past(Some(Tab::Sites)),
+            view: View::On(&View::Past(Some(Tab::Sites)), Thing::Mark),
             ends: Ends::Done(|app| {
                 app.status().is_some_and(|s| s.starts_with("before event ") || s.starts_with("after event "))
             }),
@@ -60,3 +59,8 @@ pub const SCENARIO: Scenario = Scenario {
         },
     ],
 };
+
+/// Whether the moment of the program's mark is shown.
+fn mark_is_shown(app: &App) -> bool {
+    !app.following() && latest_mark(app) == Some(app.playhead())
+}

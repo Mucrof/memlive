@@ -138,7 +138,7 @@ impl Tour {
         f.render_widget(Paragraph::new(title(self.scenario, self.at + 1)), top);
         // What is typed into a prompt is text, these keys too.
         if procs.list[procs.active].app.prompt.is_none() {
-            let waiting = self.at == self.reached && (self.acting || self.waits) && !has_ended(procs);
+            let waiting = self.must_wait(&procs.list[procs.active].app) && !has_ended(procs);
             f.render_widget(Paragraph::new(own_keys(self.at > 0, !waiting).right_aligned()), top);
         }
         let below = Rect {

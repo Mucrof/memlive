@@ -1,6 +1,6 @@
 //! malloc's mmap threshold: where a large block goes.
 
-use mlv_tui::app::{SortKey, Tab};
+use mlv_tui::app::{App, SortKey, Tab};
 use mlv_tui::tour::{Ends, Scenario, Step, View};
 
 pub const SCENARIO: Scenario = Scenario {
@@ -41,7 +41,7 @@ pub const SCENARIO: Scenario = Scenario {
             hint: "malloc keeps records of its memory. Press `W` and memlive reads them, which stops the program for \
                    a moment.",
             view: View::Tab(Tab::Malloc),
-            ends: Ends::Done(|app| app.view().heap().malloc.is_some()),
+            ends: Ends::Done(threshold_is_raised),
         },
         Step {
             hint: "The mmap threshold decides this: only bigger blocks get their own mapping. Freeing the photo \
@@ -51,3 +51,10 @@ pub const SCENARIO: Scenario = Scenario {
         },
     ],
 };
+
+/// Whether memlive has read malloc's records since the photo was freed: before
+/// that they have the threshold that every program begins with.
+fn threshold_is_raised(app: &App) -> bool {
+    let params = app.view().heap().malloc.as_ref().and_then(|m| m.params);
+    params.is_some_and(|p| p.mmap_threshold > 128 << 10)
+}

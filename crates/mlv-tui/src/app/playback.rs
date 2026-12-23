@@ -563,7 +563,7 @@ impl App {
 
     /// A click on the mark at `t` shows its moment, paused, or takes the
     /// full-screen timeline's cursor there.
-    pub(super) fn point_at_mark(&mut self, t: u64) {
+    pub(crate) fn point_at_mark(&mut self, t: u64) {
         let Some((t, what)) = self.timeline.next_mark(t.saturating_sub(1)) else { return };
         if self.time_view.is_some() {
             self.show_mark_in_time_view(t, &what);

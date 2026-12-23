@@ -318,7 +318,7 @@ fn lead_through(scenario: &Scenario, size: (u16, u16), by: By) {
             let (_, band) = parts(screen);
             band.contains(&place) && band.contains(&hint)
         });
-        if by == By::GoingOn && matches!(step.ends, Ends::Read | Ends::Shown(_)) {
+        if by == By::GoingOn && matches!(step.ends, Ends::Read | Ends::Shown(..)) {
             // Who is in a hurry does not read it: what the hints after it need
             // is for the tour to wait for.
             memlive.press(&NEXT.to_string());
@@ -342,7 +342,7 @@ fn lead_through(scenario: &Scenario, size: (u16, u16), by: By) {
         let named = keys(step.hint).count();
         match step.ends {
             _ if by == By::GoingOn => memlive.go_on(by),
-            Ends::Read | Ends::Shown(_) | Ends::Act => memlive.go_on(by),
+            Ends::Read | Ends::Shown(..) | Ends::Act => memlive.go_on(by),
             Ends::Done(_) => (0..named).for_each(|nth| memlive.take(by, step.hint, nth)),
             // Once more than it takes would undo it: the screen is given the
             // time to show what a press did.
@@ -501,6 +501,87 @@ fn the_way_back_leads_to_where_a_hint_is_true() {
     memlive.leave();
 }
 
+/// Brings a scenario to `step` by the tour's own key, as someone in a hurry
+/// does.
+fn go_to_step(memlive: &mut Session, step: usize) {
+    for at in 1..step {
+        // The key does nothing while the program starts, nor during an act.
+        memlive.until(&format!("step {at}, ready to go on"), |screen| {
+            let (_, band) = parts(screen);
+            band.contains(&format!("· {at} of")) && band.contains("; next")
+        });
+        memlive.press(&NEXT.to_string());
+    }
+    memlive.until_text(&format!("· {step} of"));
+}
+
+/// The list of sites is the user's to sort: the leak is found in any order, and
+/// what the tour waits for stands in the hint's place. The key of the step after
+/// that acts on the row under the cursor, so that the tour first goes to the row
+/// that the step is about.
+#[test]
+fn a_leak_is_found_in_any_order_of_the_list() {
+    if !can_run() {
+        return;
+    }
+    let runtime = Dir::new("sorted");
+    let mut memlive = Session::start(&["leak"], SMALL, &runtime.0);
+    go_to_step(&mut memlive, 4);
+    memlive.until_text("by growth rate");
+    memlive.press("s");
+    memlive.until_text("by live bytes");
+    memlive.press(&NEXT.to_string());
+    memlive.until_text("Please wait until ↗ appears next to start_session.");
+    memlive.until_text("· 5 of");
+    memlive.until_text("This step is about start_session. Press ; to go back to it.");
+    memlive.press(&NEXT.to_string());
+    memlive.until_text("With the cursor on start_session");
+    memlive.press(&NEXT.to_string());
+    memlive.until_text("· 6 of");
+    memlive.until_text("← serve_visitor");
+    memlive.press("q");
+    memlive.leave();
+}
+
+/// A step ends once its keys have acted on what its hint speaks of, not on what
+/// the user has gone to instead. From there the tour leads back.
+#[test]
+fn who_looks_around_is_led_back_to_what_a_step_is_about() {
+    if !can_run() {
+        return;
+    }
+    let cases: [(&str, usize, &[&str], &str); 6] = [
+        ("map", 4, &["j"], "the new 512 MiB"),
+        ("map", 5, &["g", "[heap]", "Enter"], "the new 512 MiB"),
+        ("rewind", 4, &["h"], "the mark that the program set"),
+        ("use-after-free", 5, &["j", "j", "j", "j"], "the block that log_in allocated"),
+        ("fragmentation", 5, &["g", "[stack]", "Enter"], "the heap"),
+        ("fork", 2, &["g", "[stack]", "Enter"], "the price list"),
+    ];
+    for (name, step, astray, about) in cases {
+        let scenario = mlv_demo::scenario(name).expect("a scenario");
+        let hint = scenario.steps[step - 1].hint.replace('`', "");
+        let runtime = Dir::new(&format!("astray-{name}-{step}"));
+        let mut memlive = Session::start(&[name], SMALL, &runtime.0);
+        go_to_step(&mut memlive, step);
+        let shown = |memlive: &mut Session, hint: &str| {
+            memlive.until(&format!("{name}, step {step}: {hint}"), |screen| {
+                let (_, band) = parts(screen);
+                band.contains(&format!("· {step} of")) && band.contains(hint)
+            });
+        };
+        shown(&mut memlive, &hint);
+        astray.iter().for_each(|key| memlive.press(key));
+        shown(&mut memlive, &format!("This step is about {about}. Press ; to go back to it."));
+        memlive.press(&NEXT.to_string());
+        shown(&mut memlive, &hint);
+        memlive.press(&NEXT.to_string());
+        memlive.until_text(&format!("· {} of", step + 1));
+        memlive.press("q");
+        memlive.leave();
+    }
+}
+
 /// A search that finds nothing, as one that was mistyped does, leaves the tour
 /// where it is: the hint after it speaks of what was to be found.
 #[test]
@@ -531,14 +612,7 @@ fn the_pages_without_a_letter_went_back() {
     }
     let runtime = Dir::new("trim");
     let mut memlive = Session::start(&["fragmentation"], SMALL, &runtime.0);
-    for step in 1..7 {
-        // The key does nothing while the program starts, nor during an act.
-        memlive.until(&format!("step {step}, ready to go on"), |screen| {
-            let (_, band) = parts(screen);
-            band.contains(&format!("· {step} of 7")) && band.contains("; next")
-        });
-        memlive.press(&NEXT.to_string());
-    }
+    go_to_step(&mut memlive, 7);
     memlive.until_text("malloc_trim gave back 9 MiB");
     // The line under the map that says what the cursor's cell looks like.
     let looks = |screen: &Screen, as_: &str| {

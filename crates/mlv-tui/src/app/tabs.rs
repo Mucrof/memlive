@@ -330,7 +330,7 @@ impl App {
     }
 
     /// Selects the line of the site `name`, or the first one where it has none.
-    pub(super) fn select_site(&mut self, name: &str) {
+    pub(crate) fn select_site(&mut self, name: &str) {
         let at = self.sites_lines().iter().position(|l| matches!(l, SitesLine::Site(row) if row.name == name));
         self.sites.selected = at.unwrap_or(0);
         self.sites.chosen = Chosen::default();

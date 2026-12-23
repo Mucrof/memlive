@@ -7,6 +7,7 @@ use mlv_core::units::counted;
 use crate::app::keys::does_nothing;
 use crate::app::{App, BiographyView, HEX_ROW_BYTES, Tab};
 use crate::heapview::{self, SitesLine, short_name};
+use crate::lists::List;
 use crate::ui::{in_order, start_of};
 
 impl App {
@@ -19,6 +20,25 @@ impl App {
         };
         self.set_status(why);
         None
+    }
+
+    /// Whether these keys would act on memory of `[start, end)`.
+    pub(crate) fn is_at(&self, start: u64, end: u64) -> bool {
+        self.place('p').is_ok_and(|(s, e)| s < end && start < e)
+    }
+
+    /// Has the tab shown stand at `[start, end)`, so that these keys act on it.
+    pub(crate) fn go_to_place(&mut self, start: u64, end: u64) {
+        match self.tab {
+            Tab::Mappings => {
+                let row = self.sorted_mappings().iter().position(|v| v.start < end && start < v.end);
+                if let Some(row) = row {
+                    self.choose_row(List::Mappings, row);
+                }
+            }
+            Tab::Events => self.open_biography_of(start, end),
+            _ => self.jump_to(start),
+        }
     }
 
     fn place(&self, key: char) -> Result<(u64, u64), String> {

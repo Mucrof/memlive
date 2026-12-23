@@ -865,12 +865,21 @@ impl App {
         ));
     }
 
+    /// The mapping under the cursor, or when its cell starts before one, the
+    /// first mapping in the cell: the one the inspector describes.
+    fn mapping_in_cell(&self) -> Option<&Vma> {
+        let (start, end) = self.cursor_cell()?;
+        self.view().vma_at(start).or_else(|| self.view().overlapping(start, end).next())
+    }
+
+    /// Whether the mapping under the cursor fills the map, as `Z` makes it.
+    pub fn is_fitted(&self) -> bool {
+        let fitting = |v: &Vma| self.fit_granularity(&[span_of(v)], MIN_BYTES_PER_CELL);
+        !self.grid.fit && self.mapping_in_cell().is_some_and(|v| self.grid.bytes_per_cell == fitting(v))
+    }
+
     pub(super) fn fit_vma(&mut self) {
-        // The mapping under the cursor, or when its cell starts before one,
-        // the first mapping in the cell: the one the inspector describes.
-        let cell = self.grid.cursor.map(|c| (c, c.saturating_add(self.grid.bytes_per_cell)));
-        let vma = cell.and_then(|(c, end)| self.view().vma_at(c).or_else(|| self.view().overlapping(c, end).next()));
-        let Some(vma) = vma.cloned() else {
+        let Some(vma) = self.mapping_in_cell().cloned() else {
             self.set_status("there is no mapping under the cursor");
             return;
         };

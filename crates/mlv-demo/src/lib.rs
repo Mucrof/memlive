@@ -6,6 +6,7 @@
 //! a file here, with its steps, and one there, with its acts.
 
 use mlv_tui::App;
+use mlv_tui::heapview::site_name;
 use mlv_tui::tour::Scenario;
 
 mod arenas;
@@ -40,6 +41,14 @@ pub fn scenario(name: &str) -> Option<&'static Scenario> {
     SCENARIOS.iter().find(|s| s.name == name)
 }
 
+/// The first block that `function` has allocated, `[start, end)`.
+fn block_of(app: &App, function: &str) -> Option<(u64, u64)> {
+    let heap = app.view().heap();
+    let mut blocks = heap.allocations();
+    let (start, block) = blocks.find(|(_, block)| site_name(heap, block.stack).starts_with(function))?;
+    Some((start, start + block.size.max(1)))
+}
+
 /// Whether a search (`/`) has found `n` matches and gone to one of them. One
 /// that was mistyped finds none, and the hint after it would not be true.
 fn is_at_match(app: &App, n: usize) -> bool {
@@ -65,6 +74,9 @@ mod tests {
             assert!(title_fits(s), "too long: {}", s.title);
             for step in s.steps {
                 assert!(fits(step.hint), "{}: too long: {}", s.name, step.hint);
+                if let Ends::Shown(_, waits_for) = step.ends {
+                    assert!(fits(waits_for), "{}: too long: {waits_for}", s.name);
+                }
                 let named: Vec<_> = keys(step.hint).collect();
                 let goes_on = named == [NEXT.to_string()];
                 let only_goes_on = !matches!(step.ends, Ends::Done(_) | Ends::Until(_));

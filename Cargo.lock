@@ -1229,6 +1229,7 @@ name = "mlv-demo"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "mlv-core",
  "mlv-testkit",
  "mlv-tui",
 ]

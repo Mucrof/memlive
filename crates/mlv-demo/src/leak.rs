@@ -1,8 +1,11 @@
 //! A leak, found by the function that allocates it.
 
-use mlv_tui::app::{App, FindingsKind, FindingsState, Tab};
-use mlv_tui::heapview::{SiteSort, SitesLine};
-use mlv_tui::tour::{Ends, Scenario, Step, View};
+use mlv_tui::app::{App, FindingsKind, FindingsState, Found, Tab};
+use mlv_tui::heapview::SiteSort;
+use mlv_tui::tour::{Ends, Scenario, Step, Thing, View};
+
+/// The one that leaks.
+const START_SESSION: &str = "start_session";
 
 pub const SCENARIO: Scenario = Scenario {
     name: "leak",
@@ -31,12 +34,16 @@ pub const SCENARIO: Scenario = Scenario {
             hint: "Within ten seconds, ↗ appears next to start_session: its memory keeps growing. load_catalog has \
                    much more, but it doesn't grow. Press `;` to continue.",
             view: View::Tab(Tab::Sites),
-            ends: Ends::Shown(leak_is_marked),
+            ends: Ends::Shown(
+                leak_is_marked,
+                "Please wait until ↗ appears next to start_session. memlive watches the memory of a function for ten \
+                 seconds before it says that it keeps growing.",
+            ),
         },
         Step {
             hint: "With the cursor on start_session, press `l` to see what calls it: serve_visitor, once for every \
                    visitor.",
-            view: View::Tab(Tab::Sites),
+            view: View::On(&View::Tab(Tab::Sites), Thing::Site(START_SESSION)),
             ends: Ends::Done(|app| app.sites.open.as_deref().is_some_and(is_the_leak)),
         },
         Step {
@@ -56,16 +63,19 @@ pub const SCENARIO: Scenario = Scenario {
 
 /// Whether `site` is the one that leaks, told apart by line (`L`) or not.
 fn is_the_leak(site: &str) -> bool {
-    site.starts_with("start_session")
+    site.starts_with(START_SESSION)
 }
 
-/// Whether the Sites tab lists it first, as the one that only grows.
+/// Whether the Sites tab marks it as one that only grows, wherever it is in the
+/// list.
 fn leak_is_marked(app: &App) -> bool {
-    let lines = app.sites_lines();
-    let Some(SitesLine::Site(first)) = lines.first() else { return false };
-    is_the_leak(&first.name) && first.trend.is_some_and(|t| t.only_grows)
+    app.timeline.site_trends(app.playhead()).iter().any(|(site, trend)| is_the_leak(site) && trend.only_grows)
 }
 
+/// Whether a scan found leaks: one from before the visitors came has none.
 fn leaks_found(app: &App) -> bool {
-    app.findings.as_ref().is_some_and(|f| f.what == FindingsKind::Leaks && matches!(f.state, FindingsState::Done(_)))
+    app.findings.as_ref().is_some_and(|f| {
+        f.what == FindingsKind::Leaks
+            && matches!(&f.state, FindingsState::Done(Found::Leaks(found)) if !found.unreachable.is_empty())
+    })
 }

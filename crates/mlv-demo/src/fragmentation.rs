@@ -2,7 +2,11 @@
 
 use mlv_tui::app::Tab;
 use mlv_tui::palette::ColorMode;
-use mlv_tui::tour::{Ends, Scenario, Step, View};
+use mlv_tui::tour::{Ends, Scenario, Step, Thing, View};
+
+const HEAP: Thing = Thing::Memory("the heap", |app| {
+    app.view().vmas().find(|v| v.name.as_deref() == Some("[heap]")).map(|v| (v.start, v.end))
+});
 
 pub const SCENARIO: Scenario = Scenario {
     name: "fragmentation",
@@ -30,18 +34,18 @@ pub const SCENARIO: Scenario = Scenario {
         Step {
             hint: "Press `=`, type `128` and press `Enter` to make each cell 128 bytes. 32 cells are then one page, \
                    the smallest piece a program can give back.",
-            view: View::Map,
+            view: View::On(&View::Map, HEAP),
             ends: Ends::Done(|app| app.grid.bytes_per_cell == 128),
         },
         Step {
             hint: "Press `c` until the map is colored by page state.",
-            view: View::Map,
+            view: View::On(&View::Map, HEAP),
             ends: Ends::Until(|app| app.color_mode == ColorMode::Pages),
         },
         Step {
             hint: "The few full cells are the letters that are left. The dots around them are free memory, still in \
                    RAM. Press `;` and the program will call malloc_trim.",
-            view: View::Map,
+            view: View::On(&View::Map, HEAP),
             ends: Ends::Act,
         },
         Step {

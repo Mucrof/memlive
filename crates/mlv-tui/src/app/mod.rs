@@ -1205,14 +1205,20 @@ impl App {
         self.chrome_at.set(None);
     }
 
+    /// Whether memlive looks for something that will show in the Events tab:
+    /// pointers, or the history of a block.
+    pub(crate) fn is_looking(&self) -> bool {
+        matches!(&self.findings, Some(f) if matches!(f.state, FindingsState::Working(_)))
+            || matches!(&self.biography, Some(b) if matches!(b.state, BiographyState::Reading { .. }))
+    }
+
     /// When the loop must come back for this session's tick, though nothing
     /// may wake it: while playing, while work done beside the interface is
     /// under way, while something waits to be sent, and when the next wrong
     /// free settles (see [`heapview::ERROR_SETTLE_NS`]).
     pub fn tick_at(&self, now: Instant) -> Option<Instant> {
         let playing = matches!(self.mode, Mode::History { playing: true, .. });
-        let reading = matches!(&self.findings, Some(f) if matches!(f.state, FindingsState::Working(_)))
-            || matches!(&self.biography, Some(b) if matches!(b.state, BiographyState::Reading { .. }))
+        let reading = self.is_looking()
             || self.samples.is_some()
             || self.judging.is_some()
             || self.is_searching()

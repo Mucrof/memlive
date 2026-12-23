@@ -13,7 +13,7 @@ use mlv_core::vma::classify;
 use mlv_core::{Body, Event, ExitInfo, Message, Perms, Source, Vma};
 use mlv_tui::app::Tab;
 use mlv_tui::heapview::SiteSort;
-use mlv_tui::tour::{BACK, Ends, NEXT, Scenario, Step, Tour, View, keys, presses};
+use mlv_tui::tour::{BACK, Ends, NEXT, Scenario, Step, Thing, Tour, View, keys, presses};
 use mlv_tui::{App, Processes, TargetSummary};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -57,9 +57,31 @@ static IN_A_WHILE: Scenario = Scenario {
         Step {
             hint: "Soon there is a block.",
             view: View::Any,
-            ends: Ends::Shown(|app| app.view().heap().total().live_count > 0),
+            ends: Ends::Shown(|app| app.view().heap().total().live_count > 0, "The program has to allocate a block."),
         },
         Step { hint: "There it is. Press `q` to finish.", view: View::Any, ends: Ends::Done(|app| app.quit) },
+    ],
+};
+
+/// The one block of 64 bytes.
+const BLOCK: Thing = Thing::Memory("the block", |app| {
+    app.view().heap().allocations().find(|(_, block)| block.size == 64).map(|(start, _)| (start, start + 64))
+});
+
+/// Steps about one thing each, which the cursor can leave.
+static ABOUT_A_THING: Scenario = Scenario {
+    name: "thing",
+    title: "One thing",
+    follows_forks: false,
+    steps: &[
+        Step { hint: "This block is in use.", view: View::On(&View::Map, BLOCK), ends: Ends::Act },
+        Step { hint: "Now it is free.", view: View::On(&View::Map, BLOCK), ends: Ends::Read },
+        Step {
+            hint: "Press `l` to see what calls grow.",
+            view: View::On(&View::Tab(Tab::Sites), Thing::Site("grow")),
+            ends: Ends::Done(|app| app.sites.open.as_deref() == Some("grow")),
+        },
+        Step { hint: "That was all. Press `q` to finish.", view: View::Any, ends: Ends::Done(|app| app.quit) },
     ],
 };
 
@@ -296,7 +318,7 @@ fn a_step_waits_for_what_its_hint_says_will_show() {
     tour.acts();
     tour.expect(&["1 of 2", "; next", "Soon there is a block."]);
     tour.press(NEXT);
-    tour.expect(&["1 of 2", "wait…", "Soon there is a block."]);
+    tour.expect(&["1 of 2", "wait…", "The program has to allocate a block."]);
     assert!(tour.procs.tick_at(Instant::now()).is_some(), "it looks again, though nothing else may happen");
     tour.tells(block(0x10));
     tour.expect(&["2 of 2", "There it is."]);
@@ -307,6 +329,69 @@ fn a_step_waits_for_what_its_hint_says_will_show() {
     tour.expect(&["1 of 2", "; next", "Soon there is a block."]);
     tour.press(NEXT);
     tour.expect(&["2 of 2", "There it is."]);
+}
+
+/// The keys of a step act on what is under the cursor. When that has left what
+/// the hint speaks of, or a list was sorted anew under it, the tour says so and
+/// leads back, before it presses a key of the hint for the user.
+#[test]
+fn the_cursor_is_led_back_to_what_a_step_is_about() {
+    let about_the_block = "This step is about the block. Press ; to go back to it.";
+    let mut tour = Played::of(&ABOUT_A_THING);
+    tour.tells(mapping());
+    for (id, name) in [(1, "load"), (2, "grow")] {
+        tour.tells(Body::Stack { id, frames: vec![0x1000 * u64::from(id)], cut: false });
+        tour.tells(Body::StackNames { id, names: vec![name.into()] });
+    }
+    tour.tells(Body::Alloc { addr: 0x11000, size: 4096, stack: 1 });
+    tour.tells(Body::Alloc { addr: 0x18000, size: 64, stack: 2 });
+    tour.tells(Body::Alloc { addr: 0x19000, size: 32, stack: 2 });
+    tour.acts();
+    // The cursor begins at the start of the mapping.
+    tour.expect(&["1 of 4", about_the_block]);
+    tour.press(NEXT);
+    tour.expect(&["1 of 4", "This block is in use."]);
+    assert_eq!((tour.procs.shown().grid.cursor, tour.asked.get()), (Some(0x18000), 0));
+    tour.press(NEXT);
+    assert_eq!(tour.asked.get(), 1);
+
+    // A block that is gone is where it was.
+    tour.tells(Body::Free { addr: 0x18000, size: None, stack: 0 });
+    tour.acts();
+    tour.expect(&["2 of 4", "Now it is free."]);
+    tour.press('l');
+    tour.expect(&["2 of 4", about_the_block]);
+    tour.press(NEXT);
+    tour.expect(&["2 of 4", "Now it is free."]);
+    tour.press(NEXT);
+
+    tour.expect(&["3 of 4", "This step continues in the Sites tab. Press 3 to go there."]);
+    tour.press(NEXT);
+    // `load` has more, and is first.
+    tour.expect(&["3 of 4", "This step is about grow. Press ; to go back to it."]);
+    tour.press('l');
+    tour.expect(&["3 of 4", "This step is about grow."]);
+    tour.press(NEXT);
+    tour.expect(&["3 of 4", "Press l to see what calls grow."]);
+    tour.press(NEXT);
+    tour.expect(&["4 of 4"]);
+}
+
+/// An act takes a moment. When one takes longer, the tour says that the program
+/// is still at it, so that nobody looks for something to press.
+#[test]
+fn an_act_that_takes_long_is_said_to() {
+    let mut tour = Played::new();
+    tour.acts();
+    tour.press('3');
+    tour.press(NEXT);
+    tour.expect(&["2 of 4", "wait…", "Now the program does something."]);
+    std::thread::sleep(Duration::from_millis(3100));
+    assert!(tour.procs.tick_at(Instant::now()).is_some(), "it looks again, though nothing else may happen");
+    tour.procs.tick(Duration::from_millis(50));
+    tour.expect(&["2 of 4", "wait…", "The program is still busy with this."]);
+    tour.acts();
+    tour.expect(&["3 of 4", "Press s until the list is sorted by growth."]);
 }
 
 /// The program's end, which the tour did not ask for, is told.
