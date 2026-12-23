@@ -1426,6 +1426,16 @@ impl Model {
         &self.execs
     }
 
+    /// The program that the process runs, and since when, if memlive does not
+    /// trace its allocations: one that it executed, and that the agent is not in.
+    /// The figures of the heap are then those of the program before. With eBPF,
+    /// tracing starts anew at the very time of an exec.
+    pub fn untraced_program(&self) -> Option<&(u64, Arc<str>)> {
+        let since = self.heap.since_ns?;
+        let by_ebpf = self.execs.iter().any(|(at, _)| *at == since);
+        self.execs.last().filter(|(at, _)| *at > since && !by_ebpf && !self.vmas().any(Vma::is_the_agents))
+    }
+
     /// The descriptions of the memory contents captured up to this
     /// moment, with when, oldest first. They hold no bytes: a recording's
     /// player reads those (`Player::capture`).
