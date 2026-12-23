@@ -403,7 +403,7 @@ pub(super) fn look_reasons(app: &App, look: &Look) -> [Option<String>; 3] {
         let of = match (fill.of, &app.solo) {
             (FillOf::Mapped, _) => "mapped".to_string(),
             (FillOf::LiveBlocks, _) => "in live blocks".to_string(),
-            (FillOf::Solo, Some(solo)) => format!("in blocks of {}", legend::solo_name(solo)),
+            (FillOf::Solo, Some(solo)) => format!("in {}", legend::solo_blocks(solo)),
             (FillOf::Solo, None) => "in the chosen blocks".to_string(),
         };
         format!("{} {of}", fill.level.phrase())

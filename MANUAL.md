@@ -843,6 +843,8 @@ keeps alive only it  blocks   held by
   Those that the program lost come first, with the memory that leaked with each. After them
   come the blocks that leaked with another block, because only leaked blocks point to them.
   Esc goes back.
+- **`s`** shows only the blocks of the selected row on the map. Press `s` again on the map to
+  see all blocks.
 - **The inspector** shows what keeps a block alive, and the blocks on the way to it, for every
   block that was there when you pressed `R`:
   `held by sessions at +12.3s → 162.1K rehash → 64B add_session → this block`.

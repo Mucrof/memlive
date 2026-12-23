@@ -418,6 +418,7 @@ impl<'a> Painter<'a> {
         // are: it wins over the block from malloc or the mapping that
         // holds it, and gets a color of its own.
         if app.color_mode == ColorMode::Site
+            && !matches!(app.solo, Some(Solo::Kept(_)))
             && let Some((name, bytes)) = self.pool_in(addr)
         {
             let kept = match &app.solo {
@@ -509,10 +510,10 @@ impl<'a> Painter<'a> {
             && !cell.heap_like
             && let Some(name) = self.mapped_by(addr)
         {
-            if let Some(Solo::Site(solo)) = &self.app.solo
-                && *name != **solo
-            {
-                return Hue::SoloOther;
+            match &self.app.solo {
+                Some(Solo::Site(solo)) if *name != **solo => return Hue::SoloOther,
+                Some(Solo::Kept(_)) => return Hue::SoloOther,
+                _ => {}
             }
             return Hue::Site { slot: self.slot(Family::Site, object_key(&name)), name };
         }

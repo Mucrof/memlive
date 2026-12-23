@@ -13,6 +13,7 @@ use mlv_core::heap::{
 use mlv_core::walk::MallocReport;
 use mlv_core::{Model, Vma};
 
+use crate::app::KeptBlocks;
 use crate::history::Trend;
 use mlv_core::site::SiteRule;
 use mlv_core::stacks::SourceRef;
@@ -22,6 +23,8 @@ use mlv_core::stacks::SourceRef;
 pub enum Solo {
     Site(String),
     Thread(u32),
+    /// What one keeper of memory keeps alive, as a leak scan found it.
+    Kept(Arc<KeptBlocks>),
 }
 
 /// What stands for call stack `stack` where it has no names.
@@ -124,8 +127,9 @@ const NOT_LOOKED_UP: u32 = u32::MAX;
 /// per stack or thread of each group it covers, and blocks are visited
 /// only where it covers a group in part. Those tallies do not hold a
 /// thread's bytes by stack, so a solo of the other kind than the mode (a
-/// thread soloed in the site mode, a site in the thread mode) visits every
-/// block of the cell. An entry or a block costs a few list lookups: its
+/// thread soloed in the site mode, a site in the thread mode), or one that
+/// lists blocks, visits every block of the cell. An entry or a block costs a
+/// few list lookups: its
 /// stack's site by the stack's number, and its holder's bytes by a number
 /// given to each holder as it is first met.
 pub struct Holders<'h> {
@@ -133,6 +137,10 @@ pub struct Holders<'h> {
     by: CountBy,
     /// The solo's site, by its index, or its thread.
     solo: Option<Holder>,
+    /// The blocks that a solo lists, and how many of them come before the block
+    /// asked about last.
+    kept: Option<Arc<KeptBlocks>>,
+    passed: usize,
     /// Each stack's site, as an index into `sites`, by the stack's number
     /// ([`NOT_LOOKED_UP`] if not yet); past [`LISTED_STACKS`], `far_sites`.
     site_of: Vec<u32>,
@@ -159,6 +167,8 @@ impl<'h> Holders<'h> {
             heap,
             by,
             solo: None,
+            kept: None,
+            passed: 0,
             site_of: Vec::new(),
             far_sites: FastMap::default(),
             sites: Vec::new(),
@@ -169,10 +179,12 @@ impl<'h> Holders<'h> {
             met: Vec::new(),
             tied: Vec::new(),
         };
-        h.solo = solo.map(|s| match s {
-            Solo::Site(name) => Holder::Site(h.intern(name.as_str().into(), false)),
-            Solo::Thread(tid) => Holder::Thread(*tid),
-        });
+        match solo {
+            None => {}
+            Some(Solo::Site(name)) => h.solo = Some(Holder::Site(h.intern(name.as_str().into(), false))),
+            Some(Solo::Thread(tid)) => h.solo = Some(Holder::Thread(*tid)),
+            Some(Solo::Kept(kept)) => h.kept = Some(kept.clone()),
+        }
         h
     }
 
@@ -258,9 +270,12 @@ impl<'h> Holders<'h> {
         }
     }
 
-    /// Whether solo mode keeps `al`: a block of the solo's site, or a
-    /// traced block of its thread.
-    fn keeps(&mut self, al: &Allocation) -> bool {
+    /// Whether solo mode keeps `al`, the block at `addr`: a block of the solo's
+    /// site, a traced block of its thread, or one that it lists.
+    fn keeps(&mut self, addr: u64, al: &Allocation) -> bool {
+        if let Some(kept) = &self.kept {
+            return kept.has(addr, al.born_ns, &mut self.passed);
+        }
         match self.solo {
             None => true,
             Some(Holder::Site(i)) => self.site(al.stack) == i,
@@ -275,6 +290,7 @@ impl<'h> Holders<'h> {
     /// the blocks.
     fn tallied(&self) -> Option<HeldBy> {
         match (self.by, self.solo) {
+            _ if self.kept.is_some() => None,
             (CountBy::Site, None | Some(Holder::Site(_))) => Some(HeldBy::Stack),
             (CountBy::Thread, None) => Some(HeldBy::Thread),
             (CountBy::Thread, Some(Holder::Thread(tid))) if tid != 0 => Some(HeldBy::Thread),
@@ -314,8 +330,8 @@ impl<'h> Holders<'h> {
                     self.add(i, bytes);
                 }
             }),
-            None => heap.for_each_part(start, end, |_, al, bytes| {
-                if self.keeps(al) {
+            None => heap.for_each_part(start, end, |a, al, bytes| {
+                if self.keeps(a, al) {
                     let i = self.holder_of(al);
                     self.add(i, bytes);
                 }
@@ -346,8 +362,8 @@ impl<'h> Holders<'h> {
     /// whose first block there comes first.
     fn first_of_tied(&mut self, start: u64, end: u64) -> u32 {
         let heap = self.heap;
-        for (_, al) in heap.overlapping(start, end) {
-            if self.keeps(al) {
+        for (a, al) in heap.overlapping(start, end) {
+            if self.keeps(a, al) {
                 let i = self.holder_of(al);
                 if self.tied.contains(&i) {
                     return i;
@@ -363,7 +379,7 @@ impl<'h> Holders<'h> {
     /// up to that one.
     pub fn first_kept(&mut self, start: u64, end: u64) -> Option<u64> {
         let heap = self.heap;
-        heap.overlapping(start, end).find(|(_, al)| self.keeps(al)).map(|(a, _)| a)
+        heap.overlapping(start, end).find(|(a, al)| self.keeps(*a, al)).map(|(a, _)| a)
     }
 
     /// The block counted with the most bytes in `[start, end)`, the first of
@@ -372,7 +388,7 @@ impl<'h> Holders<'h> {
     pub fn largest(&mut self, start: u64, end: u64) -> Option<(u64, Allocation)> {
         let (heap, mut best, mut most) = (self.heap, None, 0);
         heap.for_each_part(start, end, |a, al, bytes| {
-            if bytes > most && self.keeps(al) {
+            if bytes > most && self.keeps(a, al) {
                 (most, best) = (bytes, Some((a, *al)));
             }
         });

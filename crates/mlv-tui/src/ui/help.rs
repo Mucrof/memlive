@@ -317,8 +317,9 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         ),
         also(
             "\"keeps alive\" is all that the program can reach from a variable, and \"only it\" is the part that \
-             nothing else leads to. Press Enter to go to the variable, or to list the blocks that leaked. After the \
-             scan, the inspector says of each block what keeps it alive.",
+             nothing else leads to. Press Enter to go to the variable, or to list the blocks that leaked. Press s to \
+             show only the blocks of a row on the map. After the scan, the inspector says of each block what keeps it \
+             alive.",
         ),
     ];
     // The program of a core file has ended already.

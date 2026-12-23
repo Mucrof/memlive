@@ -70,7 +70,7 @@ pub use grid::{
 };
 pub use hex::{HEX_ROW_BYTES, HexSource, HexState, hex_top_limit, read_resident};
 pub use jobs::{BiographyNews, BiographyState, BiographyView, FindingsKind, FindingsState, FindingsView, Found};
-pub use keepers::KeptThen;
+pub use keepers::{KeptBlocks, KeptThen};
 pub use keys::BIG_STEP;
 pub use screen::TakenScreen;
 pub use tabs::{EventsTab, HelpTab, InspectorView, MallocTab, MappingsTab, SitesTab, SortKey, ThreadsTab};

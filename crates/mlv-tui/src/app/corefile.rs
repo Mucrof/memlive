@@ -42,7 +42,7 @@ impl App {
             KeyCode::Char('B') => "a core file shows a single moment, so there is no history",
             KeyCode::Char('d') => "a core file shows a single moment, so there is nothing to compare the heap with",
             KeyCode::Char('o') if on_map => "a core file does not say which pages were in RAM, so there are no shades",
-            KeyCode::Char('s') if on_map => {
+            KeyCode::Char('s') if on_map && self.solo.is_none() => {
                 "a core file does not say who allocated a block, so there is no site to \
                                              solo"
             }

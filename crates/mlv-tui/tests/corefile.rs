@@ -1260,6 +1260,8 @@ fn scans_say_what_they_could_not_read() {
     let not_known = "memlive did not search 8 MiB that the core file does not have. ";
     assert!(s.contains("in 2 blocks, 1 leaked") && s.contains("nothing: these blocks leaked"), "{s}");
     assert!(s.contains(&format!("{not_known}If only that memory points to a block, it counts as leaked")), "{s}");
+    // Of too many blocks, a scan only has the sums.
+    done(KeyCode::Char('s'), "the heap has too many blocks for memlive to note what keeps each of them");
     let s = done(KeyCode::Enter, "nothing points to");
     assert!(s.contains("nothing points to 1 of 2 blocks (24B)"), "{s}");
     assert!(s.contains(&format!("{not_known}If only that memory points to a block, the block is in this")), "{s}");

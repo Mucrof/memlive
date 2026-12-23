@@ -1,5 +1,6 @@
 //! What keeps the program's memory alive, as the interface shows it: the list that
-//! `R` opens, where its rows lead, and the way to a block in the inspector.
+//! `R` opens, where its rows lead, the way to a block in the inspector, and the
+//! blocks of one keeper alone on the map.
 //!
 //! The program is a small shop. Its variable `sessions` has a table of 20 nodes,
 //! each with a session, and `latest` points to one of those. A buffer of a request
@@ -346,6 +347,40 @@ fn the_inspector_has_the_way_to_a_block() {
     let changed = format!("→ {:#x}, freed since", node(3));
     assert_eq!(of(&mut app, session(3))[2], changed);
     assert!(of(&mut app, session(4)).is_empty());
+}
+
+/// `s` shows on the map only the blocks that the selected row stands for, of
+/// those that still live.
+#[test]
+fn the_map_shows_what_one_keeps() {
+    let mut app = shop();
+    scanned(&mut app, 120, 40);
+    let free = Body::Free { addr: node(0), size: None, stack: 0 };
+    app.ingest(Message::Events(vec![Event { ts_ns: 12 * S, tid: 1, src: Source::Agent, body: free }]));
+    app.ingest(Message::Events(vec![alloc(12 * S, node(0), 48, 2)]));
+    press(&mut app, "s");
+    let looks = |app: &mut App, block: u64| {
+        app.grid.fit = false;
+        app.grid.bytes_per_cell = 16;
+        app.jump_to(block);
+        let screen = render(app, 120, 50);
+        let row = screen.lines().find_map(|row| row.split_once("looks ")).expect("how the cell looks").1;
+        row.trim_matches(['│', ' ', '█', '▓', '▒', '░']).to_string()
+    };
+    assert_eq!((app.tab, app.status()), (Tab::Map, Some("solo: kept by sessions (s: end)")));
+    let screen = render(&mut app, 120, 50);
+    assert!(screen.contains("solo: kept by sessions (s: end)"), "{screen}");
+    assert!(looks(&mut app, TABLE).ends_with("grow_table"));
+    assert!(looks(&mut app, session(7)).ends_with("make_session"));
+    for other in [node(0), REQUEST, lost(0)] {
+        assert!(looks(&mut app, other).ends_with("other blocks (solo)"), "{other:#x}");
+    }
+    // The blocks that leaked are what nothing keeps.
+    press(&mut app, "5js");
+    assert_eq!(app.status(), Some("solo: kept by nothing (s: end)"));
+    assert!(looks(&mut app, lost(0)).ends_with("audit") && looks(&mut app, TABLE).ends_with("other blocks (solo)"));
+    press(&mut app, "s");
+    assert!(looks(&mut app, TABLE).ends_with("grow_table"));
 }
 
 #[test]

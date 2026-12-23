@@ -36,7 +36,7 @@ fn file(path: &str) -> &str {
 }
 
 /// What a keeper is called.
-fn name(app: &App, keeper: &Keeper) -> String {
+pub(crate) fn name(app: &App, keeper: &Keeper) -> String {
     match keeper {
         Keeper::Variable { name, .. } => name.to_string(),
         Keeper::Data { path } => format!("data of {}", file(path)),

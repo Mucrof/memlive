@@ -452,6 +452,7 @@ impl App {
             let page = self.lists.borrow().room(List::Findings).max(1);
             match key.code {
                 KeyCode::Enter => self.show_finding(),
+                KeyCode::Char('s') if view.kept().is_some() => self.solo_kept(),
                 _ if !is_scroll_key(key) => self.unbound(key),
                 _ => view.selected = list_nav(key, view.selected, view.len(), page),
             }
