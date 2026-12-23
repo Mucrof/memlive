@@ -163,16 +163,22 @@ fn the_program_executed_is_watched_too() {
     let told = |start: u64, end: u64, least: u64| {
         focus.set(start, end);
         let deadline = Instant::now() + Duration::from_secs(20);
-        let enough = |body: &Body| match body {
-            Body::Accesses(r) => (r.start, r.end) == (start, end) && pages(&r.tracked) >= least,
-            _ => false,
-        };
-        loop {
+        let mut most = None;
+        while most.is_none_or(|most| most < least) {
             let left = deadline.saturating_duration_since(Instant::now());
-            match rx.recv_timeout(left) {
-                Ok(Message::Events(batch)) if batch.iter().any(|e| enough(&e.body)) => break,
-                Ok(_) => {}
-                Err(_) => panic!("{least} pages of {start:#x} to {end:#x} were never told about"),
+            let Ok(message) = rx.recv_timeout(left) else {
+                panic!("{least} pages of {start:#x} to {end:#x} were never told about, but {most:?} at most")
+            };
+            let Message::Events(batch) = message else { continue };
+            if let Some(why) = common::said(&batch) {
+                panic!("{why}");
+            }
+            for e in &batch {
+                if let Body::Accesses(r) = &e.body
+                    && (r.start, r.end) == (start, end)
+                {
+                    most = most.max(Some(pages(&r.tracked)));
+                }
             }
         }
     };

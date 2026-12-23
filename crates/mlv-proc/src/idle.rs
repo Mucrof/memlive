@@ -29,6 +29,9 @@
 //!   migration, and reads as not idle without having been used. Such a
 //!   frame is read once more; if it still reads as not idle and is still
 //!   off the lists, its page is left out of the round.
+//! - The last frames of a memory that does not end at a multiple of 64
+//!   frames, as in many virtual machines. The kernel hands out the bitmap in
+//!   whole words of 64 frames, and nothing of a word that the memory ends in.
 //!
 //! A page whose frame changed between two rounds is told about through its
 //! new frame. Either the kernel moved it (migration, compaction), which
@@ -115,9 +118,13 @@ trait Frames {
     /// Reads pagemap entries, one `u64` per page from `first_page`. Fails with
     /// ESRCH once the program has let go of the memory.
     fn entries(&mut self, first_page: u64, out: &mut [u64]) -> io::Result<usize>;
-    /// Reads `out.len()` words of the idle bitmap from word `word`.
+    /// Reads `out.len()` words of the idle bitmap from word `word`, and
+    /// returns how many the kernel gave: none of the word that the memory
+    /// ends in, nor of any after it.
     fn read_bits(&mut self, word: u64, out: &mut [u64]) -> io::Result<usize>;
-    fn write_bits(&mut self, word: u64, bits: &[u64]) -> io::Result<()>;
+    /// Marks the frames of the bits set idle, from word `word`. Returns how
+    /// many words the kernel says that it took, which may be fewer.
+    fn write_bits(&mut self, word: u64, bits: &[u64]) -> io::Result<usize>;
     /// Reads `out.len()` words of /proc/kpageflags from frame `pfn`.
     fn page_flags(&mut self, pfn: u64, out: &mut [u64]) -> io::Result<usize>;
 }
@@ -162,12 +169,18 @@ impl Frames for Files {
         Files::read_words(&self.bitmap, &mut self.buf, word * 8, out)
     }
 
-    fn write_bits(&mut self, word: u64, bits: &[u64]) -> io::Result<()> {
+    fn write_bits(&mut self, word: u64, bits: &[u64]) -> io::Result<usize> {
         self.buf.clear();
         for b in bits {
             self.buf.extend_from_slice(&b.to_le_bytes());
         }
-        self.bitmap.write_all_at(&self.buf, word * 8)
+        loop {
+            match self.bitmap.write_at(&self.buf, word * 8) {
+                Ok(n) => return Ok(n / 8),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     fn page_flags(&mut self, pfn: u64, out: &mut [u64]) -> io::Result<usize> {
@@ -323,24 +336,25 @@ impl IdlePages {
     }
 
     /// Whether each of `frames` (sorted, without repeats), read as `idle`,
-    /// was used since it was marked, or `None` if that cannot be told. A
-    /// frame reads as not idle when its page was used, but also when the
-    /// kernel has it off its LRU lists at that moment: being migrated, or
+    /// was used since it was marked, or `None` if that cannot be told: the
+    /// kernel does not tell about the frame, or did not have it on its LRU
+    /// lists. A frame reads as not idle when its page was used, but also when
+    /// the kernel has it off its LRU lists at that moment: being migrated, or
     /// freed after a migration. So a frame that is not idle is read once
     /// more, which tells the truth if it is back on the lists (a use the
     /// first read found stays found: that read cleared the idle flag). If
     /// it is still not idle, `/proc/kpageflags` says whether it is on the
     /// lists, where not idle means used; off them, it cannot be told.
-    fn confirm(&mut self, frames: &[u64], idle: &[bool]) -> io::Result<Vec<Option<bool>>> {
-        let mut used: Vec<Option<bool>> = idle.iter().map(|&i| i.then_some(false)).collect();
-        let doubtful: Vec<usize> = (0..frames.len()).filter(|&k| !idle[k]).collect();
+    fn confirm(&mut self, frames: &[u64], idle: &[Option<bool>]) -> io::Result<Vec<Option<bool>>> {
+        let mut used: Vec<Option<bool>> = idle.iter().map(|&i| (i == Some(true)).then_some(false)).collect();
+        let doubtful: Vec<usize> = (0..frames.len()).filter(|&k| idle[k] == Some(false)).collect();
         let again = self.read_idle(&doubtful.iter().map(|&k| frames[k]).collect::<Vec<_>>())?;
         let mut still: Vec<usize> = Vec::new();
         for (&k, idle_now) in doubtful.iter().zip(again) {
-            if idle_now {
-                used[k] = Some(false);
-            } else {
-                still.push(k);
+            match idle_now {
+                Some(true) => used[k] = Some(false),
+                Some(false) => still.push(k),
+                None => {}
             }
         }
         // Their flags, read for runs of consecutive frames at once: a page
@@ -369,10 +383,13 @@ impl IdlePages {
         frames.dedup();
         self.mark_idle(&frames)?;
         let idle = self.read_idle(&frames)?;
-        let tracked = |f: u64| frames.binary_search(&f).is_ok_and(|i| idle[i]);
-        for p in now.iter_mut() {
-            if p.pfn != 0 && tracked(p.pfn) {
-                p.track = Some(p.pfn);
+        for p in now.iter_mut().filter(|p| p.pfn != 0) {
+            match idle[frames.binary_search(&p.pfn).expect("marked above")] {
+                Some(true) => p.track = Some(p.pfn),
+                Some(false) => {}
+                // The kernel never tells about this frame. To `watch_rest`
+                // it would look like one that is used all the time.
+                None => p.pfn = 0,
             }
         }
         self.watch_rest(now)
@@ -443,8 +460,10 @@ impl IdlePages {
             }
             if flags[0] & KPF_COMPOUND_HEAD != 0 {
                 self.mark_idle(&[head])?;
-                if self.read_idle(&[head])?[0] {
-                    return Ok(Some(head));
+                match self.read_idle(&[head])?[0] {
+                    Some(true) => return Ok(Some(head)),
+                    Some(false) => {}
+                    None => return Ok(None),
                 }
                 // Used at once, or off the LRU lists for a moment: marked
                 // once more, as in `watch_rest`.
@@ -458,17 +477,18 @@ impl IdlePages {
         Ok(None)
     }
 
-    /// The idle bits of `frames` (sorted, without repeats).
-    fn read_idle(&mut self, frames: &[u64]) -> io::Result<Vec<bool>> {
+    /// The idle bits of `frames` (sorted, without repeats), `None` for a
+    /// frame that the kernel does not tell about: one in the word of the
+    /// bitmap that the memory ends in.
+    fn read_idle(&mut self, frames: &[u64]) -> io::Result<Vec<Option<bool>>> {
         let mut out = Vec::with_capacity(frames.len());
         let mut words = Vec::new();
         for (first, run) in word_runs(frames) {
             words.resize((run.last().expect("a run is not empty") / 64 - first + 1) as usize, 0);
             let got = self.frames.read_bits(first, &mut words)?;
-            // Past the last frame the kernel reads nothing: not idle.
-            words[got..].fill(0);
             for &f in run {
-                out.push(words[(f / 64 - first) as usize] >> (f % 64) & 1 == 1);
+                let word = words[..got].get((f / 64 - first) as usize);
+                out.push(word.map(|w| w >> (f % 64) & 1 == 1));
             }
         }
         Ok(out)
@@ -482,7 +502,15 @@ impl IdlePages {
             for &f in run {
                 words[(f / 64 - first) as usize] |= 1 << (f % 64);
             }
-            self.frames.write_bits(first, &words)?;
+            let mut done = 0;
+            while done < words.len() {
+                match self.frames.write_bits(first + done as u64, &words[done..])? {
+                    // The memory ends in this word. The kernel marks its
+                    // frames, but does not count it as written.
+                    0 => break,
+                    n => done += n,
+                }
+            }
         }
         Ok(())
     }
@@ -697,11 +725,19 @@ mod tests {
         /// Frames off the LRU lists for the next read only (being
         /// migrated, say): they read as not idle, once.
         isolated_once: HashSet<u64>,
+        /// The number of frames, if the memory has an end.
+        end: Option<u64>,
     }
 
     impl Machine {
         fn folio(&self, pfn: u64) -> u64 {
             self.heads.get(&pfn).copied().unwrap_or(pfn)
+        }
+
+        /// How many of `len` words of the bitmap, from word `word`, the
+        /// kernel counts as read or written: those before the memory's end.
+        fn whole(&self, word: u64, len: usize) -> usize {
+            self.end.map_or(len, |end| (end / 64).saturating_sub(word).min(len as u64) as usize)
         }
 
         fn touch(&mut self, addr: u64) {
@@ -740,7 +776,8 @@ mod tests {
 
         fn read_bits(&mut self, word: u64, out: &mut [u64]) -> io::Result<usize> {
             let mut m = self.0.lock().unwrap();
-            for (i, o) in out.iter_mut().enumerate() {
+            let whole = m.whole(word, out.len());
+            for (i, o) in out[..whole].iter_mut().enumerate() {
                 *o = 0;
                 for bit in 0..64 {
                     let pfn = (word + i as u64) * 64 + bit;
@@ -757,10 +794,10 @@ mod tests {
                     }
                 }
             }
-            Ok(out.len())
+            Ok(whole)
         }
 
-        fn write_bits(&mut self, word: u64, bits: &[u64]) -> io::Result<()> {
+        fn write_bits(&mut self, word: u64, bits: &[u64]) -> io::Result<usize> {
             let mut m = self.0.lock().unwrap();
             for (i, b) in bits.iter().enumerate() {
                 for bit in 0..64 {
@@ -771,7 +808,7 @@ mod tests {
                     }
                 }
             }
-            Ok(())
+            Ok(m.whole(word, bits.len()))
         }
 
         fn page_flags(&mut self, pfn: u64, out: &mut [u64]) -> io::Result<usize> {
@@ -912,6 +949,39 @@ mod tests {
         let r = idle.round(&range, 1 << 20).unwrap();
         assert_eq!(r.accessed, vec![], "off the lists for good");
         assert_eq!(r.tracked, vec![(page(0), page(4)), (page(5), page(8)), (page(16), page(20))]);
+    }
+
+    /// Where the memory ends inside a word of the bitmap, the kernel does not
+    /// tell about the last frames, and reports that it wrote nothing of their
+    /// marks. That is no failure, which would end access heat for good, and
+    /// their pages must not pass for used at every round.
+    #[test]
+    fn the_last_frames_of_a_memory_that_ends_inside_a_word_are_left_out() {
+        let machine = Arc::new(Mutex::new(Machine::default()));
+        setup(&mut machine.lock().unwrap());
+        {
+            // The last whole word ends with frame 4991.
+            let mut m = machine.lock().unwrap();
+            m.end = Some(5010);
+            for (i, frame) in [(9, 4990), (10, 5005), (11, 5006), (12, 5007)] {
+                m.tables.insert(page(i) / PAGE_SIZE, (frame, true));
+            }
+            m.heads.insert(5007, 5006);
+        }
+        let mut idle = IdlePages::with(Box::new(Sim(machine.clone())));
+        let range = [(BASE, page(32))];
+        let first = idle.round(&range, 1 << 20).unwrap();
+        assert_eq!((first.present, first.watched), (17, 13), "all but the shared page and the last frames");
+        {
+            let mut m = machine.lock().unwrap();
+            for i in [9, 10, 12] {
+                m.touch(page(i));
+            }
+            m.migrate(page(3), 5008);
+        }
+        let r = idle.round(&range, 1 << 20).unwrap();
+        assert_eq!(r.accessed, vec![(page(9), page(10))], "only what the kernel told");
+        assert_eq!(r.tracked, vec![(page(0), page(3)), (page(4), page(8)), (page(9), page(10)), (page(16), page(20))]);
     }
 
     #[test]
