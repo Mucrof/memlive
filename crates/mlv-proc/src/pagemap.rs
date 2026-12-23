@@ -31,6 +31,25 @@ use std::os::unix::fs::FileExt;
 use anyhow::{Context, Result};
 use mlv_core::pages::{PAGE_SIZE, PageFlags, PageRun};
 
+/// The entry that pagemap has for a page of memlive's own memory, a private
+/// anonymous one just mapped, after `prepare` did something to it. `None` if there
+/// is no page or no entry.
+fn entry_of_own_page(prepare: impl FnOnce(*mut libc::c_void)) -> Option<u64> {
+    let size = PAGE_SIZE as usize;
+    let prot = libc::PROT_READ | libc::PROT_WRITE;
+    // SAFETY: a private anonymous page of memlive's own, unmapped below.
+    let page = unsafe { libc::mmap(std::ptr::null_mut(), size, prot, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
+    if page == libc::MAP_FAILED {
+        return None;
+    }
+    prepare(page);
+    let mut entry = [0u8; 8];
+    let read = File::open("/proc/self/pagemap").and_then(|f| f.read_exact_at(&mut entry, page as u64 / PAGE_SIZE * 8));
+    // SAFETY: the page mapped above, which nothing else uses.
+    unsafe { libc::munmap(page, size) };
+    read.is_ok().then(|| u64::from_le_bytes(entry))
+}
+
 /// Whether the kernel keeps soft-dirty bits, which write heat needs: x86-64
 /// kernels may, arm64 ones do not so far. Asked once, of memlive's own memory:
 /// a page just mapped and written reads soft-dirty in pagemap where the kernel
@@ -38,24 +57,29 @@ use mlv_core::pages::{PAGE_SIZE, PageFlags, PageRun};
 pub fn soft_dirty_supported() -> bool {
     static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SUPPORTED.get_or_init(|| {
-        let size = PAGE_SIZE as usize;
-        let prot = libc::PROT_READ | libc::PROT_WRITE;
-        // SAFETY: a private anonymous page of memlive's own, unmapped below.
-        let page =
-            unsafe { libc::mmap(std::ptr::null_mut(), size, prot, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
-        if page == libc::MAP_FAILED {
-            return false;
-        }
         // SAFETY: the page is mapped, writable and ours.
-        unsafe { std::ptr::write_volatile(page.cast::<u8>(), 1) };
-        let mut entry = [0u8; 8];
-        let read =
-            File::open("/proc/self/pagemap").and_then(|f| f.read_exact_at(&mut entry, page as u64 / PAGE_SIZE * 8));
-        // SAFETY: the page mapped above, which nothing else uses.
-        unsafe { libc::munmap(page, size) };
-        read.is_ok() && u64::from_le_bytes(entry) & (1 << 55) != 0
+        let write = |page: *mut libc::c_void| unsafe { std::ptr::write_volatile(page.cast::<u8>(), 1) };
+        entry_of_own_page(write).is_some_and(|entry| entry & ENTRY_SOFT_DIRTY != 0)
     })
 }
+
+/// Whether the entries of pagemap tell guard pages. Asked once, of memlive's own
+/// memory, one page of which is made a guard page.
+fn entries_tell_guards() -> bool {
+    /// From include/uapi/asm-generic/mman-common.h.
+    const MADV_GUARD_INSTALL: libc::c_int = 102;
+    static TELL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TELL.get_or_init(|| {
+        // SAFETY: the page is mapped and ours. A kernel without guard pages refuses
+        // the advice, and the entry then has no bit set.
+        let guard = |page| _ = unsafe { libc::madvise(page, PAGE_SIZE as usize, MADV_GUARD_INSTALL) };
+        entry_of_own_page(guard).is_some_and(|entry| entry & ENTRY_GUARD != 0)
+    })
+}
+
+/// Bits of an entry of pagemap (Documentation/admin-guide/mm/pagemap.rst).
+const ENTRY_SOFT_DIRTY: u64 = 1 << 55;
+const ENTRY_GUARD: u64 = 1 << 58;
 
 // Values from include/uapi/linux/fs.h.
 const PAGE_IS_FILE: u64 = 1 << 2;
@@ -95,15 +119,16 @@ struct PmScanArg {
     return_mask: u64,
 }
 
-/// Pages that matter: anything present, swapped out or guarded. Pages in
-/// none of these states were never touched, and are left out of the result
-/// so that untouched memory costs nothing to report.
-const ANY_OF: u64 = PAGE_IS_PRESENT | PAGE_IS_SWAPPED | PAGE_IS_GUARD;
-/// Categories reported back. Soft-dirty only while write heat is collected
-/// (see [`PageScanner::set_soft_dirty`]): until memlive clears the bits,
-/// every page the program ever wrote is soft-dirty, and reporting that would
-/// only split otherwise identical runs.
-const RETURNED: u64 = PAGE_IS_PRESENT | PAGE_IS_SWAPPED | PAGE_IS_FILE | PAGE_IS_PFNZERO | PAGE_IS_HUGE | PAGE_IS_GUARD;
+/// Pages that matter: anything present or swapped out, and guard pages where
+/// the kernel can tell them (see [`method_for`]). Pages in none of these states
+/// were never touched, and are left out of the result so that untouched memory
+/// costs nothing to report.
+const ANY_OF: u64 = PAGE_IS_PRESENT | PAGE_IS_SWAPPED;
+/// Categories reported back, besides guard pages. Soft-dirty only while write
+/// heat is collected (see [`PageScanner::set_soft_dirty`]): until memlive clears
+/// the bits, every page the program ever wrote is soft-dirty, and reporting that
+/// would only split otherwise identical runs.
+const RETURNED: u64 = PAGE_IS_PRESENT | PAGE_IS_SWAPPED | PAGE_IS_FILE | PAGE_IS_PFNZERO | PAGE_IS_HUGE;
 
 /// Runs are collected this many at a time per ioctl call.
 const REGIONS_PER_CALL: usize = 4096;
@@ -134,7 +159,7 @@ fn flags_from_categories(c: u64) -> PageFlags {
 /// reports them.
 fn flags_from_entry(e: u64, soft_dirty: bool) -> PageFlags {
     let mut f = 0;
-    if soft_dirty && e & (1 << 55) != 0 && e & (3 << 62) != 0 {
+    if soft_dirty && e & ENTRY_SOFT_DIRTY != 0 && e & (3 << 62) != 0 {
         f |= PageFlags::SOFT_DIRTY;
     }
     if e & (1 << 63) != 0 {
@@ -146,7 +171,7 @@ fn flags_from_entry(e: u64, soft_dirty: bool) -> PageFlags {
     if e & (1 << 61) != 0 && f != 0 {
         f |= PageFlags::FILE;
     }
-    if e & (1 << 58) != 0 {
+    if e & ENTRY_GUARD != 0 {
         f |= PageFlags::GUARD;
     }
     PageFlags::of(f)
@@ -192,9 +217,34 @@ impl Method {
     }
 }
 
+/// The method for this kernel, and the category of guard pages if its scans know
+/// that. `probe` tries a scan that asks for the category it is given besides the
+/// others: a kernel refuses the whole scan if it does not know one of them, and
+/// the ioctl is older than guard pages.
+///
+/// Linux 6.15 tells guard pages in the entries of the file (`entries_tell_guards`)
+/// but not in a scan, where they are swapped out. There the file is read.
+fn method_for(
+    mut probe: impl FnMut(u64) -> io::Result<()>,
+    entries_tell_guards: impl FnOnce() -> bool,
+) -> io::Result<(Method, u64)> {
+    let mut scans = |guards| match probe(guards) {
+        Ok(()) => Ok(true),
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTTY | libc::EINVAL | libc::EOPNOTSUPP)) => Ok(false),
+        Err(e) => Err(e),
+    };
+    Ok(match scans(PAGE_IS_GUARD)? {
+        true => (Method::Scan, PAGE_IS_GUARD),
+        false if scans(0)? && !entries_tell_guards() => (Method::Scan, 0),
+        false => (Method::Read, 0),
+    })
+}
+
 pub struct PageScanner {
     file: File,
     method: Method,
+    /// The category of guard pages, or 0 where the kernel does not know it.
+    guards: u64,
     regions: Vec<PageRegion>,
     entries: Vec<u8>,
     soft_dirty: bool,
@@ -210,19 +260,19 @@ impl PageScanner {
         let mut scanner = PageScanner {
             file,
             method: Method::Scan,
+            guards: 0,
             regions: vec![PageRegion::default(); REGIONS_PER_CALL],
             entries: Vec::new(),
             soft_dirty: false,
         };
         // Probe with the first page of the address space, which is never
         // mapped: the ioctl succeeds with no runs if the kernel has it.
-        let mut probe = Vec::new();
-        if let Err(e) = scanner.scan_ioctl(0, PAGE_SIZE, 0, &mut probe) {
-            match e.raw_os_error() {
-                Some(libc::ENOTTY) | Some(libc::EINVAL) | Some(libc::EOPNOTSUPP) => scanner.method = Method::Read,
-                _ => return Err(anyhow::Error::from(e).context("cannot test PAGEMAP_SCAN")),
-            }
-        }
+        let probe = |guards| {
+            scanner.guards = guards;
+            scanner.scan_ioctl(0, PAGE_SIZE, 0, &mut Vec::new()).map(drop)
+        };
+        let probed = method_for(probe, entries_tell_guards);
+        (scanner.method, scanner.guards) = probed.context("cannot test PAGEMAP_SCAN")?;
         Ok(scanner)
     }
 
@@ -278,8 +328,8 @@ impl PageScanner {
                 vec: self.regions.as_mut_ptr() as u64,
                 vec_len: self.regions.len() as u64,
                 max_pages: if max_pages == 0 { 0 } else { max_pages.saturating_sub(reported).max(1) },
-                category_anyof_mask: ANY_OF,
-                return_mask: RETURNED | if self.soft_dirty { PAGE_IS_SOFT_DIRTY } else { 0 },
+                category_anyof_mask: ANY_OF | self.guards,
+                return_mask: RETURNED | self.guards | if self.soft_dirty { PAGE_IS_SOFT_DIRTY } else { 0 },
                 ..Default::default()
             };
             // SAFETY: `arg` is a valid pm_scan_arg whose `vec` points to
@@ -344,6 +394,25 @@ mod tests {
         assert_eq!(PAGEMAP_SCAN, 0xc060_6610);
         assert_eq!(std::mem::size_of::<PmScanArg>(), 96);
         assert_eq!(std::mem::size_of::<PageRegion>(), 24);
+    }
+
+    /// A kernel that has the ioctl, but no category for guard pages, refuses
+    /// every scan that asks for them. The others it does.
+    #[test]
+    fn the_ioctl_is_used_without_a_category_that_the_kernel_does_not_know() {
+        let kernel = |refused: &'static [u64], errno: i32| {
+            move |guards: u64| match refused.contains(&guards) {
+                true => Err(io::Error::from_raw_os_error(errno)),
+                false => Ok(()),
+            }
+        };
+        let (none, guards, both) = (&[], &[PAGE_IS_GUARD], &[PAGE_IS_GUARD, 0]);
+        assert_eq!(method_for(kernel(none, 0), || true).unwrap(), (Method::Scan, PAGE_IS_GUARD));
+        assert_eq!(method_for(kernel(guards, libc::EINVAL), || false).unwrap(), (Method::Scan, 0));
+        // It would call them swapped out, and the file has the right word.
+        assert_eq!(method_for(kernel(guards, libc::EINVAL), || true).unwrap(), (Method::Read, 0));
+        assert_eq!(method_for(kernel(both, libc::ENOTTY), || false).unwrap(), (Method::Read, 0));
+        assert!(method_for(kernel(both, libc::EPERM), || false).is_err(), "no scan would work");
     }
 
     #[test]
