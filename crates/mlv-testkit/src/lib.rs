@@ -294,6 +294,17 @@ pub mod programs {
         crate::built!("MLV_GROWS")
     }
 
+    /// `keeps.c`: a program that says what keeps each of its blocks alive, for
+    /// the tests of what the leak scan finds, in mlv-testbed and of memlive.
+    pub fn keeps() -> Option<&'static str> {
+        crate::built!("MLV_KEEPS")
+    }
+
+    /// The same program without symbols.
+    pub fn keeps_stripped() -> Option<&'static str> {
+        crate::built!("MLV_KEEPS_STRIPPED")
+    }
+
     /// `allocates.c`: a program that allocates and frees blocks nearly all the
     /// time, and says how many it had.
     pub fn allocates() -> Option<&'static str> {

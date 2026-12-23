@@ -89,6 +89,8 @@ fn main() {
     build("MLV_MAPS_ANEW", "maps-anew", "programs/maps_anew.c", &[&["-O2", "-fno-omit-frame-pointer"]], &out);
     build("MLV_GROWS", "grows", "programs/grows.c", &[&["-O2", "-fno-omit-frame-pointer"]], &out);
     build("MLV_HELD_CALLS", "held-calls", "programs/held_calls.c", &[&["-O2", "-pthread"]], &out);
+    build("MLV_KEEPS", "keeps", "programs/keeps.c", &[&["-O0", "-pthread"]], &out);
+    build("MLV_KEEPS_STRIPPED", "keeps-stripped", "programs/keeps.c", &[&["-O0", "-pthread", "-s"]], &out);
     build("MLV_ALLOCATES", "allocates", "programs/allocates.c", &[&["-O2", "-fno-omit-frame-pointer"]], &out);
     // Static where the system has glibc's static library: linked
     // dynamically, the program maps the C library with other processes,

@@ -15,10 +15,12 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mlv_core::FrameName;
 use mlv_core::leaks::KnownHeap;
+use mlv_core::leaks::keepers::Keepers;
 use mlv_core::memory::MemoryReader;
 use mlv_core::pointers::{Holder, PointerHit, PointerScanner};
 use mlv_core::symbols::bare_name;
@@ -32,6 +34,7 @@ use mlv_proc::stop::Stopped;
 use mlv_testkit::elf::with_sections;
 use mlv_testkit::{Need, built, skip, skip_part};
 use mlv_trace::corestack::{CoreNames, CoreUnwinder, FrameKind};
+use mlv_trace::inspect::ElfSymbols;
 use mlv_trace::lastwords::last_words;
 
 /// A directory of the test's own, removed with what is in it.
@@ -397,8 +400,8 @@ fn a_debug_file_names_the_frames_of_a_stripped_program() {
 /// The core file gcore writes of heap-workers says what the stopped program
 /// says: the same mappings as `/proc/PID/maps`, the same bytes wherever it
 /// knows them, the same threads, registers and call stacks, the same chunks in a
-/// walk of the heap, the same blocks in a leak scan, and the same pointers to a
-/// block.
+/// walk of the heap, the same blocks and what keeps them in a leak scan, and the
+/// same pointers to a block.
 #[test]
 fn a_core_file_says_what_the_live_program_says() {
     let Some(program) = built!("MLV_HEAP_WORKERS") else { return };
@@ -456,10 +459,15 @@ fn a_core_file_says_what_the_live_program_says() {
         assert!(in_use.contains(&(addr, addr + size)), "{addr:#x} of {size} bytes, which the program holds");
     }
 
-    let (of_core, of_live) = (core.pointers(), ProcessPointers::new(pid));
+    let core = Arc::new(core);
+    let of_core = core.pointers().with_names(Arc::new(ElfSymbols::of_core(core.clone())));
+    let of_live = ProcessPointers::new(pid).with_names(Arc::new(ElfSymbols::of_process(pid)));
     let heap = KnownHeap::from(in_use.clone());
     let (a, b) = (of_core.reachability(&heap, None).unwrap(), of_live.reachability(&heap, None).unwrap());
     assert_eq!((&a.unreachable, a.blocks, a.reachable), (&b.unreachable, b.blocks, b.reachable));
+    assert_eq!(a.keepers.kept, b.keepers.kept, "what keeps the blocks");
+    let way = |keepers: &Keepers, at| (keepers.of(at).map(|by| by.to_vec()), keepers.chain(at));
+    in_use.iter().for_each(|&(at, _)| assert_eq!(way(&a.keepers, at), way(&b.keepers, at), "the way to {at:#x}"));
     let pointers = |scanner: &dyn PointerScanner, (start, end): (u64, u64)| {
         let mut hits: Vec<PointerHit> = scanner.who_points(start, end, 10_000).expect("a scan").hits;
         hits.sort_by_key(|h| format!("{h:?}"));

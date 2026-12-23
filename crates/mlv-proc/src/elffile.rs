@@ -7,6 +7,8 @@
 
 use std::io::{self, Read};
 
+use mlv_core::pages::PAGE_SIZE;
+
 use crate::corefile::elf::{build_id_in, program_headers, u16_at, u32_at, u64_at};
 use crate::mapped::MappedFile;
 
@@ -20,6 +22,7 @@ const MAX_NAMES: u64 = 4 << 20;
 
 const PT_LOAD: u32 = 1;
 const PT_NOTE: u32 = 4;
+const PF_W: u32 = 2;
 const SHT_NOTE: u32 = 7;
 const SHT_NOBITS: u32 = 8;
 
@@ -44,8 +47,23 @@ pub struct Section {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Load {
     offset: u64,
+    /// Its bytes in the file.
     size: u64,
     address: u64,
+    /// Its bytes in memory: those that the file does not have start as zeros.
+    memory: u64,
+    /// Whether the program can write to it.
+    write: bool,
+}
+
+/// Where a program has the data of a file that it has loaded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Loaded {
+    /// What to add to an address in the file to find it in the program.
+    pub bias: u64,
+    /// The memory that holds the file's data, and what starts as zeros: whole
+    /// pages, `[start, end)`.
+    pub data: Vec<(u64, u64)>,
 }
 
 /// The headers of a 64-bit, little-endian ELF file.
@@ -70,8 +88,13 @@ impl ElfHeaders {
         let segments = program_headers(&read).unwrap_or_default();
         let segments = segments.as_chunks::<SEGMENT_HEADER>().0;
         let of_kind = |kind| segments.iter().filter(move |p| u32_at(*p, 0) == kind);
-        let loads =
-            of_kind(PT_LOAD).map(|p| Load { offset: u64_at(p, 8), size: u64_at(p, 32), address: u64_at(p, 16) });
+        let loads = of_kind(PT_LOAD).map(|p| Load {
+            offset: u64_at(p, 8),
+            size: u64_at(p, 32),
+            address: u64_at(p, 16),
+            memory: u64_at(p, 40),
+            write: u32_at(p, 4) & PF_W != 0,
+        });
         // A file of debug information keeps the note as a section, whatever its
         // program headers say.
         let build_id = (sections.iter().filter(|s| s.kind == SHT_NOTE))
@@ -125,6 +148,34 @@ impl ElfHeaders {
     pub fn address_of(&self, offset: u64) -> Option<u64> {
         let load = self.loads.iter().find(|l| offset.checked_sub(l.offset).is_some_and(|at| at < l.size))?;
         load.address.checked_add(offset - load.offset)
+    }
+
+    /// Where the program has the file's data, for each time that it has loaded the
+    /// file. `maps` are its mappings of the file: where each starts and ends, and
+    /// at which offset of the file. A place counts only if all of the data is
+    /// mapped as the file says.
+    pub fn loaded(&self, maps: &[(u64, u64, u64)]) -> Vec<Loaded> {
+        let page = |at: u64| at & !(PAGE_SIZE - 1);
+        let Some(first) = self.loads.iter().min_by_key(|l| l.address) else { return Vec::new() };
+        let data: Vec<&Load> = self.loads.iter().filter(|l| l.write && l.memory > 0).collect();
+        let at = |bias: u64| {
+            let is_mapped = |l: &&Load| {
+                let start = bias.wrapping_add(page(l.address));
+                let there = |&(from, to, offset): &(u64, u64, u64)| {
+                    (from..to).contains(&start) && offset.checked_add(start - from) == Some(page(l.offset))
+                };
+                l.size == 0 || maps.iter().any(there)
+            };
+            let range = |l: &&Load| {
+                let start = bias.wrapping_add(page(l.address));
+                let end = bias.checked_add(l.address)?.checked_add(l.memory)?.checked_next_multiple_of(PAGE_SIZE)?;
+                (start < end).then_some((start, end))
+            };
+            data.iter().all(is_mapped).then_some(())?;
+            Some(Loaded { bias, data: data.iter().map(range).collect::<Option<_>>()? })
+        };
+        let starts = maps.iter().filter(|m| m.2 == page(first.offset));
+        starts.filter_map(|m| at(m.0.wrapping_sub(page(first.address)))).collect()
     }
 }
 
@@ -221,6 +272,28 @@ mod tests {
         assert!(stripped.address_of(text).is_some_and(|a| Some(a) == whole.address_of(text)));
         assert_eq!(stripped.address_of(u64::MAX), None);
         assert!(headers_of(b"#!/bin/sh\nexit 0\n").is_none());
+    }
+
+    /// A program can have loaded a file twice, and each time the data is found by
+    /// where all of it lies. In a small file, the data starts in the page that the
+    /// code does, so that two mappings begin at the same offset: the second of them
+    /// is no other copy.
+    #[test]
+    fn data_is_found_wherever_the_file_is_loaded() {
+        let load = |offset, size, address, memory, write| Load { offset, size, address, memory, write };
+        let loads = vec![load(0, 0xa00, 0x40_0000, 0xa00, false), load(0xe10, 0x1f0, 0x40_1e10, 0x1300, true)];
+        let headers = ElfHeaders { loads, ..ElfHeaders::default() };
+        let maps = |by: u64| [(by + 0x40_0000, by + 0x40_1000, 0), (by + 0x40_1000, by + 0x40_2000, 0)];
+        let there = |bias: u64| Loaded { bias, data: vec![(bias + 0x40_1000, bias + 0x40_4000)] };
+        assert_eq!(headers.loaded(&maps(0)), [there(0)]);
+        let (twice, far) = ([maps(0), maps(0x7f00_0000_0000)].concat(), 0x7f00_0000_0000);
+        assert_eq!(headers.loaded(&twice), [there(0), there(far)]);
+        // Not without its data, nor where another part of the file is mapped there.
+        assert_eq!(headers.loaded(&maps(0)[..1]), []);
+        assert_eq!(headers.loaded(&[maps(0)[0], (0x40_1000, 0x40_2000, 0x1000)]), []);
+        // What reaches past the last address is no data.
+        let loads = vec![load(0, 0x10, 0, u64::MAX, true)];
+        assert_eq!(ElfHeaders { loads, ..ElfHeaders::default() }.loaded(&[(0x1000, 0x2000, 0)]), []);
     }
 
     proptest! {

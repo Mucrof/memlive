@@ -1034,7 +1034,10 @@ impl Collectors {
             let others = mlv_trace::allocators_beside_glibc;
             mlv_proc::heapwalk::HeapWalker::spawn(pid, at_start, others, tx.clone(), monotonic_ns)
         });
-        let pointers = can_stop.then(|| Arc::new(mlv_proc::pointers::ProcessPointers::new(pid).with_pin(pin.clone())));
+        let pointers = can_stop.then(|| {
+            let symbols = Arc::new(mlv_trace::inspect::ElfSymbols::of_process(pid));
+            Arc::new(mlv_proc::pointers::ProcessPointers::new(pid).with_pin(pin.clone()).with_names(symbols))
+        });
         // Copies of memory contents stop the threads too.
         let capturer = can_stop.then(|| mlv_proc::capture::Capturer::spawn(pid, pin.clone(), tx.clone(), monotonic_ns));
         if child.0.is_some() {
