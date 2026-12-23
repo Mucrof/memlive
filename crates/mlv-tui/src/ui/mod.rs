@@ -484,32 +484,57 @@ pub(crate) fn clock(app: &App, from: u64, to: u64, moving: bool) -> String {
     }
 }
 
-/// "▶ ×2 +12.3s" and friends: where the view stands in time.
+/// What follows [`time_state`] once the program has ended by the moment shown:
+/// how it did, as in "■ ENDED +4.7s" and ": killed by SIGSEGV (11)".
+pub(crate) fn how_it_ended(app: &App) -> String {
+    let Some((t, info)) = app.end_shown() else { return String::new() };
+    let how = if info.known() || info.oom_killed {
+        format!(": {}", info.describe())
+    } else {
+        " (memlive does not know how)".to_string()
+    };
+    // The state gives the time of the end, but where another process goes on
+    // after it.
+    let told = if app.replay { app.playhead() == t } else { app.following() || !app.is_live() };
+    if told { how } else { format!(", ended +{:.1}s{how}", app.timeline.rel(t)) }
+}
+
+/// Where the view stands in time: "● LIVE +12s", "❚❚ PAST −3.2s behind live",
+/// "■ ENDED +4.7s".
 pub(crate) fn time_state(app: &App) -> String {
     let playhead = app.playhead();
     let at = app.timeline.rel(playhead);
     let moving = app.time_moves();
     // Held (`T`): nothing that counts on while the clock runs.
-    if app.timeline_held() {
+    if app.timeline_held() && app.is_live() {
         let what = if matches!(app.mode, Mode::Frozen(_)) { "PAUSED" } else { "PAST" };
         let icon = if matches!(app.mode, Mode::History { playing: true, .. }) { "▶" } else { "❚❚" };
         return format!("{icon} {what} +{at:.1}s, timeline held (T)");
     }
     // How far the view is behind the present. The present keeps moving while
     // the view is paused, so this keeps growing, as it should.
-    let behind = || clock(app, playhead, app.shared_present(), moving);
-    match &app.mode {
-        Mode::History { playing, speed } => {
+    let behind = || {
+        let time = clock(app, playhead, app.shared_present(), moving);
+        if app.is_live() { format!("−{time} behind live") } else { format!("{time} before the end") }
+    };
+    let ended = app.end_shown().map(|(t, _)| format!("ENDED +{:.1}s", app.timeline.rel(t)));
+    match (&app.mode, ended) {
+        (Mode::History { playing, speed }, ended) => {
             let icon = if *playing { "▶" } else { "❚❚" };
             let speed = if *playing { format!(" ×{speed}") } else { String::new() };
-            if app.replay {
-                format!("{icon} REPLAY{speed} +{at:.1}s")
-            } else {
-                format!("{icon} PAST{speed} −{} behind live", behind())
+            match ended {
+                _ if app.replay => format!("{icon} REPLAY{speed} +{at:.1}s"),
+                Some(ended) if !app.is_live() => format!("{icon} {ended}"),
+                _ => format!("{icon} PAST{speed} {}", behind()),
             }
         }
-        Mode::Frozen(_) => format!("❚❚ PAUSED −{} behind live", behind()),
-        Mode::Live => format!("● LIVE +{}", clock(app, app.timeline.first().unwrap_or(playhead), playhead, moving)),
+        (Mode::Frozen(_), Some(ended)) if !app.is_live() => format!("❚❚ {ended}"),
+        (Mode::Frozen(_), _) => format!("❚❚ PAUSED {}", behind()),
+        (Mode::Live, Some(ended)) => format!("■ {ended}"),
+        (Mode::Live, None) if app.stream_ended => format!("■ NO MORE DATA +{at:.1}s"),
+        (Mode::Live, None) => {
+            format!("● LIVE +{}", clock(app, app.timeline.first().unwrap_or(playhead), playhead, moving))
+        }
     }
 }
 

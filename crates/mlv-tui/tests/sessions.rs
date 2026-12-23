@@ -169,18 +169,26 @@ fn without_follow_a_child_is_only_announced() {
 }
 
 /// A viewer of `memlive serve` whose collector went away: nothing more
-/// will come, and the header says so rather than LIVE.
+/// will come, and the header says so rather than LIVE. The timeline ends there:
+/// nobody knows what the program does after it.
 #[test]
 fn a_live_view_whose_stream_ended_says_so() {
+    let now = Rc::new(Cell::new(1));
+    let clock = now.clone();
     let (tx, rx) = mpsc::sync_channel(4);
-    let mut procs = Processes::new(vec![(App::new(target(42, "server", None)), rx)]);
+    let app = App::new(target(42, "server", None)).with_clock(move || clock.get());
+    let mut procs = Processes::new(vec![(app, rx)]);
     tx.send(Message::Events(vec![heap(0x5555_0000_0000)])).unwrap();
     procs.ingest(Instant::now() + Duration::from_secs(1));
-    assert!(screen(&mut procs, 140, 30).lines().next().unwrap().contains("LIVE"));
+    now.set(3_000_000_001);
+    let shown = screen(&mut procs, 140, 30);
+    assert!(shown.lines().next().unwrap().contains("● LIVE ") && shown.contains("● LIVE +3s · session 3s"), "{shown}");
     drop(tx);
     procs.ingest(Instant::now() + Duration::from_secs(1));
-    let header = screen(&mut procs, 140, 30).lines().next().unwrap().to_string();
-    assert!(header.contains("NO MORE DATA") && !header.contains("LIVE"), "{header}");
+    now.set(9_000_000_001);
+    let shown = screen(&mut procs, 140, 30);
+    assert!(shown.lines().next().unwrap().contains("■ NO MORE DATA ") && !shown.contains("LIVE"), "{shown}");
+    assert!(shown.contains("■ NO MORE DATA +3.0s · session 3.0s"), "{shown}");
 }
 
 /// So does one that lost its connection to serve, which it says in a warning

@@ -18,7 +18,7 @@ use crate::history::{Extremes, Timeline};
 use crate::palette::to_color;
 use crate::spots::Spot;
 use crate::ui::fit::{Part, first_parts, fitted};
-use crate::ui::{CURSOR_RGB, clip, clock, dim, faint, format_count, note_keys, put, time_state};
+use crate::ui::{CURSOR_RGB, clip, clock, dim, faint, format_count, how_it_ended, note_keys, put, time_state};
 
 /// The narrowest window the full-screen timeline zooms in to.
 pub const MIN_SPAN_NS: u64 = 100_000_000;
@@ -306,13 +306,16 @@ fn playhead_style(app: &App) -> Style {
     Style::new().fg(to_color(CURSOR_RGB, app.truecolor)).bold()
 }
 
+/// Where `^` and `$` go in a live session. In another, `$` goes to the end.
+const LIVE_END: &str = "start, live";
+
 /// The keys that move in time, for the panel's title, most useful first.
 const TIME_KEYS: [(&str, &str); 10] = [
     ("t", "full screen"),
     ("space", "pause"),
     (", .", "step"),
     ("< >", "1 s"),
-    ("^ $", "start, live"),
+    ("^ $", LIVE_END),
     ("m", "mark"),
     ("'", "next mark"),
     ("( )", "speed"),
@@ -334,6 +337,7 @@ pub fn draw_panel(f: &mut Frame, area: Rect, app: &App) {
     let asked_for = app.recording.as_ref().is_some_and(|r| r.kept);
     let mut parts = vec![
         part(0, format!(" timeline · {}", time_state(app))),
+        part(1, how_it_ended(app)),
         part(3, format!(" · session {session}")),
         // Nothing else on screen says that it records.
         part(1, if asked_for { " · REC" } else { "" }.to_string()),
@@ -351,6 +355,7 @@ pub fn draw_panel(f: &mut Frame, area: Rect, app: &App) {
     let mut title = format!("{} ", fitted(parts, room.saturating_sub(1)));
     // The keys that move in time, named, as many as fit on the border.
     for (keys, what) in TIME_KEYS {
+        let what = if what == LIVE_END && !app.is_live() { "start, end" } else { what };
         let more = format!("· {keys} {what} ");
         if title.chars().count() + more.chars().count() > room {
             break;
@@ -407,7 +412,7 @@ fn crowded(tl: &Timeline, cols: Columns) -> bool {
 
 /// The panel's bottom line, in `width` columns: what the top of each row
 /// stands for, and how many marks there are, also those too close together
-/// to draw apart.
+/// to draw apart, or under the playhead, as the end is until the view goes back.
 fn panel_legend(curves: &[Curve], tl: &Timeline, cols: Columns, width: usize) -> Line<'static> {
     let mut parts: Vec<Part> = Vec::new();
     for (i, c) in curves.iter().enumerate() {
@@ -419,6 +424,7 @@ fn panel_legend(curves: &[Curve], tl: &Timeline, cols: Columns, width: usize) ->
         (3, Moment::Own, tl.own_marks()),
         (4, Moment::Program, tl.marks.len() - tl.own_marks()),
         (5, Moment::Exec, tl.execs.len()),
+        (6, Moment::End, usize::from(tl.ended.is_some())),
     ] {
         if n > 0 {
             let (glyph, style) = kind.glyph();
@@ -435,6 +441,7 @@ fn panel_legend(curves: &[Curve], tl: &Timeline, cols: Columns, width: usize) ->
 /// What a moment on the timeline is, in the order they are named.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Moment {
+    End,
     Exec,
     Own,
     Program,
@@ -443,6 +450,8 @@ enum Moment {
 impl Moment {
     fn glyph(self) -> (&'static str, Style) {
         match self {
+            // As the header has it.
+            Moment::End => ("■", Style::new().fg(Color::Red).bold()),
             // An exec starts a new epoch: the program before it is gone.
             Moment::Exec => ("▼", Style::new().fg(Color::White).bold()),
             Moment::Own => ("◆", Style::new().fg(Color::Yellow)),
@@ -453,6 +462,7 @@ impl Moment {
     fn count(self, n: usize) -> String {
         let s = if n == 1 { "" } else { "s" };
         match self {
+            Moment::End => "the end".to_string(),
             Moment::Exec => format!("{n} exec{s}"),
             Moment::Own => format!("{n} mark{s} (m)"),
             Moment::Program => format!("{n} mark{s} by the program"),
@@ -460,15 +470,16 @@ impl Moment {
     }
 }
 
-/// Draws the marks and execs of `cols` on row `y` from column `x0`: each
-/// one's glyph at its column, and its name after it where the name fits
-/// before the next thing drawn. Execs and the user's marks are named
-/// first, and their names may cover the program's marks, which can come
+/// Draws the marks, the execs and the end of `cols` on row `y` from column
+/// `x0`: each one's glyph at its column, and its name after it where the name
+/// fits before the next thing drawn. The end, execs and the user's marks are
+/// named first, and their names may cover the program's marks, which can come
 /// many a second: those are ticks, so that a crowd of them stays quiet,
 /// named only where there is room. A click on either finds the moment.
 fn draw_moments(buf: &mut Buffer, x0: u16, y: u16, cols: Columns, app: &App) {
     let tl = &app.timeline;
     let crowd = crowded(tl, cols);
+    let ended = tl.ended.map(|(t, info)| (t, info.describe()));
     let mut points: Vec<(u16, Moment, &str, u64)> = tl
         .marks
         .iter()
@@ -477,6 +488,10 @@ fn draw_moments(buf: &mut Buffer, x0: u16, y: u16, cols: Columns, app: &App) {
         .chain(
             (tl.execs.iter().filter(|(t, _)| cols.shows(*t)))
                 .map(|(t, name)| (cols.x_of(*t), Moment::Exec, &**name, *t)),
+        )
+        .chain(
+            (ended.iter().filter(|(t, _)| cols.shows(*t)))
+                .map(|(t, how)| (cols.x_of(*t), Moment::End, how.as_str(), *t)),
         )
         .collect();
     // One glyph a column: the one named first.
@@ -605,8 +620,9 @@ pub fn draw_full(f: &mut Frame, area: Rect, app: &App) {
     }
     let of = if moving { clock(app, start, present, true) } else { length(present - start) };
     let title = format!(
-        " timeline · {} · {} to {} of {of}{detail}{} ",
+        " timeline · {}{} · {} to {} of {of}{detail}{} ",
         time_state(app),
+        how_it_ended(app),
         at(from.saturating_sub(start), step / 10),
         at(to.saturating_sub(start), step / 10),
         if view.fitted { " · scaled to fit the view (a)" } else { "" },
@@ -660,6 +676,7 @@ pub fn draw_full(f: &mut Frame, area: Rect, app: &App) {
         let value = match cursor.map(|x| c.cols[x as usize]) {
             Some(Some((lo, hi))) if c.format(lo) != c.format(hi) => format!("{} to {}", c.format(lo), c.format(hi)),
             Some(Some((_, hi))) => c.format(hi),
+            Some(None) if tl.within(cursor_t) < cursor_t => "the program had ended".to_string(),
             Some(None) => "nothing yet".to_string(),
             None => "out of view".to_string(),
         };

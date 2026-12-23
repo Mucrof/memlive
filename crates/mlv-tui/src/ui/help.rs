@@ -400,7 +400,11 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("<  >", "Step back or forward by one second."),
         key("(  )", "Play at half or double the speed."),
         key("^  $", "Go to the start of the recording, or to its end. In a live session, $ returns to live."),
-        key("m  '", "Set a mark, or jump to the next one. The program can set marks too, and every exec gets one."),
+        key(
+            "m  '",
+            "Set a mark, or jump to the next one. The program can set marks too. Every exec gets one, and so does the \
+             end of the program.",
+        ),
         key(
             "T",
             "While paused, stop the timeline from growing, and stop counting how far you are behind live. memlive \
@@ -496,7 +500,7 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
             "A key on the last line, on the border of the timeline or in a hint of the demo: press it. Only q on the \
              last line does nothing.",
         ),
-        also("The timeline: go to that moment or mark. The right end is the present."),
+        also("The timeline: go to that moment or mark. The right end is the present, or the end of the program."),
         key("double click", "The same as Enter at that place."),
         key("drag", "On the map: select a range, as with v. On a timeline: move through time."),
         key("wheel", "On the map: zoom in or out under the pointer. In a list: scroll."),

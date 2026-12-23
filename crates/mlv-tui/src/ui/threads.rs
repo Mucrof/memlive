@@ -46,7 +46,7 @@ pub(super) fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
     let rows_visible = area.height.saturating_sub(3) as u64;
     app.grid.rows_visible = rows_visible.max(1);
     let view = app.view();
-    let now = view.last_ts_ns();
+    let now = app.latest_shown();
     let playhead = app.playhead();
     let main_stack = view.vmas().find(|v| v.name.as_deref() == Some("[stack]")).map(|v| (v.start, v.end));
     let size = |b: u64| format_size_short(b);

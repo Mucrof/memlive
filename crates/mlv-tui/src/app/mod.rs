@@ -683,6 +683,9 @@ impl App {
         if model.heap().since_ns.is_some() {
             self.timeline.heap_at(ts, model.heap().total().live_bytes);
         }
+        if let Some((t, info)) = model.end() {
+            self.timeline.end_at(t, info);
+        }
         self.live = model;
         self.from_fork = true;
         self
@@ -996,11 +999,11 @@ impl App {
 
     /// The moment wrong frees are settled at: the present while the process
     /// lives, which goes on with the clock when it stops reporting; once it has
-    /// exited, or at the end of a replay, no free can be taken back any more,
-    /// so all are.
+    /// exited, or nothing more is heard of it, or at the end of a replay, no free
+    /// can be taken back any more, so all are.
     pub fn errors_now(&self) -> u64 {
         match &self.mode {
-            Mode::Live if self.live.exited().is_some() => u64::MAX,
+            Mode::Live if self.live.exited().is_some() || self.stream_ended => u64::MAX,
             Mode::Live => self.present(),
             Mode::History { .. } if self.playhead() >= self.timeline.end => u64::MAX,
             Mode::History { .. } => self.playhead(),
@@ -1106,8 +1109,9 @@ impl App {
     }
 
     /// The collectors are gone: nothing more will arrive (see
-    /// [`App::stream_ended`]).
+    /// [`App::stream_ended`]), and the timeline ends here.
     pub fn end_stream(&mut self) {
+        self.timeline.end = self.present();
         self.stream_ended = true;
         self.changes += 1;
     }
@@ -1226,7 +1230,7 @@ impl App {
     /// Says on the status line the wrong frees that settled since the last
     /// one said.
     fn announce_errors(&mut self) {
-        let now = if self.live.exited().is_some() { u64::MAX } else { self.present() };
+        let now = if self.live.exited().is_some() || self.stream_ended { u64::MAX } else { self.present() };
         let heap = self.live.heap();
         let fresh: Vec<&mlv_core::heap::HeapError> =
             heapview::settled_errors(heap, now).filter(|e| e.ts_ns > self.error_announced_ns).collect();

@@ -1413,6 +1413,14 @@ impl Model {
         self.exited
     }
 
+    /// When the target ended, and how, once it has. What comes after is memlive's
+    /// own: what tracing cost, or the names of the last call stacks.
+    pub fn end(&self) -> Option<(u64, ExitInfo)> {
+        let info = self.exited?;
+        let told = self.log.iter().rev().find(|e| matches!(e.body, Body::Exit(_)));
+        Some((told.map_or(self.last_ts_ns, |e| e.ts_ns), info))
+    }
+
     /// The leak scan at the program's exit, as far as it got: `None` until
     /// the program exits, or for one that ended in a way memlive does not
     /// hold it at.
@@ -1654,9 +1662,14 @@ mod tests {
         assert_eq!(&*m.threads()[&5].name, "b");
         m.apply(ev(Body::ThreadExit { tid: 5 }));
         assert!(m.threads().is_empty());
-        m.apply(ev(Body::Exit(ExitInfo::from_wait_status(3 << 8))));
+        assert_eq!(m.end(), None);
+        let exit = ExitInfo::from_wait_status(3 << 8);
+        m.apply(Event::new(12, Source::ProcPoll, Body::Exit(exit)));
         assert_eq!(m.exited().and_then(|e| e.code), Some(3));
         assert_eq!(m.event_log().len(), 4);
+        // What memlive tells of its own does not move the end.
+        m.apply(Event::new(14, Source::Launcher, Body::Mark { label: "mark 1".into() }));
+        assert_eq!((m.end(), m.last_ts_ns()), (Some((12, exit)), 14));
     }
 
     /// glibc frees a thread's cache as the thread ends, and no traced call tells. The

@@ -86,7 +86,7 @@ pub(super) fn draw_findings(f: &mut Frame, area: Rect, app: &App) {
         FindingsState::Done(Found::Leaks(r)) => {
             let bytes = |blocks: &[(u64, u64)]| format_size_short(blocks.iter().map(|(s, e)| e - s).sum());
             let (lost, others) = r.unreachable.split_at(r.with_them.len().min(r.unreachable.len()));
-            let now = app.live().last_ts_ns();
+            let now = app.timeline.within(app.live().last_ts_ns());
             let lines = r
                 .unreachable
                 .iter()

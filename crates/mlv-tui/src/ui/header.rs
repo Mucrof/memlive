@@ -53,9 +53,13 @@ pub(super) fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         Some(signal) => Span::styled(format!("■ {signal} "), Style::new().fg(Color::Red).bold()),
         None => Span::styled("■ NO SIGNAL ", Style::new().fg(Color::DarkGray).bold()),
     });
-    let state = match (&app.mode, exit_text(app)) {
+    // How the program ended, where the view stands at its end. While another
+    // process runs on, a view of the past says how far behind that it is.
+    let exit = exit_text(app).filter(|_| app.following() || !app.is_live());
+    let in_time = || Span::styled(format!("{} ", time_state(app)), Style::new().fg(Color::Yellow).bold());
+    let state = match (&app.mode, &exit) {
         _ if ended.is_some() => ended.unwrap_or_default(),
-        (Mode::Live, Some(text)) => Span::styled(format!("■ {text} "), Style::new().fg(Color::Red).bold()),
+        (_, Some(text)) => Span::styled(format!("■ {text} "), Style::new().fg(Color::Red).bold()),
         (Mode::Live, None) if app.stream_ended => {
             Span::styled("■ NO MORE DATA ", Style::new().fg(Color::DarkGray).bold())
         }
@@ -63,10 +67,8 @@ pub(super) fn draw_header(f: &mut Frame, area: Rect, app: &App) {
             Some(seconds) => Span::styled(format!("● LIVE, {seconds}s late "), Style::new().fg(Color::Yellow).bold()),
             None => Span::styled("● LIVE ", Style::new().fg(Color::Green).bold()),
         },
-        (Mode::Frozen(_), _) => Span::styled("❚❚ PAUSED ", Style::new().fg(Color::Yellow).bold()),
-        (Mode::History { .. }, _) => {
-            Span::styled(format!("{} ", time_state(app)), Style::new().fg(Color::Yellow).bold())
-        }
+        (Mode::Frozen(_), None) => Span::styled("❚❚ PAUSED ", Style::new().fg(Color::Yellow).bold()),
+        (Mode::History { .. }, None) => in_time(),
     };
     // Once the user quit, until the collectors have stopped and the
     // recording is closed.
@@ -80,12 +82,19 @@ pub(super) fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         stop_name(b).into_iter().chain(app.grid.fit.then_some("fit")).chain(app.grid.landing.note()).collect();
     let notes = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join(", ")) };
     let zoom = format!("cell {}{notes} ", format_size(b));
-    let right = Line::from(vec![Span::raw("  "), state, Span::styled(zoom, dim())]);
+    let mut right = Line::from(vec![Span::raw("  "), state, Span::styled(zoom, dim())]);
+    let columns = |parts: &[Part]| parts.iter().flat_map(|(_, spans)| spans).map(Span::width).sum::<usize>();
+    // At the end of a recording, that it is one too, where there is room.
+    if app.replay && exit.is_some() {
+        let replay = in_time();
+        if columns(&left) + right.width() + replay.width() <= line1.width as usize {
+            right.spans.insert(1, replay);
+        }
+    }
     let right_width = (right.width() as u16).min(line1.width);
     let [left_area, right_area] =
         Layout::horizontal([Constraint::Min(0), Constraint::Length(right_width)]).areas(line1);
     let room = left_area.width as usize;
-    let columns = |parts: &[Part]| parts.iter().flat_map(|(_, spans)| spans).map(Span::width).sum::<usize>();
     if columns(&left) > room {
         // The directories of the program could take all the columns there are
         // for it.
@@ -139,6 +148,10 @@ fn second_line(app: &App, width: u16) -> (Line<'static>, Line<'static>) {
     // layer by layer.
     part(0, unread_badge(app));
     part(0, marked_layers(app));
+    // Nothing that follows is so any more.
+    if app.end_shown().is_some() {
+        part(0, vec![Span::raw("  at the end:")]);
+    }
     // While allocations are traced: the live heap, the calls a second, and
     // what tracing them costs the program.
     if is_traced(app.view()) {

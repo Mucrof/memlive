@@ -465,7 +465,7 @@ fn block_lines(app: &App, start: u64, end: u64, width: usize, room: usize, limit
         lines.extend(mostly(app, start, end).map(|who| kv("mostly", clip(&who, width.saturating_sub(8)))));
         return lines;
     }
-    let now = app.view().last_ts_ns();
+    let now = app.latest_shown();
     let blocks = cell_blocks(heap, start, end);
     let picked = app.picked_block(start, &blocks);
     // So many blocks at a time, the picked one among them.

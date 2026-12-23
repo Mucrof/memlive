@@ -143,7 +143,7 @@ program that you don't trust (see [SECURITY.md](SECURITY.md)).
 From top to bottom, you see:
 
 - A header with the process, how much memory it uses, and which moment you are
-  looking at (LIVE, PAUSED, PAST or REPLAY).
+  looking at (LIVE, PAUSED, PAST or REPLAY), or how the program ended.
 - The tabs: `1` Map, `2` Mappings, `3` Sites, `4` Threads, `5` Events, `6` Stats,
   `7` Malloc, `8` Help.
 - The map. The inspector beside it describes the cell under the cursor, and the

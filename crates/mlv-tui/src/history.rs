@@ -16,7 +16,7 @@ use std::sync::mpsc::Sender;
 use mlv_core::heap::FastMap;
 use mlv_core::site::SiteRule;
 use mlv_core::stacks::NameId;
-use mlv_core::{Body, Event, Model, Source};
+use mlv_core::{Body, Event, ExitInfo, Model, Source};
 use mlv_format::{Player, RecordingStats};
 
 /// What the interface shows.
@@ -97,8 +97,12 @@ impl LimitBy {
 }
 
 /// What the timeline draws: RSS, the live heap and the rate of events
-/// over time, the marks, and the programs the target executed; and, for
-/// the Threads tab, how many allocations and frees each thread made.
+/// over time, the marks, the programs the target executed, and its end; and,
+/// for the Threads tab, how many allocations and frees each thread made.
+///
+/// It ends where the target ends. memlive's own events go on after that, such
+/// as what tracing cost: they are no time of the target's, and none of its
+/// curves has them.
 ///
 /// Time is cut into buckets of [`Timeline::bucket_ns`] from `start`: per
 /// bucket, the number of events and the lowest, highest and latest RSS and
@@ -127,6 +131,10 @@ pub struct Timeline {
     pub marks: Vec<Mark>,
     /// Each exec of a new program: an epoch, with the program's name.
     pub execs: Vec<(u64, Arc<str>)>,
+    /// When the target ended, and how. A recording's summary leaves it out: the
+    /// model at the recording's end has it (see [`Model::end`]).
+    #[serde(skip)]
+    pub ended: Option<(u64, ExitInfo)>,
     /// The first event, or the moment a forked child's session started
     /// from its parent's model.
     pub start: Option<u64>,
@@ -151,6 +159,7 @@ impl Default for Timeline {
             next_sample_ns: 0,
             marks: Vec::new(),
             execs: Vec::new(),
+            ended: None,
             start: None,
             end: 0,
             origin: None,
@@ -406,26 +415,44 @@ impl ThreadSeries {
 
 impl Timeline {
     pub fn observe(&mut self, e: &Event) {
-        self.start.get_or_insert(e.ts_ns);
-        self.end = self.end.max(e.ts_ns);
-        let b = self.bucket_of(e.ts_ns);
+        let t = self.within(e.ts_ns);
+        if let Body::Mark { label } = &e.body {
+            self.marks.push(Mark { t, label: label.clone(), own: e.src == Source::Launcher, session: false });
+        }
+        if t < e.ts_ns {
+            return;
+        }
+        self.start.get_or_insert(t);
+        self.end = self.end.max(t);
+        let b = self.bucket_of(t);
         self.events[b] = self.events[b].saturating_add(1);
         match &e.body {
             Body::Counters(c) => self.rss[b].add(c.rss),
-            Body::Mark { label } => self.marks.push(Mark {
-                t: e.ts_ns,
-                label: label.clone(),
-                own: e.src == Source::Launcher,
-                session: false,
-            }),
             // Reported by eBPF and again by /proc (see `Model::execs`).
             Body::Exec { name }
                 if !self.execs.last().is_some_and(|(t, n)| n == name && e.ts_ns.abs_diff(*t) < 2_000_000_000) =>
             {
                 self.execs.push((e.ts_ns, name.clone()))
             }
+            Body::Exit(info) => self.end_at(t, *info),
             _ => {}
         }
+    }
+
+    /// The target ended at `t`, as `info` says: the timeline ends there, and with
+    /// it whatever was known of a time after.
+    pub fn end_at(&mut self, t: u64, info: ExitInfo) {
+        self.ended = Some((t, info));
+        self.end = t;
+        self.start = self.start.map(|start| start.min(t));
+        self.marks.iter_mut().for_each(|m| m.t = m.t.min(t));
+        // What the threads did and the sites held by then is still to be taken.
+        self.next_sample_ns = self.next_sample_ns.min(t);
+    }
+
+    /// `t`, or the target's end if that came before.
+    pub fn within(&self, t: u64) -> u64 {
+        self.ended.map_or(t, |(end, _)| t.min(end))
     }
 
     /// The bucket `ts` falls in, made to exist.
@@ -481,7 +508,7 @@ impl Timeline {
     pub fn heap_of(&mut self, model: &Model) {
         let heap = model.heap();
         if heap.since_ns.is_some() {
-            self.heap_at(model.last_ts_ns(), heap.total().live_bytes);
+            self.heap_at(self.within(model.last_ts_ns()), heap.total().live_bytes);
         }
     }
 
@@ -516,9 +543,10 @@ impl Timeline {
 
     /// Takes in a sample of the model.
     pub fn add(&mut self, sample: Sample) {
-        let ts = sample.ts_ns;
-        self.next_sample_ns = ts.saturating_add(SAMPLE_NS);
-        for (t, span) in &sample.heap {
+        self.next_sample_ns = sample.ts_ns.saturating_add(SAMPLE_NS);
+        // One taken after the target ended has what it came to.
+        let ts = self.within(sample.ts_ns);
+        for (t, span) in sample.heap.iter().filter(|(t, _)| *t <= ts) {
             self.heap_span(*t, span);
         }
         for t in sample.threads {
@@ -621,23 +649,24 @@ impl Timeline {
         t.saturating_sub(self.first().unwrap_or(t)) as f64 / 1e9
     }
 
-    /// Marks and execs in time order, with what each is ("mark 2", "exec
-    /// ls").
+    /// The marks, the execs and the target's end in time order, with what each
+    /// is ("mark 2", "exec ls", "the program exited with code 0").
     fn named_moments(&self) -> Vec<(u64, String)> {
         let mut all: Vec<(u64, String)> = self.marks.iter().map(|m| (m.t, m.label.to_string())).collect();
         all.extend(self.execs.iter().map(|(t, n)| (*t, format!("exec {n}"))));
+        all.extend(self.ended.map(|(t, info)| (t, format!("the program {}", info.sentence()))));
         all.sort();
         all
     }
 
-    /// First mark or exec after `t`, wrapping around to the first, with
+    /// First mark, exec or end after `t`, wrapping around to the first, with
     /// what it is.
     pub fn next_mark(&self, t: u64) -> Option<(u64, String)> {
         let all = self.named_moments();
         all.iter().find(|(m, _)| *m > t).or_else(|| all.first()).cloned()
     }
 
-    /// Latest mark or exec before `t`, wrapping around to the last.
+    /// Latest mark, exec or end before `t`, wrapping around to the last.
     pub fn previous_mark(&self, t: u64) -> Option<(u64, String)> {
         let all = self.named_moments();
         all.iter().rev().find(|(m, _)| *m < t).or_else(|| all.last()).cloned()
@@ -895,6 +924,38 @@ mod tests {
         let mut tl = Timeline::default();
         tl.add(Sample::of(&Model::default(), u64::MAX));
         assert_eq!(tl.next_sample_ns, u64::MAX);
+    }
+
+    /// What memlive tells after the program's end takes no part in its timeline:
+    /// no bucket, no later mark, and no time in which a site that grew until the
+    /// end would seem to have stopped growing.
+    #[test]
+    fn nothing_after_the_programs_end_moves_the_timeline() {
+        const S: u64 = 1000 * MS;
+        let mut tl = Timeline::default();
+        let sample = |s: u64, live| Sample { ts_ns: s * S, sites: vec![("load".into(), live)], ..Sample::default() };
+        for s in 0..=20 {
+            tl.observe(&free(s * S));
+            tl.add(sample(s, s.min(19)));
+        }
+        let end = 20 * S + 5 * MS;
+        let exit = ExitInfo::from_wait_status(11);
+        tl.observe(&Event::new(end, Source::ProcPoll, Body::Exit(exit)));
+        assert!(tl.next_sample_ns <= end, "what it came to is sampled at the end");
+        let (buckets, trend) = (tl.events.len(), tl.site_trends(tl.end)["load"]);
+        assert!(trend.only_grows);
+        for s in 21..200 {
+            tl.observe(&Event::new(s * S, Source::Agent, Body::Lost { loss: mlv_core::Loss::AgentRing, count: 1 }));
+            tl.add(sample(s, 19));
+        }
+        tl.observe(&Event::new(200 * S, Source::Launcher, Body::Mark { label: "mark 1".into() }));
+        assert_eq!((tl.end, tl.events.len(), tl.within(200 * S)), (end, buckets, end));
+        assert_eq!(tl.site_trends(tl.end)["load"], trend);
+        // The end is reached as a mark is, from both sides.
+        assert_eq!(tl.next_mark(0), Some((end, "mark 1".to_string())));
+        tl.marks.clear();
+        let how = "the program was killed by SIGSEGV (11)".to_string();
+        assert_eq!((tl.next_mark(0), tl.previous_mark(u64::MAX)), (Some((end, how.clone())), Some((end, how))));
     }
 
     #[test]

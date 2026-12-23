@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mlv_core::units::format_size;
-use mlv_core::{Body, Event, Message, Model};
+use mlv_core::{Body, Event, ExitInfo, Message, Model};
 use mlv_format::Player;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
@@ -86,6 +86,9 @@ impl App {
             self.reading_failed(&e);
         }
         self.end_ledger = Some(player.model().ledger().clone());
+        if let Some((t, info)) = player.model().end() {
+            timeline.end_at(t, info);
+        }
         let scan = player.model().exit_scan().map(Arc::as_ref);
         let kept = player.reader().header().filter.as_deref();
         self.exit_heap = HeapEnd::once_ended(player.model(), scan, timeline.start.unwrap_or(0), kept);
@@ -112,11 +115,12 @@ impl App {
     }
 
     /// The present moment, where the timeline ends. It follows the clock
-    /// while the target runs, even when no events arrive, and stops at the
-    /// last event once the target has exited (or in a replay).
+    /// while the target runs, even when no events arrive, and stops where the
+    /// target ends, or where nothing more is heard of it. In a replay it is the
+    /// recording's end.
     pub fn present(&self) -> u64 {
         match &self.clock {
-            Some(now) if self.live.exited().is_none() && self.timeline.start.is_some() => now().max(self.timeline.end),
+            Some(now) if self.present_moves() => now().max(self.timeline.end),
             _ => self.timeline.end,
         }
     }
@@ -124,7 +128,37 @@ impl App {
     /// Whether the present moves on its own, with the clock: in a live
     /// session while the process runs, as [`App::present`] follows it.
     pub fn present_moves(&self) -> bool {
-        self.clock.is_some() && self.live.exited().is_none() && self.timeline.start.is_some()
+        self.clock.is_some() && self.timeline.start.is_some() && self.live.exited().is_none() && !self.stream_ended
+    }
+
+    /// Whether there is a present to go back to that still changes: of this
+    /// process, or of another that shares its clock. A replay has none, and
+    /// neither has a session whose programs have all ended.
+    pub fn is_live(&self) -> bool {
+        !self.replay && (self.shared_moves || self.live.exited().is_none() && !self.stream_ended)
+    }
+
+    /// What the status line says at the last moment there is to see, in a session
+    /// that is no longer live.
+    fn last_moment(&self) -> String {
+        let what = match self.live.exited() {
+            Some(_) => "this is the end of the program. Nothing happens after it",
+            None => "memlive gets no more data, so this is the last moment it knows",
+        };
+        // Without a recording there is no other moment to go to.
+        let keys = if self.player.is_some() { " (<: go back 1 s, ^: go to the start)" } else { "" };
+        format!("{what}{keys}")
+    }
+
+    /// When the program ended, and how, once it has by the moment shown.
+    pub fn end_shown(&self) -> Option<(u64, ExitInfo)> {
+        self.timeline.ended.filter(|_| self.view().exited().is_some())
+    }
+
+    /// The time of the latest event in the model shown, which the ages of what
+    /// it holds count to: no later than the target's end.
+    pub fn latest_shown(&self) -> u64 {
+        self.timeline.within(self.view().last_ts_ns())
     }
 
     /// Whether what this session shows of the present moves with time: its
@@ -220,9 +254,14 @@ impl App {
     /// of every process sharing the clock, also for one that has exited.
     pub fn playhead(&self) -> u64 {
         match &self.mode {
-            Mode::History { .. } => self.player.as_ref().map_or(0, |p| p.playhead()),
+            Mode::History { .. } => {
+                let shown = self.player.as_ref().map_or(0, |p| p.playhead());
+                // The recording goes on after the target's end, with what memlive
+                // told of its own.
+                if self.timeline.ended.is_some() { shown.min(self.shared_present()) } else { shown }
+            }
             Mode::Live => self.shared_present(),
-            Mode::Frozen(m) => m.last_ts_ns(),
+            Mode::Frozen(_) => self.latest_shown(),
         }
     }
 
@@ -243,6 +282,11 @@ impl App {
         if matches!(self.mode, Mode::History { .. }) {
             return true;
         }
+        // The timeline has no present before the first event.
+        let present = match self.timeline.start {
+            Some(_) => self.shared_present(),
+            None => self.now_ns().unwrap_or(0),
+        };
         let Some(player) = self.player.as_mut() else {
             self.set_status("this session has no recording. To move through time, start memlive without --no-dvr");
             return false;
@@ -250,13 +294,10 @@ impl App {
         player.refresh();
         let end = player.total_events();
         // Every recorded event, then the moment of pausing itself: a quiet
-        // target may have sent nothing for seconds, and the view is then
-        // still exactly the present, not seconds behind it.
-        let now = match &self.clock {
-            Some(now) if self.live.exited().is_none() => now(),
-            _ => 0,
-        };
-        if let Err(e) = player.seek_index(end).and_then(|_| player.seek_time(now.max(player.playhead()))) {
+        // target may have sent nothing for seconds, or have ended before the
+        // others that share its clock, and the view is then still exactly the
+        // present, not seconds behind it.
+        if let Err(e) = player.seek_index(end).and_then(|_| player.seek_time(present.max(player.playhead()))) {
             self.reading_failed(&e);
             return false;
         }
@@ -300,7 +341,7 @@ impl App {
         } else {
             self.mode = Mode::Live;
             self.held_at = None;
-            self.set_status("back to live");
+            self.set_status(if self.is_live() { "back to live".into() } else { self.last_moment() });
         }
     }
 
@@ -361,18 +402,25 @@ impl App {
     pub(super) fn toggle_pause(&mut self) {
         match &mut self.mode {
             Mode::Live if self.player.is_some() => {
+                let live = self.is_live();
                 self.enter_history();
-                self.set_status(
-                    "paused, but memlive keeps recording (space: play, $: back to live, T: hold the timeline still)",
-                );
+                self.set_status(if live {
+                    "paused, but memlive keeps recording (space: play, $: back to live, T: hold the timeline still)"
+                        .into()
+                } else {
+                    self.last_moment()
+                });
             }
             Mode::Live => {
+                let live = self.is_live();
                 self.held_at = Some(self.shared_present());
                 self.mode = Mode::Frozen(Box::new(self.live.clone()));
-                self.set_status(
+                self.set_status(if live {
                     "paused, but memlive keeps collecting data. There is no recording, so you can't go back in time \
-                     (T: hold the timeline still)",
-                );
+                     (T: hold the timeline still)"
+                } else {
+                    "nothing more will come. There is no recording, so you can't go back in time"
+                });
             }
             Mode::Frozen(_) => {
                 self.mode = Mode::Live;
@@ -396,9 +444,13 @@ impl App {
             *playing = false;
         }
         let mut said = String::new();
-        let replay = self.replay;
+        let after_last = match (self.is_live(), self.replay) {
+            (true, _) => "nothing has happened since ($: back to live)".into(),
+            (false, true) => "this is the end of the recording. Nothing happened after it".into(),
+            (false, false) => self.last_moment(),
+        };
         let jumped = self.seek(|p, live| {
-            said = step(p, live, forward, replay)?;
+            said = step(p, live, forward, &after_last)?;
             Ok(())
         });
         if said.is_empty() {
@@ -616,7 +668,8 @@ impl App {
         if let Some(v) = self.time_view.as_mut() {
             v.cursor = None;
         }
-        self.set_status(format!("at +{:.3}s, paused (space: play, $: back to live)", self.timeline.rel(t)));
+        let back = if self.is_live() { "back to live" } else { "go to the end" };
+        self.set_status(format!("at +{:.3}s, paused (space: play, $: {back})", self.timeline.rel(t)));
         self.say_if_forgotten(t);
     }
 
@@ -661,6 +714,13 @@ impl App {
             false
         });
         self.watch = watch;
+        // Once every target has ended, what the recording has after that takes no
+        // time to play: it is memlive's own.
+        let over = self.timeline.ended.is_some_and(|(end, _)| target >= end.max(self.shared_end));
+        let result = match result {
+            Ok(_) if over && hit.is_none() => player.step_to(player.total_events()),
+            other => other.map(|_| ()),
+        };
         let at_end = player.position() >= player.total_events();
         // Past the end of this recording, the others sharing its clock go
         // on: the playhead goes on with them, over this one's final state.
@@ -681,7 +741,7 @@ impl App {
             Ok(_) if at_end && !self.replay => {
                 // Caught up with the present.
                 self.mode = Mode::Live;
-                self.set_status("caught up, back to live");
+                self.set_status(if self.is_live() { "caught up, back to live".into() } else { self.last_moment() });
             }
             Ok(_) if at_end => {
                 self.mode = Mode::History { playing: false, speed };
@@ -695,17 +755,17 @@ impl App {
 }
 
 /// Moves `player` to before the last event of the program, or to after the next
-/// one (`forward`), and says what that event was. Those that only say what
-/// memlive measured are passed on the way (see [`is_programs`]).
-fn step(player: &mut Player, live: &Model, forward: bool, replay: bool) -> anyhow::Result<String> {
+/// one (`forward`), and says what that event was, or `after_last` where there is
+/// no next one. Those that only say what memlive measured are passed on the way
+/// (see [`is_programs`]).
+fn step(player: &mut Player, live: &Model, forward: bool, after_last: &str) -> anyhow::Result<String> {
     let first = player.first_shown()?;
-    let at_end = match (forward, replay) {
-        (true, true) => "this is the end of the recording. Nothing happened after it",
-        (true, false) => "nothing has happened since ($: back to live)",
-        (false, _) if first > 0 && player.earliest_index() == first => {
-            "this is the oldest moment in the rewind buffer. Everything before it was dropped"
-        }
-        (false, _) => "this is the start of the recording. Nothing is known from before it",
+    let at_end = if forward {
+        after_last
+    } else if first > 0 && player.earliest_index() == first {
+        "this is the oldest moment in the rewind buffer. Everything before it was dropped"
+    } else {
+        "this is the start of the recording. Nothing is known from before it"
     };
     if player.snapshots_only() {
         let moved = if forward { player.step_forward()? } else { player.step_back()? };

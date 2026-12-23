@@ -335,7 +335,8 @@ From top to bottom:
     the ID of its parent);
   - the moment you are looking at: LIVE, PAUSED, PAST (with how far you are
     behind live) or REPLAY. If live data arrives two seconds late or more, for
-    example over a slow connection, the header says how late;
+    example over a slow connection, the header says how late. Once the program has
+    ended, the header says how it ended, and that the figures are those at its end;
   - the size of a cell;
   - the memory in RAM (RSS), split into anonymous, file and shared memory, its
     peak, the swapped memory, the virtual size, and the numbers of mappings and
@@ -361,8 +362,9 @@ From top to bottom:
   the call stacks that allocated them. The legend explains every color on the
   screen. Press `e` to open the full inspector with whole call stacks.
 - **The timeline** shows the memory in RAM, the live heap and the events per
-  second over the whole session, together with the marks. If the computer sleeps,
-  the timeline has no gap for that time, because memlive's clock stands still too.
+  second over the whole session, together with the marks. It stops when the program
+  ends (`■`). If the computer sleeps, the timeline has no gap for that time, because
+  memlive's clock stands still too.
 - **The last line** shows the main keys of the current tab.
 
 The Help tab (`?`) starts with information about this session: where the data
@@ -454,7 +456,7 @@ the cells in every row.
 | `<` `>` | go back or forward by one second |
 | `(` `)` | play at half or double the speed |
 | `^` `$` | go to the start of the recording, or to its end (in a live session: back to live) |
-| `m` `'` | set a mark; go to the next one (marks of the program and every exec count too) |
+| `m` `'` | set a mark; go to the next one (marks of the program, every exec and the end of the program count too) |
 | `w` | watch the cell under the cursor: playback stops when it changes |
 | `T` | while paused, stop the timeline from growing |
 | Ctrl+S | save the rewind buffer as a recording (see [The rewind buffer](#the-rewind-buffer)) |
@@ -540,8 +542,9 @@ You can click almost everything:
   Click it again to end that. Click the title of the legend to change the color
   mode, as with `c`.
 - Click the timeline to go to that moment, and drag to move through time. The
-  right end is live again. Click a mark to go to it. In the full-screen timeline,
-  a click moves the cursor, and a double click goes to that moment.
+  right end is live again, or the end of the program. Click a mark to go to it. In
+  the full-screen timeline, a click moves the cursor, and a double click goes to that
+  moment.
 - Click a message to remove it.
 
 While the last line asks you a question, the mouse does nothing until you answer.
@@ -850,7 +853,8 @@ them.
 - When you quit, memlive ends a program that it started, but not the processes that this
   program started. What memlive prints then names those that still run.
 - All processes share one clock. If you pause, go back or play, all of them do, and `P`
-  shows the next process at the same moment.
+  shows the next process at the same moment. When a child ends, its curves stop there, and
+  the timeline goes on for the others.
 
 ### Exec
 

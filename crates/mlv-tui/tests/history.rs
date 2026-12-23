@@ -601,6 +601,172 @@ fn session_time_keeps_running_while_no_events_arrive() {
     assert_eq!(app.chrome_at(), None, "a clock that stopped asks for frames");
 }
 
+/// A crash 9.5 s into [`session`], and what memlive tells of its own for 5 s after
+/// it: each second, what tracing cost.
+fn crashed_session() -> Vec<Event> {
+    let died = SEC + 19 * SEC / 2;
+    let mut events = session();
+    let segv = mlv_core::ExitInfo::from_wait_status(0x80 | 11);
+    events.push(Event::new(died, Source::ProcPoll, Body::Exit(segv)));
+    let cost = Body::TracerCost { calls: 10, sampled: 1, sampled_ns: 300, blocked_ns: 0 };
+    events.extend((1..=5).map(|i| Event::new(died + i * SEC, Source::Agent, cost.clone())));
+    events
+}
+
+/// The two lines of the header and the timeline panel, as drawn now.
+fn header_and_panel(app: &mut App) -> (String, String, String) {
+    let (time, rest) = split_screen(&screen(app));
+    let (header, panel) = time.split_once('\n').unwrap();
+    (header.to_string(), rest.lines().next().unwrap().to_string(), panel.to_string())
+}
+
+/// The end of a program is the end of its timeline, however long memlive stays
+/// open after it, and whatever it tells of its own then. The title says how the
+/// program ended rather than LIVE, the header that its figures are those of the
+/// end, and `'` goes there.
+#[test]
+fn the_timeline_ends_where_the_program_does() {
+    let died = SEC + 19 * SEC / 2;
+    let how = "killed by SIGSEGV (11), core dumped";
+    let (app, mut writer, path) = live_app_named("crashed");
+    let mut app = app.with_clock(|| 100 * SEC);
+    for e in crashed_session() {
+        feed(&mut app, &mut writer, e);
+    }
+    let at_end = |app: &mut App, title: &str| {
+        let (header, counters, panel) = header_and_panel(app);
+        assert!(header.contains(&format!("■ {how} ")) && !header.contains("LIVE"), "{header}");
+        assert!(counters.starts_with(" at the end:  RSS 10M "), "{counters}");
+        assert!(panel.contains(title) && panel.contains("■ the end") && !panel.contains("LIVE"), "{panel}");
+    };
+    let ended = format!("■ ENDED +9.5s: {how} · session 9.5s");
+    at_end(&mut app, &ended);
+    assert_eq!((app.present(), app.latest_shown()), (died, died));
+    // Back in time, the view says how far it is from the end, which has a mark.
+    app.handle_key(key('<'));
+    let (header, counters, panel) = header_and_panel(&mut app);
+    assert!(header.contains("❚❚ PAST 1.0s before the end"), "{header}");
+    assert!(!counters.contains("at the end:"), "{counters}");
+    let marks = panel.lines().rev().nth(1).unwrap();
+    assert!(marks.ends_with("■│") && marks.contains('▲'), "{panel}");
+    app.handle_key(key('\''));
+    assert_eq!(app.status(), Some(format!("the program was {how} at +9.5s").as_str()));
+    at_end(&mut app, &format!("❚❚ ENDED +9.5s: {how}"));
+    // There is no present to come back to.
+    let nothing = "this is the end of the program. Nothing happens after it (<: go back 1 s, ^: go to the start)";
+    for k in ['$', '.', ' '] {
+        app.handle_key(key(k));
+        app.tick(Duration::from_millis(16));
+        assert_eq!(app.status(), Some(nothing), "{k}");
+    }
+    // Played, the past goes on to the end and stops there.
+    app.handle_key(key('<'));
+    app.handle_key(key(' '));
+    app.tick(Duration::from_millis(1100));
+    assert_eq!((app.status(), app.following()), (Some(nothing), true));
+    at_end(&mut app, &ended);
+    drop(writer);
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// A viewer that connects once the program has ended shows its end, and no time
+/// that goes on.
+#[test]
+fn a_viewer_that_comes_after_the_end_shows_it() {
+    let mut model = mlv_core::Model::default();
+    crashed_session().into_iter().for_each(|e| model.apply(e));
+    let mut app = App::new(TargetSummary::default()).with_clock(|| 100 * SEC).with_model(model);
+    let (_, counters, panel) = header_and_panel(&mut app);
+    assert!(counters.starts_with(" at the end:  RSS 10M "), "{counters}");
+    assert!(panel.contains("■ ENDED +0.0s: killed by SIGSEGV (11), core dumped · session 0.0s"), "{panel}");
+    // It has no recording to go back in, and is offered no keys for that.
+    app.handle_key(key('$'));
+    assert_eq!(app.status(), Some("this is the end of the program. Nothing happens after it"));
+}
+
+/// A replay, too, ends where the program did, whether it starts from the summary kept
+/// with the recording or reads the events.
+#[test]
+fn a_replay_ends_where_the_program_did() {
+    let how = "killed by SIGSEGV (11), core dumped";
+    for (what, summarizer) in [("kept", Some(mlv_tui::history::summarizer as SummarizerFactory)), ("read", None)] {
+        let path = temp(&format!("crashed-{what}"));
+        let cfg = WriterConfig { summarizer, ..Default::default() };
+        let mut writer = Writer::create(&path, &Header { version: 1, ..Default::default() }, cfg).unwrap();
+        for e in crashed_session() {
+            writer.push(e).unwrap();
+        }
+        writer.finish().unwrap();
+        let mut app = App::new(TargetSummary::default()).replaying(Player::new(Reader::open(&path).unwrap()));
+        while app.tick_at(Instant::now()).is_some() {
+            app.tick(Duration::from_millis(1));
+        }
+        let at_end = |app: &mut App| {
+            let (header, counters, panel) = header_and_panel(app);
+            assert!(header.contains(&format!("❚❚ REPLAY +9.5s ■ {how} ")), "{what}: {header}");
+            assert!(counters.starts_with(" at the end:  RSS 10M "), "{what}: {counters}");
+            assert!(panel.contains(&format!("❚❚ REPLAY +9.5s: {how} · session 9.5s")), "{what}: {panel}");
+        };
+        at_end(&mut app);
+        app.handle_key(key('<'));
+        let (_, counters, panel) = header_and_panel(&mut app);
+        assert!(!counters.contains("at the end:"), "{what}: {counters}");
+        assert!(panel.contains("❚❚ REPLAY +8.5s · session 9.5s") && panel.contains("■│"), "{what}: {panel}");
+        // Playback stops at the end, with all that was recorded taken in.
+        app.handle_key(key(' '));
+        app.tick(Duration::from_millis(1100));
+        assert_eq!(app.status(), Some("end of the recording"), "{what}");
+        let player = app.player.as_ref().unwrap();
+        assert_eq!(player.position(), player.total_events(), "{what}");
+        at_end(&mut app);
+        std::fs::remove_file(&path).unwrap();
+    }
+}
+
+/// A child that ended while its parent runs on: its curves end there, and the
+/// timeline goes on, empty, to the present that both share. Paused, the view
+/// stays at that present.
+#[test]
+fn a_child_that_ended_leaves_the_rest_of_the_timeline_empty() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let now = Rc::new(Cell::new(SEC));
+    let ((a, mut wa, pa), (b, mut wb, pb)) = (live_app_named("runs-on"), live_app_named("ended"));
+    let (first, second) = (now.clone(), now.clone());
+    let (mut a, mut b) = (a.with_clock(move || first.get()), b.with_clock(move || second.get()));
+    for e in session() {
+        feed(&mut a, &mut wa, e);
+    }
+    let rss = Counters { rss: 1 << 20, ..Default::default() };
+    feed(&mut b, &mut wb, Event::new(2 * SEC, Source::ProcPoll, Body::Counters(Box::new(rss))));
+    let exit = mlv_core::ExitInfo::from_wait_status(3 << 8);
+    feed(&mut b, &mut wb, Event::new(6 * SEC, Source::ProcPoll, Body::Exit(exit)));
+    now.set(21 * SEC);
+    let mut procs = mlv_tui::Processes::new(vec![(a, mpsc::channel().1), (b, mpsc::channel().1)]);
+    procs.handle_key(key('P'));
+    procs.tick(Duration::ZERO);
+    let (_, counters, panel) = header_and_panel(procs.shown());
+    assert!(counters.starts_with(" at the end:  RSS 1M "), "{counters}");
+    assert!(panel.contains("■ ENDED +5.0s: exited with code 3 · session 20s"), "{panel}");
+    let rows: Vec<Vec<char>> = panel.lines().map(|l| l.chars().collect()).collect();
+    let (rss, marks) = (&rows[1], &rows[rows.len() - 2]);
+    let last = rss.iter().rposition(|c| *c == '█').expect("a curve");
+    assert_eq!(marks.iter().position(|c| *c == '■'), Some(last), "the mark ends the curve: {panel}");
+    assert!((rss.len() / 4).abs_diff(last) < 5, "5 s of 20: {panel}");
+    assert!(marks.iter().collect::<String>().contains("■ exited with code 3"), "{panel}");
+    procs.handle_key(key(' '));
+    procs.tick(Duration::ZERO);
+    assert!(procs.list.iter().all(|p| p.app.playhead() == 21 * SEC), "both stay at the present");
+    now.set(24 * SEC);
+    procs.tick(Duration::ZERO);
+    let (header, _, panel) = header_and_panel(procs.shown());
+    assert!(header.contains("❚❚ PAST −3s behind live"), "{header}");
+    assert!(panel.contains("❚❚ PAST −3s behind live, ended +5.0s: exited with code 3"), "{panel}");
+    drop((wa, wb));
+    std::fs::remove_file(&pa).unwrap();
+    std::fs::remove_file(&pb).unwrap();
+}
+
 /// Paused live, the header says how many seconds behind live the view is,
 /// in whole seconds that go on with the clock while no event arrives, and
 /// each frame asks for the next as it begins.
@@ -626,6 +792,27 @@ fn the_paused_header_counts_the_seconds_behind_live() {
     assert!(header.contains("PAST −3s behind live"), "{header}");
     let next = until(app.chrome_at(), before).expect("the seconds behind live ask for the next one");
     assert!(next.0 <= Duration::from_millis(750), "{next:?}");
+    writer.finish().unwrap();
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// A program can take seconds to start, and space works meanwhile. What is shown
+/// is then the moment of pausing, though nothing has happened yet, and not the
+/// start of the clock, which has run since the computer started.
+#[test]
+fn a_pause_before_the_first_event_is_at_the_present() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let (app, mut writer, path) = live_app_named("early");
+    let now = Rc::new(Cell::new(60_000 * SEC));
+    let clock = now.clone();
+    let mut app = app.with_clock(move || clock.get());
+    app.handle_key(key(' '));
+    now.set(60_004 * SEC);
+    feed(&mut app, &mut writer, Event::new(60_004 * SEC, Source::ProcPoll, Body::map(vma(0x10000, 0x18000))));
+    let screen = screen(&mut app);
+    let header = screen.lines().next().unwrap_or_default();
+    assert!(header.contains("PAST −4s behind live"), "{header}");
     writer.finish().unwrap();
     std::fs::remove_file(&path).unwrap();
 }
