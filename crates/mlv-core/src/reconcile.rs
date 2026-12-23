@@ -460,7 +460,8 @@ pub struct Reconciler {
     clean: Option<(Vec<Vma>, u64)>,
     /// Where the model has never known what is mapped, sorted and disjoint.
     /// That is all of the address space until a first snapshot is
-    /// compared, but what events map or unmap; then what of it each
+    /// compared, and again once the program has executed another, but what
+    /// events map or unmap; then what of it each
     /// comparison left alone (it changed during the read), and what the
     /// model lacks of a mapping moved or grown from there (see
     /// `Reconciler::learn`). A model that lacks the mappings made before
@@ -626,8 +627,14 @@ impl Reconciler {
                 | Body::Stack { .. }
                 | Body::StackNames { .. }
         );
+        let programs = self.shadow.execs().len();
         if needed {
             self.shadow.apply_ref(event);
+        }
+        if self.shadow.execs().len() > programs {
+            // The kernel maps the new program, its loader and its stack without a
+            // system call that events could tell.
+            self.unknown = vec![(0, u64::MAX)];
         }
         if body.changes_vmas() && !self.unknown.is_empty() {
             self.learn(body);
@@ -724,6 +731,36 @@ mod reconcile_tests {
         assert_eq!(ranges(&model), vec![(0x1000, 0x5000, "rw-p".into())]);
         assert_eq!(model.residency().counts(0x1000, 0x5000).present, 4, "pages kept");
         assert_eq!((model.syncs(), model.drift_bytes()), (2, 0));
+    }
+
+    /// The kernel maps a program that is executed, its loader and its stack without a
+    /// call that events tell. The first comparison after that brings them in, and
+    /// counts none of it as missed. What events miss from then on counts again.
+    #[test]
+    fn what_the_kernel_maps_for_a_new_program_is_no_drift() {
+        let mut rec = Reconciler::default();
+        let mut model = Model::default();
+        let mut pass = |event: Event| {
+            let mut out = Vec::new();
+            rec.pass(event, &mut out);
+            out.into_iter().for_each(|e| model.apply(e));
+            (model.syncs(), model.drift_bytes())
+        };
+        let old = anon(0x1000, 0x3000, "r-xp");
+        pass(traced(5, Body::map(old.clone())));
+        assert_eq!(pass(sync(10, 9, vec![old])), (1, 0));
+        pass(traced(20, Body::unmap(0, u64::MAX)));
+        pass(traced(20, Body::Exec { name: "next".into() }));
+        // The loader maps a library: an event tells it.
+        let library = anon(0x2_0000, 0x2_2000, "r--p");
+        pass(traced(21, Body::map(library.clone())));
+        let mut now = vec![anon(0x5000, 0x8000, "r-xp"), anon(0x1_0000, 0x1_4000, "r-xp"), library];
+        // /proc shows the same exec, which is no other one.
+        pass(Event::new(30, Source::ProcPoll, Body::Exec { name: "next".into() }));
+        assert_eq!(pass(sync(30, 29, now.clone())), (2, 0));
+        pass(Event::new(40, Source::ProcPoll, Body::Exec { name: "next".into() }));
+        now.push(anon(0x3_0000, 0x3_1000, "rw-p"));
+        assert_eq!(pass(sync(40, 39, now)), (3, 0x1000), "a mapping that no event told");
     }
 
     /// The file that a program maps can be moved, deleted or replaced on the disk,
