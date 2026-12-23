@@ -141,7 +141,7 @@ only this build works.
 | `run -- CMD ARGS` | Starts a program and watches it from the beginning. The program gets no input, and what it prints is thrown away unless you use `--program-output FILE`. When you quit memlive, the program ends, but not the processes that it started. |
 | `record` | Records without the interface (see [Recording](#recording-replay-and-export)). |
 | `serve PID`, `serve CMD ARGS` | Collects data for a viewer in another terminal (see [serve and view](#serve-and-view)). |
-| `view SOCKET` | Shows what `serve` collects. |
+| `view` | Shows what `serve` collects. If several `serve` are running, use `view SOCKET`. |
 | `view -- COMMAND` | Shows a program on another machine or in a container, for example through ssh (see [A program on another machine](#a-program-on-another-machine)). |
 | `replay FILE...` | Opens recordings and plays them. |
 | `repair FILE` | Repairs a damaged recording (see [A damaged recording](#a-damaged-recording)). |
@@ -196,7 +196,7 @@ directory, your home directory.
 two cases:
 
 - **You want to watch a process as root, but not run the interface as root.**
-  Start `sudo memlive serve PID`. Then run `memlive view SOCKET` as yourself in
+  Start `sudo memlive serve PID`. Then run `memlive view` as yourself in
   another terminal. You can also give the process with `-p PID`. Write the
   options of `serve` before the PID or the program: everything after the name of
   a program belongs to that program.
@@ -205,9 +205,12 @@ two cases:
   You don't need sudo for this. The program starts when the first viewer
   connects.
 
-`serve` prints the `memlive view` command that you have to run. It creates its
-socket, `memlive-PID.sock`, in your runtime directory (`/run/user/UID`) or in the
-temporary directory. You can choose another place with `--socket PATH`.
+`serve` creates its socket, `memlive-PID.sock`, in your runtime directory
+(`/run/user/UID`) or in the temporary directory. `memlive view` looks for it there,
+and only uses a socket that belongs to you or to root. If there are several,
+`memlive view` lists them, and you run it again with the one that you want:
+`memlive view SOCKET`. You also need this form if you chose another place with
+`serve --socket PATH`. `serve` prints the whole command when it starts.
 
 - Up to eight viewers can connect, also at the same time. A viewer that connects
   later starts with the current state of the program.

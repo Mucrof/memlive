@@ -1,9 +1,9 @@
 //! Collecting and viewing in two processes: `sudo memlive serve PID` runs the
 //! collectors, with the privileges eBPF and ptrace need, and serves their
 //! stream on a Unix socket that belongs to the user who ran sudo; `memlive
-//! view SOCKET` runs the interface as that user. The interface then has the
-//! user's terminal settings and environment, and writes its rewind buffer as
-//! the user, in the user's runtime directory.
+//! view` finds the socket (see [`found`]) and runs the interface as that user.
+//! The interface then has the user's terminal settings and environment, and
+//! writes its rewind buffer as the user, in the user's runtime directory.
 //!
 //! `memlive serve -- PROGRAM` starts a program instead, without root as
 //! `run` does, and the program keeps serve's terminal: an interactive program,
@@ -37,6 +37,8 @@ use std::sync::{Mutex, MutexGuard};
 use crate::rewind::rewind_dir;
 
 mod carrier;
+#[cfg(target_os = "linux")]
+mod found;
 mod memory;
 #[cfg(feature = "collect")]
 mod serve;
@@ -51,6 +53,8 @@ pub use view::view;
 pub enum Reached<'a> {
     /// At the socket where it listens.
     At(&'a Path),
+    /// At the one socket that memlive finds itself.
+    Found,
     /// By a command that starts `memlive serve --stdio`.
     By(&'a [OsString]),
 }
@@ -59,6 +63,20 @@ pub enum Reached<'a> {
 /// the user memlive works for, which only that user can enter.
 pub fn default_socket(pid: u32) -> PathBuf {
     rewind_dir().join(format!("memlive-{pid}.sock"))
+}
+
+/// A process as a line of text names it: with its command line, which is cut if it is
+/// long, and without the directory of the program.
+fn described(pid: u32, command: &str) -> String {
+    const LONGEST: usize = 50;
+    let program = command.split(' ').next().unwrap_or_default();
+    let command = &command[program.rfind('/').map_or(0, |slash| slash + 1)..];
+    let mut command = mlv_core::text::printable(command).into_owned();
+    if let Some((cut, _)) = command.char_indices().nth(LONGEST) {
+        command.truncate(cut);
+        command.push('…');
+    }
+    if command.is_empty() { format!("process {pid}") } else { format!("process {pid} ({command})") }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {

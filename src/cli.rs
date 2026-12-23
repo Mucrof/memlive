@@ -255,8 +255,8 @@ Examples:
     /// Collect data for a viewer in another terminal.
     ///
     /// Use this to watch a process as root without running the interface as root.
-    /// Start `memlive serve` with sudo. It prints a `memlive view` command, which
-    /// you run as yourself in another terminal.
+    /// Start `memlive serve` with sudo, and then run `memlive view` as yourself in
+    /// another terminal.
     ///
     /// You can also give a program to start. The program then uses this terminal,
     /// which is useful for interactive programs such as a shell or Python. It
@@ -269,8 +269,8 @@ Examples:
     /// `memlive view --help`.
     #[command(after_help = "\
 Examples:
-  sudo memlive serve 1234     collect from process 1234 as root, and print the
-                              `memlive view` command for the other terminal
+  sudo memlive serve 1234     collect from process 1234 as root, for `memlive view`
+                              in another terminal
   memlive serve python3       start an interactive program in this terminal
   memlive view -- ssh HOST memlive serve --stdio 1234
                               watch a process on another machine")]
@@ -296,16 +296,20 @@ Examples:
     },
     /// Show what `memlive serve` collects, on this machine or another.
     ///
-    /// Give the socket that `memlive serve` printed. To watch a process on another
-    /// machine, in a container or as another user, give a command after `--` that
-    /// starts `memlive serve --stdio` there. memlive runs this command, without a
-    /// shell, and talks to it directly. If ssh needs a password, it asks for it
-    /// first.
+    /// memlive finds a `memlive serve` of yours on this machine by itself, also one
+    /// that you started with sudo. If there are several, or if you chose the socket
+    /// yourself, give the socket that `memlive serve` printed.
+    ///
+    /// To watch a process on another machine, in a container or as another user, give
+    /// a command after `--` that starts `memlive serve --stdio` there. memlive runs
+    /// this command, without a shell, and talks to it directly. If ssh needs a
+    /// password, it asks for it first.
     ///
     /// memlive must be installed on both sides, in the same version. When you quit,
     /// the other side stops too, and so does the program if memlive started it.
     #[command(after_help = "\
 Examples:
+  memlive view                show what your `memlive serve` collects
   memlive view -- ssh HOST memlive serve --stdio 1234
                               watch one of your processes on another machine
   memlive view -- ssh HOST sudo -n memlive serve --stdio 1234
@@ -317,8 +321,9 @@ Examples:
                               watch a process in a container (works with docker
                               and kubectl too)")]
     View {
-        /// The socket that `memlive serve` printed.
-        #[arg(required_unless_present = "command", conflicts_with = "command")]
+        /// The socket that `memlive serve` printed. Give it if several `memlive serve`
+        /// are running, or if you chose the socket yourself.
+        #[arg(conflicts_with = "command")]
         socket: Option<PathBuf>,
         /// Save the session to this file. Open it with `memlive replay`.
         ///
@@ -1246,7 +1251,7 @@ mod tests {
     }
 
     /// `view` takes a socket, or after `--` a command, whose own options and
-    /// `--` are left to it. Without `--` it says where the command goes.
+    /// `--` are left to it, or neither. Without `--` it says where the command goes.
     #[test]
     fn view_takes_a_socket_or_a_command() {
         let view = |args: &[&str]| match parsed(&[&["view"][..], args].concat()) {
@@ -1260,7 +1265,7 @@ mod tests {
         let command = ["kubectl", "exec", "-i", "pod", "--", "memlive", "serve", "--stdio", "--record", "1"];
         let given = view(&[&["--record", "r.mlvr", "--"][..], &command].concat()).unwrap();
         assert_eq!(given, (None, Some("r.mlvr".into()), command.map(String::from).to_vec()));
-        assert!(view(&[]).is_err(), "a socket or a command is needed");
+        assert_eq!(view(&[]).unwrap(), (None, None, vec![]));
         assert!(view(&["s.sock", "--", "ssh"]).is_err(), "not both");
         let text = view(&["ssh", "box", "memlive", "serve", "--stdio", "1"]).unwrap_err();
         assert!(text.contains("tip: to start `memlive serve --stdio` with a command, put it after `--`"), "{text}");

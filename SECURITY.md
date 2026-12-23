@@ -12,7 +12,7 @@ where the limits are.
   trust.
 - **memlive itself is root then**, also its interface and the code that reads the
   program's files. To run only the collecting part as root, use `sudo memlive
-  serve`, and `memlive view SOCKET` as yourself. The collecting part still reads
+  serve`, and `memlive view` as yourself. The collecting part still reads
   the program's files as root.
 - **memlive does not connect to other machines**, with two exceptions:
   `--debuginfod` (see [What memlive sends](#what-memlive-sends-and-to-whom)),
@@ -260,6 +260,10 @@ The socket belongs to the user who started `memlive serve`, with mode 0600, so o
 user and root can connect. But this includes every program of that user, not only
 `memlive view`. Any program of that user can connect and do everything that a viewer can
 do, even if `ptrace_scope` does not allow it to trace the watched program itself.
+
+All users share the temporary directory, so another user could put a socket there and
+show you something false. Without a path, `memlive view` therefore only connects to a socket
+that belongs to you or to root, and checks that the program at the other end does too.
 
 ### What a viewer can do
 

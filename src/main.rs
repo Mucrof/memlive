@@ -259,7 +259,11 @@ fn run_command(cli: Cli) -> Result<Ending> {
             }
         }
         Command::View { socket, record, no_dvr, rewind_limit, site_rule: _, command } => {
-            let serve = socket.as_deref().map_or(remote::Reached::By(&command), remote::Reached::At);
+            let serve = match &socket {
+                Some(socket) => remote::Reached::At(socket),
+                None if command.is_empty() => remote::Reached::Found,
+                None => remote::Reached::By(&command),
+            };
             remote::view(serve, record, no_dvr, rewind_limit)
         }
         #[cfg(feature = "collect")]

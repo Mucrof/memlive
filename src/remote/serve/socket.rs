@@ -1,11 +1,11 @@
 //! The socket where serve listens, and who may connect to it.
 
 use std::io;
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 
+use crate::remote::found::peer;
 use crate::rewind::invoking_user;
 
 /// The socket where serve listens. Its file is removed when this is dropped,
@@ -92,25 +92,6 @@ fn in_use(connected: &UnixStream, path: &Path) -> String {
         ),
         Err(_) => "another program uses this socket already. Choose another one with --socket".into(),
     }
-}
-
-/// The process at the other end of `stream` and its user, as the kernel gives
-/// them (`SO_PEERCRED`).
-fn peer(stream: &UnixStream) -> io::Result<libc::ucred> {
-    // SAFETY: ucred is plain data, which getsockopt fills.
-    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: our own socket, an out-parameter of the size given.
-    let status = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut cred as *mut libc::ucred).cast(),
-            &mut len,
-        )
-    };
-    if status == 0 { Ok(cred) } else { Err(io::Error::last_os_error()) }
 }
 
 /// Whether the peer of `stream` may view: the user memlive works for (who
