@@ -1268,6 +1268,19 @@ memlive keeps it and adds a number to the new name (`out-2.html`). With `-o`, yo
 and memlive replaces a file of that name. `-o -` writes to standard output, for another program
 to read. For `pprof`, this must be a pipe or a file, because the format is binary.
 
+**To compare two recordings**, for example of a program before and after a change, export both
+for `pprof` and give both files to Go's `pprof`:
+
+```
+memlive export before.mlvr --format pprof --at 3.7 -o before.pb.gz
+memlive export after.mlvr --format pprof --at 4.2 -o after.pb.gz
+go tool pprof -top -diff_base=before.pb.gz after.pb.gz
+```
+
+This lists how much more or less memory each function holds in the second recording. The times
+here are those of the peaks, when each program held the most memory. The report at the end of a
+recording says when that was: `peak: 76.2 KiB live at +3.700s`.
+
 **A report** is a single file that loads nothing from the internet and runs no scripts. You can
 open it from your disk, an email or a bug tracker. It shows the same numbers as a replay. If
 something is missing in the recording, the report says so at the top.
