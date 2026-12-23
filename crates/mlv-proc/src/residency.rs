@@ -595,7 +595,7 @@ fn scan_pieces(
     start: u64,
     end: u64,
     out: &mut Vec<PageRun>,
-) -> Outcome {
+) -> io::Result<()> {
     let first = targets.partition_point(|&(_, e)| e <= start);
     for &(s, e) in &targets[first..] {
         if s >= end {
@@ -603,16 +603,13 @@ fn scan_pieces(
         }
         let (mut pos, end) = (s.max(start), e.min(end));
         while pos < end {
-            match scanner.scan(pos, end, MAX_PAGES_A_CALL, out) {
-                Ok(walked) if walked > pos => pos = walked,
-                Ok(_) => break,
-                Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Outcome::Released,
-                // The mapping may have disappeared since the poller saw it.
-                Err(_) => break,
+            match scanner.scan(pos, end, MAX_PAGES_A_CALL, out)? {
+                walked if walked > pos => pos = walked,
+                _ => break,
             }
         }
     }
-    Outcome::Continue
+    Ok(())
 }
 
 /// What a scan begun at `ts` found of `[start, end)`.
@@ -657,8 +654,11 @@ fn scan_focus(
     let Some((start, end)) = view else { return Outcome::Continue };
     let ts = monotonic_ns();
     let mut runs = Vec::new();
-    if let Outcome::Released = scan_pieces(scanner, targets, start, end, &mut runs) {
-        return Outcome::Released;
+    match scan_pieces(scanner, targets, start, end, &mut runs) {
+        Ok(()) => {}
+        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Outcome::Released,
+        // A scan that failed tells nothing of the pages.
+        Err(_) => return Outcome::Continue,
     }
     let key = ((start, end), hash_runs(&runs));
     let lost = std::mem::take(&mut st.focus_lost);
@@ -749,7 +749,12 @@ fn scan_background(
         let walk_end = match scanner.scan(from, till, 0, &mut runs) {
             Ok(w) => w.max(from + mlv_core::pages::PAGE_SIZE).min(till),
             Err(err) if err.raw_os_error() == Some(libc::ESRCH) => return Outcome::Released,
-            Err(_) => e, // mapping vanished: skip it
+            // A scan that failed tells nothing of the pages: on to the next
+            // piece.
+            Err(_) => {
+                st.move_to(e);
+                continue;
+            }
         };
         called = true;
         st.call_time = began.elapsed().max(st.call_time * 7 / 8);
@@ -952,6 +957,21 @@ mod tests {
             })
             .collect();
         assert_eq!(ranges, vec![slice], "only the slice of the page");
+    }
+
+    /// The kernel refuses a scan that begins inside a page. A scan that failed,
+    /// whatever the reason, tells nothing of the pages: above all not that none
+    /// of them is in RAM.
+    #[test]
+    fn a_scan_that_failed_tells_nothing_of_the_pages() {
+        let region = Anon::new(1 << 20, &[]);
+        let mut scanner = PageScanner::open(std::process::id()).unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
+        let mut st = State::default();
+        let (inside, whole) = ([(region.0 + 8, region.1)], Duration::from_secs(5));
+        scan_focus(&mut scanner, &inside, Some(inside[0]), &tx, &mut st, None);
+        scan_background(&mut scanner, &inside, &inside, None, whole, &tx, &mut st, None);
+        assert_eq!(rx.try_iter().count(), 0);
     }
 
     /// Soft-dirty pages of process `pid`: written since its bits were last

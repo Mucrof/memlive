@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::pages::{PAGE_SIZE, page_ceil};
+
 /// The address range the user is looking at right now.
 ///
 /// The interface updates it whenever the visible part of the grid changes;
@@ -29,13 +31,16 @@ pub struct Focus {
 }
 
 impl Focus {
+    /// Widened to whole pages. Zoomed in below a page, the view can begin and
+    /// end inside one, and the kernel refuses to scan from inside a page.
     pub fn set(&self, start: u64, end: u64) {
-        let value = (start < end).then_some((start, end));
+        let value = (start < end).then(|| (start - start % PAGE_SIZE, page_ceil(end)));
         if let Ok(mut r) = self.range.lock() {
             *r = value;
         }
     }
 
+    /// The range, in whole pages.
     pub fn get(&self) -> Option<(u64, u64)> {
         self.range.lock().ok().and_then(|r| *r)
     }
@@ -108,6 +113,23 @@ impl Focus {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    /// The view ends where its last row does, which can be inside a page;
+    /// the collectors scan whole pages.
+    #[test]
+    fn a_view_covers_the_whole_pages_it_shows_a_part_of() {
+        let focus = Focus::default();
+        for (view, pages) in [
+            ((0x1000, 0x3000), Some((0x1000, 0x3000))),
+            ((0x1400, 0x2200), Some((0x1000, 0x3000))),
+            ((0x1400, 0x1600), Some((0x1000, 0x2000))),
+            ((0x1400, u64::MAX), Some((0x1000, u64::MAX - 0xfff))),
+            ((0x1400, 0x1400), None),
+        ] {
+            focus.set(view.0, view.1);
+            assert_eq!(focus.get(), pages, "{view:x?}");
+        }
+    }
 
     /// A watcher waiting for its view sleeps until the view is turned on,
     /// and for its timeout at most.

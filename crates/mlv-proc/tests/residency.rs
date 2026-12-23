@@ -5,7 +5,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use mlv_core::focus::Focus;
-use mlv_core::pages::{PAGE_SIZE, PageFlags, PageRun, RangeSet};
+use mlv_core::pages::{PAGE_SIZE, PageFlags, PageRun, RangeSet, Residency};
 use mlv_core::{Body, Message, Vma, VmaKind};
 use mlv_proc::idle::AccessWatcher;
 use mlv_proc::pagemap::{Method, PageScanner};
@@ -147,6 +147,33 @@ fn watcher_scans_the_focus_range() {
         }
     }
     panic!("no scan of the focus range arrived");
+}
+
+/// Zoomed in until a row of the map is shorter than a page, the view begins
+/// and ends inside pages. The kernel refuses a scan that begins inside one. If
+/// such a scan were asked for, the pages in view, and all that the background
+/// scans from the end of the view on, would be shown as not in RAM.
+#[test]
+fn a_view_that_begins_and_ends_inside_pages_loses_none_in_ram() {
+    let region = Region::new();
+    let focus = Arc::new(Focus::default());
+    focus.set(region.addr + 0x600, region.page(1) + 0x200);
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
+    let cfg = ResidencyConfig::default();
+    let _watcher = ResidencyWatcher::spawn(std::process::id(), None, cfg, alone(&[&region]), focus, tx).unwrap();
+    let mut pages = Residency::default();
+    let (start, end) = (region.addr, region.addr + region.len);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while pages.counts(start, end).known < 64 && Instant::now() < deadline {
+        let Ok(Message::Events(evs)) = rx.recv_timeout(Duration::from_millis(200)) else { continue };
+        for e in evs {
+            if let Body::PageRuns { start, end, runs } = e.body {
+                pages.apply_scan(start, end, &runs);
+            }
+        }
+    }
+    assert_eq!(pages.counts(start, end).known, 64, "not every page was scanned");
+    assert_eq!(pages.counts(start, end).present, 5, "pages 0 to 3 and 10");
 }
 
 /// One `PAGEMAP_SCAN` call covers several mappings: what it reports is what

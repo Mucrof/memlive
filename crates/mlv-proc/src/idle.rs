@@ -630,7 +630,6 @@ fn watch_accesses(
             thread::sleep(Duration::from_millis(20));
             continue;
         };
-        let (start, end) = (start - start % PAGE_SIZE, page_ceil(end));
         let targets = maps.snapshot();
         let first = targets.partition_point(|&(_, e)| e <= start);
         let ranges: Vec<(u64, u64)> =
