@@ -29,6 +29,16 @@ impl Dir {
         Dir(dir)
     }
 
+    /// A copy of the shell, which belongs to no package: a crash reporter such as
+    /// Ubuntu's apport then writes no report of its crash. `cp` makes it. If this process
+    /// did, what the other tests start meanwhile would have the copy open for writing
+    /// until it executes, and the kernel executes no such file (ETXTBSY).
+    fn victim(&self) -> PathBuf {
+        let victim = self.0.join("victim");
+        assert!(Command::new("cp").arg("/bin/sh").arg(&victim).status().unwrap().success());
+        victim
+    }
+
     fn files(&self) -> Vec<String> {
         let files = std::fs::read_dir(&self.0).unwrap();
         let mut names: Vec<String> = files.map(|f| f.unwrap().file_name().to_string_lossy().into_owned()).collect();
@@ -116,10 +126,7 @@ fn holds_a_crash(path: &Path) -> bool {
 #[test]
 fn the_flight_recorder_keeps_every_crash() {
     let dir = Dir::new("crashes");
-    // A copy of the shell, which belongs to no package: a crash reporter such
-    // as Ubuntu's apport then writes no report of it.
-    let victim = dir.0.join("victim");
-    std::fs::copy("/bin/sh", &victim).unwrap();
+    let victim = dir.victim();
     let output = dir.0.join("crash.mlvr");
     for (n, name) in ["crash.mlvr", "crash-2.mlvr", "crash-3.mlvr"].into_iter().enumerate() {
         let kept: Vec<Vec<u8>> =
@@ -146,8 +153,7 @@ fn the_flight_recorder_keeps_every_crash() {
 #[test]
 fn a_crash_that_cannot_be_saved_is_no_success() {
     let (dir, other) = (Dir::new("unsaved"), Dir::new("unsaved-go"));
-    let victim = other.0.join("victim");
-    std::fs::copy("/bin/sh", &victim).unwrap();
+    let victim = other.victim();
     let (output, go) = (dir.0.join("crash.mlvr"), other.0.join("go"));
     let script = format!("until [ -e {} ]; do sleep 0.05; done; kill -SEGV $$", go.display());
     let memlive = record(&["--keep-last", "30s"], &output, &[victim.to_str().unwrap(), "-c", &script]);

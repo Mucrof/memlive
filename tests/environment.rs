@@ -1038,14 +1038,24 @@ fn entries_of_proc_that_vanish_end_in_the_programs_end() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    // memlive must not outlive a test that fails.
+    fn give_up(mut memlive: Child, why: String) -> ! {
+        let _ = memlive.kill();
+        let _ = memlive.wait();
+        panic!("{why}");
+    }
     std::thread::sleep(Duration::from_secs(3));
     let threads = children(child.id());
-    assert_eq!(threads.len(), 1, "the program runs: {threads:?}");
+    if threads.len() != 1 {
+        give_up(child, format!("the program does not run: {threads:?}"));
+    }
     // SAFETY: a plain system call.
     unsafe { libc::kill(threads[0] as i32, libc::SIGKILL) };
     let deadline = Instant::now() + Duration::from_secs(30);
     while child.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < deadline, "record still runs 30 s after its program was killed");
+        if Instant::now() >= deadline {
+            give_up(child, "record still runs 30 s after its program was killed".into());
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
     let out = child.wait_with_output().unwrap();
