@@ -238,6 +238,8 @@ impl Strings {
 ///   the one mapped (see [`build_id`]). A program that executed another
 ///   while watched gets none: the stacks of the program before would be
 ///   given the files of the one after. Nor does an address of two sources.
+/// - The frames of memlive's agent are left out (see
+///   [`StackRef::lines`](mlv_core::stacks::StackRef::lines)).
 /// - A stack cut at the frames kept ends in a location of its own, with no
 ///   address, named "[cut at N frames]": pprof shows the cut where the
 ///   missing callers would be. Blocks without a call stack have such a
@@ -271,7 +273,7 @@ fn profile(
     for (id, values) in samples {
         let mut loc_ids = Vec::new();
         if let Some(st) = heap.stack(*id) {
-            for (i, &addr) in st.frames.iter().enumerate() {
+            for (i, &addr) in st.frames.iter().enumerate().filter(|&(i, _)| !st.is_in_agent(i)) {
                 let at = (addr, st.source_id(i));
                 if let Some(&loc) = ids.at.get(&at) {
                     loc_ids.push(loc);
@@ -1213,8 +1215,10 @@ mod tests {
         };
         let inlined =
             mlv_core::FrameName::new(vec![at("make_node(int)", "/src/node.h", 12), at("build()", "/src/tree.cc", 57)]);
-        m.apply(ev(Body::Stack { id: 1, frames: vec![0x1000, 0x2000], cut: false }));
-        m.apply(ev(Body::StackNames { id: 1, names: vec![inlined.unwrap(), "main".into()] }));
+        // The agent's frame, which ran the thread, is left out.
+        let agent = mlv_core::FrameName::new(vec![at("mlv_agent::started", "libmlv_agent.so", 0)]);
+        m.apply(ev(Body::Stack { id: 1, frames: vec![0x1000, 0x2000, 0x3000], cut: false }));
+        m.apply(ev(Body::StackNames { id: 1, names: vec![inlined.unwrap(), agent.unwrap(), "start_thread".into()] }));
         m.apply(ev(Body::Alloc { addr: 0x10, size: 100, stack: 1 }));
         let p = pprof_profile(&m, 5);
         let mut location = Vec::new();
@@ -1231,6 +1235,7 @@ mod tests {
         assert!(p.windows(expected.len()).any(|w| w == expected), "the frame's location, with two lines");
         let text = String::from_utf8_lossy(&p);
         assert!(text.contains("/src/node.h") && text.contains("/src/tree.cc"), "the functions' files");
+        assert!(text.contains("start_thread") && !text.contains("mlv_agent"), "the agent's frame");
     }
 
     /// A frame in a file mapping gets that mapping, with the file's build

@@ -367,10 +367,25 @@ impl<'a> StackRef<'a> {
     }
 
     /// The functions of every frame's source, the stack's innermost first:
-    /// each frame's inlined functions, then its own.
+    /// each frame's inlined functions, then its own. Those of memlive's agent are
+    /// left out: it starts each thread of the program and stands in for functions
+    /// of the C library, which are no calls of the program.
     pub fn lines(&self) -> impl Iterator<Item = SourceRef<'a>> + 'a {
         let table = self.table;
-        self.stack.names.iter().enumerate().flat_map(move |(i, &place)| table.source(place, i))
+        self.without_agent(self.stack.names.iter().enumerate().flat_map(move |(i, &place)| table.source(place, i)))
+    }
+
+    /// What `of_each` has for the functions of all the frames' sources, but for
+    /// those of memlive's agent.
+    fn without_agent<T>(&self, of_each: impl Iterator<Item = T> + 'a) -> impl Iterator<Item = T> + 'a {
+        let fits = all_fits(self.fits, &self.stack.names);
+        of_each.zip(fits).filter_map(|(of, fit)| (fit != Fit::Agent).then_some(of))
+    }
+
+    /// Whether frame `i` is one of memlive's agent, once named.
+    pub fn is_in_agent(&self, i: usize) -> bool {
+        let fits = self.stack.names.get(i).and_then(|&place| self.fits.get(place as usize));
+        fits.is_some_and(|fits| fits.last() == Some(&Fit::Agent))
     }
 
     /// Those of the functions of [`StackRef::lines`] that are the program's own
@@ -423,7 +438,7 @@ impl<'a> StackRef<'a> {
     pub fn site_id(&self) -> Option<NameId> {
         let (i, table) = (self.stack.site_line?, self.table);
         let spots = self.stack.names.iter().filter_map(|&place| table.sources.get(place as usize));
-        spots.flat_map(|s| s.iter()).nth(i).map(|spot| spot.function)
+        self.without_agent(spots.flat_map(|s| s.iter())).nth(i).map(|spot| spot.function)
     }
 }
 
@@ -516,8 +531,13 @@ impl<'de> Deserialize<'de> for StackTable {
 
 /// What a table's rule says of the functions of a stack whose frames have the
 /// sources `names`, innermost first.
-fn fits_of<'a>(fits: &'a [Box<[Fit]>], names: &'a [SourceId]) -> impl Iterator<Item = Fit> + 'a {
+fn all_fits<'a>(fits: &'a [Box<[Fit]>], names: &'a [SourceId]) -> impl Iterator<Item = Fit> + 'a {
     names.iter().filter_map(|&place| fits.get(place as usize)).flat_map(|fits| fits.iter().copied())
+}
+
+/// [`all_fits`] of the functions that [`StackRef::lines`] gives.
+fn fits_of<'a>(fits: &'a [Box<[Fit]>], names: &'a [SourceId]) -> impl Iterator<Item = Fit> + 'a {
+    all_fits(fits, names).filter(|fit| *fit != Fit::Agent)
 }
 
 impl Stack {
@@ -755,6 +775,33 @@ mod tests {
         table.add(2, vec![0x1000], false);
         table.name(2, &[inner]);
         assert_eq!((table.names().sources(), table.names().len()), (2, 10));
+    }
+
+    /// memlive's agent runs the start routine of each thread and stands in for
+    /// functions of the C library. A stack is told without it, and its site is
+    /// found among what is told.
+    #[test]
+    fn a_stack_is_told_without_the_agent() {
+        const AGENT: &str = "/home/someone/.cache/memlive/libmlv_agent.so.0123456789abcdef";
+        let frames = [
+            ("__GI___pthread_create", "libc.so.6/nptl/pthread_create.c"),
+            ("pthread_create", AGENT),
+            ("start_worker", "/src/shop.cpp"),
+            ("mlv_agent::started", AGENT),
+            ("start_thread", "libc.so.6/nptl/pthread_create.c"),
+        ];
+        let mut table = StackTable::default();
+        table.add(1, vec![0x10, 0x20, 0x30, 0x40, 0x50], false);
+        table.name(1, &frames.map(|(function, file)| FrameName::new(vec![at(function, file, 0)]).unwrap()));
+        let st = table.get(1).unwrap();
+        let told: Vec<_> = st.lines().map(|l| (l.frame, &**l.function)).collect();
+        assert_eq!(told, [(0, "__GI___pthread_create"), (2, "start_worker"), (4, "start_thread")]);
+        assert_eq!((st.site(), st.site_line, st.site_frame()), (Some("start_worker"), Some(1), Some(2)));
+        assert_eq!(st.site_id(), table.names.places.get("start_worker").copied());
+        assert_eq!(st.own_lines().map(|l| l.frame).collect::<Vec<_>>(), [2]);
+        assert_eq!((0..5).filter(|&i| st.is_in_agent(i)).collect::<Vec<_>>(), [1, 3]);
+        // What was recorded has it all.
+        assert_eq!(st.frame_names().len(), 5);
     }
 
     /// A site is named by its function, or split by line on this thread by

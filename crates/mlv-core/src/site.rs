@@ -28,8 +28,10 @@
 //!   `libc.so.6/string/strdup.c`, or the library's own path where no debug
 //!   information names the source. Most of a library's internal functions have
 //!   no name at all without it.
-//! - A function of memlive's preload agent is never a site. Every thread that
-//!   the agent sees begin runs its start routine through one.
+//! - The functions of memlive's preload agent are no part of what the program
+//!   does, and a stack is told without them (see
+//!   [`crate::stacks::StackRef::lines`]). Every thread that the agent sees begin
+//!   runs its start routine through one.
 //!
 //! In a stack without a function of the program, such as one of the C++
 //! library's as the program starts, the names alone tell.
@@ -149,21 +151,22 @@ pub(crate) enum Fit {
     /// A library's, which its name alone does not tell: the innermost of these
     /// is the site of a stack without a function of the program.
     Unnamed,
-    /// A library's by its name, one of memlive's own, or one that a prefix of
-    /// the rule takes.
+    /// A library's by its name, or one that a prefix of the rule takes.
     Library,
+    /// One of memlive's agent, which is no function of the stack for the user.
+    Agent,
 }
 
-/// The site of a stack whose functions, innermost first, have these `fits`: its
-/// place among them. Where every one is a library's by its name, it is the
-/// outermost. `None` without functions.
+/// The site of a stack whose functions, innermost first and without the agent's,
+/// have these `fits`: its place among them. Where every one is a library's by its
+/// name, it is the outermost. `None` without functions.
 pub(crate) fn site_among(fits: impl IntoIterator<Item = Fit>) -> Option<usize> {
     let (mut unnamed, mut last) = (None, None);
     for (i, fit) in fits.into_iter().enumerate() {
         match fit {
             Fit::Program => return Some(i),
             Fit::Unnamed => unnamed = unnamed.or(Some(i)),
-            Fit::Library => {}
+            Fit::Library | Fit::Agent => {}
         }
         last = Some(i);
     }
@@ -433,7 +436,10 @@ impl SiteRule {
     /// What the rule says of a function of a frame's source.
     pub(crate) fn fit(&self, l: &SourceRef<'_>) -> Fit {
         let (name, file) = (parts(l.function), l.file.map(|f| &**f));
-        if self.adds(&name) || file.is_some_and(is_in_agent) {
+        if file.is_some_and(is_in_agent) {
+            return Fit::Agent;
+        }
+        if self.adds(&name) {
             return Fit::Library;
         }
         let (by_name, library) = match whose(&name, l.inlined) {
@@ -611,7 +617,9 @@ mod tests {
             ("parse_expression", "libc.so.6/posix/regcomp.c", Fit::Unnamed),
             ("0x7c4bc4ca43c7", "/usr/lib/x86_64-linux-gnu/libc.so.6", Fit::Unnamed),
             ("libc.so.6+0x9cf2", "/usr/lib/x86_64-linux-gnu/libc.so.6", Fit::Unnamed),
-            ("0x7c4bc4ca43c7", "libmlv_agent.so", Fit::Library),
+            ("0x7c4bc4ca43c7", "libmlv_agent.so", Fit::Agent),
+            ("pthread_create", "/home/someone/.cache/memlive/libmlv_agent.so.0123456789abcdef", Fit::Agent),
+            ("mlv_agent::started", "/memfd:libmlv_agent.so (deleted)", Fit::Agent),
             ("(anonymous namespace)::pool::pool()", "/usr/lib/x86_64-linux-gnu/libstdc++.so.6.0.34", Fit::Unnamed),
             ("uses_make_shared()", "/usr/include/c++/15/bits/basic_string.h", Fit::Program),
             // One of the C++ library's outside of its namespaces.
