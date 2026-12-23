@@ -561,9 +561,10 @@ fn the_playhead_is_visible_while_following_the_present() {
     std::fs::remove_file(&path).unwrap();
 }
 
-/// How long from now until `at`, for the moment a frame asks to be redrawn.
-fn until(at: Option<std::time::Instant>) -> Option<Duration> {
-    at.map(|t| t.saturating_duration_since(std::time::Instant::now()))
+/// How long a frame drawn since `before` waits for the next, which it asked for at
+/// `at`: at least and at most, as a slow machine takes a while to draw one.
+fn until(at: Option<Instant>, before: Instant) -> Option<(Duration, Duration)> {
+    at.map(|at| (at.saturating_duration_since(Instant::now()), at.saturating_duration_since(before)))
 }
 
 /// Session time follows the clock, not only the events: a quiet target sends
@@ -580,15 +581,17 @@ fn session_time_keeps_running_while_no_events_arrive() {
     let mut app = App::new(TargetSummary::default()).with_clock(move || clock.get());
     now.set(SEC);
     app.ingest(Message::Events(vec![Event::new(SEC, Source::ProcPoll, Body::map(vma(0x10000, 0x18000)))]));
+    let before = Instant::now();
     let (panel, _) = split_screen(&screen(&mut app));
     assert!(panel.contains("LIVE +0s") && panel.contains("session 0s"), "{panel}");
-    let next = until(app.chrome_at()).expect("a running clock asks for its next second");
-    assert!(next > Duration::from_millis(900) && next <= Duration::from_secs(1), "{next:?}");
+    let next = until(app.chrome_at(), before).expect("a running clock asks for its next second");
+    assert!(next.1 > Duration::from_millis(900) && next.0 <= Duration::from_secs(1), "{next:?}");
     now.set(8 * SEC + SEC / 2);
+    let before = Instant::now();
     let (panel, _) = split_screen(&screen(&mut app));
     assert!(panel.contains("LIVE +7s") && panel.contains("session 7s"), "{panel}");
-    let next = until(app.chrome_at()).expect("a running clock asks for its next second");
-    assert!(next > Duration::from_millis(400) && next <= Duration::from_millis(500), "{next:?}");
+    let next = until(app.chrome_at(), before).expect("a running clock asks for its next second");
+    assert!(next.1 > Duration::from_millis(400) && next.0 <= Duration::from_millis(500), "{next:?}");
     // Once the target has exited, the session ends with its last event.
     let exit = mlv_core::ExitInfo::from_wait_status(0);
     app.ingest(Message::Events(vec![Event::new(9 * SEC, Source::ProcPoll, Body::Exit(exit))]));
@@ -618,10 +621,11 @@ fn the_paused_header_counts_the_seconds_behind_live() {
     let header = screen_at(&mut app);
     assert!(header.contains("PAST −0s behind live"), "{header}");
     now.set(13 * SEC + SEC / 2);
+    let before = Instant::now();
     let header = screen_at(&mut app);
     assert!(header.contains("PAST −3s behind live"), "{header}");
-    let next = until(app.chrome_at()).expect("the seconds behind live ask for the next one");
-    assert!(next <= Duration::from_millis(750), "{next:?}");
+    let next = until(app.chrome_at(), before).expect("the seconds behind live ask for the next one");
+    assert!(next.0 <= Duration::from_millis(750), "{next:?}");
     writer.finish().unwrap();
     std::fs::remove_file(&path).unwrap();
 }
@@ -639,11 +643,12 @@ fn the_full_timeline_follows_the_present_a_column_at_a_time() {
     app.ingest(Message::Events(vec![Event::new(SEC, Source::ProcPoll, Body::map(vma(0x10000, 0x18000)))]));
     now.set(21 * SEC);
     app.handle_key(key('t'));
+    let before = Instant::now();
     let shown = screen(&mut app);
     assert!(shown.contains("of 20s"), "{shown}");
     // 20 s over about 120 columns: some 170 ms a column.
-    let next = until(app.redraw_at()).expect("following the present asks for frames");
-    assert!(next >= Duration::from_millis(100) && next <= Duration::from_millis(250), "{next:?}");
+    let next = until(app.redraw_at(), before).expect("following the present asks for frames");
+    assert!(next.1 >= Duration::from_millis(100) && next.0 <= Duration::from_millis(250), "{next:?}");
     let exit = mlv_core::ExitInfo::from_wait_status(0);
     app.ingest(Message::Events(vec![Event::new(21 * SEC, Source::ProcPoll, Body::Exit(exit))]));
     screen(&mut app);
@@ -660,11 +665,12 @@ fn a_message_asks_for_the_frame_that_takes_it_away() {
     app.ingest(Message::Events(vec![Event::new(SEC, Source::ProcPoll, Body::map(vma(0x10000, 0x18000)))]));
     screen(&mut app);
     assert_eq!((app.redraw_at(), app.chrome_at()), (None, None), "nothing on screen changes with time");
+    let before = Instant::now();
     app.set_status("a message");
     let shown = screen(&mut app);
     assert!(shown.contains("a message"), "{shown}");
-    let expiry = until(app.chrome_at()).expect("the message asks for the frame that takes it away");
-    assert!(expiry > Duration::from_millis(3900) && expiry <= Duration::from_secs(4), "{expiry:?}");
+    let expiry = until(app.chrome_at(), before).expect("the message asks for the frame that takes it away");
+    assert!(expiry.1 > Duration::from_millis(3900) && expiry.0 <= Duration::from_secs(4), "{expiry:?}");
 }
 
 /// The biography of a cell lists every event that changed it, read from the

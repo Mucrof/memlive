@@ -1682,11 +1682,14 @@ fn the_ranges_in_the_list_of_events_end_at_the_last_address() {
     assert!(inverted.len() == 2 && inverted.iter().all(|l| l.contains(" 0B ")), "{screen}");
 }
 
-/// How long from now until the first frame `app` asked for, for its map or
-/// for what lies around it, if any.
-fn redraw_in(app: &App) -> Option<std::time::Duration> {
+/// Draws a frame, and says how long it waits for the next one that `app` asks for,
+/// for its map or for what lies around it, if any: at least and at most, as a slow
+/// machine takes a while to draw one.
+fn redraw_in(app: &mut App) -> Option<(std::time::Duration, std::time::Duration)> {
+    let before = std::time::Instant::now();
+    render(app, 140, 40);
     let at = [app.redraw_at(), app.chrome_at()].into_iter().flatten().min();
-    at.map(|t| t.saturating_duration_since(std::time::Instant::now()))
+    at.map(|at| (at.saturating_duration_since(std::time::Instant::now()), at.saturating_duration_since(before)))
 }
 
 /// What changes on the map with time alone has the frame drawn again when
@@ -1713,23 +1716,20 @@ fn the_map_asks_for_frames_as_flashes_fade_and_blocks_age() {
     app.grid.bytes_per_cell = 4096;
     app.jump_to(arena);
     app.color_mode = mlv_tui::palette::ColorMode::Age;
-    render(&mut app, 140, 40);
     // Born at 1.5 s, the block's cell steps at 2.5 s, before the clock's
     // next second at 3 s.
-    let step = redraw_in(&app).expect("the age step asks for a frame");
-    assert!(step <= Duration::from_millis(101) && step > Duration::from_millis(50), "{step:?}");
+    let step = redraw_in(&mut app).expect("the age step asks for a frame");
+    assert!(step.0 <= Duration::from_millis(101) && step.1 > Duration::from_millis(50), "{step:?}");
     // A flash fades a frame at a time.
     app.color_mode = mlv_tui::palette::ColorMode::Kind;
     app.grid.flashes = true;
     app.ingest(Message::Events(vec![traced(2350 * MS, Body::Alloc { addr: arena + 0x2000, size: 64, stack: 0 })]));
-    render(&mut app, 140, 40);
-    let fade = redraw_in(&app).expect("a fading flash asks for a frame");
-    assert!(fade <= Duration::from_millis(40), "{fade:?}");
+    let fade = redraw_in(&mut app).expect("a fading flash asks for a frame");
+    assert!(fade.0 <= Duration::from_millis(40), "{fade:?}");
     // Once faded, the clock's next second is all that is asked for.
     now.set(3600 * MS);
-    render(&mut app, 140, 40);
-    let next = redraw_in(&app).expect("the clock asks for its next second");
-    assert!(next > Duration::from_millis(300), "{next:?}");
+    let next = redraw_in(&mut app).expect("the clock asks for its next second");
+    assert!(next.1 > Duration::from_millis(300), "{next:?}");
     // Paused with the timeline held still, the moment shown stands still: a
     // block born just under a second before it does not step.
     app.color_mode = mlv_tui::palette::ColorMode::Age;
@@ -1738,7 +1738,6 @@ fn the_map_asks_for_frames_as_flashes_fade_and_blocks_age() {
     let key = |c| ratatui::crossterm::event::KeyEvent::from(ratatui::crossterm::event::KeyCode::Char(c));
     app.handle_key(key(' '));
     app.handle_key(key('T'));
-    render(&mut app, 140, 40);
-    let paused = redraw_in(&app);
-    assert!(paused.is_none_or(|d| d > Duration::from_millis(500)), "{paused:?}");
+    let paused = redraw_in(&mut app);
+    assert!(paused.is_none_or(|(_, most)| most > Duration::from_millis(500)), "{paused:?}");
 }
