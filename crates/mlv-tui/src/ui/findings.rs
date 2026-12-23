@@ -27,7 +27,7 @@ pub(super) fn draw_findings(f: &mut Frame, area: Rect, app: &App) {
     let heap = app.live().heap();
     let (own, all) = address_digits(app.live());
     let aw = if area.width < MIN_WIDTH_FOR_INSPECTOR { own } else { all };
-    let keys = "j k: select · Enter: go there · Esc: back";
+    let keys = if view.is_empty() { "Esc: back" } else { "j k: select · Enter: go there · Esc: back" };
     let what = match view.what {
         FindingsKind::WhoPoints { start, end } => format!("pointers into {start:#x}-{end:#x}"),
         FindingsKind::Leaks => "leak scan".to_string(),
@@ -46,6 +46,15 @@ pub(super) fn draw_findings(f: &mut Frame, area: Rect, app: &App) {
             ),
         ),
         FindingsState::Failed(why) => (format!(" {what} "), message(area, &format!("failed: {why}"))),
+        FindingsState::Done(Found::Pointers(found)) if found.hits.is_empty() => (
+            format!(" {what} · 0 found · {keys} "),
+            message(
+                area,
+                "memlive found no pointers to this memory. If the program has a live block here, it has probably lost \
+                 the block, which is a leak. memlive cannot recognize an address that the program keeps in a different \
+                 form.",
+            ),
+        ),
         FindingsState::Done(Found::Pointers(found)) => {
             let lines = found
                 .hits
@@ -87,7 +96,8 @@ pub(super) fn draw_findings(f: &mut Frame, area: Rect, app: &App) {
             let bytes = |blocks: &[(u64, u64)]| format_size_short(blocks.iter().map(|(s, e)| e - s).sum());
             let (lost, others) = r.unreachable.split_at(r.with_them.len().min(r.unreachable.len()));
             let now = app.timeline.within(app.live().last_ts_ns());
-            let lines = r
+            let blocks = counted(r.blocks as u64, "block");
+            let mut lines: Vec<Line> = r
                 .unreachable
                 .iter()
                 .enumerate()
@@ -117,8 +127,22 @@ pub(super) fn draw_findings(f: &mut Frame, area: Rect, app: &App) {
                     ])
                 })
                 .collect();
-            let blocks = counted(r.blocks as u64, "block");
+            if lines.is_empty() {
+                let then = match app.core {
+                    None => {
+                        "memlive found no leak: the program still points to every block that memlive knows. Its memory \
+                         can still grow, because a program can keep blocks that it no longer needs. Press 3 to open \
+                         the Sites tab, where ↗ marks the functions whose memory keeps growing."
+                    }
+                    Some(_) => {
+                        "memlive found no leak: the program still pointed to every block that memlive knows. It can \
+                         still have kept blocks that it no longer needed."
+                    }
+                };
+                lines = message(area, then);
+            }
             let leaked = match others {
+                _ if r.unreachable.is_empty() => format!("no leak in {blocks}"),
                 [] => format!("nothing points to {} of {blocks} ({})", lost.len(), bytes(lost)),
                 _ => format!(
                     "the program lost {} of {blocks} ({}) · {} leaked with {}",
@@ -364,7 +388,7 @@ mod tests {
         assert!(rows[1].contains("There are more pointers. memlive only lists the first 3."), "{rows:#?}");
         let (rows, _) = drawn(Found::Pointers(Pointers { left_out, ..Pointers::default() }));
         let text = rows[1..].iter().map(|r| r.trim()).collect::<Vec<_>>().join(" ");
-        assert!(text.contains("3 MiB that is swapped out. There may be pointers there."), "{text}");
+        assert!(text.contains("3 MiB that is swapped out. There may be pointers there. memlive found no"), "{text}");
         let (rows, _) = drawn(Found::Pointers(Pointers { hits, ..Pointers::default() }));
         assert!(rows[1].contains("5000 holds 0x1000"), "{rows:#?}");
 
@@ -377,8 +401,15 @@ mod tests {
         assert!(rows[0].contains("leak scan · nothing points to 1 of 2 blocks (32B)"), "{rows:#?}");
         let text = rows[1..].iter().map(|r| r.trim()).collect::<Vec<_>>().join(" ");
         assert!(text.contains("swapped out. If only that memory points to a block, the block is in this"), "{text}");
+        // Where it found none, what that means, in place of the list.
         let (rows, _) = drawn(Found::Leaks(leaks(Vec::new())));
         assert!(!rows.iter().any(|r| r.contains("did not search")), "{rows:#?}");
+        assert!(rows[0].contains("leak scan · no leak in 2 blocks"), "{rows:#?}");
+        let text = rows[1..].iter().map(|r| r.trim()).collect::<Vec<_>>().join(" ");
+        let means = "memlive found no leak: the program still points to every block that memlive knows. Its memory can \
+                     still grow, because a program can keep blocks that it no longer needs. Press 3 to open the Sites \
+                     tab, where ↗ marks the functions whose memory keeps growing.";
+        assert!(text.starts_with(means), "{text}");
 
         // The blocks that were lost, with what leaked with each, then the rest.
         let with_them = vec![Held { bytes: 6000, blocks: 2 }, Held::default()];

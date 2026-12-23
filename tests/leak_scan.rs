@@ -33,12 +33,14 @@ fn finds_no_leak(args: &[&str]) {
     memlive.until_text("LIVE");
     std::thread::sleep(Duration::from_secs(1));
     memlive.write(b"R");
-    memlive.until_text("nothing points to ");
+    memlive.until("the result", |screen| {
+        let text = screen.text();
+        text.contains("nothing points to ") || text.contains("no leak in ")
+    });
     let text = memlive.screen.text();
-    let found = text.split("nothing points to ").nth(1).unwrap_or_default();
-    let mut counts = found.split_whitespace().filter_map(|word| word.parse::<u64>().ok());
-    let (lost, blocks) = (counts.next(), counts.next());
-    assert!(lost == Some(0) && blocks > Some(100), "{lost:?} of {blocks:?}:\n{text}");
+    let found = text.split("no leak in ").nth(1).unwrap_or_default();
+    let blocks = found.split(' ').next().and_then(|n| n.parse::<u64>().ok());
+    assert!(blocks > Some(100), "none in {blocks:?} blocks:\n{text}");
     memlive.write(b"q");
     memlive.ends();
 }

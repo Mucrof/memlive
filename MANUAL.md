@@ -833,6 +833,9 @@ stacks, its registers and its heap.
 - **`R` lists the blocks that the program lost first**, with the memory that leaked with
   each. After them come the blocks that leaked with another block, because only leaked
   blocks point to them.
+- **If `R` finds no leak**, the program still points to every block that memlive knows.
+  Its memory can still grow, because a program can keep blocks that it no longer needs.
+  To find the functions whose memory keeps growing, look for `↗` in the Sites tab.
 
 ### Child processes (`-f`)
 
