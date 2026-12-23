@@ -96,7 +96,12 @@ pub fn from_the_start() {
 /// asked once memlive has prepared the program it starts: if one has, the
 /// program, held, never runs.
 pub fn asked_to_leave() -> bool {
-    RECEIVED.load(Ordering::SeqCst) != 0
+    received() != 0
+}
+
+/// The signal that asked memlive to leave last (0 before any).
+pub fn received() -> libc::c_int {
+    RECEIVED.load(Ordering::SeqCst)
 }
 
 /// Gives `signals` their default action back, which ends memlive at once. For

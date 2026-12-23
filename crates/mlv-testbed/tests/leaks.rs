@@ -119,7 +119,8 @@ impl Run {
 
     fn ended(dir: &Dir, out: std::process::Output) -> Run {
         let printed = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
-        assert!(out.status.success(), "{printed}");
+        // memlive ends as the program does. These say that memlive failed.
+        assert!(!matches!(out.status.code(), Some(125..=127)), "{printed}");
         let reader = mlv_format::Reader::open(&dir.file("r.mlvr")).expect("opening the recording");
         let mut player = mlv_format::Player::new(reader);
         player.seek_index(player.total_events()).expect("replaying to the end");

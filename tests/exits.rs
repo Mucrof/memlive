@@ -89,7 +89,8 @@ fn the_flight_recorder_saves_an_attached_program_s_crash_and_names_it() {
 /// reaped by the kernel as they end, and `wait` tells it nothing. `record`
 /// takes the end from the program's pidfd, with its status where the
 /// kernel keeps it, says how the program ended, and ends the recording
-/// with it.
+/// with it. Where the status stays unknown, memlive says so instead of
+/// ending with one of its own making.
 #[test]
 fn a_started_program_the_kernel_reaps_is_seen_to_end() {
     use std::os::unix::fs::PermissionsExt;
@@ -121,7 +122,6 @@ fn a_started_program_the_kernel_reaps_is_seen_to_end() {
     };
     let out = memlive.wait_with_output().unwrap();
     let printed = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
-    assert!(out.status.success(), "{printed}");
     let mut player = Player::new(Reader::open(&saved).unwrap_or_else(|e| panic!("{e:#}: {printed}")));
     let mut exits = Vec::new();
     player
@@ -136,7 +136,10 @@ fn a_started_program_the_kernel_reaps_is_seen_to_end() {
     if kernel_keeps_status() {
         assert_eq!(exits[0].code, Some(3), "{printed}");
         assert!(printed.contains("the program exited with code 3"), "{printed}");
+        assert_eq!(out.status.code(), Some(3), "memlive ends as its program: {printed}");
     } else {
         assert!(printed.contains("the program ended (memlive does not know how)"), "{printed}");
+        assert!(printed.contains("could not find out the program's exit status"), "{printed}");
+        assert_eq!(out.status.code(), Some(125), "{printed}");
     }
 }

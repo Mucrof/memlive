@@ -113,8 +113,9 @@ fn a_child_without_the_agent_is_followed() {
 #[test]
 fn record_names_what_goes_on() {
     let recording = std::env::temp_dir().join(format!("memlive-goes-on-{}.mlvr", std::process::id()));
+    // The sleep keeps the shell's output, which is to end with memlive.
     let mut memlive = Command::new(MEMLIVE)
-        .args(["record", "--duration", "2s", "-o"])
+        .args(["record", "--duration", "2s", "--program-output", "/dev/null", "-o"])
         .arg(&recording)
         .args(["--", "sh", "-c", "sleep 1000 & wait"])
         .stderr(Stdio::piped())

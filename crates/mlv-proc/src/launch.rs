@@ -118,6 +118,29 @@ pub fn launch(program: &OsString, args: &[OsString], output: Option<File>) -> Re
     cmd.spawn().with_context(|| format!("cannot start {}", program.to_string_lossy()))
 }
 
+/// The error of a program that could not be executed.
+#[derive(Debug)]
+pub struct NotExecuted {
+    /// There is no such file. Otherwise the kernel did not take the one that is
+    /// there.
+    pub missing: bool,
+    why: String,
+}
+
+impl NotExecuted {
+    fn new(program: &str, e: &io::Error) -> NotExecuted {
+        NotExecuted { missing: e.kind() == io::ErrorKind::NotFound, why: format!("cannot start {program}: {e}") }
+    }
+}
+
+impl std::fmt::Display for NotExecuted {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl std::error::Error for NotExecuted {}
+
 /// A child that has been forked but not yet executed its program: its pid is
 /// known, so tracing can be set up for it, and it waits until [`Held::release`]
 /// lets it call `execve`. Dropping it without releasing makes the child exit
@@ -213,7 +236,7 @@ impl Held {
         file.write_all(&[1]).context("cannot release the program")?;
         drop(file);
         match self.spawner.join() {
-            Ok(result) => result.context("cannot start the program"),
+            Ok(result) => result.map_err(|e| NotExecuted::new("the program", &e).into()),
             Err(_) => bail!("the launcher thread panicked"),
         }
     }
@@ -249,18 +272,38 @@ pub fn terminate(child: &mut Child) {
     let _ = child.wait();
 }
 
-/// Where `program` is found, as `execvp` would find it: as given if it
-/// contains a slash, else in the first directory of PATH that has it.
-pub fn resolve(program: &OsString) -> Option<PathBuf> {
+/// The file of `program`, as `execvp` would find it: as given if it contains a
+/// slash, else in the first directory of PATH that has it. An error if this user
+/// cannot execute it, which is better known before memlive prepares anything.
+pub fn resolve(program: &OsString) -> Result<PathBuf, NotExecuted> {
     use std::os::unix::fs::PermissionsExt;
     let p = Path::new(program);
+    let name = program.to_string_lossy();
     if program.as_encoded_bytes().contains(&b'/') {
-        return Some(p.to_path_buf());
+        return match p.metadata() {
+            Ok(m) if m.is_dir() => {
+                Err(NotExecuted { missing: false, why: format!("cannot start {name}: it is a directory") })
+            }
+            Ok(_) => executable(p).map_err(|e| NotExecuted::new(&name, &e)),
+            Err(e) => Err(NotExecuted::new(&name, &e)),
+        }
+        .map(|()| p.to_path_buf());
     }
-    let path = std::env::var_os("PATH")?;
+    let path = std::env::var_os("PATH").unwrap_or_default();
     std::env::split_paths(&path)
         .map(|dir| dir.join(p))
         .find(|c| c.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+        .ok_or_else(|| NotExecuted { missing: true, why: format!("{name}: command not found") })
+}
+
+/// Whether this user may execute the file `path`.
+fn executable(path: &Path) -> io::Result<()> {
+    let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+    // SAFETY: a plain system call with a valid path.
+    match unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
 }
 
 /// The value of LD_PRELOAD for a program that is to load `library` before any that

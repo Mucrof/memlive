@@ -223,7 +223,9 @@ fn recorded(dir: &Dir, how: How, program: &[&str]) -> (Did, String) {
             cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(fs::File::create(&said).unwrap());
             let ended = Reap(cmd.spawn().expect("starting memlive")).wait("memlive");
             let said = fs::read_to_string(&said).unwrap();
-            assert!(ended.success(), "memlive: {ended}\n{said}");
+            // The program's own end: the shell's, for one that it started.
+            let expected = if let How::Recorded = how { ended_with(&said) } else { 0 };
+            assert_eq!(as_shell(ended), expected, "memlive: {ended}\n{said}");
             said
         }
         How::Followed => {
@@ -830,8 +832,8 @@ fn a_user_without_a_home_directory() {
     files.shell(cmd.arg("record").arg("-o").arg(&files.recording).arg("--"), EXEC, &program);
     let memlive = cmd.stdin(Stdio::null()).output().expect("starting memlive");
     let said = String::from_utf8_lossy(&memlive.stderr);
-    assert!(memlive.status.success() && said.contains("agent (malloc"), "the agent is not in the program:\n{said}");
-    assert_eq!(files.did(ended_with(&said)), alone, "{said}");
+    assert!(said.contains("agent (malloc"), "the agent is not in the program:\n{said}");
+    assert_eq!(files.did(as_shell(memlive.status)), alone, "{said}");
 }
 
 /// A program in a container has files of its own, and does not find memlive's.
@@ -1820,19 +1822,19 @@ fn memlive_in_a_container() {
     if !dir.build("gcc", &["-O1", "-o", "allocates", &source]) {
         return skip(Need::Gcc, "gcc could not build the program");
     }
-    let inside = |args: &[&str]| {
+    let inside = |args: &[&str], status: i32| {
         let mut cmd = Command::new("unshare");
         cmd.args(["--pid", "--fork", "--mount-proc", MEMLIVE]).args(args).stdin(Stdio::null());
         let out = cmd.output().expect("starting unshare");
-        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(as_shell(out.status), status, "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
         [out.stdout, out.stderr].map(|text| String::from_utf8(text).unwrap())
     };
     let program = dir.path("allocates");
-    let [_, said] = inside(&["record", "-o", &dir.path("inside.mlvr"), "--", &program]);
+    let [_, said] = inside(&["record", "-o", &dir.path("inside.mlvr"), "--", &program], 5);
     assert!(said.contains("no eBPF in a container") && allocations(&said) >= 1000, "{said}");
     // The agent cannot trace a static program, and here nothing else can.
     if dir.build("gcc", &["-O1", "-static", "-o", "static", &source]) {
-        let [_, said] = inside(&["record", "-o", &dir.path("static.mlvr"), "--", &dir.path("static")]);
+        let [_, said] = inside(&["record", "-o", &dir.path("static.mlvr"), "--", &dir.path("static")], 5);
         assert!(said.contains("memlive cannot use the agent: the program is statically linked"), "{said}");
         assert!(said.contains("allocations are not traced: memlive needs eBPF"), "{said}");
     }
@@ -1842,7 +1844,7 @@ fn memlive_in_a_container() {
     let out = cmd.arg(dir.path("ebpf.mlvr")).args(["--", &program]).stdin(Stdio::null()).output().unwrap();
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success() && said.contains("memlive runs in a container"), "{said}");
-    let [checks, _] = inside(&["doctor"]);
+    let [checks, _] = inside(&["doctor"], 0);
     assert!(checks.contains("memlive runs in a container"), "{checks}");
     // Outside, it uses eBPF.
     let (_, said) = recorded(&dir, How::Recorded, &[&program]);

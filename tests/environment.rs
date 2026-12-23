@@ -12,7 +12,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::thread::JoinHandle;
@@ -316,10 +316,9 @@ fn interface_up(seen: &[u8]) -> bool {
     contains(seen, b"\x1b[?1049h")
 }
 
-/// `record` has started its program and its recording: it says so, with
-/// how to stop it.
+/// `record` is about to start its program: it says so, with what Ctrl-C does.
 fn recording(seen: &[u8]) -> bool {
-    contains(seen, b"Press Ctrl-C to stop")
+    contains(seen, b"Press Ctrl-C to interrupt the program")
 }
 
 impl Session {
@@ -430,7 +429,7 @@ fn asking_or_drawn(seen: &[u8]) -> bool {
 /// terminal where its cursor is, if it asks, and it must not then wait for
 /// the answer for ever; `record` prints its report to a terminal that is
 /// gone, and must not use Rust's printing, which panics when a write
-/// fails.
+/// fails. It passes the hang-up on to its program, and ends as that does.
 #[test]
 fn a_terminal_that_hangs_up_is_said_in_the_recording_and_the_log() {
     let dir = Dir::new("hangup");
@@ -445,7 +444,9 @@ fn a_terminal_that_hangs_up_is_said_in_the_recording_and_the_log() {
         // session.
         drop(session.terminal.take());
         let status = session.ended("the terminal hung up");
-        assert!(status.success(), "{mode}: memlive ended with {status}");
+        let signal = (mode == "record").then_some(libc::SIGHUP);
+        assert_eq!(status.signal(), signal, "{mode}: memlive ended with {status}");
+        assert!(status.success() || mode == "record", "{mode}: memlive ended with {status}");
         session.program_gone("memlive left");
         const WHY: &str = "memlive stopped, because its terminal was closed";
         let model = replayed(&path);
@@ -474,6 +475,14 @@ impl Told {
             Told::CtrlC => None,
             Told::Sigterm => Some("memlive stopped, because it received SIGTERM"),
             Told::HangUp => Some("memlive stopped, because its terminal was closed"),
+        }
+    }
+
+    fn signal(self) -> libc::c_int {
+        match self {
+            Told::CtrlC => libc::SIGINT,
+            Told::Sigterm => libc::SIGTERM,
+            Told::HangUp => libc::SIGHUP,
         }
     }
 }
@@ -567,12 +576,13 @@ impl Early {
         unsafe { libc::kill(pid as i32, libc::SIGCONT) };
     }
 
-    /// Waits for memlive to end with success, then for the program, and
-    /// whatever held it, to be gone; reads all memlive wrote.
-    fn ended(&mut self, what: &str) {
+    /// Waits for memlive to end by `signal`, or with success without one, then
+    /// for the program, and whatever held it, to be gone; reads all memlive wrote.
+    fn ended(&mut self, what: &str, signal: Option<libc::c_int>) {
         let status = self.session.ended(what);
         self.session.drain();
-        assert!(status.success(), "{what}: memlive ended with {status}: {}", self.session.screen());
+        let as_told = status.signal() == signal && (signal.is_some() || status.success());
+        assert!(as_told, "{what}: memlive ended with {status}: {}", self.session.screen());
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let left = running_with(&self.time);
@@ -595,11 +605,14 @@ impl Early {
 /// A signal that comes as memlive starts its program. Ctrl-C, SIGTERM or a
 /// hang-up while `run --record` or `record` prepares the program has the
 /// program never run and nothing recorded: memlive says so, in the log
-/// too, and ends with success. The signal comes while memlive is stopped as
+/// too. `run` ends with success, and `record` by the same signal, as its
+/// program would have: a script that Ctrl-C interrupts stops then. The signal
+/// comes while memlive is stopped as
 /// the program's dynamic loader lists its libraries, and is taken there
 /// for certain. SIGTERM or a hang-up once the program runs (the marker it
 /// makes first is there) ends the session as quitting does: the program is
-/// stopped, and the recording and the log say why. By its default action,
+/// stopped, and the recording and the log say why. `record` passes the hang-up on
+/// to its program, and ends as that does. By its default action,
 /// either signal would end memlive with nothing said.
 #[test]
 fn a_signal_as_memlive_starts_its_program_is_acted_on() {
@@ -618,7 +631,7 @@ fn a_signal_as_memlive_starts_its_program_is_acted_on() {
             };
             let what = format!("{mode}, {told:?} as it prepared the program");
             early.tell(told);
-            early.ended(&what);
+            early.ended(&what, (mode == "record").then_some(told.signal()));
             assert!(!early.marker.exists(), "{what}: the program ran");
             assert!(!early.path.exists(), "{what}: memlive recorded");
             const SAID: &str = "interrupted before sh was started";
@@ -641,7 +654,8 @@ fn a_signal_as_memlive_starts_its_program_is_acted_on() {
                 std::thread::sleep(Duration::from_millis(1));
             }
             early.tell(told);
-            early.ended(&what);
+            let passed_on = mode == "record" && told == Told::HangUp;
+            early.ended(&what, passed_on.then_some(libc::SIGHUP));
             let why = told.why().expect("a reason");
             let model = replayed(&early.path);
             let notes = model.ledger().notes();
@@ -669,7 +683,7 @@ fn record_goes_on_when_its_terminal_hangs_up_without_a_sighup() {
     let mut shell = cmd.spawn().expect("starting sh");
     let (mut seen, mut buf) = (Vec::new(), [0u8; 4096]);
     let deadline = Instant::now() + Duration::from_secs(30);
-    while !contains(&seen, b"Press Ctrl-C to stop") {
+    while !recording(&seen) {
         assert!(Instant::now() < deadline, "record did not start: {}", String::from_utf8_lossy(&seen));
         match terminal.read(&mut buf) {
             Ok(n) if n > 0 => seen.extend_from_slice(&buf[..n]),
@@ -989,7 +1003,7 @@ fn entries_of_proc_that_vanish_end_in_the_programs_end() {
     }
     let out = child.wait_with_output().unwrap();
     let text = printed(&out);
-    assert!(out.status.success(), "{text}");
+    assert_eq!(out.status.signal(), Some(libc::SIGKILL), "{text}");
     assert!(text.contains("the program was killed by SIGKILL (9)"), "{text}");
     assert!(!text.contains("warning") && !text.contains("failed"), "nothing went wrong: {text}");
     let model = replayed(&path);
@@ -1056,7 +1070,7 @@ fn a_disk_that_fills_up_stops_the_recording_with_a_warning() {
     const WHY: &str = "recording stopped: writing the recording failed: No space left on device";
     assert!(text.contains(&format!("warning: the recorder: {WHY}")), "record warns:\n{text}");
     assert!(text.contains("is incomplete") && text.contains("closed properly, but it only has the first"), "{text}");
-    assert_eq!(out.status.code(), Some(1), "an incomplete recording is a failure: {text}");
+    assert_eq!(out.status.code(), Some(125), "an incomplete recording is a failure: {text}");
     logged(&log, &format!("warning: the recorder: {WHY}"));
     let len = ended_properly_after_a_failure(&path, WHY);
     assert!(len > 3 << 18, "the chunks fill the disk: {len} bytes of 1 MiB");
@@ -1103,7 +1117,7 @@ fn a_recording_that_reaches_the_file_size_limit_ends_properly() {
     const WHY: &str = "recording stopped: writing the recording failed: the file would be larger than";
     assert!(text.contains(&format!("warning: the recorder: {WHY}")), "record warns:\n{text}");
     assert!(text.contains("is incomplete") && text.contains("closed properly, but it only has the first"), "{text}");
-    assert_eq!(out.status.code(), Some(1), "an incomplete recording is a failure: {text}");
+    assert_eq!(out.status.code(), Some(125), "an incomplete recording is a failure: {text}");
     logged(&log, &format!("warning: the recorder: {WHY}"));
     let len = ended_properly_after_a_failure(&path, WHY);
     assert!(len <= limit && len > limit - (128 << 10), "{len} bytes under a limit of {limit}");
@@ -1115,7 +1129,6 @@ fn a_recording_that_reaches_the_file_size_limit_ends_properly() {
 /// a core dump.
 #[test]
 fn a_file_size_limit_below_the_agents_rings_is_an_error_not_a_crash() {
-    use std::os::unix::process::ExitStatusExt;
     let dir = Dir::new("fsize-start");
     let mut cmd = Command::new(MEMLIVE);
     cmd.arg("record")

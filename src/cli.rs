@@ -148,13 +148,21 @@ Examples:
     #[cfg(feature = "collect")]
     /// Record a process without showing the interface.
     ///
+    /// Use -p to record a running process, or give a program to start after `--`.
     /// Records until the process ends, until --duration is over, or until you press
-    /// Ctrl-C. Use -p to record a running process, or give a program to start after
-    /// `--`. If memlive started the program, it stops it when the recording ends.
-    /// Open the file with `memlive replay`.
+    /// Ctrl-C. Open the file with `memlive replay`.
+    ///
+    /// A program that memlive starts runs as it does without memlive. It keeps its
+    /// input, its output and the terminal, and memlive prints its own messages to
+    /// standard error. Ctrl-C goes to the program, and memlive records until the
+    /// program has ended. memlive then ends with the program's exit status. If
+    /// memlive itself fails, its exit status is 125, or 126 if the program cannot be
+    /// executed, or 127 if there is no such program. When --duration is over,
+    /// memlive ends the program.
     #[command(after_help = "\
 Examples:
   memlive record -o s.mlvr -- ./prog               record a program from its start
+  memlive record -o s.mlvr -- ./prog | less        the pipe only gets the program's output
   sudo memlive record -p 1234 -o s.mlvr --duration 10m
                                                    record a running process for ten minutes
   memlive record -o s.mlvr --keep-last 5m --save-on rss>2G -- ./prog
@@ -171,7 +179,8 @@ Examples:
         /// Stop after this time, for example 90s, 10m or 1h.
         #[arg(long, value_name = "DURATION", value_parser = parse_duration_arg)]
         duration: Option<Duration>,
-        /// Append everything the program prints to this file.
+        /// Append everything the program prints to this file, instead of printing it
+        /// here.
         ///
         /// It can also be a terminal, /dev/null or a named pipe.
         #[arg(long, value_name = "FILE")]
@@ -913,6 +922,16 @@ impl Command {
         }
     }
 
+    /// Whether the command starts a program and records it without the interface:
+    /// memlive then ends as the program does (see [`crate::ending`]).
+    pub(super) fn records_a_program(&self) -> bool {
+        match self {
+            #[cfg(feature = "collect")]
+            Command::Record { pid, .. } => pid.is_none(),
+            _ => false,
+        }
+    }
+
     /// The prefixes given with `--site-skip`.
     pub(super) fn site_skip(&self) -> &[String] {
         match self {
@@ -994,6 +1013,26 @@ pub(super) fn with_tip(mut e: clap::Error, args: &[OsString]) -> clap::Error {
         e.insert(ContextKind::Suggested, ContextValue::StyledStrs(tips));
     }
     e
+}
+
+/// Prints `e`, an error in the command line `args` or the help that they ask for,
+/// and ends memlive.
+pub(super) fn refuse(e: clap::Error, args: &[OsString]) -> ! {
+    let e = with_tip(e, args);
+    let _ = e.print();
+    let status = match e.use_stderr() && was_to_record_a_program(args) {
+        true => crate::ending::OWN_FAILURE.into(),
+        false => e.exit_code(),
+    };
+    std::process::exit(status)
+}
+
+/// Whether `args`, which clap did not accept, were to record a program that memlive
+/// starts, and not a process with -p.
+fn was_to_record_a_program(args: &[OsString]) -> bool {
+    let mut words = args.iter().skip(1).map(|a| a.to_string_lossy()).take_while(|a| a != "--");
+    words.next().is_some_and(|command| command == "record")
+        && !words.any(|a| a.starts_with("-p") || a.starts_with("--pid"))
 }
 
 /// `run -o`: refused, with where to go instead. `-o` names the file a

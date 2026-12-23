@@ -447,7 +447,7 @@ fn serve_on(wire: Option<Wire>, what: Served, poll: &PollArgs, args: ServeArgs) 
     let (pid, mut target, launch) = match what {
         Served::Running(pid, target) => (pid, target, None),
         Served::Started(command, args) => {
-            let io = if on_terminal { ProgramIo::Terminal } else { ProgramIo::Away(program_output.as_deref()) };
+            let io = if on_terminal { ProgramIo::Own(None) } else { ProgramIo::Away(program_output.as_deref()) };
             let held = prepare_launch(command, io, poll, args)?;
             let pid = held.held.pid();
             (pid, launched_summary(pid, command), Some(held))
