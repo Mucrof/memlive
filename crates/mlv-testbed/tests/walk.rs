@@ -569,8 +569,16 @@ fn a_heap_too_large_for_the_walk_at_attach_is_left_out_and_walked_whole_on_deman
     assert!(child.0.try_wait().expect("waiting").is_none(), "heap-cases ended");
     // Killed a quarter of the way through a walk of the whole heap, by the time
     // the walk before took: the walk reads part of the heap, then nothing, and
-    // must not report "damaged at ADDRESS: unreadable chunk header".
+    // must not report "damaged at ADDRESS: unreadable chunk header". The time
+    // counts from when the walk stopped the program: on a busy machine it can
+    // begin so late that the program would be gone before.
     walker.requester().send(WalkBound::Whole).expect("asking for another walk of the whole heap");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = format!("/proc/{pid}/status");
+    while !std::fs::read_to_string(&status).expect("reading the state of heap-cases").contains("\nState:\tt") {
+        assert!(Instant::now() < deadline, "the walk did not stop heap-cases");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     std::thread::sleep(said / 4);
     child.0.kill().expect("killing heap-cases");
     match rx.recv_timeout(Duration::from_secs(300)).expect("the walk during which heap-cases was killed") {
