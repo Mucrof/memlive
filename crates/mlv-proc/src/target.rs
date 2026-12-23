@@ -1,8 +1,10 @@
 //! Reading one target process from `/proc`.
 
 use std::collections::BTreeMap;
+use std::ffi::CString;
 use std::fs;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -231,13 +233,47 @@ pub fn inspect(pid: u32) -> Result<TargetInfo> {
     Ok(TargetInfo { pid, name: status.name, cmdline, exe })
 }
 
-/// The executable of process `pid`, if its link may be followed (it needs
-/// ptrace-read access): through the main thread, else through the thread
-/// [`memory_thread`] chooses.
+/// The path of the executable of process `pid`, if its link may be followed (it
+/// needs ptrace-read access). The path changes while the program runs: see
+/// [`exe_id`].
 pub fn read_exe(pid: u32) -> Option<PathBuf> {
-    fs::read_link(proc_path(pid, "exe")).ok().or_else(|| {
+    through_exe(pid, |link| fs::read_link(link).ok())
+}
+
+/// Which file process `pid` runs, by its device and inode. The path does not
+/// tell: the file can be moved, or replaced by the next build, while the program
+/// runs on, and the kernel then gives another path or adds ` (deleted)` to it.
+/// The link itself still leads to the file that runs.
+pub fn exe_id(pid: u32) -> Option<FileId> {
+    through_exe(pid, |link| {
+        let link = CString::new(link.as_os_str().as_bytes()).ok()?;
+        // What the kernel already knows of the file is enough. Without the flag, a
+        // network file system could ask its server, and wait for one that is gone.
+        let flags = libc::AT_STATX_DONT_SYNC;
+        // SAFETY: a C string and a buffer that both live through the call. The
+        // buffer is plain numbers, for which zeros are valid.
+        let (st, failed) = unsafe {
+            let mut st: libc::statx = std::mem::zeroed();
+            let failed = libc::statx(libc::AT_FDCWD, link.as_ptr(), flags, libc::STATX_INO, &mut st);
+            (st, failed)
+        };
+        (failed == 0).then_some(FileId { dev: (st.stx_dev_major, st.stx_dev_minor), inode: st.stx_ino })
+    })
+}
+
+/// A file, as the kernel tells files apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileId {
+    dev: (u32, u32),
+    inode: u64,
+}
+
+/// What `read` makes of the link to the executable of process `pid`: through the
+/// main thread, else through the thread [`memory_thread`] chooses.
+fn through_exe<T>(pid: u32, read: impl Fn(&Path) -> Option<T>) -> Option<T> {
+    read(&proc_path(pid, "exe")).or_else(|| {
         let tid = memory_thread(pid);
-        (tid != pid).then(|| fs::read_link(thread_path(pid, tid, "exe")).ok()).flatten()
+        (tid != pid).then(|| read(&thread_path(pid, tid, "exe"))).flatten()
     })
 }
 

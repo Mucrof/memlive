@@ -34,7 +34,7 @@ use crate::launch::terminate;
 use crate::pause::Pause;
 use crate::residency::SharedMaps;
 use crate::rest::Signs;
-use crate::target::{self, MapsRead, Pin};
+use crate::target::{self, FileId, MapsRead, Pin};
 
 /// Largest fraction of one CPU core the poller may keep busy. After a tick
 /// that took `t`, it sleeps at least `t × (1 / MAX_DUTY_CYCLE − 1)`.
@@ -252,12 +252,12 @@ struct State {
     avg_busy: f64,
 }
 
-/// What changes when a process executes a program: the executable, and
+/// What changes when a process executes a program: which file it runs, and
 /// where the kernel put the vdso, which address space randomization places
 /// anew at every exec, also when a program executes itself again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Image {
-    exe: std::path::PathBuf,
+    exe: FileId,
     vdso: Option<u64>,
 }
 
@@ -316,7 +316,7 @@ impl State {
             return Vec::new();
         }
         // A program that memlive starts is memlive's own until it runs.
-        let ran = self.image.as_ref().is_some_and(|image| Some(&image.exe) != own_exe());
+        let ran = self.image.as_ref().is_some_and(|image| Some(image.exe) != own_exe());
         // The names of many threads are read in turns: the last one read may be
         // from before an earlier tick.
         let before = match ran {
@@ -399,28 +399,28 @@ fn read_program(pid: u32, cfg: &PollConfig) -> Option<Reading> {
     (0..READ_AGAIN).find_map(|_| {
         let started = monotonic_ns();
         let agent_starts = cfg.agent.as_ref().map_or(0, |agent| agent.starts());
-        let exe = target::read_exe(pid);
+        let exe = target::exe_id(pid);
         let name = target::read_name(pid);
         let (maps, calls) = read_maps_and_calls(pid, cfg.pending.as_deref());
         let image = match &maps {
             Ok(MapsRead::Live(vmas)) => Image::of(pid, vmas),
             _ => None,
         };
-        let whole = image.is_none() || exe == image.as_ref().map(|image| image.exe.clone());
+        let whole = image.is_none() || exe == image.as_ref().map(|image| image.exe);
         let image = image.map(|image| (image, name));
         whole.then(|| Reading { started, agent_starts, image, maps, calls })
     })
 }
 
 /// memlive's own executable.
-fn own_exe() -> Option<&'static std::path::PathBuf> {
-    static EXE: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
-    EXE.get_or_init(|| std::fs::read_link("/proc/self/exe").ok()).as_ref()
+fn own_exe() -> Option<FileId> {
+    static EXE: std::sync::OnceLock<Option<FileId>> = std::sync::OnceLock::new();
+    *EXE.get_or_init(|| target::exe_id(std::process::id()))
 }
 
 impl Image {
     fn of(pid: u32, vmas: &[Vma]) -> Option<Image> {
-        let exe = target::read_exe(pid)?;
+        let exe = target::exe_id(pid)?;
         Some(Image { exe, vdso: vmas.iter().find(|v| v.name.as_deref() == Some("[vdso]")).map(|v| v.start) })
     }
 
@@ -867,7 +867,7 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
             if let Some((now, name)) = image {
                 // A program memlive launched runs memlive's own executable
                 // until it executes the program: that exec is its start.
-                let before = st.image.as_ref().filter(|before| Some(&before.exe) != own_exe());
+                let before = st.image.as_ref().filter(|before| Some(before.exe) != own_exe());
                 let (executed, agent_starts) = match before {
                     Some(before) => (before.replaced_by(&now), st.agent_starts),
                     None => (is_the_next_already(&name, &vmas, agent_starts, cfg), agent_starts),

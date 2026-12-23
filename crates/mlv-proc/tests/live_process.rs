@@ -794,6 +794,51 @@ fn poller_reports_the_program_a_process_executes() {
     assert_eq!(execs, vec!["sleep".to_string()]);
 }
 
+/// Every build puts a new file in the place of the program that runs, and some
+/// move the old one away first. The program runs on, so nothing was executed. Only
+/// when it executes the file that is there now is that told.
+#[test]
+fn a_program_runs_on_when_its_file_is_replaced_or_moved() {
+    let dir = std::env::temp_dir().join(format!("mlv-replaced-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str| dir.join(name).display().to_string();
+    let (program, old, new, go) = (file("program"), file("old"), file("new"), file("go"));
+    // With `cp`, for a file that this process writes itself stays open in what the
+    // other tests start meanwhile, and cannot be executed until they are done.
+    let copy = |to: &str| assert!(std::process::Command::new("cp").args(["/bin/sh", to]).status().unwrap().success());
+    copy(&program);
+    let script = format!("until [ -e {go} ]; do sleep 0.02; done; exec {program} -c 'sleep 5'");
+    let child = launch::launch(&OsString::from(&program), &["-c".into(), script.into()], None).expect("starting it");
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
+    let cfg = PollConfig { interval: Duration::from_millis(20), smaps_interval: None, ..Default::default() };
+    let poller = Poller::spawn(child.id(), cfg, Some(child), tx);
+    // The programs executed until the mappings show the program's file as `file`.
+    let executed_until = |file: &str| {
+        let mut seen = Vec::new();
+        let shown = |b: &Body| match b {
+            Body::VmaSync(snapshot) => snapshot.vmas.iter().any(|v| v.name.as_deref() == Some(file)),
+            _ => false,
+        };
+        assert!(told(&rx, &mut seen, Duration::from_secs(20), shown), "no tick saw {file}: {seen:?}");
+        let executed =
+            seen.iter().filter_map(|b| if let Body::Exec { name } = b { Some(name.to_string()) } else { None });
+        executed.collect::<Vec<String>>()
+    };
+    let none = Vec::<String>::new();
+    assert_eq!(executed_until(&program), none, "at the start");
+    std::fs::rename(&program, &old).unwrap();
+    assert_eq!(executed_until(&old), none, "the file was moved");
+    std::fs::rename(&old, &program).unwrap();
+    assert_eq!(executed_until(&program), none, "it was moved back");
+    copy(&new);
+    std::fs::rename(&new, &program).unwrap();
+    assert_eq!(executed_until(&format!("{program} (deleted)")), none, "another file was put in its place");
+    std::fs::write(&go, b"").unwrap();
+    assert_eq!(executed_until(&program), ["program"], "the program executed the new file");
+    drop(poller);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Between two ticks, a shell runs a command and then executes a program,
 /// which ends: /proc still tells both as the poller collects the exit status.
 /// Where children are followed, the agent tells them; and a program that did
