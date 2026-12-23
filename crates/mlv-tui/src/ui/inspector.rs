@@ -744,6 +744,9 @@ fn held_lines(app: &App, v: &mlv_core::Vma) -> Vec<Line<'static>> {
 /// Where the page at `page` is, in words.
 pub(super) fn page_state(app: &App, page: u64) -> String {
     let Some(f) = app.view().residency().page(page) else { return "not scanned yet".to_string() };
+    if f.has(PageFlags::GUARD) {
+        return "guard page, no access".to_string();
+    }
     let mut parts = Vec::new();
     if f.has(PageFlags::PRESENT) {
         parts.push(if f.has(PageFlags::ZERO) { "zero page" } else { "in RAM" });
@@ -757,9 +760,6 @@ pub(super) fn page_state(app: &App, page: u64) -> String {
     }
     if f.has(PageFlags::HUGE) {
         parts.push("huge page");
-    }
-    if f.has(PageFlags::GUARD) {
-        parts.push("guard");
     }
     parts.join(", ")
 }
@@ -792,7 +792,8 @@ fn page_lines(app: &App, start: u64, end: u64) -> Vec<Line<'static>> {
     }
     let mut out = vec![kv("pages", format!("{}/{} in RAM", c.resident(), mapped_pages))];
     let mut extra = Vec::new();
-    for (n, label) in [(c.swapped, "swapped"), (c.zero, "zero"), (c.huge, "THP"), (c.file, "file")] {
+    let states = [(c.swapped, "swapped"), (c.guard, "guard"), (c.zero, "zero"), (c.huge, "THP"), (c.file, "file")];
+    for (n, label) in states {
         if n > 0 {
             extra.push(format!("{n} {label}"));
         }

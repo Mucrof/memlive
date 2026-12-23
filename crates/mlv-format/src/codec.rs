@@ -263,7 +263,9 @@ fn unpack_runs(start: u64, packed: &[(u64, u64, u8)]) -> Option<Vec<PageRun>> {
         .map(|&(gap, len, flags)| {
             let s = gap.checked_mul(PAGE_SIZE).and_then(|gap| pos.checked_add(gap))?;
             pos = len.checked_mul(PAGE_SIZE).and_then(|len| s.checked_add(len))?;
-            Some(PageRun { start: s, end: pos, flags: PageFlags(flags) })
+            // Recordings can hold the bits of guard pages as the kernel
+            // reports them.
+            Some(PageRun { start: s, end: pos, flags: PageFlags::of(flags) })
         })
         .collect()
 }
@@ -559,10 +561,12 @@ pub(crate) fn decode_model_redacted(
     budget: u64,
     redaction: Option<&Redaction>,
 ) -> Result<Model> {
-    let (model, _): (Model, u64) = budget::decode_redacted(raw, version, budget, redaction)
+    let (mut model, _): (Model, u64) = budget::decode_redacted(raw, version, budget, redaction)
         .map_err(anyhow::Error::msg)
         .context("cannot decode a keyframe")?;
     model.check().map_err(anyhow::Error::msg).context("cannot decode a keyframe")?;
+    // As with the runs of an event (see `unpack_runs`).
+    model.keep_guards_apart();
     Ok(model)
 }
 
@@ -668,6 +672,31 @@ mod tests {
         let ev = Event::new(5, Source::PageScan, Body::PageRuns { start: 0x10000, end: 0x30000, runs });
         let raw = encode_events(std::slice::from_ref(&ev), 5).unwrap();
         assert_eq!(decode_events(&raw, stored::NEWEST, 5, u64::MAX).unwrap(), vec![ev]);
+    }
+
+    /// Recordings exist whose guard pages are swapped out as well, as the
+    /// kernel reports them. Read back, from an event and from a keyframe, they
+    /// are guard pages alone.
+    #[test]
+    fn a_recorded_guard_page_is_read_as_nothing_else() {
+        let (start, end) = (0x10000, 0x14000);
+        let both = PageFlags(PageFlags::GUARD | PageFlags::SWAPPED);
+        let runs = vec![PageRun { start, end: start + PAGE_SIZE, flags: both }];
+        let scan = Event::new(5, Source::PageScan, Body::PageRuns { start, end, runs });
+        let raw = encode_events(std::slice::from_ref(&scan), 5).unwrap();
+        let read = decode_events(&raw, stored::NEWEST, 5, u64::MAX).unwrap();
+        let guard = PageFlags(PageFlags::GUARD);
+        assert!(matches!(&read[0].body, Body::PageRuns { runs, .. } if runs[0].flags == guard), "{read:?}");
+
+        let (perms, offset, dev, inode, kind) = (Default::default(), 0, (0, 0), 0, mlv_core::VmaKind::Anon);
+        let vma = mlv_core::Vma { start, end, perms, offset, dev, inode, name: None, kind };
+        let mut model = Model::default();
+        model.apply(Event::new(1, Source::ProcPoll, Body::map(vma)));
+        model.apply(scan);
+        assert_eq!(model.residency().counts(start, end).swapped, 1);
+        let read = decode_model(&encode_model(&model).unwrap(), stored::NEWEST, u64::MAX).unwrap();
+        let c = read.residency().counts(start, end);
+        assert_eq!((c.guard, c.swapped, c.known), (1, 0, 4));
     }
 
     /// A chunk holds each name of a stack frame once, whatever the number

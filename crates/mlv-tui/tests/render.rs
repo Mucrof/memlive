@@ -94,6 +94,47 @@ fn a_cell_with_one_page_mapped_at_its_end_is_described_by_that_page() {
     assert!(screen.contains("page    in RAM"));
 }
 
+/// Memory that nothing may read.
+struct NotToBeRead;
+
+impl mlv_core::memory::MemoryReader for NotToBeRead {
+    fn read(&self, at: u64, _: &mut [u8]) -> Result<usize, String> {
+        panic!("memlive read {at:#x}");
+    }
+}
+
+/// A guard page is named as one: it has no contents that could be in RAM or
+/// swapped out. A cell of several pages counts it. The view of the bytes says
+/// why it shows none, in a line that is whole on a screen of 80 columns.
+#[test]
+fn a_guard_page_is_called_one() {
+    use mlv_core::pages::{PageFlags, PageRun};
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    let (start, end) = (0x7000_0000, 0x7000_4000);
+    let mut app = App::new(TargetSummary::default()).with_memory(Box::new(NotToBeRead));
+    let runs = vec![
+        PageRun { start, end: start + 0x1000, flags: PageFlags(PageFlags::GUARD) },
+        PageRun { start: start + 0x3000, end, flags: PageFlags(PageFlags::PRESENT) },
+    ];
+    let scan = Event::new(2, Source::PageScan, Body::PageRuns { start, end, runs });
+    app.ingest(Message::Events(vec![vma(start, end, "rw-p", 0, None), scan]));
+    render(&mut app, 120, 30);
+    let mut cells_of = |size: &str| {
+        for c in size.chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(c)));
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        render(&mut app, 120, 30)
+    };
+    assert!(cells_of("=4K").contains("page    guard page, no access"));
+    let pages = cells_of("=16K");
+    assert!(pages.contains("pages   1/4 in RAM") && pages.contains("1 guard") && !pages.contains("swapped"));
+    cells_of("=4K");
+    app.handle_key(KeyEvent::from(KeyCode::Char('x')));
+    let bytes = render(&mut app, 80, 24);
+    assert!(bytes.contains("0x70000000: guard page (the program crashes if it touches this page)"), "{bytes}");
+}
+
 #[test]
 fn overview_fits_and_folds_gaps() {
     let mut app = sample_app();

@@ -124,7 +124,7 @@ fn flags_from_categories(c: u64) -> PageFlags {
     set(PAGE_IS_HUGE, PageFlags::HUGE);
     set(PAGE_IS_SOFT_DIRTY, PageFlags::SOFT_DIRTY);
     set(PAGE_IS_GUARD, PageFlags::GUARD);
-    PageFlags(f)
+    PageFlags::of(f)
 }
 
 /// Decodes one raw pagemap entry (Documentation/admin-guide/mm/pagemap.rst):
@@ -149,7 +149,7 @@ fn flags_from_entry(e: u64, soft_dirty: bool) -> PageFlags {
     if e & (1 << 58) != 0 {
         f |= PageFlags::GUARD;
     }
-    PageFlags(f)
+    PageFlags::of(f)
 }
 
 /// Appends a run, merging it with the previous one when they touch and
@@ -355,6 +355,16 @@ mod tests {
         let dirty = (1 << 63) | (1 << 55);
         assert_eq!(flags_from_entry(dirty, false), PageFlags(PageFlags::PRESENT), "only while heat is collected");
         assert_eq!(flags_from_entry(dirty, true), PageFlags(PageFlags::PRESENT | PageFlags::SOFT_DIRTY));
+    }
+
+    /// The kernel reports a guard page as swapped out and soft-dirty too, by
+    /// both methods.
+    #[test]
+    fn a_guard_page_is_reported_as_nothing_else() {
+        let guard = PageFlags(PageFlags::GUARD);
+        assert_eq!(flags_from_entry((1 << 62) | (1 << 58) | (1 << 55), true), guard);
+        assert_eq!(flags_from_categories(PAGE_IS_GUARD | PAGE_IS_SWAPPED | PAGE_IS_SOFT_DIRTY), guard);
+        assert_eq!(flags_from_categories(PAGE_IS_SWAPPED), PageFlags(PageFlags::SWAPPED));
     }
 
     #[test]

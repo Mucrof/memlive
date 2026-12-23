@@ -317,7 +317,9 @@ pub fn read_resident(
     match model.residency().page(addr) {
         None => return Err("page not scanned yet".into()),
         Some(f) if !f.has(PageFlags::PRESENT) => {
-            return Err(if f.has(PageFlags::SWAPPED) {
+            return Err(if f.has(PageFlags::GUARD) {
+                "guard page (the program crashes if it touches this page)".into()
+            } else if f.has(PageFlags::SWAPPED) {
                 "page is swapped out (not read, to avoid swapping it in)".into()
             } else {
                 "page is not in RAM (never used)".into()

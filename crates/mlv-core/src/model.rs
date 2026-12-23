@@ -1316,6 +1316,11 @@ impl Model {
         &self.residency
     }
 
+    /// [`Residency::keep_guards_apart`], for a model read from outside.
+    pub fn keep_guards_apart(&mut self) {
+        self.residency.keep_guards_apart();
+    }
+
     /// Time of the most recent residency scan, if any has arrived.
     pub fn last_scan_ns(&self) -> Option<u64> {
         self.last_scan_ns

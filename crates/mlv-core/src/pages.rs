@@ -118,8 +118,17 @@ impl PageFlags {
     pub const HUGE: u8 = 1 << 4;
     /// Written since the soft-dirty bits were last cleared.
     pub const SOFT_DIRTY: u8 = 1 << 5;
-    /// A guard page installed with MADV_GUARD_INSTALL.
+    /// A guard page installed with MADV_GUARD_INSTALL: the program is ended
+    /// if it touches one. glibc puts one at the end of each thread's stack.
     pub const GUARD: u8 = 1 << 6;
+
+    /// The state a page with `bits` is in. A guard page is nothing but that.
+    /// The kernel marks it where it otherwise notes a page's place in swap, and
+    /// reports it as swapped out as well. But a guard page has no contents: in
+    /// RAM, in swap or written.
+    pub fn of(bits: u8) -> PageFlags {
+        PageFlags(if bits & Self::GUARD != 0 { Self::GUARD } else { bits })
+    }
 
     pub fn has(self, bit: u8) -> bool {
         self.0 & bit != 0
@@ -489,6 +498,16 @@ impl Residency {
             if let Some(c) = self.chunks.get_mut(&idx) {
                 c.recount();
             }
+        }
+    }
+
+    /// Makes each guard page nothing but that (see [`PageFlags::of`]), in a
+    /// table read from outside: one can hold the bits as the kernel reports
+    /// them.
+    pub fn keep_guards_apart(&mut self) {
+        for chunk in self.chunks.values_mut().filter(|c| c.counts.guard > 0) {
+            chunk.flags.iter_mut().for_each(|f| *f = PageFlags::of(*f).0);
+            chunk.recount();
         }
     }
 
@@ -864,6 +883,27 @@ mod tests {
         r.apply_scan(0, 8 * P, &[]);
         assert_eq!(r.chunk_count(), 0, "empty chunks are dropped");
         assert_eq!(r.counts(0, 8 * P).known, 8);
+    }
+
+    /// A table with the bits of guard pages as the kernel reports them counts
+    /// them as guard pages alone, and holds together after that.
+    #[test]
+    fn a_guard_page_is_neither_swapped_out_nor_written() {
+        let raw = PageFlags(PageFlags::GUARD | PageFlags::SWAPPED | PageFlags::SOFT_DIRTY);
+        let swapped = PageFlags(PageFlags::SWAPPED);
+        assert_eq!((PageFlags::of(raw.0), PageFlags::of(swapped.0)), (PageFlags(PageFlags::GUARD), swapped));
+        let mut r = Residency::default();
+        let runs = [
+            PageRun { start: P, end: 2 * P, flags: raw },
+            PageRun { start: 2 * P, end: 5 * P, flags: swapped },
+            PageRun { start: 5 * P, end: 6 * P, flags: PRESENT },
+        ];
+        r.apply_scan(0, 8 * P, &runs);
+        r.keep_guards_apart();
+        let c = r.counts(0, 8 * P);
+        assert_eq!((c.guard, c.swapped, c.soft_dirty, c.present), (1, 3, 0, 1));
+        assert_eq!(r.page(P), Some(PageFlags(PageFlags::GUARD)));
+        assert_eq!(r.check(), Ok(()));
     }
 
     #[test]

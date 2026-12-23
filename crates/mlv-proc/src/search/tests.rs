@@ -175,11 +175,12 @@ fn what_a_program_has_in_ram_is_found() {
     let text = pattern("\"user=demo;token=1234\"");
     let at = [BASE + 0x10, BASE + 2 * PAGE - 7, NEXT - 10];
     let hits = at.map(|at| Hit { at, len: TEXT.len() as u32 });
-    assert_eq!(all(&ProcessContents::new(child.0), &text, BASE, END).0, hits);
+    let (found, _, left_out) = all(&ProcessContents::new(child.0), &text, BASE, END);
+    assert_eq!((&found[..], left_out.swapped), (&hits[..], 0), "a guard page is not swapped out");
     for method in [Method::Scan, Method::Read] {
         let (mut live, maps) = child.live(method);
         let found = step(&mut live, searched(&maps), &text, BASE, 1000, || false).unwrap();
-        assert_eq!(found.hits[..3], hits, "{method:?}");
+        assert_eq!((&found.hits[..3], found.left_out.swapped), (&hits[..], 0), "{method:?}");
     }
     let number = pattern(&format!("={NUMBER:#x}"));
     let (hits, ..) = all(&ProcessContents::new(child.0), &number, BASE, END);

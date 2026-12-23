@@ -871,7 +871,7 @@ pub fn cell_signature(model: &Model, addr: u64, len: u64) -> u64 {
         (v.start, v.end, v.perms, v.name.as_deref()).hash(&mut h);
     }
     let c = model.residency().counts(addr, end);
-    (c.known, c.present, c.swapped, c.zero, c.huge, c.file).hash(&mut h);
+    (c.known, c.present, c.swapped, c.guard, c.zero, c.huge, c.file).hash(&mut h);
     if model.heap().since_ns.is_some() {
         let s = model.heap().summary(addr, end);
         (s.allocated, s.count, s.known_free).hash(&mut h);
