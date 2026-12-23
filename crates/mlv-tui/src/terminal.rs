@@ -22,7 +22,7 @@
 //! ends that wait too, once the terminal has taken nothing for [`PATIENCE`].
 
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal as _, Write};
 use std::os::fd::{AsFd, AsRawFd};
 use std::panic::PanicHookInfo;
 use std::sync::atomic::Ordering;
@@ -30,7 +30,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use ratatui::Frame;
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::crossterm::cursor::Show;
@@ -52,6 +52,23 @@ const PIECE: usize = 4096;
 /// A panic hook.
 type Hook = Box<dyn Fn(&PanicHookInfo<'_>) + Sync + Send + 'static>;
 
+/// Fails where no interface can be shown: memlive's output is not a terminal, or
+/// there is none to read keys from. For a caller to ask before it starts or
+/// attaches to a program. It writes nothing, so that no escape sequence gets into
+/// the file or the pipe that the output goes to.
+pub fn check_terminal() -> Result<()> {
+    // Keys come from standard input or, if that is no terminal, from the one that
+    // memlive was started in.
+    let why = if !io::stdout().is_terminal() {
+        "its output does not go to a terminal"
+    } else if !io::stdin().is_terminal() && File::options().read(true).write(true).open("/dev/tty").is_err() {
+        "there is no terminal to read keys from"
+    } else {
+        return Ok(());
+    };
+    bail!("memlive cannot show its interface, because {why}. Run memlive in a terminal (with ssh, add -t)")
+}
+
 /// The terminal while an interface has it: in raw mode, on its alternate
 /// screen, and with a panic hook of the interface's own. Dropping it gives the
 /// terminal back.
@@ -72,6 +89,7 @@ impl Screen {
     /// before it would. A collector's panic is its guard's to report, and any
     /// other thread's is kept for after exit.
     pub(crate) fn take() -> Result<Screen> {
+        check_terminal()?;
         let prepared = |e: io::Error| anyhow::Error::new(e).context("cannot prepare the terminal");
         let terminal = io::stdout().as_fd().try_clone_to_owned().map_err(prepared)?;
         let (mut output, queue, writer) = Output::to(terminal.into()).map_err(prepared)?;

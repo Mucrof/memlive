@@ -72,6 +72,7 @@ pub use app::{App, TargetSummary};
 pub use bell::wake;
 pub use input::quiet_if_hung_up;
 pub use sessions::{Follow, Processes, ShownKey};
+pub use terminal::check_terminal;
 
 use crate::app::BodyPlan;
 use crate::input::{Next, TermInput};

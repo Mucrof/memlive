@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use clap::Parser as _;
 #[cfg(feature = "collect")]
 use mlv_proc::{launch, target};
@@ -72,6 +72,15 @@ fn monotonic_ns() -> u64 {
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }
+
+/// Fails where memlive cannot show its interface, before the command starts or
+/// attaches to a program. The error names the command that needs no terminal.
+fn needs_terminal(instead: &str) -> Result<()> {
+    mlv_tui::check_terminal().map_err(|e| anyhow!("{e}, or use {instead}"))
+}
+
+/// What does without a terminal what `attach`, `top` and `run` do.
+const RECORD: &str = "`memlive record`, which saves everything to a file";
 
 /// The process the user picks from a list of those memlive may watch (all
 /// of them as root), or None if they leave.
@@ -149,6 +158,7 @@ fn run_command() -> Result<()> {
         #[cfg(feature = "collect")]
         Command::Attach { pid, poll, session, site_rule: _ } => {
             poll.config()?;
+            needs_terminal(RECORD)?;
             let Some(pid) = pid.map_or_else(pick_process, |pid| Ok(Some(pid)))? else { return Ok(()) };
             let info = target::inspect(pid)?;
             watch(pid, &poll, &session, summary(&info, false), None)
@@ -156,6 +166,7 @@ fn run_command() -> Result<()> {
         #[cfg(feature = "collect")]
         Command::Top { poll, session, site_rule: _ } => {
             poll.config()?;
+            needs_terminal(RECORD)?;
             let Some(pid) = pick_process()? else { return Ok(()) };
             let info = target::inspect(pid)?;
             watch(pid, &poll, &session, summary(&info, false), None)
@@ -163,6 +174,7 @@ fn run_command() -> Result<()> {
         #[cfg(feature = "collect")]
         Command::Run { program_output, output: _, poll, session, site_rule: _, launch, command } => {
             poll.config()?;
+            needs_terminal(RECORD)?;
             signals::from_the_start();
             let held = prepare_launch(&command, ProgramIo::Away(program_output.as_deref()), &poll, &launch)?;
             // Told to leave meanwhile: the program never runs.
@@ -259,8 +271,14 @@ fn run_command() -> Result<()> {
         #[cfg(feature = "collect")]
         Command::Core { file, files, names: _ } => corefile::open(&file, &files),
         #[cfg(feature = "collect")]
-        Command::Demo { scenario } => demo::demo(scenario.as_deref()),
-        Command::Replay { files, site_rule: _ } => replay(&files),
+        Command::Demo { scenario } => {
+            mlv_tui::check_terminal()?;
+            demo::demo(scenario.as_deref())
+        }
+        Command::Replay { files, site_rule: _ } => {
+            needs_terminal("`memlive export`, which writes the data of a recording to a file")?;
+            replay(&files)
+        }
         Command::Repair { file, output, in_place } => repair::repair(&file, output, in_place),
         Command::Export { file, format, at, range, redact, cast, output, site_rule: _ } => {
             export(&file, format, at, range, redact, &cast, output)

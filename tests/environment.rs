@@ -424,6 +424,51 @@ fn asking_or_drawn(seen: &[u8]) -> bool {
     contains(seen, b"\x1b[6n") || (interface_up(seen) && contains(seen, b"sleep"))
 }
 
+/// Without a terminal, no interface can be shown. memlive says so, and what to
+/// do. It starts no program for nothing, and no escape sequence gets into what
+/// its output goes to.
+#[test]
+fn without_a_terminal_no_program_is_started_and_the_error_says_what_to_do() {
+    let dir = Dir::new("no-terminal");
+    let started = dir.join("started");
+    let touch = ["--", "touch", started.to_str().unwrap()];
+    let own = std::process::id().to_string();
+    let record = ", or use `memlive record`, which saves everything to a file\n";
+    let cases = [
+        ([&["run"][..], &touch].concat(), record),
+        (vec!["attach", &own], record),
+        (vec!["top"], record),
+        (vec!["replay", "none.mlvr"], ", or use `memlive export`, which writes the data of a recording to a file\n"),
+        (vec!["demo"], "\n"),
+        ([&["view", "--", MEMLIVE, "serve", "--stdio"][..], &touch].concat(), "\n"),
+    ];
+    for (args, instead) in cases {
+        let ends = format!("Run memlive in a terminal (with ssh, add -t){instead}");
+        for (why, on_terminal) in
+            [("its output does not go to a terminal", false), ("there is no terminal to read keys from", true)]
+        {
+            let (mut master, slave) = terminal();
+            let mut cmd = Command::new(MEMLIVE);
+            cmd.args(&args).stdin(Stdio::null());
+            // SAFETY: a system call between fork and exec: without the terminal
+            // that this test may have been started in.
+            unsafe { cmd.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }) };
+            // Drawing goes to a pipe, or to a terminal that gives no keys.
+            cmd.stdout(if on_terminal { Stdio::from(slave) } else { Stdio::piped() });
+            let Output { status, mut stdout, stderr } = cmd.stderr(Stdio::piped()).output().unwrap();
+            let mut buf = [0; 4096];
+            while let Ok(n @ 1..) = master.read(&mut buf) {
+                stdout.extend_from_slice(&buf[..n]);
+            }
+            let said = String::from_utf8_lossy(&stderr);
+            assert_eq!((status.code(), stdout), (Some(1), Vec::new()), "{args:?}: {said}");
+            let wanted = format!("Error: memlive cannot show its interface, because {why}. {ends}");
+            assert!(said.contains(&wanted), "{args:?} does not say {wanted:?}:\n{said}");
+        }
+    }
+    assert!(!started.exists(), "the program was started");
+}
+
 /// A terminal that hangs up ends `memlive run --record` and `memlive
 /// record` as quitting does, and the recording and the log say why the
 /// session ended. The interface's terminal hangs up as soon as it asks the

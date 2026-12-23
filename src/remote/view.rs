@@ -430,6 +430,8 @@ pub fn view(serve: Reached, record: Option<PathBuf>, no_dvr: bool, rewind_limit:
         }
     };
     let hello = greeting(&stream, carrier.as_ref())?;
+    // Before serve starts a program, and after what a command that failed says.
+    mlv_tui::check_terminal()?;
     // The present is the collector's: on another machine, its clock differs
     // from ours by this much.
     let offset = hello.monotonic_ns as i128 - monotonic_ns() as i128;
