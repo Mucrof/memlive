@@ -58,10 +58,6 @@ const MOST_MOMENTS: usize = 40;
 /// Rows of the chart's figures as a table.
 const FIGURES: usize = 24;
 
-/// What stands for the heap's sections in a recording without allocations.
-const UNTRACED: &str = "<section><h2>The heap</h2><p>memlive did not trace allocations in this recording. To trace \
-                        them, start the program with <code>memlive run</code>, or attach as root.</p></section>\n";
-
 /// What the report says of the recording itself.
 pub struct About<'a> {
     pub header: &'a Header,
@@ -71,6 +67,17 @@ pub struct About<'a> {
     /// It was read without what tells of the person who recorded it (see
     /// `mlv_format::Reader::redacted`).
     pub redacted: bool,
+}
+
+/// What stands for the heap's sections in a recording without allocations, and
+/// why it has none.
+fn untraced(page: &mut Page, why: Option<&str>) {
+    page.raw("<section><h2>The heap</h2><p>memlive did not trace allocations in this recording. ");
+    match why {
+        Some(why) => page.around("The reason: ", why, "."),
+        None => page.raw("To trace them, start the program with <code>memlive run</code>, or attach as root."),
+    };
+    page.raw("</p></section>\n");
 }
 
 /// The report of the recording that `app` replays, whose sites are those
@@ -95,7 +102,7 @@ pub fn html(app: &mut App, about: &About, at: Option<u64>) -> Result<String> {
         // Goes to other moments, so it comes after all that tells of the end.
         sites(&mut page, app, at, end.all_known);
     } else {
-        page.raw(UNTRACED);
+        untraced(&mut page, app.view().ledger().why_untraced());
     }
     said(&mut page, app);
     how(&mut page, app, about, traced_from);

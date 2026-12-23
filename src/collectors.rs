@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use mlv_core::focus::Focus;
+use mlv_core::ledger::UNTRACED;
 use mlv_core::{Message, Vma};
 use mlv_proc::{Poller, ProcessMemory, ResidencyConfig, ResidencyWatcher, SharedMaps, launch, target};
 use mlv_tui::{App, TargetSummary};
@@ -153,11 +154,10 @@ fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> (O
     let asked = poll.alloc_via == AllocVia::Agent;
     if !root {
         // Nor can eBPF trace them without root, which the header says.
-        if asked {
-            warn(
-                "allocations are not traced: memlive can only load the agent into a running program as root (use sudo)"
-                    .into(),
-            );
+        let as_root = "memlive can only load the agent into a running program as root (use sudo)";
+        let why = mlv_trace::nothing_to_trace(&exe.to_string_lossy()).or(asked.then_some(as_root));
+        if let Some(why) = why {
+            warn(format!("{UNTRACED}: {why}"));
         }
         return (None, asked);
     }
@@ -173,7 +173,7 @@ fn inject_agent(pid: u32, poll: &PollArgs, tx: &mpsc::SyncSender<Message>) -> (O
             return (None, false);
         }
     }
-    let instead = if uprobes { "it traces the allocations with uprobes" } else { "allocations are not traced" };
+    let instead = if uprobes { "it traces the allocations with uprobes" } else { UNTRACED };
     let not_loaded =
         |why: &str| warn(format!("memlive could not load the agent into the program ({why}), so {instead}"));
     if let Some(why) = injection_blocker(pid) {
@@ -252,6 +252,9 @@ pub(super) enum AttachPath {
     Uprobes { why: String, started: bool },
     /// Nothing, for the reason given.
     Untraced(String),
+    /// Nothing, however memlive watches the program: it calls no function that
+    /// memlive could trace, for the reason given.
+    Nothing(&'static str),
 }
 
 pub(super) fn attach_path(pid: u32) -> AttachPath {
@@ -260,10 +263,14 @@ pub(super) fn attach_path(pid: u32) -> AttachPath {
         None => AttachPath::Uprobes { why, started },
         Some(no) => AttachPath::Untraced(format!("{why}. memlive cannot use uprobes either: {no}")),
     };
+    let exe = mlv_proc::target::memory_file(pid, "exe");
+    if let Some(why) = mlv_trace::nothing_to_trace(&exe.to_string_lossy()) {
+        return AttachPath::Nothing(why);
+    }
     if let Some(why) = injection_blocker(pid) {
         return instead(format!("memlive cannot load the agent, because {why}"), false);
     }
-    let linked = mlv_trace::linked_allocators(&mlv_proc::target::memory_file(pid, "exe").to_string_lossy());
+    let linked = mlv_trace::linked_allocators(&exe.to_string_lossy());
     if !linked.probed.is_empty() && mlv_trace::unusable().is_none() {
         let (names, it) = (linked.probed.join(" and "), if linked.probed.len() == 1 { "it" } else { "them" });
         let why = format!(
@@ -335,11 +342,16 @@ fn start_tracer(
     let root = unsafe { libc::geteuid() } == 0;
     let agent = launch.is_some_and(|l| l.agent.is_some()) || injected;
     let warn = |text: String| send_unblocked(tx, Message::warning(monotonic_ns(), mlv_core::Collector::Setup, text));
+    let because = |why: &str| {
+        let program = launch.and_then(|l| l.program.clone());
+        let program = program.unwrap_or_else(|| target::memory_file(pid, "exe").to_string_lossy().into_owned());
+        warn(format!("{UNTRACED}: {}", mlv_trace::nothing_to_trace(&program).unwrap_or(why)));
+    };
     // Without eBPF at all, as root. An agent not loaded said so already, with
     // what traces the allocations then; without root the header says why.
     let untraced = |why: &str| {
         if root && !agent && !told && poll.alloc != Alloc::Off {
-            warn(format!("allocations are not traced: {why}"));
+            because(why);
         }
     };
     match via {
@@ -383,7 +395,7 @@ fn start_tracer(
                 && poll.alloc != Alloc::Off
                 && !agent
             {
-                warn(format!("allocations are not traced: {why}"));
+                because(why);
             }
             if t.allocator.is_ok() && poll.alloc != Alloc::Off && !agent && poll.frames != DEFAULT_FRAMES {
                 let kept = if poll.alloc == Alloc::State { 8 } else { 16 };
@@ -403,7 +415,7 @@ fn start_tracer(
             warn(format!("eBPF is not available, so memlive reads /proc instead: {e:#}"));
             // Uprobes included, which an agent not loaded counted on.
             if poll.alloc != Alloc::Off && !agent {
-                warn("allocations are not traced: eBPF is not available".into());
+                because("eBPF is not available");
             }
             Ok((None, "eBPF failed, see `memlive doctor`".into()))
         }
@@ -528,7 +540,7 @@ pub(super) fn prepare_launch(
     let agent_blocker: Option<String> = match &file {
         _ if !mlv_trace::agent::built_in() => Some("this memlive was built without the agent".into()),
         None => None,
-        Some(f) if !f.dynamic => Some("the program is statically linked, so LD_PRELOAD does not apply".into()),
+        Some(f) if !f.dynamic => Some("the program is statically linked, so it cannot load the agent".into()),
         // Measured with glibc 2.43: a user without the program's file
         // capabilities runs it in the loader's secure mode, which ignores
         // LD_PRELOAD without a word.
@@ -589,11 +601,14 @@ pub(super) fn prepare_launch(
                 notes.push(format!("memlive uses uprobes instead of the agent to trace allocations: {why}"))
             }
             (true, _) => {}
-            (false, _) => notes.push(format!("allocations are not traced: {why}, and uprobes need root")),
+            (false, _) => notes.push(format!("{UNTRACED}: {why}, and uprobes need root")),
         }
     } else if poll.alloc != Alloc::Off && !root {
         let why = agent_blocker.as_deref().unwrap_or("you chose --alloc-via uprobes");
-        notes.push(format!("allocations are not traced: {why}, and uprobes need root"));
+        notes.push(match mlv_trace::nothing_to_trace(&path.to_string_lossy()) {
+            Some(why) => format!("{UNTRACED}: {why}"),
+            None => format!("{UNTRACED}: {why}, and uprobes need root"),
+        });
     } else if poll.alloc != Alloc::Off {
         notes.extend(linked_unseen(&linked));
     }
@@ -926,17 +941,19 @@ impl Collectors {
         if alone && tracer.is_none() && poll.alloc != Alloc::Off {
             let there =
                 matches!(target::read_maps(pid), Ok(target::MapsRead::Live(v)) if v.iter().any(Vma::is_the_agents));
+            let exe = target::memory_file(pid, "exe");
             let why = match injection_blocker(pid) {
                 // Nobody watched the child, for one.
                 _ if there => {
                     "memlive had stopped listening to the agent in this program before this session began".into()
                 }
-                Some(why) => format!("the agent did not start in this program, because {why}"),
+                Some(why) => mlv_trace::nothing_to_trace(&exe.to_string_lossy())
+                    .map_or_else(|| format!("the agent did not start in this program, because {why}"), String::from),
                 None => "the agent did not start in this program. It may have been started without LD_PRELOAD and the \
                          other variables that memlive put into its parent's environment"
                     .into(),
             };
-            let text = format!("allocations are not traced: {why}");
+            let text = format!("{UNTRACED}: {why}");
             send_unblocked(&tx, Message::warning(monotonic_ns(), mlv_core::Collector::Setup, text));
         }
         // Why there will be no figure of leaks, where nothing holds the

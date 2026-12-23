@@ -60,11 +60,13 @@ use aya::maps::{Array, HashMap, Map, MapData};
 use aya::programs::uprobe::UProbeScope;
 use aya::programs::{KProbe, TracePoint, UProbe};
 use aya::{Ebpf, EbpfLoader};
+use mlv_core::ledger::UNTRACED;
 use mlv_core::{Body, Collector, Event, Layer, Layers, Loss, Message, Source, Vma};
 use mlv_ebpf_common::{
     AllocRecord, AllocWindowRecord, Config, LiveBlock, MapRecord, NoteRecord, Record, kind, lost, role, rss,
 };
 
+use mlv_proc::elffile::ElfHeaders;
 use mlv_proc::mapped;
 use mlv_proc::poller::PendingCalls;
 use mlv_proc::target::{MapsRead, Pin};
@@ -583,6 +585,17 @@ fn program_path(pid: u32) -> String {
 /// preloaded library: the preload agent never sees them.
 pub fn defines_malloc(path: &str) -> bool {
     inherit::offsets(path, &["malloc"]).is_ok_and(|found| found[0].is_some())
+}
+
+/// Why nothing traces the allocations of the program file at `path`, neither the
+/// agent nor uprobes, if the file tells: a program in Go calls no malloc. Go's
+/// linker leaves a mark in it. C code can be linked into it too, and then it has a
+/// malloc, or loads the C library.
+pub fn nothing_to_trace(path: &str) -> Option<&'static str> {
+    let file = mapped::open_in(None, Path::new(path), 0, mapped::MAX_FILE_BYTES).ok()?;
+    let headers = ElfHeaders::read(&file)?;
+    let in_go = headers.section(".go.buildinfo").is_some() && headers.section(".interp").is_none();
+    (in_go && !defines_malloc(path)).then_some("the program is written in Go, which manages its memory itself")
 }
 
 /// Which of the blocks that the probes on the C library or malloc libraries
@@ -1288,7 +1301,10 @@ fn probe_family(ebpf: &mut Ebpf, sink: &mut Sink, file: &str, cxx: bool) -> Resu
             Some(at) if sink.put(ebpf, file, prog, symbol, at, false).is_ok() => {
                 sink.put(ebpf, file, "alloc_return", symbol, at, true)?
             }
-            _ if symbol == "malloc" => return Err(format!("cannot probe malloc in {}", shown_path(file))),
+            _ if symbol == "malloc" => {
+                let why = || format!("cannot probe malloc in {}", shown_path(file));
+                return Err(nothing_to_trace(file).map_or_else(why, String::from));
+            }
             _ => {}
         }
     }
@@ -2512,8 +2528,7 @@ impl Reader {
                 let path = probe_path(self.pid, &m);
                 if path.is_none() {
                     let text = format!(
-                        "allocations are not traced: memlive cannot confirm that {} is the C library that the \
-                         program uses",
+                        "{UNTRACED}: memlive cannot confirm that {} is the C library that the program uses",
                         m.name()
                     );
                     let _ = self.tx.send(Message::warning(mlv_core_clock(), Collector::Ebpf, text));
@@ -2573,7 +2588,7 @@ impl Reader {
                          from now on, but memlive missed the earlier ones"
                     )
                 }
-                Err(why) => format!("allocations are not traced: the program's allocator is in {shown} ({why})"),
+                Err(why) => format!("{UNTRACED}: the program's allocator is in {shown} ({why})"),
             };
         let _ = self.tx.send(Message::warning(mlv_core_clock(), Collector::Ebpf, text));
     }
@@ -2778,6 +2793,25 @@ fn mlv_core_clock() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Go's linker leaves its mark in every program. Only one that is all Go has
+    /// nothing to trace: one that loads the C library may call malloc.
+    #[test]
+    fn a_program_written_in_go_has_nothing_to_trace() {
+        let Some(built) = mlv_testkit::programs::split_code() else { return };
+        let data = std::fs::read(built).unwrap();
+        let file = std::env::temp_dir().join(format!("mlv-trace-go-{}", std::process::id()));
+        /// The name of a section, and its flags and contents; `None` removes it.
+        type Change<'a> = (&'a str, Option<(u64, &'a [u8])>);
+        let why = |changes: &[Change<'_>]| {
+            std::fs::write(&file, mlv_testkit::elf::with_sections(&data, changes)).unwrap();
+            nothing_to_trace(file.to_str().unwrap())
+        };
+        let mark = (".go.buildinfo", Some((0, &b"\xff Go buildinf:"[..])));
+        let found = [why(&[]), why(&[mark]), why(&[mark, (".interp", None)])];
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(found, [None, None, Some("the program is written in Go, which manages its memory itself")]);
+    }
 
     /// A process's maps are read for its trampoline page, then again only
     /// once it has run; each process on its own.

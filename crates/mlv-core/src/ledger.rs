@@ -579,6 +579,11 @@ impl NoteKind {
     }
 }
 
+/// Begins a message that the allocations of the program are not traced, with the
+/// reason after a colon, or ends one, with the reason before it (see
+/// [`Ledger::why_untraced`]).
+pub const UNTRACED: &str = "allocations are not traced";
+
 /// The poller's message that a program had child processes which it never
 /// saw: they came and went between two of its looks at /proc.
 pub const UNSEEN_CHILDREN: &str = "the program started other processes, which ended before memlive saw them";
@@ -918,6 +923,19 @@ impl Ledger {
         self.notes.iter().filter(of).max_by_key(|n| n.last_ns)
     }
 
+    /// Why the allocations of the program are not traced, as the latest message
+    /// about that says (see [`UNTRACED`]).
+    pub fn why_untraced(&self) -> Option<&str> {
+        fn why(text: &str) -> Option<&str> {
+            match text.strip_prefix(UNTRACED) {
+                Some(rest) => rest.strip_prefix(": "),
+                None => text.strip_suffix(UNTRACED)?.strip_suffix(", so "),
+            }
+        }
+        let said = self.notes.iter().filter_map(|n| Some((n.last_ns, why(&n.text)?)));
+        said.max_by_key(|(at, _)| *at).map(|(_, why)| why)
+    }
+
     /// The collectors that failed, in the order they failed.
     pub fn failed(&self) -> Vec<Collector> {
         let mut out = Vec::new();
@@ -983,6 +1001,18 @@ mod tests {
         assert!(l.told().count() == 3 && !l.summary().contains("twice"), "{}", l.summary());
         assert_eq!(l.notes().len(), 3);
         assert_eq!(l.message_count(), 3);
+    }
+
+    #[test]
+    fn the_reason_why_nothing_is_traced_is_found_among_the_messages() {
+        let mut l = Ledger::default();
+        l.warning(5, Collector::Agent, "allocations are not traced below 64 bytes".into());
+        assert_eq!(l.why_untraced(), None);
+        l.warning(10, Collector::Setup, "no agent (the program is stopped), so allocations are not traced".into());
+        l.warning(20, Collector::Setup, "eBPF is not available".into());
+        assert_eq!(l.why_untraced(), Some("no agent (the program is stopped)"));
+        l.warning(30, Collector::Ebpf, "allocations are not traced: no tracefs".into());
+        assert_eq!(l.why_untraced(), Some("no tracefs"), "the latest");
     }
 
     #[test]

@@ -1356,9 +1356,20 @@ fn an_untraced_session_says_what_it_does_not_know() {
     // Which sends the reader to Help for the reason.
     let help = screen(&mut app, Tab::Help, 120);
     assert!(help.contains("not traced. memlive can trace them only if it starts the program, or as root"), "{help}");
+    // The list of sites says how to trace them, or, once it is known, the reason.
+    let sites = |app: &mut App| {
+        let shown = screen(app, Tab::Sites, 80).replace('│', "");
+        shown.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let how = "To trace them, start the program with `memlive run`, or attach as root, and leave out --alloc off.";
+    let shown = sites(&mut app);
+    assert!(shown.contains(how), "{shown}");
     app.ingest(Message::warning(1, mlv_core::Collector::Setup, "allocations are not traced: no tracefs"));
     let help = screen(&mut app, Tab::Help, 120);
     assert!(help.contains("not traced (see the messages below)"), "{help}");
+    let shown = sites(&mut app);
+    let why = "The reason: no tracefs. You can still look at the program's memory on the map.";
+    assert!(shown.contains(why) && !shown.contains("To trace them"), "{shown}");
     let said = |app: &mut App, keys: &str| {
         app.tab = Tab::Map;
         keys.chars().for_each(|c| app.handle_key(key(KeyCode::Char(c))));

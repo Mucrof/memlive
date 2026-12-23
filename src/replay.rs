@@ -4,7 +4,7 @@ use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use mlv_core::Message;
 use mlv_core::heap::Tally;
 use mlv_format::output::{self, Existing};
@@ -123,8 +123,12 @@ pub(super) fn export(
     // the Unix time.
     let boot = boot_time_ns(player.reader().header());
     let unix_ns = |t: u64| (boot + t as i128).max(0) as u64;
-    let no_heap = "this recording has no allocations. To trace them, start the program with `memlive run`, or attach \
-                   as root";
+    let no_heap = |model: &mlv_core::Model| match model.ledger().why_untraced() {
+        Some(why) => anyhow!("this recording has no allocations, because memlive did not trace them: {why}"),
+        None => anyhow!(
+            "this recording has no allocations. To trace them, start the program with `memlive run`, or attach as root"
+        ),
+    };
     // A profile and a report are small and made first; the other formats grow
     // with the recording or the heap, and are written as they are made, once
     // nothing can refuse them any more.
@@ -134,7 +138,7 @@ pub(super) fn export(
             player.seek_time(t)?;
             let heap = player.model().heap();
             if heap.since_ns.is_none() {
-                bail!(no_heap);
+                return Err(no_heap(player.model()));
             }
             empty = nothing_live(heap.total(), snapshots);
             Some(mlv_format::export::pprof(player.model(), unix_ns(t))?)
@@ -142,7 +146,7 @@ pub(super) fn export(
         (ExportFormat::Pprof, Some((from, to))) => {
             let w = mlv_format::export::window(&mut player, from, to)?;
             if player.model().heap().since_ns.is_none() {
-                bail!(no_heap);
+                return Err(no_heap(player.model()));
             }
             empty = w
                 .stacks

@@ -138,9 +138,12 @@ pub(super) fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
             ],
             None => [
                 "  memlive is not tracing allocations in this session.".into(),
-                "  To trace them, start the program with `memlive run`, or attach as root. The Help tab says what \
-                 went wrong."
-                    .into(),
+                match app.view().ledger().why_untraced() {
+                    Some(why) => format!("  The reason: {why}. You can still look at the program's memory on the map."),
+                    None => "  To trace them, start the program with `memlive run`, or attach as root, and leave out \
+                             --alloc off."
+                        .into(),
+                },
             ],
         };
         let text = vec![Line::raw(""), Line::raw(what), Line::styled(more, dim())];
