@@ -445,7 +445,7 @@ fn draw_lines(f: &mut Frame, area: Rect, title: String, lines: Vec<Line<'static>
 
 /// `text` in place of the rows of a list in `area`, inside its border, on as
 /// many rows as it takes.
-fn message(area: Rect, text: &str) -> Vec<Line<'static>> {
+pub(crate) fn message(area: Rect, text: &str) -> Vec<Line<'static>> {
     fit::indented(vec![Line::styled(format!(" {text}"), dim())], area.width.saturating_sub(2))
 }
 

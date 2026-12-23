@@ -81,6 +81,14 @@ impl ByName {
         others.into_iter().filter(|p| has_the_name(p) && !starts_memlive(p)).collect()
     }
 
+    /// What the list says once it is empty.
+    pub(super) fn gone(&self) -> String {
+        match self.has {
+            Has::Program => format!("No process has the name {} any more", self.name),
+            Has::Argument | Has::Part => format!("No process has {} in its command line any more", self.name),
+        }
+    }
+
     /// What the list says that it shows, when it shows `n` processes.
     pub(super) fn count(&self, n: usize) -> String {
         let processes = counted(n);

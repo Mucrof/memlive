@@ -243,7 +243,8 @@ impl Picker {
             _ if ctrl(&key, 'c') => return ControlFlow::Break(None),
             _ if !alone(&key) => {}
             KeyCode::Char('q') | KeyCode::Esc => return ControlFlow::Break(None),
-            KeyCode::Enter => return ControlFlow::Break(self.selected),
+            // With no process in the list there is none to choose.
+            KeyCode::Enter if self.selected.is_some() => return ControlFlow::Break(self.selected),
             KeyCode::Down | KeyCode::Char('j') => self.step(1),
             KeyCode::Up | KeyCode::Char('k') => self.step(-1),
             KeyCode::PageDown => self.step(20),
@@ -284,6 +285,18 @@ impl Picker {
             _ => {}
         }
         false
+    }
+
+    /// What stands in the list when no process is in it.
+    fn why_empty(&self) -> String {
+        match &self.named {
+            Some(named) => format!("{}. Press / to look for others.", named.gone()),
+            None if self.filter.is_empty() => {
+                "None of your processes is running. With sudo, memlive lists those of all users.".to_string()
+            }
+            None if self.typing => format!("No process has \"{}\" in its command line.", self.filter),
+            None => format!("No process has \"{}\" in its command line. Press / to change the filter.", self.filter),
+        }
     }
 
     fn draw(&mut self, f: &mut Frame) {
@@ -335,8 +348,12 @@ impl Picker {
         .header(header)
         .block(block)
         .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED));
+        let why_empty = shown.is_empty().then(|| self.why_empty());
         self.rows = below_titles;
         f.render_stateful_widget(table, list, &mut self.state);
+        if let Some(why) = why_empty {
+            f.render_widget(Paragraph::new(crate::ui::message(list, &why)), below_titles);
+        }
         let help = if self.typing {
             Line::from(vec![Span::styled(" filter: ", bold), Span::raw(self.filter.clone()), Span::raw("▏")])
         } else {
@@ -455,6 +472,27 @@ mod tests {
         assert_eq!(press('c', ctrl), (true, false, "m".into()));
     }
 
+    /// Enter chooses the selected process. Where the list is empty it does nothing:
+    /// memlive would end without a word.
+    #[test]
+    fn enter_chooses_a_process_only_where_there_is_one() {
+        let mut p =
+            Picker { procs: vec![Proc { pid: 7, command: "worker".into(), ..Proc::default() }], ..Picker::default() };
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 8)).unwrap();
+        let mut press = |filter: &str| {
+            p.filter = filter.into();
+            p.place();
+            let done = p.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            term.draw(|f| p.draw(f)).unwrap();
+            (done, term.backend().to_string())
+        };
+        assert_eq!(press("work").0, ControlFlow::Break(Some(7)));
+        let (done, list) = press("no such");
+        assert_eq!(done, ControlFlow::Continue(()));
+        let why = "No process has \"no such\" in its command line. Press / to change the filter.";
+        assert!(list.contains(why), "{list}");
+    }
+
     /// The wheel goes from process to process, a click selects the one under the
     /// pointer, and a double click chooses it: not one that another process had
     /// come under meanwhile, and not one beside the rows.
@@ -537,6 +575,12 @@ mod tests {
         assert_eq!(shown(&p), [10, 12]);
         let list = screen(&mut p);
         assert!(list.contains("memlive attach · 2 processes named server · by memory"), "{list}");
+        // They end while the list is open.
+        let servers: Vec<Proc> = p.procs.extract_if(.., |p| p.name == "server").collect();
+        let list = screen(&mut p);
+        assert!(list.contains("No process has the name server any more. Press / to look for others."), "{list}");
+        p.procs.extend(servers);
+        p.procs.sort_by_key(|p| p.pid);
         for c in "/ -v".chars() {
             let _ = p.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
             assert_eq!(shown(&p), if c == '/' { vec![10, 11, 12] } else { vec![12] }, "{c}");
