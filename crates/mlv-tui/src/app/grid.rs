@@ -1230,6 +1230,7 @@ impl App {
         let label = match &solo {
             Solo::Site(n) => format!("site {}", heapview::short_name(n)),
             Solo::Thread(t) => format!("thread {t}"),
+            Solo::Kept(kept) => format!("kept by {}", kept.name),
         };
         self.solo = Some(solo);
         self.set_status(format!("solo: {label} (s: end)"));

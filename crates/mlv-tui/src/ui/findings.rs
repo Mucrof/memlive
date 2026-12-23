@@ -16,13 +16,16 @@ use crate::lists::List;
 use crate::ui::events::{Places, event_line, filter_label, rel_secs};
 use crate::ui::inspector::free_chunk_place;
 use crate::ui::{
-    MIN_WIDTH_FOR_INSPECTOR, addr_text, address_digits, dim, draw_lines, fit, message, note_rows, thread_label,
+    MIN_WIDTH_FOR_INSPECTOR, addr_text, address_digits, dim, draw_lines, fit, keepers, message, note_rows, thread_label,
 };
 
 /// The result of a pointer scan: who points into a range, or the blocks a leak
 /// scan found unreachable.
 pub(super) fn draw_findings(f: &mut Frame, area: Rect, app: &App) {
     let Some(view) = &app.findings else { return };
+    if let Some(r) = view.kept() {
+        return keepers::draw(f, area, app, view, r);
+    }
     let height = area.height.saturating_sub(2) as usize;
     let heap = app.live().heap();
     let (own, all) = address_digits(app.live());
@@ -30,7 +33,7 @@ pub(super) fn draw_findings(f: &mut Frame, area: Rect, app: &App) {
     let keys = if view.is_empty() { "Esc: back" } else { "j k: select · Enter: go there · Esc: back" };
     let what = match view.what {
         FindingsKind::WhoPoints { start, end } => format!("pointers into {start:#x}-{end:#x}"),
-        FindingsKind::Leaks => "leak scan".to_string(),
+        FindingsKind::Keepers | FindingsKind::Leaks => "leak scan".to_string(),
     };
     let (title, lines): (String, Vec<Line>) = match &view.state {
         FindingsState::Working(_) if app.core.is_some() => (
@@ -97,7 +100,7 @@ pub(super) fn draw_findings(f: &mut Frame, area: Rect, app: &App) {
             let (lost, others) = r.unreachable.split_at(r.with_them.len().min(r.unreachable.len()));
             let now = app.timeline.within(app.live().last_ts_ns());
             let blocks = counted(r.blocks as u64, "block");
-            let mut lines: Vec<Line> = r
+            let lines = r
                 .unreachable
                 .iter()
                 .enumerate()
@@ -127,22 +130,7 @@ pub(super) fn draw_findings(f: &mut Frame, area: Rect, app: &App) {
                     ])
                 })
                 .collect();
-            if lines.is_empty() {
-                let then = match app.core {
-                    None => {
-                        "memlive found no leak: the program still points to every block that memlive knows. Its memory \
-                         can still grow, because a program can keep blocks that it no longer needs. Press 3 to open \
-                         the Sites tab, where ↗ marks the functions whose memory keeps growing."
-                    }
-                    Some(_) => {
-                        "memlive found no leak: the program still pointed to every block that memlive knows. It can \
-                         still have kept blocks that it no longer needed."
-                    }
-                };
-                lines = message(area, then);
-            }
             let leaked = match others {
-                _ if r.unreachable.is_empty() => format!("no leak in {blocks}"),
                 [] => format!("nothing points to {} of {blocks} ({})", lost.len(), bytes(lost)),
                 _ => format!(
                     "the program lost {} of {blocks} ({}) · {} leaked with {}",
@@ -401,15 +389,8 @@ mod tests {
         assert!(rows[0].contains("leak scan · nothing points to 1 of 2 blocks (32B)"), "{rows:#?}");
         let text = rows[1..].iter().map(|r| r.trim()).collect::<Vec<_>>().join(" ");
         assert!(text.contains("swapped out. If only that memory points to a block, the block is in this"), "{text}");
-        // Where it found none, what that means, in place of the list.
         let (rows, _) = drawn(Found::Leaks(leaks(Vec::new())));
         assert!(!rows.iter().any(|r| r.contains("did not search")), "{rows:#?}");
-        assert!(rows[0].contains("leak scan · no leak in 2 blocks"), "{rows:#?}");
-        let text = rows[1..].iter().map(|r| r.trim()).collect::<Vec<_>>().join(" ");
-        let means = "memlive found no leak: the program still points to every block that memlive knows. Its memory can \
-                     still grow, because a program can keep blocks that it no longer needs. Press 3 to open the Sites \
-                     tab, where ↗ marks the functions whose memory keeps growing.";
-        assert!(text.starts_with(means), "{text}");
 
         // The blocks that were lost, with what leaked with each, then the rest.
         let with_them = vec![Held { bytes: 6000, blocks: 2 }, Held::default()];

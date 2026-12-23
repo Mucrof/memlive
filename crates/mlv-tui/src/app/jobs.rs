@@ -16,6 +16,7 @@ use mlv_core::walk::{DOES_NOT_FIT, WalkBound};
 use mlv_core::{Body, Event};
 use mlv_format::biography::{self, Biography};
 
+use crate::app::keepers::{self, KeptThen};
 use crate::app::playback::tell;
 use crate::app::{App, HEX_ROW_BYTES, Tab};
 use crate::heapview::untraced_program;
@@ -45,7 +46,8 @@ pub enum BiographyNews {
     Done(Result<Biography, String>),
 }
 
-/// A pointer scan: who points into a range, or which blocks nothing points at.
+/// A pointer scan: who points into a range, or what keeps the program's blocks
+/// alive and which of them nothing points at.
 pub struct FindingsView {
     pub what: FindingsKind,
     pub state: FindingsState,
@@ -54,7 +56,12 @@ pub struct FindingsView {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FindingsKind {
-    WhoPoints { start: u64, end: u64 },
+    WhoPoints {
+        start: u64,
+        end: u64,
+    },
+    /// A leak scan's two lists: what keeps the memory, and the blocks that leaked.
+    Keepers,
     Leaks,
 }
 
@@ -74,6 +81,7 @@ impl FindingsView {
     pub fn len(&self) -> usize {
         match &self.state {
             FindingsState::Done(Found::Pointers(p)) => p.hits.len(),
+            FindingsState::Done(Found::Leaks(r)) if self.what == FindingsKind::Keepers => keepers::rows(&r.keepers),
             FindingsState::Done(Found::Leaks(r)) => r.unreachable.len(),
             _ => 0,
         }
@@ -90,6 +98,7 @@ impl FindingsView {
                 mlv_core::pointers::Holder::Memory(at) => Some(at),
                 mlv_core::pointers::Holder::Register { .. } => None,
             },
+            _ if self.kept().is_some() => self.kept_row()?.place().map(|(start, _)| start),
             FindingsState::Done(Found::Leaks(r)) => r.unreachable.get(self.selected).map(|b| b.0),
             _ => None,
         }
@@ -362,6 +371,7 @@ impl App {
             let blocks =
                 r.unreachable.iter().filter_map(|&(a, _)| heap.at(a).map(|(at, al)| (at, al.born_ns))).collect();
             self.leaks = Some((self.live.last_ts_ns(), blocks));
+            self.kept = Some(KeptThen { at_ns: r.at_ns, keepers: r.keepers.clone() });
         }
         view.state = match result {
             Ok(found) => FindingsState::Done(found),
@@ -392,10 +402,10 @@ impl App {
             return;
         };
         let heap = match what {
-            FindingsKind::Leaks => KnownHeap::of(self.live.heap()),
+            FindingsKind::Keepers | FindingsKind::Leaks => KnownHeap::of(self.live.heap()),
             FindingsKind::WhoPoints { .. } => KnownHeap::default(),
         };
-        if what == FindingsKind::Leaks {
+        if !matches!(what, FindingsKind::WhoPoints { .. }) {
             if heap.blocks.is_empty() && self.core.is_some() {
                 self.set_status(
                     "memlive does not know any blocks: it is still reading the heap, or could not read \
@@ -422,7 +432,9 @@ impl App {
         let spawned = std::thread::Builder::new().name("mlv-pointers".into()).spawn(move || {
             let result = match what {
                 FindingsKind::WhoPoints { start, end } => scanner.who_points(start, end, 1000).map(Found::Pointers),
-                FindingsKind::Leaks => scanner.reachability(&heap, Some(&asker)).map(Found::Leaks),
+                FindingsKind::Keepers | FindingsKind::Leaks => {
+                    scanner.reachability(&heap, Some(&asker)).map(Found::Leaks)
+                }
             };
             let _ = tx.send(result);
         });
@@ -445,13 +457,17 @@ impl App {
     /// Enter on a finding: the map, and the hex view where memory can be
     /// read, at its address.
     pub(super) fn show_finding(&mut self) {
+        if self.findings.as_ref().is_some_and(|f| f.kept().is_some()) && self.open_kept() {
+            return;
+        }
         let Some(addr) = self.findings.as_ref().and_then(|f| f.selected_address()) else { return };
+        let variable = self.findings.as_ref().and_then(|f| Some(format!("{} is at ", f.kept_row()?.variable()?)));
         self.jump_to(addr);
         if self.memory.is_some() && self.following() {
             self.open_hex();
             self.hex_jump(addr, false);
         }
-        self.set_status(format!("{addr:#x} (5: back to the results)"));
+        self.set_status(format!("{}{addr:#x} (5: back to the results)", variable.unwrap_or_default()));
     }
 
     /// Takes what the thread reading a biography has sent; true if anything.

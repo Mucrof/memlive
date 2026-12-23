@@ -47,14 +47,20 @@ pub const SCENARIO: Scenario = Scenario {
             ends: Ends::Done(|app| app.sites.open.as_deref().is_some_and(is_the_leak)),
         },
         Step {
-            hint: "Does the program still need this memory? Press `R` to search for pointers to it. If nothing \
+            hint: "Does the program still need this memory? Press `R` to see what keeps it alive. If nothing \
                    points to a block any more, that block has leaked.",
             view: View::Tab(Tab::Sites),
-            ends: Ends::Done(leaks_found),
+            ends: Ends::Done(|app| shows(app, FindingsKind::Keepers)),
         },
         Step {
-            hint: "These sessions have leaked: the visitors are gone and nothing points to them any more. Press `q` \
-                   to quit, and memlive will show a summary of the leaks.",
+            hint: "The shop keeps its catalog in a variable, but nothing keeps the sessions. Go to the row \"these \
+                   blocks leaked\" with `j`, and press `Enter`.",
+            view: View::Tab(Tab::Events),
+            ends: Ends::Done(|app| shows(app, FindingsKind::Leaks)),
+        },
+        Step {
+            hint: "These sessions have leaked: nothing points to them any more. Press `q` to quit, and memlive will \
+                   show a summary of the leaks.",
             view: View::Tab(Tab::Events),
             ends: Ends::Done(|app| app.quit),
         },
@@ -72,10 +78,10 @@ fn leak_is_marked(app: &App) -> bool {
     app.timeline.site_trends(app.playhead()).iter().any(|(site, trend)| is_the_leak(site) && trend.only_grows)
 }
 
-/// Whether a scan found leaks: one from before the visitors came has none.
-fn leaks_found(app: &App) -> bool {
+/// Whether a scan found leaks, and this one of its lists is shown: a scan from
+/// before the visitors came has found none.
+fn shows(app: &App, list: FindingsKind) -> bool {
     app.findings.as_ref().is_some_and(|f| {
-        f.what == FindingsKind::Leaks
-            && matches!(&f.state, FindingsState::Done(Found::Leaks(found)) if !found.unreachable.is_empty())
+        f.what == list && matches!(&f.state, FindingsState::Done(Found::Leaks(found)) if !found.unreachable.is_empty())
     })
 }

@@ -85,6 +85,6 @@ fn pointers_found(app: &App) -> bool {
         FindingsKind::WhoPoints { start, end } => {
             matches!(f.state, FindingsState::Done(_)) && is_of_the_block(app, start, end)
         }
-        FindingsKind::Leaks => false,
+        FindingsKind::Keepers | FindingsKind::Leaks => false,
     })
 }

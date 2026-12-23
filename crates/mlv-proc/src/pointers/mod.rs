@@ -1,7 +1,7 @@
 //! Scanning a live program's memory for pointers, with its threads stopped (see
 //! `stop`) so that nothing moves meanwhile: who points into an address range,
-//! and which live blocks nothing reachable points at (see
-//! `mlv_core::pointers`).
+//! which live blocks nothing reachable points at, and what keeps the others
+//! alive (see `mlv_core::pointers`).
 //!
 //! This module stops the program, finds out what it wrote and lets it go, all
 //! within [`SCAN_BUDGET`]. What is read of its memory, and what is made of it,
@@ -12,6 +12,7 @@ use std::sync::Arc;
 use mlv_core::leaks::KnownHeap;
 use mlv_core::leaks::moment::{HeapAnswer, HeapAsker};
 use mlv_core::pointers::{PointerScanner, Pointers, Reachability, SCAN_BUDGET};
+use mlv_core::symbols::VariableFinder;
 use mlv_core::units::format_size;
 
 use crate::clock::monotonic_ns;
@@ -31,11 +32,12 @@ fn too_long(what: String) -> String {
 pub struct ProcessPointers {
     pid: u32,
     pin: Option<Arc<Pin>>,
+    names: Option<Arc<dyn VariableFinder>>,
 }
 
 impl ProcessPointers {
     pub fn new(pid: u32) -> ProcessPointers {
-        ProcessPointers { pid, pin: None }
+        ProcessPointers { pid, pin: None, names: None }
     }
 
     /// The program is pinned by `pin`: once it has ended, a scan neither
@@ -43,6 +45,13 @@ impl ProcessPointers {
     /// by then, and a scan it ended during is no scan.
     pub fn with_pin(mut self, pin: Option<Arc<Pin>>) -> ProcessPointers {
         self.pin = pin;
+        self
+    }
+
+    /// What keeps memory alive is named by `names` where it is a variable. Without
+    /// it, only the file is told.
+    pub fn with_names(mut self, names: Arc<dyn VariableFinder>) -> ProcessPointers {
+        self.names = Some(names);
         self
     }
 
@@ -79,7 +88,7 @@ impl ProcessPointers {
         })?;
         let memory = ByThread(stopped.threads().first().map_or(self.pid, |t| t.tid));
         let threads = stopped.threads();
-        let found = scan(&Scan { written: &written, memory: &memory, threads, deadline: Some(deadline) });
+        let found = scan(&Scan { maps: &maps, written: &written, memory: &memory, threads, deadline: Some(deadline) });
         let stopped_ns = stopped.resume().as_nanos() as u64;
         // What was read by the pid is the program's only if it had not ended.
         self.ended()?;
@@ -101,11 +110,13 @@ impl PointerScanner for ProcessPointers {
     }
 
     fn reachability(&self, heap: &KnownHeap, asker: Option<&HeapAsker>) -> Result<Reachability, String> {
-        let ((read, answer), stopped_ns) = self.stopped(Also::default(), |scan| {
-            let answer = asker.map(|asker| asker.ask(monotonic_ns()));
-            Ok((scan.leaks(&heap.blocks)?, answer))
+        let ((read, at_ns, answer), stopped_ns) = self.stopped(Also::default(), |scan| {
+            let at_ns = monotonic_ns();
+            let answer = asker.map(|asker| asker.ask(at_ns));
+            Ok((scan.leaks(&heap.blocks)?, at_ns, answer))
         })?;
         let then = answer.and_then(HeapAnswer::wait);
-        Ok(Reachability { stopped_ns, ..read.reachability(then.as_ref().unwrap_or(heap)) })
+        let found = read.reachability(then.as_ref().unwrap_or(heap), self.names.as_deref());
+        Ok(Reachability { at_ns, stopped_ns, ..found })
     }
 }

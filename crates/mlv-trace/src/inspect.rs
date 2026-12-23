@@ -24,6 +24,8 @@ use crate::demangle::{demangle, without_version};
 use crate::readable::Readable;
 use crate::symbols::places;
 
+mod variables;
+
 /// At most this many matches are kept.
 const MAX_FOUND: usize = 200;
 

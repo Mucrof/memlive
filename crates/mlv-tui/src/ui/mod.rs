@@ -64,6 +64,7 @@ mod help;
 mod hex;
 mod hints;
 mod inspector;
+pub(crate) mod keepers;
 mod malloc;
 mod map;
 mod mappings;

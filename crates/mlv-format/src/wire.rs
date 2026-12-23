@@ -118,11 +118,12 @@ pub struct Process {
 /// events and in the model; version 24, the first viewer's go-ahead over a
 /// socket too ([`go_ahead`]), what a scan for pointers did not search, leak
 /// scans that go by the blocks the collector knows, and what they and the one at
-/// the exit say of the blocks that were lost.
+/// the exit say of the blocks that were lost; version 25, what keeps each block
+/// alive, as a leak scan finds it.
 /// New fields go into [`Process`], which comes after the version is
 /// checked, not into [`Hello`], whose fields an older or newer viewer must
 /// still decode to find the version.
-pub const VERSION: u32 = 24;
+pub const VERSION: u32 = 25;
 
 /// From the collector to the viewer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

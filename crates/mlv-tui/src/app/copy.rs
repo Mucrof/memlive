@@ -43,15 +43,15 @@ pub struct Offer {
 }
 
 impl Offer {
-    fn new(key: char, what: &'static str, text: impl Into<String>) -> Offer {
+    pub(super) fn new(key: char, what: &'static str, text: impl Into<String>) -> Offer {
         Offer { key, what, note: String::new(), text: text.into() }
     }
 
-    fn address(addr: u64) -> Offer {
+    pub(super) fn address(addr: u64) -> Offer {
         Offer::new('a', "address", format!("{addr:#x}"))
     }
 
-    fn range(start: u64, end: u64) -> Offer {
+    pub(super) fn range(start: u64, end: u64) -> Offer {
         Offer::new('r', "range", format!("{start:#x}-{end:#x}"))
     }
 
@@ -137,6 +137,7 @@ impl App {
             Tab::Sites => self.site_offers(),
             Tab::Threads => self.thread_offers(),
             Tab::Events => match (&self.findings, &self.biography) {
+                (Some(view), _) if view.kept().is_some() => view.kept_row().map_or(Vec::new(), |row| row.offers()),
                 (Some(view), _) => view.selected_address().map_or(Vec::new(), |at| self.block_offers(at)),
                 (None, Some(BiographyView { state: BiographyState::Done(b), selected, .. })) => {
                     let shown = self.biography_shown();

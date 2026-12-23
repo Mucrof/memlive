@@ -11,7 +11,7 @@
 //! - memory the program freed, where another allocator keeps it;
 //! - the parts of thread stacks below what is in use, and the stacks of
 //!   threads that have ended, which glibc keeps for the next ones
-//!   ([`unused_stacks`]).
+//!   ([`Threads::unused`]).
 //!
 //! Which mapping a word lies in says nothing: the kernel makes one of mappings
 //! that touch, so that a block malloc mapped on its own can share one with the
@@ -24,6 +24,7 @@
 
 use crate::arena::ARENA_SIZE;
 use crate::leaks::image::{Area, AreaKind, MemoryImage};
+use crate::leaks::keepers::Keeper;
 use crate::pages::PAGE_SIZE;
 
 /// A block of glibc's malloc starts this far into its chunk.
@@ -124,23 +125,83 @@ fn thread_heap(image: &MemoryImage, at: u64) -> Option<u64> {
 /// of it, which takes about 2 KiB, in glibc's versions so far.
 const DESCRIPTOR: u64 = 4096;
 
-/// The parts of the program's stacks that hold nothing of its frames: below
-/// the stack pointer of each thread, and whole for a thread that has ended.
-pub(super) fn unused_stacks(image: &MemoryImage) -> Vec<(u64, u64)> {
-    let mut out = Vec::new();
-    for t in &image.threads {
-        let Some(area) = area_of(image, t.stack_from) else { continue };
-        let low = match area.kind {
-            AreaKind::MainStack => Some(area.start),
-            AreaKind::Anonymous => stack_of(image, t.tp).filter(|&(_, end)| t.stack_from < end).map(|s| s.0),
-            _ => None,
-        };
-        if let Some(low) = low.filter(|&low| low < t.stack_from) {
-            out.push((low, t.stack_from));
+/// Thread-local storage of this many modules at most: far more libraries than any
+/// program loads.
+const MOST_MODULES: u64 = 1 << 16;
+
+/// Where the program's threads have their memory.
+pub(super) struct Threads {
+    /// The parts of their stacks that hold nothing of the program's frames: below
+    /// the stack pointer of each thread, and whole for a thread that has ended.
+    pub unused: Vec<(u64, u64)>,
+    /// What they use, in address order, and as whose it counts. A stack is only
+    /// told where glibc or the kernel say how far it goes: of any other, what
+    /// lies above the stack pointer can be anything.
+    pub used: Vec<(u64, u64, Keeper)>,
+}
+
+impl Threads {
+    pub fn of(image: &MemoryImage) -> Threads {
+        let mut out = Threads { unused: Vec::new(), used: Vec::new() };
+        // The kernel's stack is the main thread's, also while that runs on another.
+        let mut mains: Vec<(u64, u64)> =
+            image.areas.iter().filter(|a| a.kind == AreaKind::MainStack).map(|a| (a.start, a.end)).collect();
+        for t in &image.threads {
+            let own = stack_of(image, t.tp);
+            let storage = storage_of(image, t.tp, own);
+            let on_mains = mains.iter().position(|m| (m.0..m.1).contains(&t.stack_from));
+            if let Some((low, end)) = on_mains.map(|i| mains.remove(i)).or(own) {
+                let from = if (low..end).contains(&t.stack_from) { t.stack_from } else { low };
+                // The storage lies above the stack, in the same memory.
+                let end = storage.iter().map(|s| s.0).filter(|&at| at >= from).fold(end, u64::min);
+                out.unused.push((low, from));
+                out.used.push((from, end, Keeper::Stack { tid: Some(t.tid) }));
+            }
+            out.used.extend(storage.into_iter().map(|(start, end)| (start, end, Keeper::Storage { tid: t.tid })));
         }
+        out.used.extend(mains.into_iter().map(|(start, end)| (start, end, Keeper::Stack { tid: None })));
+        for (low, descriptor, end) in ended_threads(image) {
+            out.unused.push((low, descriptor));
+            out.used.push((descriptor, end, Keeper::Ended));
+        }
+        out.unused.retain(|r| r.0 < r.1);
+        out.used.retain(|r| r.0 < r.1);
+        out.used.sort_by_key(|r| r.0);
+        out
     }
-    out.extend(ended_stacks(image));
-    out
+}
+
+/// The thread-local storage of the thread whose thread pointer is `tp`, with the
+/// thread's descriptor, in which glibc keeps the values of `pthread_setspecific`
+/// and what the thread was started with. `own` is the memory of its stack, where
+/// glibc allocated that.
+///
+/// glibc notes where the storage of each library is in a table of the thread (its
+/// dtv): two words for each, the first of which is the address, and before them
+/// all the number of entries. On x86-64 the storage that a thread begins with
+/// lies right below its descriptor, on aarch64 right above. Of a thread whose
+/// stack is not known, only that table tells that it is one of glibc's. The main
+/// thread is one: its table is made before there is a heap, and lies outside it.
+fn storage_of(image: &MemoryImage, tp: u64, own: Option<(u64, u64)>) -> Vec<(u64, u64)> {
+    let Some(area) = area_of(image, tp) else { return Vec::new() };
+    let below = cfg!(target_arch = "x86_64");
+    let table = image.word(if below { tp.saturating_add(8) } else { tp });
+    let entries = Some(image.word(table.wrapping_sub(16))).filter(|&n| n <= MOST_MODULES).unwrap_or(0);
+    let (low, end) = own.unwrap_or((area.start, area.end));
+    let near = if below { low..tp } else { tp..end };
+    let first = (1..=entries).map(|i| image.word(table.wrapping_add(16 * i))).filter(|at| near.contains(at)).min();
+    let start = first.unwrap_or(tp).min(tp);
+    if own.is_some() {
+        return vec![(start, end)];
+    }
+    if first.is_none() {
+        return Vec::new();
+    }
+    let descriptor = (start, end.min(tp.saturating_add(DESCRIPTOR)));
+    let table = (table - 16, table.saturating_add(16 * (entries + 1)));
+    // As a rule the one follows the other.
+    let rest = (table.0.max(descriptor.1), table.1);
+    if (area.start..area.end).contains(&table.0) { vec![descriptor, rest] } else { vec![descriptor] }
 }
 
 fn area_of(image: &MemoryImage, at: u64) -> Option<&Area> {
@@ -168,7 +229,8 @@ fn stack_of(image: &MemoryImage, tp: u64) -> Option<(u64, u64)> {
     })
 }
 
-/// The stacks of threads that have ended, up to their descriptors: glibc
+/// The memory of the threads that have ended: where the stack of each begins,
+/// where its descriptor does, and where that memory ends. glibc
 /// keeps the stacks, with what the threads left on them, and gives them to
 /// the threads started next. A descriptor is told by what glibc puts at its
 /// start on x86-64: its own address, twice, and two random values that are
@@ -176,7 +238,7 @@ fn stack_of(image: &MemoryImage, tp: u64) -> Option<(u64, u64)> {
 /// saved pointers. What the descriptor itself holds still counts: the result
 /// of a thread nobody has joined yet, say. On aarch64 nothing tells a
 /// descriptor, and such a stack counts whole.
-fn ended_stacks(image: &MemoryImage) -> Vec<(u64, u64)> {
+fn ended_threads(image: &MemoryImage) -> Vec<(u64, u64, u64)> {
     let mut out = Vec::new();
     if cfg!(not(target_arch = "x86_64")) {
         return out;
@@ -192,9 +254,9 @@ fn ended_stacks(image: &MemoryImage) -> Vec<(u64, u64)> {
                 && image.word(at + 16) == at
                 && guards(at) == of_process
                 && !image.threads.iter().any(|t| t.tp == at)
-                && let Some((low, _)) = stack_of(image, at)
+                && let Some((low, end)) = stack_of(image, at)
             {
-                out.push((low, at));
+                out.push((low, at, end));
             }
         });
     }

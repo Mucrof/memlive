@@ -1,7 +1,12 @@
 //! Functions and variables by name: `g` takes the name of a symbol as well as
 //! an address or a mapping's name. The names are in the symbol tables of the
 //! ELF files the program maps, which `mlv-trace` reads with blazesym; the
-//! interface asks through [`SymbolFinder`].
+//! interface asks through [`SymbolFinder`]. A leak scan asks the other way
+//! round, for the variables that addresses lie in ([`VariableFinder`]).
+
+use std::sync::Arc;
+
+use crate::vma::Vma;
 
 /// A file the program maps: `[start, end)` holds `path` from `offset`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -13,6 +18,17 @@ pub struct MappedFile {
     /// The file's inode when it was mapped, to tell whether the file at
     /// `path` is still the one mapped.
     pub inode: u64,
+}
+
+impl MappedFile {
+    /// The file that `vma` maps, if it can have a path: a memory file (the preload
+    /// agent's library) has none to open.
+    pub fn of(vma: &Vma) -> Option<MappedFile> {
+        let path = vma.name.as_deref().filter(|n| n.starts_with('/') && !n.starts_with("/memfd:"))?;
+        let path = path.trim_end_matches(" (deleted)").to_string();
+        let Vma { start, end, offset, inode, .. } = *vma;
+        vma.is_file_backed().then_some(MappedFile { path, start, end, offset, inode })
+    }
 }
 
 /// What a symbol names.
@@ -72,6 +88,34 @@ pub trait SymbolFinder: Send + Sync {
     /// memlive's agent comes after every other file. Nobody looks for its
     /// functions, but some have names that a program's functions have too.
     fn find(&self, name: &str, files: &[MappedFile]) -> SymbolSearch;
+}
+
+/// A variable, where the program has it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Variable {
+    /// Demangled.
+    pub name: Arc<str>,
+    pub start: u64,
+    pub end: u64,
+    /// The file it is in.
+    pub path: Arc<str>,
+}
+
+/// What is known by name in the data of a program and its libraries.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DataNames {
+    /// In any order. One can lie in another, and can have several names.
+    pub variables: Vec<Variable>,
+    /// Which file the data at `[start, end)` belongs to, by its path. Variables
+    /// that start as zeros are in memory of no file: that counts here as well.
+    pub files: Vec<(u64, u64, Arc<str>)>,
+}
+
+/// Names the variables that addresses lie in.
+pub trait VariableFinder: Send + Sync {
+    /// The variables that the addresses `at`, in address order, lie in, and where
+    /// the program has the data of the files that hold them.
+    fn variables(&self, at: &[u64], files: &[MappedFile]) -> DataNames;
 }
 
 /// A short form of a C++ or Rust function name for tables: no parameter

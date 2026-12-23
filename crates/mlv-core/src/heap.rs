@@ -1951,6 +1951,10 @@ pub struct Heap {
     /// When allocation tracing started; mappings older than this may hold
     /// blocks nobody told us about ("attach blind spot").
     pub since_ns: Option<u64>,
+    /// Tracing is known to have started. A walk of a heap that is not traced sets
+    /// `since_ns` too. Not stored (see [`Heap::is_traced`]).
+    #[serde(skip)]
+    traced: bool,
     /// Allocations evicted because a newer one overlapped them, whose own
     /// free has not arrived: it was missed (lost event) or happened before
     /// tracing started.
@@ -1998,6 +2002,7 @@ impl Heap {
             self.all_known = false;
             self.checking = false;
         }
+        self.traced = true;
         self.start(ts);
     }
 
@@ -2018,7 +2023,8 @@ impl Heap {
             replaced.push_back(Replaced { ts_ns: ts, total });
         }
         let stacks = std::mem::take(&mut self.stacks);
-        *self = Heap { stacks, replaced, since_ns: Some(ts), all_known: true, checking: true, ..Heap::default() };
+        let since_ns = Some(ts);
+        *self = Heap { stacks, replaced, since_ns, traced: true, all_known: true, checking: true, ..Heap::default() };
     }
 
     /// Drops the blocks allocated after `ts`, as if they had never been: this heap is
@@ -2095,6 +2101,13 @@ impl Heap {
         if self.total.live_bytes > self.peak.bytes {
             self.peak = Peak { bytes: self.total.live_bytes, ts_ns: ts };
         }
+    }
+
+    /// Whether the allocations are traced, as far as this state tells: a stored one
+    /// only by those that it has seen. Without that, the blocks are those of the
+    /// latest walk.
+    pub fn is_traced(&self) -> bool {
+        self.traced || self.total.allocs > 0 || self.frees_of_unknown > 0
     }
 
     /// Whether tracing started with the program, so that nothing is unknown.
@@ -3567,6 +3580,24 @@ mod tests {
         h.start_late(50);
         h.free_with(0x6000, None, 1, 60, 5, false);
         assert!(h.error_count() == 0 && !h.all_known());
+    }
+
+    /// The first walk makes a heap known that nobody traces.
+    #[test]
+    fn a_walk_does_not_trace_a_heap() {
+        use crate::walk::Chunk;
+        let mut h = Heap::default();
+        let chunk = Chunk { addr: 0x5000, size: 0x40, state: ChunkState::InUse };
+        h.apply_walk(&HeapWalk { regions: vec![(0x5000, 0x6000)], chunks: vec![chunk], ..HeapWalk::default() }, 10);
+        assert!(h.since_ns.is_some() && h.len() == 1 && !h.is_traced());
+        h.start_late(20);
+        assert!(h.is_traced());
+        // One that comes from another memlive says so with its first call.
+        let mut stored = Heap::default();
+        stored.start(1);
+        assert!(!stored.is_traced());
+        stored.alloc(0x1000, 32, 1, 7, 10);
+        assert!(stored.is_traced());
     }
 
     /// The most that was live at once is kept, with when. A forked process

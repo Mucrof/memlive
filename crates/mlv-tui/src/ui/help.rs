@@ -322,20 +322,26 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         ),
         key(
             "R",
-            "Look for leaks: list the live blocks that nothing points to any more. memlive looks for pointers in the \
-             program's data, stacks and registers. A number that looks like an address counts as a pointer, so a few \
-             leaks can stay hidden.",
+            "See what keeps the program's memory alive: its variables by name, and the stacks of its threads. The \
+             list also has the blocks that leaked, because nothing points to them any more. A number that looks like \
+             an address counts as a pointer, so a few leaks can stay hidden.",
+        ),
+        also(
+            "\"keeps alive\" is all that the program can reach from a variable, and \"only it\" is the part that \
+             nothing else leads to. Press Enter to go to the variable, or to list the blocks that leaked. Press s to \
+             show only the blocks of a row on the map. After the scan, the inspector says of each block what keeps it \
+             alive.",
         ),
     ];
     // The program of a core file has ended already.
     if app.core.is_none() {
         lines.push(also(
-            "memlive also does this when the program exits, unless you use --no-leak-scan. The Sites tab then shows \
-             how much each site leaked, and memlive prints a report after you quit.",
+            "memlive also looks for leaks when the program exits, unless you use --no-leak-scan. The Sites tab then \
+             shows how much each site leaked, and memlive prints a report after you quit.",
         ));
         lines.push(also(
             "p and R stop the program for 1 second at most. They only read memory that is in RAM. If some memory is \
-             swapped out, a line above the list says how much.",
+             swapped out, a line above or below the list says how much.",
         ));
     }
     lines.extend([

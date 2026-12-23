@@ -74,11 +74,12 @@ fn session(core: Arc<CoreFile>, path: &Path) -> (App, Receiver<Message>) {
         page_size: 4096,
         boot: String::new(),
     };
+    let symbols = Arc::new(mlv_trace::inspect::ElfSymbols::of_core(core.clone()));
     let mut app = App::new(target)
         .with_memory(Box::new(core.memory()))
         .with_contents(Arc::new(core.contents()))
-        .with_pointer_scanner(Arc::new(core.pointers()))
-        .with_symbols(Arc::new(mlv_trace::inspect::ElfSymbols::of_core(core.clone())));
+        .with_pointer_scanner(Arc::new(core.pointers().with_names(symbols.clone())))
+        .with_symbols(symbols);
     app.ingest(Message::Events(events(&core)));
     let view = view(&core, path);
     let walked: Vec<_> = view.threads.iter().map(|t| t.walked.clone()).collect();

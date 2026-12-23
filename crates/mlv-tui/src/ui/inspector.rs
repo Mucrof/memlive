@@ -26,7 +26,7 @@ use crate::ui::corefile;
 use crate::ui::fit::{drop_to_fit, wrapped};
 use crate::ui::map::cell_style;
 use crate::ui::minimap::{MINIMAP_ROWS, draw_minimap_braille, draw_minimap_image};
-use crate::ui::{CURSOR_RGB, clip, dim, faint, names, thread_label};
+use crate::ui::{CURSOR_RGB, clip, dim, faint, keepers, names, thread_label};
 
 /// Lines of the inspector kept for the description of the cursor's cell
 /// when the legend is long.
@@ -73,7 +73,7 @@ fn rows(lines: &[Line<'static>], width: usize) -> usize {
     lines.iter().map(|line| wrapped(line.clone(), width).len()).sum()
 }
 
-fn kv(key: &str, value: impl Into<String>) -> Line<'static> {
+pub(super) fn kv(key: &str, value: impl Into<String>) -> Line<'static> {
     Line::from(vec![Span::styled(format!("{key:<8}"), dim()), Span::raw(value.into())])
 }
 
@@ -404,7 +404,7 @@ pub(super) fn look_reasons(app: &App, look: &Look) -> [Option<String>; 3] {
         let of = match (fill.of, &app.solo) {
             (FillOf::Mapped, _) => "mapped".to_string(),
             (FillOf::LiveBlocks, _) => "in live blocks".to_string(),
-            (FillOf::Solo, Some(solo)) => format!("in blocks of {}", legend::solo_name(solo)),
+            (FillOf::Solo, Some(solo)) => format!("in {}", legend::solo_blocks(solo)),
             (FillOf::Solo, None) => "in the chosen blocks".to_string(),
         };
         format!("{} {of}", fill.level.phrase())
@@ -510,6 +510,7 @@ fn block_lines(app: &App, start: u64, end: u64, width: usize, room: usize, limit
         lines.push(Line::styled(format!("… and {after} more blocks"), dim()));
     }
     if let Some(b) = blocks.get(picked) {
+        lines.extend(keepers::way_lines(app, b, width, limits.blocks));
         let room = room.saturating_sub(rows(&lines, width));
         lines.extend(call_stack_lines(heap, b, blocks.len(), width, room, limits.frames));
     }

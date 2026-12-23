@@ -126,13 +126,20 @@ impl LegendMemory {
     }
 }
 
-/// What solo mode keeps, in words: a site by its short name, or a thread
-/// by its number.
+/// What solo mode keeps, in words: a site by its short name, a thread by its
+/// number, or what keeps the blocks alive by its name.
 pub fn solo_name(solo: &Solo) -> String {
     match solo {
         Solo::Site(name) => short_name(name).to_string(),
         Solo::Thread(tid) => format!("thread {tid}"),
+        Solo::Kept(kept) => format!("kept by {}", kept.name),
     }
+}
+
+/// The blocks that solo mode keeps, in words.
+pub fn solo_blocks(solo: &Solo) -> String {
+    let of = if matches!(solo, Solo::Kept(_)) { "" } else { "of " };
+    format!("blocks {of}{}", solo_name(solo))
 }
 
 /// The legend's order: the generated colors first, in the order they were
@@ -496,7 +503,7 @@ fn footer(app: &App, seen: &Seen, hues: &[&Hue], width: usize, shading: bool, de
             footer.push(note("  in the heap: share in live blocks"));
         }
         if let Some(solo) = app.solo.as_ref().filter(|_| seen.solo_glyphs) {
-            footer.push(note(&format!("  solo: share in blocks of {}", solo_name(solo))));
+            footer.push(note(&format!("  solo: share in {}", solo_blocks(solo))));
         }
     } else {
         footer.push(note("mapped: hidden (f: show)"));
