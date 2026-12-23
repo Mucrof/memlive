@@ -440,7 +440,7 @@ the cells in every row.
 | `A` | walk the whole heap, no matter how long the program is stopped |
 | `B` | history: every recorded event that changed the cell under the cursor, or the selection |
 | `p` | find what points here, in memory and in registers (see [Pointers and leaks](#pointers-and-leaks)). This stops the program for at most a second |
-| `R` | look for leaks: live blocks that nothing points to. This stops the program for at most a second |
+| `R` | see which variables keep the memory alive, and which blocks leaked (see [What keeps the memory](#what-keeps-the-memory)). This stops the program for at most a second |
 | `E` | go to the latest bad free, with the call stacks of both frees |
 | `x` | hex view of the memory at the cursor |
 | `X` | save the contents of memory to the recording, at a new mark |
@@ -773,7 +773,8 @@ About the leak scan:
 ### Contents
 
 Press `x` for the hex view, where you can follow pointers. `/` searches the contents
-of memory, `p` finds what points to a block, and `R` looks for leaks.
+of memory, `p` finds what points to a block, and `R` shows what keeps the memory alive and
+what leaked.
 
 **What you can search for with `/`:**
 
@@ -811,24 +812,68 @@ them. You can see them in the hex view when you pause or replay. Be careful when
 share such a recording: it contains everything that was in that memory, including
 passwords and keys.
 
+### What keeps the memory
+
+When the memory of a program grows, the program has either lost blocks or still holds them,
+for example in a cache that nobody empties. Press `R` to see which of the two it is. memlive
+follows the pointers in the program's memory and lists what keeps its blocks alive:
+
+```
+keeps alive only it  blocks   held by
+7.0M        7.0M     11665    sessions  shopd
+289.9K               417      nothing: these blocks leaked
+260.0K      260.0K   1        price_history  shopd
+72K         72K      1        data of libstdc++.so.6.0.35
+1.1K        1.1K     3        thread-local storage of thread 4243 http-0
+72B         72B      1        stack of thread 4242 shopd
+```
+
+- **"keeps alive"** is everything that the program can reach from this variable: the blocks
+  that it points to, the blocks that those point to, and so on. More than one variable can
+  lead to the same block, so these numbers can add up to more than the heap.
+- **"only it"** is the part of this that nothing else in the list leads to. If the program
+  emptied only this variable, it could free that much.
+- **The names** come from the symbol tables of the program and its libraries, which can also
+  be in separate files (see [Names of functions](#names-of-functions)). If a file has no
+  symbol table, the list only says in which file the pointer is, as in `data of
+  libstdc++.so.6`.
+- **Stacks and registers** only count for blocks that no variable leads to. A function that
+  works on a cache has pointers into it on its stack, but only until it returns.
+- **Enter** goes to the variable. On the row of the blocks that leaked, it lists these blocks.
+  Those that the program lost come first, with the memory that leaked with each. After them
+  come the blocks that leaked with another block, because only leaked blocks point to them.
+  Esc goes back.
+- **The inspector** shows what keeps a block alive, and the blocks on the way to it, for every
+  block that was there when you pressed `R`:
+  `held by sessions at +12.3s → 162.1K rehash → 64B add_session → this block`.
+- **The list names variables, not functions.** The Sites tab shows which functions allocate the
+  memory, and marks those whose memory keeps growing with ↗.
+- **If memlive does not know every block**, it cannot follow the pointers in the others, so a
+  variable can keep more than the list says. The list then tells you so. With glibc's
+  malloc, walk the heap first (`W`).
+- **Another allocator**, such as jemalloc, has records of its own that point to the blocks.
+  memlive cannot tell them from the program's pointers. So "only it" can be too low, and a
+  leak can stay hidden.
+- **Old values** can look like pointers. A program often leaves some in its blocks, for example
+  where it allocated memory that it has not written to yet. The list then shows a little too much
+  under "keeps alive" and a little too little under "only it".
+- **Python** keeps its small objects in memory of its own, outside malloc's heap. What only they
+  point to is all in one row, `other memory of the program`.
+
 ### Pointers and leaks
 
-Press `p` to see what points to the block under the cursor, and `R` to see the live blocks
-that nothing points to any more. memlive stops the program and searches its data, its
-stacks, its registers and its heap.
+Press `p` to see what points to the block under the cursor. For `p` and for `R`, memlive stops
+the program and searches its data, its stacks, its registers and its heap.
 
 - **It takes 1 second at most**, and usually a few milliseconds. If the program has too much
   memory for that, `p` lists the pointers that it found in time and says how much memory it
   did not search. `R` then has no result, because it could call a block leaked although the
   rest of the memory points to it.
 - **memlive only reads memory that is in RAM**, so the program uses as much memory after the
-  search as before. If some memory is swapped out, a line above the list says how much,
-  because there may be more pointers in it.
+  search as before. If some memory is swapped out, a line above or below the list says how
+  much, because there may be more pointers in it.
 - **`R` looks for leaks in the same way as the report [at the end of a
   run](#leaks-at-the-end-of-a-run).** What that report can miss or get wrong, `R` can too.
-- **`R` lists the blocks that the program lost first**, with the memory that leaked with
-  each. After them come the blocks that leaked with another block, because only leaked
-  blocks point to them.
 
 ### Child processes (`-f`)
 
@@ -1339,7 +1384,7 @@ led there (press `x` to see the bytes). Press `E` to go back to it.
   the memory is missing;
 - the heap: when memlive opens the file, it walks the heap once, so the map shows the blocks, and
   the Stats and Malloc tabs work;
-- `p` to find what points to a block, and `R` to look for leaks;
+- `p` to find what points to a block, and `R` to see what keeps the memory alive and what leaked;
 - `g` for addresses, mappings and functions;
 - `S` to save the screen as a picture, so you can show the crash to others. You cannot export a
   report or a cast from a core file, only from a recording.

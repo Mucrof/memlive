@@ -1299,7 +1299,7 @@ fn help_tells_of_no_exit() {
     let mut app = session();
     press(&mut app, KeyCode::Char('?'));
     let s = render(&mut app, 120, 300);
-    assert!(s.contains("Look for leaks: list the live blocks that nothing points to"), "{s}");
+    assert!(s.contains("the blocks that leaked, because nothing points to them any more"), "{s}");
     assert!(!s.contains("--no-leak-scan") && !s.contains("how much each site leaked"), "{s}");
 }
 
