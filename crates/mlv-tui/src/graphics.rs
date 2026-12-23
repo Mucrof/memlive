@@ -98,6 +98,8 @@ fn ask(out: &mut impl Write) -> Option<Graphics> {
     if set("KONSOLE_VERSION") {
         return None;
     }
+    // tmux and screen take kitty's question for the title of their window, and
+    // keep it.
     let multiplexer = tmux::is_between();
     // Under sudo, which takes TMUX away, the minimap stays braille in tmux: an
     // image is made anew twice a second, and flickers there.

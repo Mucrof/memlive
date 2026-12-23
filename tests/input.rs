@@ -8,6 +8,9 @@
 //!
 //! What another program writes over the screen, memlive does not see. Ctrl+L
 //! has it draw all of the screen again.
+//!
+//! memlive asks the terminal whether it shows images. tmux and GNU screen take
+//! one of these questions for the title of the window, so it is not asked there.
 #![cfg(feature = "collect")]
 
 use std::fs::File;
@@ -18,6 +21,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use mlv_testkit::terminal::{Screen, Terminal};
+use mlv_testkit::{Need, is_root, skip};
 
 /// memlive and the program it runs, killed when dropped (a test that
 /// failed).
@@ -158,6 +162,32 @@ fn a_large_paste_is_all_taken_at_once() {
         std::thread::sleep(Duration::from_millis(50));
     }
     session.program = 0;
+}
+
+/// sudo starts memlive without the variables that tell of a screen. Here a shell
+/// that has the variable stands for sudo.
+#[test]
+fn a_screen_around_sudo_is_not_asked_for_images() {
+    if is_root() {
+        return skip(Need::User, "above root's memlive may be a real sudo, and a tmux around that");
+    }
+    let asked = |screen: Option<&str>| {
+        let mut shell = Command::new("sh");
+        let memlive = "env -u STY SUDO_UID=1000 \"$0\" run -- sleep 600; exit";
+        shell.args(["-c", memlive, env!("CARGO_BIN_EXE_memlive")]);
+        for var in ["TMUX", "STY", "KONSOLE_VERSION", "WEZTERM_EXECUTABLE", "TERM_PROGRAM", "MEMLIVE_GRAPHICS"] {
+            shell.env_remove(var);
+        }
+        shell.env("TERM", "xterm-256color").envs(screen.map(|name| ("STY", name)));
+        let mut terminal = Terminal::start(&mut shell, (100, 30), Duration::from_secs(30));
+        terminal.until_text("Mappings");
+        let asked = terminal.written.windows(3).any(|w| w == b"\x1b_G");
+        terminal.write(b"q");
+        terminal.status();
+        asked
+    };
+    assert!(asked(None), "a terminal that may be kitty is asked");
+    assert!(!asked(Some("4242.pts-0.host")), "the screen takes the question for a title");
 }
 
 #[test]

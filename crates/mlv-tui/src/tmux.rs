@@ -6,7 +6,7 @@
 //! the user's, the command runs as that user.
 
 use std::ffi::{OsStr, OsString};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -14,13 +14,16 @@ use std::process::{Command, Stdio};
 
 use mlv_format::output::invoking_user;
 
+use crate::elevated::{terminals, variable};
+
 /// Whether a tmux or a GNU screen lies between memlive and the terminal. TMUX
 /// names tmux, but a terminal started from inside tmux inherits it too, so the
-/// pane is checked; TMUX and STY are gone under sudo, where TERM stays.
+/// pane is checked. TERM can say so as well, but is whatever the user's settings
+/// make it.
 pub(crate) fn is_between() -> bool {
-    let set = |var: &str| std::env::var_os(var).is_some_and(|v| !v.is_empty());
     let term = std::env::var("TERM").unwrap_or_default();
-    (set("TMUX") && may_be_in_a_pane()) || set("STY") || term.starts_with("tmux") || term.starts_with("screen")
+    let named = term.starts_with("tmux") || term.starts_with("screen");
+    named || around("STY").is_some() || (around("TMUX").is_some() && may_be_in_a_pane())
 }
 
 /// Whether memlive's terminal is a window of GNU screen. A terminal started from
@@ -29,14 +32,15 @@ pub(crate) fn in_screen() -> bool {
     std::env::var("TERM").is_ok_and(|term| term.starts_with("screen")) && around("STY").is_some()
 }
 
-/// Whether this terminal is a pane of the tmux that TMUX names, as far as that
-/// one can be asked.
+/// Whether memlive's terminal, or under sudo the user's, is a pane of the tmux
+/// that TMUX names, as far as that one can be asked.
 fn may_be_in_a_pane() -> bool {
-    let Ok(tty) = std::fs::read_link("/proc/self/fd/0") else { return false };
+    let terminals = terminals();
     let Some(mut tmux) = command() else { return true };
+    let is_ours = |pane: &str| terminals.iter().any(|terminal| terminal == Path::new(pane));
     tmux.args(["list-panes", "-a", "-F", "#{pane_tty}"])
         .output()
-        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).lines().any(|l| Path::new(l) == tty))
+        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).lines().any(is_ours))
 }
 
 /// The `tmux` command, to ask the tmux around memlive. None where there is none,
@@ -60,16 +64,10 @@ pub(crate) fn command() -> Option<Command> {
     Some(tmux)
 }
 
-/// What `variable`, set by a tmux or a screen for the programs in it, says. sudo
-/// takes it away from the program it starts, and keeps its own.
-fn around(variable: &str) -> Option<OsString> {
-    let of_sudo = || {
-        let environment = std::fs::read(format!("/proc/{}/environ", std::os::unix::process::parent_id())).ok()?;
-        let mut vars = environment.split(|&b| b == 0);
-        let value = vars.find_map(|var| var.strip_prefix(variable.as_bytes())?.strip_prefix(b"="))?;
-        Some(OsString::from_vec(value.to_vec()))
-    };
-    std::env::var_os(variable).or_else(of_sudo).filter(|value| !value.is_empty())
+/// What the variable `name`, set by a tmux or a screen for the programs in it,
+/// says.
+fn around(name: &str) -> Option<OsString> {
+    variable(name).filter(|value| !value.is_empty())
 }
 
 /// Who the command runs as.

@@ -36,6 +36,7 @@ mod clipboard;
 pub mod corestack;
 pub mod coreview;
 mod describe;
+mod elevated;
 pub mod eventfilter;
 pub mod flashes;
 pub mod footprint;
