@@ -57,6 +57,7 @@ use mlv_core::leaks::KnownHeap;
 use mlv_core::leaks::moment::HeapAsker;
 use mlv_core::memory::MemoryReader;
 use mlv_core::pointers::{PointerScanner, Pointers, Reachability};
+use mlv_core::symbols::VariableFinder;
 use mlv_core::units::format_size;
 use mlv_core::vma::{Perms, Vma, classify};
 
@@ -292,7 +293,7 @@ impl CoreFile {
         // Pointers can be wherever the program may have written.
         let written = self.mappings.iter().filter(|m| m.access.write != Some(false));
         let unknown = written.map(|m| m.vma.len().saturating_sub(m.held + m.from_file)).sum();
-        CorePointers { memory: self.memory(), maps: self.vmas(), threads: self.threads.clone(), unknown }
+        CorePointers { memory: self.memory(), maps: self.vmas(), threads: self.threads.clone(), unknown, names: None }
     }
 
     /// The search for contents in this file.
@@ -309,9 +310,17 @@ pub struct CorePointers {
     /// Bytes that the program could write, and so keep pointers in, whose
     /// contents are not known.
     unknown: u64,
+    names: Option<Arc<dyn VariableFinder>>,
 }
 
 impl CorePointers {
+    /// What keeps memory alive is named by `names` where it is a variable. Without
+    /// it, only the file is told.
+    pub fn with_names(mut self, names: Arc<dyn VariableFinder>) -> CorePointers {
+        self.names = Some(names);
+        self
+    }
+
     /// Has `scan` look at what the program wrote.
     fn scan<T>(&self, scan: impl FnOnce(&Scan) -> T) -> T {
         let mut written = Written { unknown: self.unknown, ..Written::default() };
@@ -325,7 +334,8 @@ impl CorePointers {
             };
             written.ranges.extend(ranges);
         }
-        scan(&Scan { written: &written, memory: &self.memory, threads: &self.threads, deadline: None })
+        let (maps, memory, threads) = (&self.maps, &self.memory, &self.threads);
+        scan(&Scan { maps, written: &written, memory, threads, deadline: None })
     }
 }
 
@@ -336,7 +346,7 @@ impl PointerScanner for CorePointers {
 
     fn reachability(&self, heap: &KnownHeap, _: Option<&HeapAsker>) -> Result<Reachability, String> {
         match self.scan(|scan| scan.leaks(&heap.blocks)) {
-            Ok(read) => Ok(read.reachability(heap)),
+            Ok(read) => Ok(Reachability { at_ns: u64::MAX, ..read.reachability(heap, self.names.as_deref()) }),
             Err(NotMade::Failed(why)) => Err(why),
             Err(NotMade::TooSlow(_)) => unreachable!("nothing waits for the scan of a core file"),
         }

@@ -4,11 +4,13 @@
 //! read its memory and its threads' registers), so `mlv-proc` implements them
 //! and the interface asks through [`PointerScanner`].
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use mlv_ebpf_common::arch;
 use serde::{Deserialize, Serialize};
 
+use crate::leaks::keepers::Keepers;
 use crate::leaks::moment::HeapAsker;
 use crate::leaks::{Held, KnownHeap};
 use crate::search::LeftOut;
@@ -83,8 +85,11 @@ pub struct Reachability {
     /// Memory that was not searched, and why: a block that only a word there
     /// points at counts as unreachable.
     pub left_out: LeftOut,
-    /// How long the program's threads were stopped.
+    /// When the program's threads were stopped (CLOCK_MONOTONIC), and for how long.
+    pub at_ns: u64,
     pub stopped_ns: u64,
+    /// What keeps the other blocks alive.
+    pub keepers: Arc<Keepers>,
 }
 
 /// Scans a program's memory for pointers. Of a running program only what is in

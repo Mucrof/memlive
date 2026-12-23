@@ -15,18 +15,20 @@
 //! Which words of the memory keep a block from counting as leaked is not for
 //! this module to say (see `mlv_core::leaks`). It copies the memory that takes
 //! more than one look, and of the rest hands on the words that may point at
-//! blocks.
+//! blocks, with where they are: what keeps a block alive is named after that.
 
 use std::ops::ControlFlow;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use mlv_core::leaks::image::{Area, AreaKind, MemoryImage, cut};
-use mlv_core::leaks::{KnownHeap, reach};
+use mlv_core::leaks::{Elsewhere, KnownHeap, Piece, reach};
 use mlv_core::pointers::{Holder, PointerHit, Pointers, Reachability};
 use mlv_core::search::LeftOut;
+use mlv_core::symbols::{MappedFile, VariableFinder};
 use mlv_core::units::format_size;
+use mlv_core::vma::Vma;
 
 use crate::exit_copy::MAX_COPY_BYTES;
 use crate::stop::StoppedThread;
@@ -36,8 +38,17 @@ use crate::written::{Bytes, PART, Progress, Written, enough_memory_for, fill, sh
 /// RAM: more than malloc's own records, or a thread's stack, take as a rule.
 const SMALL_AREA: u64 = 16 << 20;
 
+/// The words that may point at blocks are told with their places up to about so
+/// many, in data that is not copied: they take 64 MiB.
+const MOST_PLACED: usize = 1 << 22;
+
+/// Of more data than that, each piece of so many bytes has a list of its words.
+const PIECE: u64 = 64 << 10;
+
 /// What a scan goes through.
 pub(crate) struct Scan<'a> {
+    /// The program's mappings.
+    pub maps: &'a [Vma],
     pub written: &'a Written,
     pub memory: &'a dyn Bytes,
     pub threads: &'a [StoppedThread],
@@ -103,9 +114,10 @@ impl Scan<'_> {
     ///
     /// The mappings that hold blocks are copied, to follow the pointers in the
     /// blocks that are reached. So is what shows which words the program left
-    /// behind: malloc's records, and the stacks. Of other memory, which can be
-    /// far more than there is room for, every word counts, and those that point
-    /// at none of the mappings with blocks are not kept.
+    /// behind: malloc's records, the stacks, and what the threads keep beside
+    /// them. Of other memory, which can be far more than there is room for, every
+    /// word counts, and those that point at none of the mappings with blocks are
+    /// not kept.
     pub fn leaks(&self, blocks: &[(u64, u64)]) -> Result<LeakScan, NotMade> {
         let size = |ranges: &[(u64, u64)]| ranges.iter().map(|r| r.1 - r.0).sum::<u64>();
         let holds_blocks = |a: &Area| {
@@ -122,22 +134,26 @@ impl Scan<'_> {
             )));
         }
         let mut copied: Vec<(u64, u64)> = heap.iter().flat_map(|a| self.written.of(a)).collect();
-        let (mut copy_bytes, mut read_through) = (heap_bytes, Vec::new());
+        // What is read through: where variables can be, and other memory.
+        let (mut copy_bytes, mut data, mut others_ranges) = (heap_bytes, Vec::new(), Vec::new());
         for a in others {
             let ranges = self.written.of(a);
             let bytes = size(&ranges);
-            let has_a_stack = || self.threads.iter().any(|t| (a.start..a.end).contains(&t.sp()));
-            let may_have_records = a.kind != AreaKind::Other && (bytes <= SMALL_AREA || has_a_stack());
+            let is_a_threads = |t: &StoppedThread| [t.sp(), t.tp].iter().any(|at| (a.start..a.end).contains(at));
+            let of_threads = || self.threads.iter().any(is_a_threads);
+            let may_have_records = a.kind != AreaKind::Other && (bytes <= SMALL_AREA || of_threads());
             if may_have_records && copy_bytes + bytes <= MAX_COPY_BYTES {
                 copy_bytes += bytes;
                 copied.extend(ranges);
+            } else if may_have_variables(self.maps, a) {
+                data.extend(ranges);
             } else {
-                read_through.extend(ranges);
+                others_ranges.extend(ranges);
             }
         }
         copied.sort_unstable();
         enough_memory_for(copy_bytes).map_err(NotMade::Failed)?;
-        let root_bytes = size(&read_through);
+        let root_bytes = size(&data) + size(&others_ranges);
         let progress = Progress::new(copy_bytes + root_bytes, self.deadline);
         let mut image = MemoryImage::with_room(copied);
         image.areas = self.written.areas.clone();
@@ -145,27 +161,22 @@ impl Scan<'_> {
         image.threads = self.threads.iter().map(thread).collect();
         let mut unread = fill(&mut image, self.memory, PART, &progress);
         let heap = Mappings(heap.iter().map(|a| (a.start, a.end)).collect());
-        let span = heap.span();
-        let words = Mutex::new(Vec::new());
-        unread += self.read_through(cut(read_through, PART as u64).collect(), |part, len| {
-            let mut here = Vec::new();
-            part.for_each(|_, w| {
-                // Most words are far from every block.
-                if span.contains(&w) && heap.hold(w) {
-                    here.push(w);
-                }
-            });
-            // Each once: a table can point at the same few blocks all over.
-            here.sort_unstable();
-            here.dedup();
-            words.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).append(&mut here);
+        let (span, data) = (heap.span(), Mappings(data));
+        let parts = [&data.0, &others_ranges].into_iter().flat_map(|ranges| cut(ranges.iter().copied(), PART as u64));
+        let found = Mutex::new(Elsewhere::default());
+        // Most words are far from every block.
+        let may_point = |w| span.contains(&w) && heap.hold(w);
+        unread += self.read_through(parts.collect(), |part, len| {
+            let of_data = part.ranges.first().is_some_and(|r| data.hold(r.0));
+            part.add_to(&found, if of_data { (MOST_PLACED, PIECE) } else { (0, PART as u64) }, may_point);
             progress.read(len)
         });
         if !progress.all_read() {
             return Err(NotMade::TooSlow(copy_bytes + root_bytes));
         }
-        let words = words.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
-        Ok(LeakScan { image, words, root_bytes, heap, left_out: self.left_out(unread) })
+        let elsewhere = found.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let files = self.maps.iter().filter(|v| v.is_file_backed()).cloned().collect();
+        Ok(LeakScan { image, elsewhere, root_bytes, heap, files, left_out: self.left_out(unread) })
     }
 
     /// What a scan did not look at, of which so many bytes could not be read.
@@ -193,6 +204,18 @@ impl Scan<'_> {
     }
 }
 
+/// Whether variables of the program or of a library can lie in `a`, one of its
+/// mappings `maps`: in what a file was mapped for, or in the memory right after
+/// that, where those are that start as zeros.
+fn may_have_variables(maps: &[Vma], a: &Area) -> bool {
+    let mut i = maps.partition_point(|v| v.end <= a.start);
+    // That memory is cut up where the program protects a part of it.
+    while i > 0 && maps.get(i).is_some_and(|v| v.is_anonymous() && maps[i - 1].end == v.start) {
+        i -= 1;
+    }
+    maps.get(i).is_some_and(|v| v.is_file_backed() && !v.perms.shared)
+}
+
 /// The words of a part of the program's memory.
 struct Words<'a> {
     ranges: &'a [(u64, u64)],
@@ -201,6 +224,48 @@ struct Words<'a> {
 }
 
 impl Words<'_> {
+    /// Adds those that may point at blocks to the ones that were found `elsewhere`:
+    /// with their places, if there are fewer than `most` such so far, or else as a
+    /// list for each piece of `size` bytes.
+    fn add_to(&self, elsewhere: &Mutex<Elsewhere>, (most, size): (usize, u64), may_point: impl Fn(u64) -> bool) {
+        let elsewhere = || elsewhere.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if elsewhere().words.len() < most {
+            let mut here = Vec::new();
+            self.for_each(|at, w| here.extend(may_point(w).then_some((at, w))));
+            return elsewhere().words.append(&mut here);
+        }
+        // The lock is not held meanwhile: sorting takes longer than reading.
+        let mut pieces = Vec::new();
+        self.for_each_piece(size, |piece| {
+            let (mut first, mut last, mut words) = (None, 0, Vec::new());
+            piece.for_each(|at, w| {
+                if may_point(w) {
+                    first.get_or_insert(at);
+                    last = at;
+                    words.push(w);
+                }
+            });
+            // Each once: a table can point at the same few blocks all over.
+            words.sort_unstable();
+            words.dedup();
+            pieces.extend(first.map(|first| Piece { first, last, words: words.into() }));
+        });
+        elsewhere().pieces.append(&mut pieces);
+    }
+
+    /// Hands `f` the words of each range, in pieces of `size` bytes and a last one.
+    fn for_each_piece(&self, size: u64, mut f: impl FnMut(Words<'_>)) {
+        let mut bytes = self.bytes;
+        for &(start, end) in self.ranges {
+            for start in (start..end).step_by(size as usize) {
+                let range = (start, end.min(start + size));
+                let (here, rest) = bytes.split_at((range.1 - range.0) as usize);
+                f(Words { ranges: &[range], bytes: here });
+                bytes = rest;
+            }
+        }
+    }
+
     /// Hands each aligned word, with its address, to `f`.
     fn for_each(&self, mut f: impl FnMut(u64, u64)) {
         let mut bytes = self.bytes;
@@ -238,21 +303,31 @@ pub(crate) struct LeakScan {
     image: MemoryImage,
     /// The words of its other memory that point into the mappings with blocks,
     /// and the bytes of that memory.
-    words: Vec<u64>,
+    elsewhere: Elsewhere,
     root_bytes: u64,
     /// The mappings that held blocks as far as was known by then.
     heap: Mappings,
+    /// The mappings of files.
+    files: Vec<Vma>,
     left_out: LeftOut,
 }
 
 impl LeakScan {
-    /// Which blocks of `heap` the program can still reach, `heap` being that of
-    /// the moment the memory was read.
-    pub fn reachability(mut self, heap: &KnownHeap) -> Reachability {
+    /// Which blocks of `heap` the program can still reach, and what keeps them,
+    /// `heap` being that of the moment the memory was read. The program's
+    /// variables are named by `finder`.
+    pub fn reachability(mut self, heap: &KnownHeap, finder: Option<&dyn VariableFinder>) -> Reachability {
         // What points into the other mappings was not looked for in all of the
         // memory: a block that turned out to lie in one counts as reached.
-        self.words.extend(heap.blocks.iter().map(|b| b.0).filter(|&at| !self.heap.hold(at)));
-        let found = reach(&self.image, &self.words, heap);
+        self.elsewhere.not_looked_for = heap.blocks.iter().map(|b| b.0).filter(|&at| !self.heap.hold(at)).collect();
+        let names = |at: &[u64]| {
+            let files: Vec<MappedFile> = self.files.iter().filter_map(MappedFile::of).collect();
+            let mut names = finder.map(|finder| finder.variables(at, &files)).unwrap_or_default();
+            let name = |v: &Vma| Arc::from(v.display_name().trim_end_matches(" (deleted)"));
+            names.files.extend(self.files.iter().map(|v| (v.start, v.end, name(v))));
+            names
+        };
+        let found = reach(&self.image, self.elsewhere, heap, names);
         Reachability { root_bytes: found.root_bytes + self.root_bytes, left_out: self.left_out, ..found }
     }
 }
@@ -260,8 +335,11 @@ impl LeakScan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parse::parse_maps;
     use mlv_core::leaks::image::{Area, AreaKind};
+    use mlv_core::leaks::keepers::Keeper;
     use mlv_core::pages::PAGE_SIZE;
+    use mlv_core::symbols::{DataNames, Variable};
     use std::collections::BTreeMap;
     use std::time::Duration;
 
@@ -312,7 +390,7 @@ mod tests {
         let step = 5 << 20;
         let words = (0..12).map(|i| (DATA + i * step, HEAP + 0x40 + i)).collect();
         let memory = Fake { words, refused: vec![DATA + (9 << 20)] };
-        let scan = Scan { written: &written, memory: &memory, threads: &[], deadline: None };
+        let scan = Scan { maps: &[], written: &written, memory: &memory, threads: &[], deadline: None };
         let at = |found: &Pointers| found.hits.iter().map(|h| h.holder.clone()).collect::<Vec<_>>();
         let expected: Vec<Holder> = (0..12).map(|i| Holder::Memory(DATA + i * step)).collect();
         for (limit, more) in [(5, true), (11, true), (12, false), (100, false)] {
@@ -334,7 +412,7 @@ mod tests {
         let written = written();
         let memory = Fake { words: BTreeMap::from([(DATA + 0x100, HEAP + 0x40)]), refused: Vec::new() };
         let now = Some(Instant::now());
-        let scan = Scan { written: &written, memory: &memory, threads: &[], deadline: now };
+        let scan = Scan { maps: &[], written: &written, memory: &memory, threads: &[], deadline: now };
         let found = scan.who_points(HEAP + 0x40, HEAP + 0x80, 100);
         assert_eq!(found.hits.len(), 1);
         // Each thread reads the part it has taken.
@@ -346,7 +424,79 @@ mod tests {
             other => panic!("{:?}", other.err()),
         }
         let scan = Scan { deadline: Some(Instant::now() + Duration::from_secs(600)), ..scan };
-        let found = scan.leaks(&blocks).expect("there is time").reachability(&blocks.to_vec().into());
+        let found = scan.leaks(&blocks).expect("there is time").reachability(&blocks.to_vec().into(), None);
         assert_eq!((found.unreachable, found.left_out.swapped), (vec![blocks[1]], 3 * PAGE_SIZE));
+    }
+
+    /// A table of 256 bytes at a place in the program's data.
+    struct Table(u64);
+
+    impl VariableFinder for Table {
+        fn variables(&self, _: &[u64], files: &[MappedFile]) -> DataNames {
+            let path = files[0].path.as_str().into();
+            let table = Variable { name: "table".into(), start: self.0, end: self.0 + 256, path };
+            DataNames { variables: vec![table], files: Vec::new() }
+        }
+    }
+
+    /// Data that is too large to copy is read through, and a pointer in it has
+    /// its place: it is named after the variable there, or else after the file.
+    #[test]
+    fn a_pointer_in_large_data_has_its_place() {
+        let written = written();
+        let (table, other) = (DATA + (40 << 20), DATA + (50 << 20));
+        let blocks = [0x40, 0x80, 0xc0].map(|at| (HEAP + at, HEAP + at + 0x20));
+        let words = [(table + 8, blocks[0].0), (other, blocks[1].0), (table + 256, blocks[2].0)];
+        let memory = Fake { words: words.into(), refused: Vec::new() };
+        let maps = parse_maps(&format!("{DATA:x}-{:x} rw-p 0 08:01 7 /usr/bin/app\n", DATA + (64 << 20))).unwrap();
+        let scan = Scan { maps: &maps, written: &written, memory: &memory, threads: &[], deadline: None };
+        let found = scan.leaks(&blocks).unwrap().reachability(&blocks.to_vec().into(), Some(&Table(table)));
+        let path: Arc<str> = "/usr/bin/app".into();
+        let table = Keeper::Variable { name: "table".into(), path: path.clone(), start: table, end: table + 256 };
+        let mut kept: Vec<_> = found.keepers.kept.iter().map(|k| (k.keeper.clone(), k.at, k.all.blocks)).collect();
+        kept.sort_by_key(|k| k.2);
+        assert_eq!(kept, [(table, Some(words[0].0), 1), (Keeper::Data { path }, Some(words[2].0), 2)]);
+    }
+
+    /// Where each word is takes room, which has its limit. Beyond it, each piece of
+    /// a range has a list of its words, and one of no such word has none.
+    #[test]
+    fn places_are_kept_up_to_a_limit() {
+        let found = Mutex::new(Elsewhere::default());
+        let add = |ranges: &[(u64, u64)], words: &[u64], how| {
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            Words { ranges, bytes: &bytes }.add_to(&found, how, |w| w >= 100);
+        };
+        add(&[(0, 32)], &[1, 100, 100, 200], (2, 32));
+        add(&[(32, 88), (96, 128)], &[2, 200, 100, 200, 3, 4, 300, 5, 6, 7, 8], (2, 32));
+        add(&[(160, 176), (192, 208)], &[400, 100, 9, 100], (0, 1024));
+        let found = found.into_inner().unwrap();
+        assert_eq!(found.words, [(8, 100), (16, 100), (24, 200)]);
+        let piece = |first, last, words: &[u64]| Piece { first, last, words: words.into() };
+        let of_range = [piece(40, 56, &[100, 200]), piece(80, 80, &[300])];
+        let of_others = [piece(160, 168, &[100, 400]), piece(200, 200, &[100])];
+        assert_eq!(found.pieces.iter().collect::<Vec<_>>(), of_range.iter().chain(&of_others).collect::<Vec<_>>());
+    }
+
+    /// Variables lie in what a file was mapped for, and right after it, also
+    /// where the program protects a part of that.
+    #[test]
+    fn variables_lie_in_files_and_right_after_them() {
+        let maps = parse_maps(
+            "10000-11000 r--p 0 08:01 7 /usr/bin/app
+             11000-12000 rw-p 1000 08:01 7 /usr/bin/app
+             12000-13000 rw-p 0 00:00 0
+             13000-14000 r--p 0 00:00 0
+             14000-15000 rw-p 0 00:00 0
+             20000-30000 rw-p 0 00:00 0
+             40000-50000 rw-s 0 08:01 9 /var/lib/shared
+             50000-51000 rw-p 0 00:00 0
+             60000-70000 rw-p 0 00:00 0 [heap]",
+        )
+        .unwrap();
+        let has = |start: u64, end: u64| may_have_variables(&maps, &Area { start, end, kind: AreaKind::Other });
+        let places = [(0x11000, 0x13000), (0x14000, 0x15000), (0x20000, 0x30000), (0x40000, 0x50000)];
+        assert_eq!(places.map(|(start, end)| has(start, end)), [true, true, false, false]);
+        assert_eq!([has(0x50000, 0x51000), has(0x60000, 0x70000), has(0x80000, 0x81000)], [false; 3]);
     }
 }
