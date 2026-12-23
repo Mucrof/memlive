@@ -267,6 +267,9 @@ fn main() {
         c("MLV_FORKS", "forks", &["-O2", "-fno-omit-frame-pointer", "-fno-optimize-sibling-calls"], "cpp/forks.c"),
         // Allocations through the program's own wrappers of malloc.
         c("MLV_WRAPPERS", "wrappers", &["-O2", "-fno-omit-frame-pointer"], "cpp/wrappers.c"),
+        // Memory of every kind, and a fork. With frame pointers: its call
+        // stacks say which code mapped memory.
+        c("MLV_MEMORY_KINDS", "memory-kinds", &["-O1", "-pthread", "-fno-omit-frame-pointer"], "cpp/memory_kinds.c"),
         // Blocks that only source lines tell apart: debug information.
         c("MLV_LINES", "lines", &["-O2", "-g", "-fno-omit-frame-pointer"], "cpp/lines.c"),
         // Blocks the standard library makes for the program, through
