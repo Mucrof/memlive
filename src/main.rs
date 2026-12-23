@@ -60,6 +60,7 @@ mod family;
 mod follow;
 #[cfg(feature = "collect")]
 mod foreground;
+mod full_command;
 #[cfg(feature = "collect")]
 mod left_running;
 mod record;

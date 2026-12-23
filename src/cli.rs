@@ -1013,18 +1013,22 @@ fn belongs(command: &str, option: &str) -> Option<&'static str> {
 }
 
 /// `e`, with a tip saying where an option belongs when `args` gave it to a
-/// command that does not take it (see [`belongs`]).
+/// command that does not take it (see [`belongs`]), or what the full command is
+/// when they begin with none.
 pub(super) fn with_tip(mut e: clap::Error, args: &[OsString]) -> clap::Error {
     use clap::error::{ContextKind, ContextValue, ErrorKind};
-    if e.kind() != ErrorKind::UnknownArgument {
-        return e;
-    }
     // The command: the first argument that is not an option.
     let command = args.iter().skip(1).map(|a| a.to_string_lossy()).find(|a| !a.starts_with('-'));
-    let tip = match (command, e.get(ContextKind::InvalidArg)) {
-        (Some(command), Some(ContextValue::String(option))) => belongs(&command, option),
+    let command = command.unwrap_or_default();
+    let tip = match (e.kind(), e.get(ContextKind::InvalidArg)) {
+        (ErrorKind::InvalidSubcommand, _) => crate::full_command::tip(args.get(1..).unwrap_or_default()),
+        (ErrorKind::UnknownArgument, Some(ContextValue::String(option))) => belongs(&command, option).map(String::from),
         _ => None,
     };
+    // clap guesses that `./server` is a slip for `serve`. The name of a file is none.
+    if command.contains(['/', '.']) {
+        e.remove(ContextKind::SuggestedSubcommand);
+    }
     if let Some(tip) = tip {
         let mut tips = match e.get(ContextKind::Suggested) {
             Some(ContextValue::StyledStrs(tips)) => tips.clone(),
