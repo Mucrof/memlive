@@ -135,7 +135,8 @@ only this build works.
 | Command | What it does |
 |---|---|
 | `demo [LESSON]` | Teaches you memlive step by step, with small example programs (see [The guided tour](#the-guided-tour-demo)). |
-| `attach [PID]` | Watches a running process. Without a PID, you can pick one from the list that `top` shows. |
+| `attach PID` | Watches a running process. Without a PID, you can pick one from the list that `top` shows. |
+| `attach NAME` | Watches the process whose program or program file has this name, for example `firefox`. If there is none, an argument with this name counts, for example the script in `python3 server.py`. If several processes match, or if the name is only a part of a command line, you can pick the process from a list. As root, memlive looks at the processes of all users. |
 | `top` | Lists your processes (or all processes, as root) with their memory and how much it grew in the last ten seconds. `s` sorts by memory or by growth, `/` filters the list, Enter watches the selected process. |
 | `run -- CMD ARGS` | Starts a program and watches it from the beginning. The program gets no input, and what it prints is thrown away unless you use `--program-output FILE`. When you quit memlive, the program ends, but not the processes that it started. |
 | `record` | Records without the interface (see [Recording](#recording-replay-and-export)). |

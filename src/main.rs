@@ -40,6 +40,8 @@ macro_rules! say {
     }};
 }
 
+#[cfg(feature = "collect")]
+mod attach;
 mod cli;
 #[cfg(feature = "collect")]
 mod collectors;
@@ -77,15 +79,6 @@ fn monotonic_ns() -> u64 {
     // SAFETY: `ts` is a valid, writable timespec.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
-}
-
-/// The process the user picks from a list of those memlive may watch (all
-/// of them as root), or None if they leave.
-#[cfg(feature = "collect")]
-fn pick_process() -> Result<Option<u32>> {
-    // SAFETY: geteuid has no preconditions.
-    let uid = unsafe { libc::geteuid() };
-    mlv_tui::picker::pick(uid)
 }
 
 /// Runs the command, and prints its error as Rust prints one returned by
@@ -154,16 +147,16 @@ fn run_command(cli: Cli) -> Result<Ending> {
     }
     let done = match cli.command {
         #[cfg(feature = "collect")]
-        Command::Attach { pid, poll, session, site_rule: _ } => {
+        Command::Attach { process, poll, session, site_rule: _ } => {
             poll.config()?;
-            let Some(pid) = pid.map_or_else(pick_process, |pid| Ok(Some(pid)))? else { return Ok(Ending::Done) };
+            let Some(pid) = attach::process(process)? else { return Ok(Ending::Done) };
             let info = target::inspect(pid)?;
             watch(pid, &poll, &session, summary(&info, false), None)
         }
         #[cfg(feature = "collect")]
         Command::Top { poll, session, site_rule: _ } => {
             poll.config()?;
-            let Some(pid) = pick_process()? else { return Ok(Ending::Done) };
+            let Some(pid) = attach::process(None)? else { return Ok(Ending::Done) };
             let info = target::inspect(pid)?;
             watch(pid, &poll, &session, summary(&info, false), None)
         }

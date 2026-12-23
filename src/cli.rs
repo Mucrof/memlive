@@ -12,6 +12,8 @@ use mlv_tui::app::Tab;
 use mlv_tui::palette::ColorMode;
 use mlv_tui::share::cast::SIZES;
 
+#[cfg(feature = "collect")]
+use crate::attach::Given;
 use crate::monotonic_ns;
 use crate::rewind::invoking_user;
 
@@ -83,11 +85,17 @@ pub(super) enum Command {
 Examples:
   memlive attach 1234                     show the mappings and pages of process 1234
   sudo memlive attach 1234                show its allocations too
+  memlive attach firefox                  watch the process with this name
   memlive attach --record s.mlvr 1234     save the session in a recording")]
     Attach {
-        /// The process to watch. Without it, memlive shows a list to pick from,
-        /// like `top`.
-        pid: Option<u32>,
+        /// The process to watch: its ID, or the name of its program. Without it,
+        /// memlive shows a list to pick from, like `top`.
+        ///
+        /// If no program has the name, memlive looks for it in the command lines,
+        /// for example for server.py. If several processes match, memlive shows
+        /// them in a list to pick from.
+        #[arg(value_name = "PID|NAME")]
+        process: Option<Given>,
         #[command(flatten)]
         poll: PollArgs,
         #[command(flatten)]
@@ -1222,7 +1230,7 @@ mod tests {
         let args = ["record", "-o", "x.mlvr", "--log", "l", "--", "true"];
         assert!(matches!(parsed(&args), Ok(Command::Record { log: Some(_), .. })));
         let args = ["attach", "--record", "s.mlvr", "-f", "--log", "l", "1234"];
-        assert!(matches!(parsed(&args), Ok(Command::Attach { pid: Some(1234), .. })));
+        assert!(matches!(parsed(&args), Ok(Command::Attach { process: Some(Given::Id(1234)), .. })));
         let args = ["attach", "--rewind-limit", "1G", "1234"];
         assert!(matches!(
             parsed(&args),

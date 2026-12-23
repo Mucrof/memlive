@@ -100,6 +100,7 @@ cannot trace the allocator of a program, it says so. The
 memlive demo                 # learn memlive step by step, with example programs
 memlive run -- cmd args      # start a program and watch it from the beginning
 memlive attach PID           # watch one of your running processes
+memlive attach firefox       # the same, by the name of the program
 memlive top                  # pick a process from a list
 sudo memlive attach PID      # watch a process with all its allocations
 memlive core FILE            # look at a core file after a crash
