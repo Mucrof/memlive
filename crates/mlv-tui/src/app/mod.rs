@@ -70,6 +70,7 @@ pub use grid::{
 };
 pub use hex::{HEX_ROW_BYTES, HexSource, HexState, hex_top_limit, read_resident};
 pub use jobs::{BiographyNews, BiographyState, BiographyView, FindingsKind, FindingsState, FindingsView, Found};
+pub use keepers::KeptThen;
 pub use keys::BIG_STEP;
 pub use screen::TakenScreen;
 pub use tabs::{EventsTab, HelpTab, InspectorView, MallocTab, MappingsTab, SitesTab, SortKey, ThreadsTab};
@@ -339,6 +340,8 @@ pub struct App {
     /// time)`, for the Sites tab's leaked column; a block counts as long as
     /// it lives.
     pub leaks: Option<(u64, Vec<(u64, u64)>)>,
+    /// What kept the other blocks alive then.
+    pub kept: Option<KeptThen>,
     /// What a leak scan asks of the present, which goes by the blocks of the
     /// moment it stopped the program at.
     heap_asks: HeapAsks,
@@ -556,6 +559,7 @@ impl App {
             symbols: None,
             findings: None,
             leaks: None,
+            kept: None,
             heap_asks: HeapAsks::default(),
             judging: None,
             judged: None,

@@ -1,6 +1,7 @@
 //! What keeps the program's memory alive: the list of its variables by name, the
 //! stacks of its threads, and the blocks that leaked, those that keep the most
-//! first (see `app::keepers`).
+//! first (see `app::keepers`); and in the inspector the way from one of them to a
+//! block.
 
 use mlv_core::leaks::Held;
 use mlv_core::leaks::keepers::{Keeper, Kept};
@@ -13,10 +14,11 @@ use ratatui::text::{Line, Span};
 
 use crate::app::keepers::{KeptRow, row};
 use crate::app::{App, FindingsView, NOT_IN_THE_CORE_FILE, not_searched};
-use crate::heapview::is_traced;
+use crate::heapview::{CellBlock, is_traced, site_text, untraced};
 use crate::lists::List;
+use crate::ui::inspector::kv;
 use crate::ui::table::{Column, ListRow, Listing, Rest, draw_listing_with, rows_shown};
-use crate::ui::{count_text, dim, draw_lines, fit, message, thread_label};
+use crate::ui::{clip, count_text, dim, draw_lines, fit, message, thread_label};
 
 /// Columns of a count of blocks.
 const BLOCKS: u16 = 8;
@@ -202,4 +204,54 @@ pub(super) fn draw(f: &mut Frame, area: Rect, app: &App, view: &FindingsView, r:
     let selected = Some(view.selected.saturating_sub(first));
     let listing = Listing { title, list: Some(List::Findings), columns, rows, selected };
     draw_listing_with(f, area, app, listing, Rest { notes, from: Some(first), more });
+}
+
+/// For the inspector: what keeps block `b` alive, by the latest leak scan, and the
+/// blocks on the shortest way there, each of which points into the next. In the
+/// middle of a long way, only their number is told, so that `most` have a row.
+pub(super) fn way_lines(app: &App, b: &CellBlock, width: usize, most: usize) -> Vec<Line<'static>> {
+    let Some(scan) = app.scan_of(b.addr, b.born_ns).filter(|_| b.pool.is_none()) else { return Vec::new() };
+    let when = match app.core {
+        Some(_) => String::new(),
+        None => format!(" at +{:.1}s", app.timeline.rel(scan.at_ns)),
+    };
+    let by = scan.keepers.of(b.addr);
+    let Some(way) = scan.keepers.chain(b.addr) else {
+        let leaked = by.is_some_and(|by| by.is_empty());
+        return leaked.then(|| kv("held by", format!("nothing{when}: it leaked"))).into_iter().collect();
+    };
+    let Some(kept) = scan.keepers.kept.get(way.keeper) else { return Vec::new() };
+    let mut who = name(app, &kept.keeper);
+    if let (Keeper::Variable { start, .. }, Some(at)) = (&kept.keeper, way.at)
+        && at > *start
+    {
+        who.push_str(&format!("+{:#x}", at - start));
+    }
+    if let Some(others) = by.map(|by| by.len().saturating_sub(1)).filter(|&others| others > 0) {
+        who.push_str(&format!(" and {others} more"));
+    }
+    let heap = app.live().heap();
+    let row = |&at: &u64| {
+        let what = match heap.at(at).filter(|(start, al)| *start == at && al.born_ns <= scan.at_ns) {
+            Some((_, al)) if untraced(al.stack) => format!("{} at {at:#x}", format_size_short(al.size)),
+            Some((_, al)) => format!("{} {}", format_size_short(al.size), site_text(heap, al.stack)),
+            None => format!("{at:#x}, freed since"),
+        };
+        kv("", clip(&format!("→ {what}"), width.saturating_sub(8)))
+    };
+    let between = way.blocks.split_last().map_or(&[][..], |(_, before)| before);
+    let mut lines = vec![kv("held by", format!("{who}{when}"))];
+    match between.len().checked_sub(most) {
+        None | Some(0) => lines.extend(between.iter().map(row)),
+        Some(_) => {
+            let ends = most / 2;
+            lines.extend(between[..ends].iter().map(row));
+            lines.push(kv("", format!("→ … {}", counted((between.len() - 2 * ends) as u64, "more block"))));
+            lines.extend(between[between.len() - ends..].iter().map(row));
+        }
+    }
+    if !between.is_empty() {
+        lines.push(kv("", "→ this block"));
+    }
+    lines
 }

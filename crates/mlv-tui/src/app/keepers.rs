@@ -1,11 +1,15 @@
 //! What keeps the program's memory alive, as the latest leak scan found it: the
-//! list that `R` opens (see `ui::keepers`), and what the keys do there.
+//! list that `R` opens (see `ui::keepers`), what the keys do there, and the way
+//! from a variable to a block.
 //!
 //! The list has the blocks that leaked as one of its rows, where their bytes
 //! put them. A program whose memory grows either lost it or still holds it, and
 //! the first rows tell which. Enter on that row lists the blocks (see
 //! `ui::findings`), and Esc leads back.
 
+use std::sync::Arc;
+
+use mlv_core::heap::Allocation;
 use mlv_core::leaks::keepers::{Keeper, Keepers, Kept};
 use mlv_core::pointers::Reachability;
 
@@ -110,6 +114,14 @@ impl App {
         true
     }
 
+    /// What the latest leak scan found, if it saw the block at `addr` that was
+    /// allocated at `born_ns`: since then, that one can have been freed, and another
+    /// one be there.
+    pub(crate) fn scan_of(&self, addr: u64, born_ns: u64) -> Option<&KeptThen> {
+        let same = |(start, al): (u64, &Allocation)| start == addr && al.born_ns == born_ns;
+        self.kept.as_ref().filter(|scan| born_ns <= scan.at_ns && self.live().heap().at(addr).is_some_and(same))
+    }
+
     fn go_to_thread(&mut self, tid: u32) {
         let row = match &self.core {
             Some(core) => core.threads.iter().position(|t| t.tid == tid),
@@ -141,4 +153,12 @@ impl App {
             self.findings = None;
         }
     }
+}
+
+/// What the latest leak scan found, for the views beside its list.
+#[derive(Clone, Debug)]
+pub struct KeptThen {
+    /// When the program stood still for it, by its own clock.
+    pub at_ns: u64,
+    pub keepers: Arc<Keepers>,
 }

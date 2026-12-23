@@ -16,7 +16,7 @@ use mlv_core::walk::{DOES_NOT_FIT, WalkBound};
 use mlv_core::{Body, Event};
 use mlv_format::biography::{self, Biography};
 
-use crate::app::keepers;
+use crate::app::keepers::{self, KeptThen};
 use crate::app::playback::tell;
 use crate::app::{App, HEX_ROW_BYTES, Tab};
 use crate::heapview::untraced_program;
@@ -371,6 +371,7 @@ impl App {
             let blocks =
                 r.unreachable.iter().filter_map(|&(a, _)| heap.at(a).map(|(at, al)| (at, al.born_ns))).collect();
             self.leaks = Some((self.live.last_ts_ns(), blocks));
+            self.kept = Some(KeptThen { at_ns: r.at_ns, keepers: r.keepers.clone() });
         }
         view.state = match result {
             Ok(found) => FindingsState::Done(found),

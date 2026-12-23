@@ -1,5 +1,5 @@
 //! What keeps the program's memory alive, as the interface shows it: the list that
-//! `R` opens, and where its rows lead.
+//! `R` opens, where its rows lead, and the way to a block in the inspector.
 //!
 //! The program is a small shop. Its variable `sessions` has a table of 20 nodes,
 //! each with a session, and `latest` points to one of those. A buffer of a request
@@ -311,6 +311,41 @@ fn enter_goes_to_what_a_row_stands_for() {
     assert_eq!((app.tab, app.threads.selected, app.status()), (Tab::Threads, 1, Some(said)));
     press(&mut app, "5⎋");
     assert!(app.findings.is_none());
+}
+
+/// The inspector tells what keeps a block, and the blocks on the way there. That
+/// says nothing of another block that has its place since.
+#[test]
+fn the_inspector_has_the_way_to_a_block() {
+    let mut app = shop();
+    scanned(&mut app, 120, 50);
+    let of = |app: &mut App, block: u64| -> Vec<String> {
+        app.jump_to(block);
+        app.grid.fit = false;
+        app.grid.bytes_per_cell = 16;
+        app.jump_to(block);
+        let screen = render(app, 120, 50);
+        let inspector = screen.lines().filter_map(|row| row.rsplit('│').nth(1));
+        let rows: Vec<String> = inspector.map(|row| row.trim().to_string()).collect();
+        let from = rows.iter().position(|row| row.starts_with("held by"));
+        from.map_or(Vec::new(), |from| {
+            let arrows = rows[from + 1..].iter().take_while(|row| row.starts_with('→'));
+            rows[from..from + 1].iter().chain(arrows).cloned().collect()
+        })
+    };
+    let expected = ["held by sessions+0x8 at +9.0s", "→ 4K grow_table", "→ 48B add_session", "→ this block"];
+    assert_eq!(of(&mut app, session(3)), expected);
+    assert_eq!(of(&mut app, session(7)), ["held by latest and 1 more at +9.0s"]);
+    assert_eq!(of(&mut app, lost(1)), ["held by nothing at +9.0s: it leaked"]);
+
+    // A block on the way was freed, and another one has its place.
+    let free =
+        |addr| Event { ts_ns: 12 * S, tid: 1, src: Source::Agent, body: Body::Free { addr, size: None, stack: 0 } };
+    app.ingest(Message::Events(vec![free(node(3)), alloc(12 * S, node(3), 40, 5), free(session(4))]));
+    app.ingest(Message::Events(vec![alloc(12 * S, session(4), 2048, 3)]));
+    let changed = format!("→ {:#x}, freed since", node(3));
+    assert_eq!(of(&mut app, session(3))[2], changed);
+    assert!(of(&mut app, session(4)).is_empty());
 }
 
 #[test]
