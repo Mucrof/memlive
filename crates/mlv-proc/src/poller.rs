@@ -956,6 +956,8 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
         read_children(pid, &read, st, &mut events, ev);
     }
 
+    // None once the program lets go of its memory as it ends: the model keeps
+    // the counters read last.
     let status = target::read_memory_status(pid).ok();
     if let Some(status) = &status
         && status.counters != st.counters

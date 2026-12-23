@@ -185,9 +185,16 @@ pub fn read_status(pid: u32) -> Result<Status> {
 /// The status of process `pid` for its memory counters: through the thread
 /// [`memory_thread`] chooses once the main thread's status has none (see
 /// there). Its name and state are then that thread's.
+///
+/// An error once no thread's has any. The process is ending then: it lets go of
+/// its memory first, and can still be found for a moment. Read as zeros, the
+/// counters would tell of a program that uses no memory.
 pub fn read_memory_status(pid: u32) -> Result<Status> {
-    let text = read_memory_file(pid, "status", read_text, |s| s.contains("\nVmRSS:"))
-        .map_err(|e| explain(pid, "status", e))?;
+    let counted = |status: &str| status.contains("\nVmRSS:");
+    let text = read_memory_file(pid, "status", read_text, counted).map_err(|e| explain(pid, "status", e))?;
+    if !counted(&text) {
+        bail!("process {pid} is ending and has let go of its memory");
+    }
     Ok(parse_status(&text))
 }
 
@@ -1006,6 +1013,23 @@ pub(crate) mod tests {
         crate::pagemap::PageScanner::open(pid).unwrap().scan(stack.start, stack.end, 0, &mut runs).unwrap();
         let present = |r: &&mlv_core::pages::PageRun| r.flags.has(mlv_core::pages::PageFlags::PRESENT);
         assert!(runs.iter().any(|r| present(&r)), "the stack has pages in RAM: {runs:?}");
+    }
+
+    /// A process lets go of its memory as it ends, a moment before anything says
+    /// that it has: its status then has no counters. Read as zeros, they would be
+    /// the last that is known of its memory.
+    #[test]
+    fn a_process_that_ended_has_no_memory_counters() {
+        let mut child = std::process::Command::new("true").spawn().expect("starting true");
+        let pid = child.id();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while read_status(pid).expect("its status").state != 'Z' {
+            assert!(std::time::Instant::now() < deadline, "it did not end");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(read_status(pid).unwrap().counters.rss, 0);
+        assert!(read_memory_status(pid).is_err(), "counters of memory that is gone");
+        child.wait().unwrap();
     }
 
     /// A pin says when its process ends and when its pid is free again,
