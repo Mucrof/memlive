@@ -127,7 +127,7 @@ root, how to start a program there, and how to use podman, docker and kubectl.
 | | Without root | As root (`sudo`) |
 |---|---|---|
 | Mappings and threads | with `run`: the program's own calls, with call stacks; everything else is read from `/proc` 10 times a second | every change, with its call stack (eBPF) |
-| Allocations | only with `run` (about 0.2 µs per call) | also with `attach`: about 0.2 µs per call with the agent, or about 6 µs with uprobes if the agent does not work |
+| Allocations | only with `run` (0.2 to 0.3 µs per call) | also with `attach`: 0.2 to 0.3 µs per call with the agent, or about 6 µs with uprobes if the agent does not work |
 | Which pages are in RAM | yes | yes, and how many mappings share each page |
 | Hex view, search, heap walk, pointers | programs that memlive started¹ | any process |
 | Recent writes / recent accesses | yes / no | yes / yes |

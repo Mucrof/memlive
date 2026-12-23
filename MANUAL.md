@@ -361,7 +361,8 @@ From top to bottom:
   the call stacks that allocated them. The legend explains every color on the
   screen. Press `e` to open the full inspector with whole call stacks.
 - **The timeline** shows the memory in RAM, the live heap and the events per
-  second over the whole session, together with the marks.
+  second over the whole session, together with the marks. If the computer sleeps,
+  the timeline has no gap for that time, because memlive's clock stands still too.
 - **The last line** shows the main keys of the current tab.
 
 The Help tab (`?`) starts with information about this session: where the data
@@ -760,9 +761,11 @@ About the leak scan:
 - **What it can miss.** A number that looks like an address can hide a leak. The other
   way round, memlive reports a block as leaked if the program only keeps its address
   in a different form (for example as a distance, or with extra bits), or only in the
-  kernel (as with `epoll`). If the program uses another allocator than glibc's, the
-  records of that allocator can point to blocks that leaked. jemalloc hides most small
-  leaks this way.
+  kernel (as with `epoll`). The same goes for an address that the program only keeps in a
+  packed structure, where it isn't aligned to 8 bytes, for one in memory that the program
+  protects from reading, and for one that points just past the end of the block. If the
+  program uses another allocator than glibc's, the records of that allocator can point to
+  blocks that leaked. jemalloc hides most small leaks this way.
 - **The recording contains the result.** `view` and `replay` print the same report
   when they end, and the Sites tab shows the leaked bytes of each site after the
   program has ended.
@@ -867,7 +870,7 @@ only sees its name, and says that the program has probably executed another one.
 |---|---|---|
 | Mappings and threads | with `run`: the program's own calls, with call stacks, recorded by the agent; everything else is read from `/proc` 10 times a second | every change, exactly, with its call stack (eBPF, about 1 µs per call) |
 | Which pages are in RAM, and copy-on-write | yes (pagemap) | yes, and how many mappings share each page |
-| Allocations | with `run`: the agent (about 0.2 µs per call, with the call stack) | also with `attach`: the agent, loaded into the program, or eBPF uprobes (about 6 µs per call) if the agent doesn't work |
+| Allocations | with `run`: the agent (0.2 to 0.3 µs per call, with the call stack) | also with `attach`: the agent, loaded into the program, or eBPF uprobes (about 6 µs per call) if the agent doesn't work |
 | Heap walk, pointer scans | programs that memlive started (all your processes if `ptrace_scope` is 0) | any process |
 | Recent writes / recent accesses | yes / no | yes / yes |
 
@@ -890,12 +893,18 @@ load the agent through an open file that they inherit.
 
 **Programs that start other programs.** memlive gives its agent only to programs that it
 records. These are the program that you start, a program that takes its place (`exec`), and with
-`-f` its child processes. If such a program couldn't use the agent, because it uses musl for
-example, or an older glibc in a container, it runs without the agent. AppArmor, which many
-systems use, lets some programs (`tcpdump` for example) open only certain files. These programs
-load a copy of the agent that memlive keeps in memory. If a program prints
-`object ... from LD_PRELOAD cannot be preloaded`, it could not open the agent. Then the program
-runs normally, but memlive doesn't see its allocations.
+`-f` its child processes. If a program couldn't use the agent, because it uses musl for example,
+or brings an older glibc, it runs without the agent. AppArmor, which many systems use, lets some
+programs (`tcpdump` for example) open only certain files. These programs load a copy of the agent
+that memlive keeps in memory.
+
+A program with the agent can see two differences. Its environment has memlive's variables:
+`LD_PRELOAD`, `MEMLIVE_AGENT` and an option in `ASAN_OPTIONS`. And it has one more open file, which
+is the memory that the agent writes into. A few programs check for that: `lvm` prints
+`File descriptor 1023 ... leaked`. Other programs get neither of the two.
+
+If a program prints `object ... from LD_PRELOAD cannot be preloaded`, it could not open the agent.
+Then the program runs normally, but memlive doesn't see its allocations.
 
 **The memory of the agent.** The agent writes its records into memory that it shares with
 memlive. The program has this memory too, so its RSS is a little larger than without memlive:
@@ -903,7 +912,8 @@ by up to 1 MiB for each of the first 128 threads that allocate, and by up to 64 
 other thread. If the program has little memory left, because of a limit (`ulimit -v`, or the
 limit of a container) or because the machine is full, memlive makes these buffers smaller.
 All of them together then take at most 40% of what is left. The program uses the addresses of
-the buffers again when you attach to it another time.
+the buffers again when you attach to it another time. A program that locks all of its memory with
+`mlockall` can need a higher limit for that (`ulimit -l`), because the kernel counts about 6 MB more.
 
 **When you attach as root**, memlive loads the agent into the running program. On our busy
 C++ test program, this costs about 0.21 µs per call. If the program executes another
@@ -937,6 +947,11 @@ some calls fail with `EINTR` instead, as they do after Ctrl-Z and `fg`, too.
 
 The header shows what each call costs at the moment. The agent measures one call in 64, so
 the number appears after a while.
+
+A program that does little else than allocate can pay more. memlive reads about 3.5 million calls
+per second. A program that makes more than that waits for memlive, and then each call takes
+about 0.3 µs, or 0.45 µs in a Python program. With `--on-full drop`, the program doesn't wait,
+and memlive counts the calls that it missed.
 
 ### Call stacks
 
@@ -1028,6 +1043,9 @@ depends on the allocator of the program:
 | Statically linked programs | only as root | With uprobes, because a static program cannot load the agent. |
 | A stripped program with a Rust allocator crate | no | Without its symbol table, memlive cannot find the functions to trace. It only recognizes the allocator by its messages, and says that it is not traced. |
 | A Rust allocator that never calls malloc or other C functions (for example a bump allocator) | no | There is nothing that memlive can hook into. |
+| Python | only large objects | Python keeps objects of up to 512 bytes in memory that it manages itself, and asks malloc for larger ones. If you set `PYTHONMALLOC=malloc`, it asks malloc for every object (see [Python programs](#python-programs)). |
+| Go | no | Go manages its memory itself. memlive tells you that it doesn't trace the allocations. |
+| Java, JavaScript | no | The runtime keeps the objects in memory that it manages itself. You only see what the runtime asks malloc for. |
 
 We test memlive with programs that use glibc, jemalloc, mimalloc and tcmalloc, and with Rust
 programs that use the mimalloc and jemalloc crates. For each allocation site, memlive's numbers
@@ -1037,6 +1055,25 @@ match the ones that the programs count themselves.
 dynamic or static). Without it, you don't see the blocks from before memlive attached, the bloat
 and fragmentation in the Stats tab, or the Malloc tab. If you start the program with `run`, you
 still see every block, because memlive traces it from the first allocation.
+
+### Python programs
+
+The allocation sites of a Python program are functions of the interpreter, such as
+`_PyEval_EvalFrameDefault`. Python 3.12 and later can also tell memlive the names of the Python
+functions. Start the program like this:
+
+```
+PYTHONMALLOC=malloc PYTHONPERFSUPPORT=1 memlive run \
+    --site-skip Py --site-skip _Py --site-skip python3 -- python3 program.py
+```
+
+`PYTHONMALLOC=malloc` has Python ask malloc for every object, and `PYTHONPERFSUPPORT=1` gives the
+names. The `--site-skip` options leave out the functions of the interpreter. The sites are then
+called `py::load_rows`, for example. Both settings slow the program down.
+
+The names only appear without `sudo`. memlive reads them while the program runs. If the program
+ends within a second, some of its functions can show up as addresses, such as `0x72aa47c85b0a`.
+
 ## Recording, replay and export
 
 ### The rewind buffer
