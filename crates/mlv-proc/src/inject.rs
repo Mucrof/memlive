@@ -2190,6 +2190,7 @@ mod tests {
     /// under a user-mode emulator (`qemu-aarch64`), which cannot trace.
     #[test]
     fn the_parking_stub_keeps_the_result_blocks_and_puts_the_state_back() {
+        use std::os::unix::fs::FileExt;
         use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
         static TID: AtomicI32 = AtomicI32::new(0);
         // What the landing function found.
@@ -2332,8 +2333,11 @@ mod tests {
         assert_eq!(ARG.load(Ordering::Relaxed), 7, "the argument register");
         assert_eq!([LOW.load(Ordering::Relaxed), HIGH.load(Ordering::Relaxed)], pattern, "vector register 1");
         assert_eq!(MASK.load(Ordering::Relaxed), mask, "the signal mask");
-        let maps = std::fs::read_to_string("/proc/self/maps").expect("our maps");
-        assert!(!maps.lines().any(|l| l.starts_with(&format!("{page:x}-"))), "the stub's page is still mapped");
+        // The tests share one process, so another one may have got memory at
+        // the page's address since: what is there is compared.
+        let mut there = vec![0; page::SLOT];
+        let read = std::fs::File::open("/proc/self/mem").expect("our memory").read_exact_at(&mut there, page as u64);
+        assert!(read.is_err() || there != image[..page::SLOT], "the stub's page is still mapped");
     }
 
     /// Registers that start `landing` with `arg`, the stack at `sp`.
