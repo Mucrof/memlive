@@ -50,6 +50,7 @@ pub mod messages;
 pub mod paint;
 pub mod palette;
 pub mod picker;
+pub mod ram_list;
 pub mod sessions;
 pub mod share;
 pub(crate) mod spots;

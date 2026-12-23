@@ -469,7 +469,7 @@ fn still_live(t: &Tally, known: Known) -> String {
 /// Why memlive does not know every block that the program had before tracing
 /// started, as words that follow a colon; `None` if it knows them all: tracing
 /// started with the program, or a walk of the whole heap found them.
-fn unknown_from_before(model: &Model) -> Option<String> {
+pub(crate) fn unknown_from_before(model: &Model) -> Option<String> {
     let heap = model.heap();
     if heap.all_known() {
         return None;
