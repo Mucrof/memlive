@@ -23,6 +23,7 @@ pub mod model;
 pub mod pages;
 pub mod pointers;
 mod pools;
+pub mod ram;
 pub mod reconcile;
 pub mod search;
 pub mod sequencer;

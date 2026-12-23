@@ -5,13 +5,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use mlv_core::Model;
 use mlv_core::arena::ArenaId;
 use mlv_core::chunks::ArenaUse;
 use mlv_core::heap::{
     Allocation, FastMap, Heap, HeapError, HeapErrorKind, HeldBy, Lifetimes, StackId, holding_thread, stackless,
 };
 use mlv_core::walk::MallocReport;
-use mlv_core::{Model, Vma};
 
 use crate::history::Trend;
 use mlv_core::site::SiteRule;
@@ -44,14 +44,9 @@ pub fn site_name(heap: &Heap, stack: StackId) -> String {
 
 pub use mlv_core::heap::untraced;
 
-/// The program that the process runs, and since when, if memlive does not trace
-/// its allocations: one that it executed, and that the agent is not in. The
-/// figures of the heap are then those of the program before. With eBPF, tracing
-/// starts anew at the very time of an exec.
+/// See [`Model::untraced_program`].
 pub fn untraced_program(model: &Model) -> Option<&(u64, Arc<str>)> {
-    let (since, execs) = (model.heap().since_ns?, model.execs());
-    let by_ebpf = execs.iter().any(|(at, _)| *at == since);
-    execs.last().filter(|(at, _)| *at > since && !by_ebpf && !model.vmas().any(Vma::is_the_agents))
+    model.untraced_program()
 }
 
 /// Whether memlive traces the allocations of the program that the process runs.
@@ -987,7 +982,7 @@ pub fn sites_lines_with(
 mod tests {
     use super::*;
     use mlv_core::pages::PAGE_SIZE;
-    use mlv_core::{Body, Event, Source};
+    use mlv_core::{Body, Event, Source, Vma};
 
     fn traced(events: Vec<(u32, Body)>) -> Model {
         let mut m = Model::default();

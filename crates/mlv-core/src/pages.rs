@@ -706,6 +706,68 @@ impl Residency {
         part(start, whole_start) + self.counts(whole_start, last_page).resident() * PAGE_SIZE + part(last_page, end)
     }
 
+    /// Which of the 64 pages from `start` on use RAM of their own, a bit each,
+    /// the lowest for the page at `start`: present, and not the zero page.
+    /// `start` is a multiple of 64 pages.
+    pub fn in_ram(&self, start: u64) -> u64 {
+        debug_assert!(start.is_multiple_of(64 * PAGE_SIZE));
+        let Some(chunk) = self.chunks.get(&chunk_of(start)) else { return 0 };
+        match chunk.counts.resident() {
+            0 => 0,
+            n if n == CHUNK_PAGES as u64 => u64::MAX,
+            _ => {
+                let first = page_in_chunk(start);
+                let uses = |f: u8| f & (PageFlags::PRESENT | PageFlags::ZERO) == PageFlags::PRESENT;
+                let flags = chunk.flags[first..first + 64].iter().enumerate();
+                flags.fold(0, |pages, (i, &f)| pages | u64::from(uses(f)) << i)
+            }
+        }
+    }
+
+    /// Where pages that use RAM may come next in `[start, end)`: none lies
+    /// before the address given, and none in the range if there is no address.
+    /// Passes over what is empty 2 MiB at a time.
+    pub fn next_in_ram(&self, start: u64, end: u64) -> Option<u64> {
+        if start >= end {
+            return None;
+        }
+        let mut chunks = self.chunks.range(chunk_of(start)..=chunk_of(end - 1));
+        chunks.find(|(_, chunk)| chunk.counts.resident() > 0).map(|(&k, _)| start.max(k * CHUNK_BYTES))
+    }
+
+    /// The first guard page in `[start, end)`.
+    pub fn next_guard(&self, start: u64, end: u64) -> Option<u64> {
+        if start >= end {
+            return None;
+        }
+        let chunks = self.chunks.range(chunk_of(start)..=chunk_of(end - 1)).filter(|(_, c)| c.counts.guard > 0);
+        let mut guards = chunks.flat_map(|(&k, c)| {
+            let pages = pages_in_chunk(k, start, end).filter(|&i| PageFlags(c.flags[i]).has(PageFlags::GUARD));
+            pages.map(move |i| k * CHUNK_BYTES + i as u64 * PAGE_SIZE)
+        });
+        guards.next().map(|page| page.max(start))
+    }
+
+    /// Where the guard pages that begin at `start` end, `end` at the latest.
+    pub fn guards_end(&self, start: u64, end: u64) -> u64 {
+        let mut at = start;
+        while at < end {
+            let k = chunk_of(at);
+            let Some(chunk) = self.chunks.get(&k) else { break };
+            let mut pages = pages_in_chunk(k, at, end);
+            if let Some(i) = pages.find(|&i| !PageFlags(chunk.flags[i]).has(PageFlags::GUARD)) {
+                return (k * CHUNK_BYTES + i as u64 * PAGE_SIZE).max(at);
+            }
+            at = chunk_end(k, end);
+        }
+        at
+    }
+
+    /// How many bytes of `[start, end)` lie in pages that a scan has read.
+    pub fn read_in(&self, start: u64, end: u64) -> u64 {
+        self.known.covered(start, end)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.known.is_empty()
     }
@@ -960,6 +1022,54 @@ mod tests {
     fn zero_pages_are_present_but_not_resident() {
         let c = PageCounts { present: 10, zero: 4, ..Default::default() };
         assert_eq!(c.resident(), 6);
+    }
+
+    /// Questions about many pages at once get the answers that the pages give one
+    /// by one. Some chunks have no page in RAM, some have all, and some addresses
+    /// were never scanned.
+    #[test]
+    fn answers_about_many_pages_agree_with_each_page() {
+        const PAGES: u64 = 4 * CHUNK_PAGES as u64;
+        let base = 0x7f00_0000_0000;
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let kinds = [0, PageFlags::PRESENT, PageFlags::PRESENT | PageFlags::ZERO, PageFlags::SWAPPED, PageFlags::GUARD];
+        for _ in 0..40 {
+            let mut r = Residency::default();
+            for _ in 0..rnd(12) {
+                let start = rnd(PAGES);
+                let end = (start + 1 + rnd(2 * CHUNK_PAGES as u64)).min(PAGES);
+                let flags = PageFlags(kinds[rnd(kinds.len() as u64) as usize]);
+                let (start, end) = (base + start * P, base + end * P);
+                r.apply_scan(start, end, &[PageRun { start, end, flags }]);
+            }
+            let has = |addr: u64, bit: u8| r.page(addr).is_some_and(|f| f.has(bit));
+            let in_ram = |addr: u64| has(addr, PageFlags::PRESENT) && !has(addr, PageFlags::ZERO);
+            let guard = |addr: u64| has(addr, PageFlags::GUARD);
+            for group in (0..PAGES).step_by(64) {
+                let start = base + group * P;
+                let bits = (0..64).map(|i| u64::from(in_ram(start + i * P)) << i).sum::<u64>();
+                assert_eq!(r.in_ram(start), bits, "{start:#x}");
+            }
+            for _ in 0..200 {
+                let start = rnd(PAGES);
+                let (start, end) = (base + start * P, base + (start + rnd(PAGES + 1 - start)) * P);
+                let pages = || (start..end).step_by(P as usize);
+                assert_eq!(r.next_guard(start, end), pages().find(|&a| guard(a)), "{start:#x}-{end:#x}");
+                assert_eq!(r.guards_end(start, end), pages().find(|&a| !guard(a)).unwrap_or(end));
+                assert_eq!(r.read_in(start, end), pages().filter(|&a| r.page(a).is_some()).count() as u64 * P);
+                // It names a chunk, not a page.
+                let first = pages().find(|&a| in_ram(a));
+                let next = r.next_in_ram(start, end);
+                assert!(next.is_some() || first.is_none(), "{start:#x}-{end:#x}");
+                assert!(next.is_none_or(|n| start <= n && n < end && first.is_none_or(|first| n <= first)));
+            }
+        }
     }
 
     #[test]

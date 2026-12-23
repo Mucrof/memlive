@@ -43,7 +43,7 @@ pub const MIN_CHUNK: u64 = 32;
 pub const ALIGNMENT: u64 = 16;
 /// The smallest block that glibc maps on its own, unless the program sets
 /// another limit (`M_MMAP_THRESHOLD`).
-const MAPPED_FROM: u64 = 128 << 10;
+pub(crate) const MAPPED_FROM: u64 = 128 << 10;
 /// The most mappings that [`Model::overhead_and_free`] looks at one by one.
 const MANY_MAPPINGS: usize = 64;
 
@@ -161,7 +161,7 @@ impl Model {
             if used.blocks > 0 {
                 shared |= from / PAGE_SIZE == end.saturating_sub(1) / PAGE_SIZE;
             } else if chunks {
-                end = self.first_given_out(vma, addr).map_or(end, |block| block - WORD);
+                end = self.first_given_out(vma.start, vma.end, addr).map_or(end, |block| block - WORD);
             }
             used.gap(end, from, chunks);
             used.blocks += 1;
@@ -169,7 +169,7 @@ impl Model {
             end = end.max(to).min(vma.end);
         }
         if used.blocks == 0 && chunks {
-            end = self.first_given_out(vma, vma.end).map_or(end, |block| block - WORD);
+            end = self.first_given_out(vma.start, vma.end, vma.end).map_or(end, |block| block - WORD);
         }
         used.gap(end, vma.end, chunks);
         if chunks && !shared && used.blocks > 0 {
@@ -199,16 +199,16 @@ impl Model {
         used
     }
 
-    /// The first block that malloc gave out in `vma`. What lies before it is the
-    /// state of the arena, not free memory. `first_live` is the first live
-    /// block, or the mapping's end; a block freed since may have come before it.
-    /// `None` when no block is known, when nothing comes before the first, or
-    /// when tracing has not seen all that malloc did there.
-    fn first_given_out(&self, vma: &Vma, first_live: u64) -> Option<u64> {
+    /// The first block that malloc gave out in `[start, end)`, memory of an
+    /// arena. What lies before it is the state of the arena, not free memory.
+    /// `first_live` is the first live block, or `end`; a block freed since may
+    /// have come before it. `None` when no block is known, when nothing comes
+    /// before the first, or when tracing has not seen all that malloc did there.
+    pub(crate) fn first_given_out(&self, start: u64, end: u64, first_live: u64) -> Option<u64> {
         let heap = self.heap();
-        let first = heap.first_known_free(vma.start, first_live).unwrap_or(first_live);
-        let after_records = first < vma.end && first >= vma.start + CHUNK_HEADER;
-        (after_records && heap.is_fresh(vma.start, first - WORD)).then_some(first)
+        let first = heap.first_known_free(start, first_live).unwrap_or(first_live);
+        let after_records = first < end && first >= start + CHUNK_HEADER;
+        (after_records && heap.is_fresh(start, first - WORD)).then_some(first)
     }
 
     /// How much of `[start, end)` malloc takes besides the bytes of live
@@ -236,7 +236,7 @@ impl Model {
             let arena = matches!(arenas.of(v), Some(ArenaId::Main | ArenaId::At(_)));
             let (more, left) = if arena && heap.is_fresh(from, to) {
                 let first_live = heap.overlapping(v.start, v.end).next().map_or(v.end, |(addr, _)| addr);
-                let records_end = self.first_given_out(v, first_live).unwrap_or(v.start);
+                let records_end = self.first_given_out(v.start, v.end, first_live).unwrap_or(v.start);
                 let records = records_end.min(to).saturating_sub(from);
                 let s = heap.summary(from, to);
                 let left = (to - from).saturating_sub(records + s.taken);
