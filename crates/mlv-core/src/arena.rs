@@ -21,6 +21,9 @@ use crate::vma::{Vma, VmaKind};
 /// Size and alignment of glibc's per-thread arena regions on 64-bit systems.
 pub const ARENA_SIZE: u64 = 64 << 20;
 
+/// Addresses from here on are the kernel's own.
+const KERNEL_HALF: u64 = 1 << 63;
+
 /// An allocator arena, or the blocks the allocator maps on their own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ArenaId {
@@ -94,16 +97,24 @@ impl Model {
     }
 
     /// Whether the region of [`ARENA_SIZE`] bytes at `base` has the shape of
-    /// a glibc arena: a mapping starts exactly at `base`, and private
-    /// anonymous mappings fill the region without a hole and without
-    /// reaching past either end of it (the allocator mapped it in one piece).
-    /// Merged thread stacks or a large block that happen to start at such an
-    /// address almost never end exactly at the end of the region.
+    /// a glibc arena: an accessible mapping starts exactly at `base`, where
+    /// glibc keeps its records of the region, and private anonymous mappings
+    /// fill the region without a hole and without reaching past either end of
+    /// it (the allocator mapped it in one piece). Merged thread stacks or a
+    /// large block that happen to start at such an address almost never end
+    /// exactly at the end of the region.
+    ///
+    /// Go's runtime reserves its heap in regions of the same size and
+    /// alignment, but at an address that it chooses itself, no higher than the
+    /// middle of the address space. glibc asks for no address, and the kernel
+    /// then finds room from the top down, in the upper third. Only with the
+    /// older layout, which an unlimited stack (`ulimit -s`) brings, does it
+    /// begin lower, so there a block of malloc's in the region decides.
     fn is_arena_region(&self, base: u64) -> bool {
-        let end = base + ARENA_SIZE;
-        if !self.vma_at(base).is_some_and(|v| v.start == base) {
+        if base >= KERNEL_HALF || !self.vma_at(base).is_some_and(|v| v.start == base && !v.perms.is_none()) {
             return false;
         }
+        let end = base + ARENA_SIZE;
         let mut pos = base;
         for v in self.overlapping(base, end) {
             if v.start != pos || v.end > end || !plain_anonymous(v) {
@@ -111,7 +122,8 @@ impl Model {
             }
             pos = v.end;
         }
-        pos == end
+        let top = self.prev_vma(KERNEL_HALF).map_or(0, |v| v.end);
+        pos == end && (base >= top / 3 * 2 || self.heap().overlapping(base, end).next().is_some())
     }
 }
 
@@ -156,6 +168,44 @@ mod tests {
         map(&mut m, base, base + 0x1000, "rw-p", None);
         map(&mut m, base + 0x1000, base + ARENA_SIZE, "r--p", Some("/usr/lib/data.bin"));
         assert_eq!(m.arena_of(m.vma_at(base).unwrap()), None);
+        // Where the address space ends, a region has no end that a number can hold.
+        let mut m = Model::default();
+        let last = u64::MAX - ARENA_SIZE + 1;
+        map(&mut m, last, last + 0x1000, "rw-p", None);
+        assert_eq!(m.arena_of(m.vma_at(last).unwrap()), None);
+    }
+
+    /// The heap of a program written in Go, as /proc showed it. Its regions
+    /// are as large as glibc's and stand at multiples of their size too.
+    #[test]
+    fn a_heap_of_go_is_no_arena() {
+        let go = |stack: u64, base: u64, parts: &[(u64, &str)]| {
+            let mut m = Model::default();
+            map(&mut m, stack, stack + 0x2_1000, "rw-p", Some("[stack]"));
+            let mut start = base;
+            for &(end, perms) in parts {
+                map(&mut m, start, base + end, perms, None);
+                start = base + end;
+            }
+            m
+        };
+        // Go 1.26 lets it begin at a random place, inside its first region.
+        let base = 0x1e17_1800_0000u64;
+        let parts = [(0xc0_0000, "---p"), (0x200_0000, "rw-p"), (ARENA_SIZE, "---p")];
+        let m = go(0x7fff_1f67_a000, base, &parts);
+        assert!(m.vmas().all(|v| m.arena_of(v).is_none()));
+        // Older versions have a fixed address, with memory in use from the start
+        // on. On an arm64 kernel with addresses of 39 bits it is in the middle.
+        let parts = [(0x40_0000, "rw-p"), (ARENA_SIZE, "---p")];
+        let m = go(0x7f_ee67_a000, 0x40_0000_0000, &parts);
+        assert!(m.vmas().all(|v| m.arena_of(v).is_none()));
+        let base = 0xc0_0000_0000u64;
+        let mut m = go(0x7fff_1f67_a000, base, &parts);
+        assert!(m.vmas().all(|v| m.arena_of(v).is_none()));
+        // A block that malloc gave out there says that it is glibc's.
+        m.apply(Event::new(1, Source::Agent, Body::HeapTraced { from_start: true }));
+        m.apply(Event::new(2, Source::Agent, Body::Alloc { addr: base + 0x8a0, size: 24, stack: 1 }));
+        assert_eq!(m.arena_of(m.vma_at(base).unwrap()), Some(ArenaId::At(base)));
     }
 
     /// A region full of small mappings, as a program with thousands of guard
