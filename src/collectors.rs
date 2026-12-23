@@ -19,6 +19,7 @@ use crate::left_running::Descendants;
 use crate::monotonic_ns;
 use crate::record::{finish_recording, record_path, start_recording, stopped_by};
 use crate::rewind::{Buffers, RewindSize, invoking_user};
+use crate::run_as::{self, Lent, Person};
 use crate::signals;
 
 pub(super) fn summary(info: &target::TargetInfo, launched: bool) -> TargetSummary {
@@ -436,6 +437,10 @@ pub(super) struct Launch {
     program: Option<String>,
     /// Things the user should know about how the program is traced.
     pub(super) notes: Vec<String>,
+    /// As whom the program runs, if not as memlive.
+    pub(super) person: Option<Person>,
+    /// The terminal that the program runs in, if it was root's.
+    lent: Option<Lent>,
     /// Called right before the program runs (see [`BeforeItRuns`]).
     pub(super) before_it_runs: Option<BeforeItRuns>,
 }
@@ -509,7 +514,9 @@ pub(super) fn prepare_launch(
     args: &LaunchArgs,
 ) -> Result<Launch> {
     let (program, rest) = command.split_first().context("there is no program to start")?;
-    let path = launch::resolve(program)?;
+    let person = Person::for_a_program(args.as_root)?;
+    let user = person.as_ref().map(|person| &person.identity);
+    let path = run_as::resolve(program, person.as_ref())?;
     let file = launch::inspect_program(&path).ok();
     // SAFETY: geteuid has no preconditions.
     let root = unsafe { libc::geteuid() } == 0;
@@ -518,7 +525,9 @@ pub(super) fn prepare_launch(
     // loader, or glibc's in secure mode, would run the program.
     let library = mlv_trace::agent::library_on_disk();
     let (mut objects, lacks) = match &file {
-        Some(f) if f.dynamic && !f.privileged && f.glibc_loader() => launch::loaded_with(&path, library.as_deref()),
+        Some(f) if f.dynamic && !f.privileged && f.glibc_loader() => {
+            launch::loaded_with(&path, library.as_deref(), user)
+        }
         _ => Default::default(),
     };
     // The agent's library is one of them, or the program may not open it: a
@@ -635,6 +644,7 @@ pub(super) fn prepare_launch(
             max_frames: poll.frames,
             exit_scan: !poll.no_leak_scan,
             library_inherited,
+            user: user.cloned(),
             ..Default::default()
         };
         Some(mlv_trace::agent::Agent::create(&cfg)?)
@@ -687,17 +697,24 @@ pub(super) fn prepare_launch(
             cmd
         }
     };
+    let mut lent = None;
+    if let Some(person) = &person {
+        person.dress(&mut cmd);
+        if let ProgramIo::Own(_) = io {
+            lent = Lent::to(person);
+        }
+    }
     let mut inherit = Vec::new();
     if let Some(a) = &agent {
         cmd.envs(a.env());
         inherit = a.fds();
     }
-    let held =
-        launch::spawn_held(cmd, inherit).with_context(|| format!("cannot start {}", program.to_string_lossy()))?;
+    let held = launch::spawn_held_as(user.cloned(), cmd, inherit)
+        .with_context(|| format!("cannot start {}", program.to_string_lossy()))?;
     if let Some(a) = &agent {
         a.set_target(held.pid());
     }
-    Ok(Launch { held, agent, allocator_objects, program: program_file, notes, before_it_runs: None })
+    Ok(Launch { held, agent, allocator_objects, program: program_file, notes, person, lent, before_it_runs: None })
 }
 
 /// Ends the program `launch` holds without letting it run, a signal having
@@ -757,6 +774,8 @@ pub(super) struct Collectors {
     /// The program's pin, which guards its pid for as long as anything
     /// here may stop the program's threads (see `Pin::guard`).
     pub(super) pin: Option<Arc<mlv_proc::target::Pin>>,
+    /// The terminal that the program runs in, given back when the collectors stop.
+    _lent: Option<Lent>,
 }
 
 impl Collectors {
@@ -906,6 +925,7 @@ impl Collectors {
         if agent_injected {
             sources.push("agent (malloc), loaded into the program".to_string());
         }
+        let mut lent = None;
         let held = match launch {
             Some(mut l) => {
                 if let Some(agent) = l.agent.take() {
@@ -935,6 +955,7 @@ impl Collectors {
                 for note in l.notes.drain(..) {
                     send_unblocked(&tx, Message::warning(monotonic_ns(), mlv_core::Collector::Setup, note));
                 }
+                lent = l.lent;
                 Some((l.held, l.before_it_runs))
             }
             None => None,
@@ -1105,6 +1126,7 @@ impl Collectors {
             family: family.filter(|_| fed.is_some()).map(|f| (f.clone(), pid)),
             traced_only: false,
             pin,
+            _lent: lent,
         })
     }
 
@@ -1159,6 +1181,7 @@ impl Collectors {
             family: Some((family.clone(), pid)),
             traced_only: true,
             pin: None,
+            _lent: None,
         }
     }
 

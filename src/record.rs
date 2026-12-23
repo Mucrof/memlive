@@ -264,6 +264,7 @@ pub(super) fn record(
     let opening = match &mut launch {
         // Before the program prints anything, or reads anything that is typed.
         Some(launch) => {
+            opening.recording.extend(launch.person.as_ref().map(|person| person.runs_it()));
             for note in &launch.notes {
                 let note = Message::warning(monotonic_ns(), mlv_core::Collector::Setup, note.clone());
                 record_message(&mut said, note, log.as_ref(), pid, &target.name, &mut opening.notes);

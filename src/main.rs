@@ -66,6 +66,8 @@ mod repair;
 mod replay;
 mod rewind;
 #[cfg(feature = "collect")]
+mod run_as;
+#[cfg(feature = "collect")]
 mod signals;
 
 /// CLOCK_MONOTONIC, the clock of every event (mlv-proc's, without needing
@@ -175,6 +177,10 @@ fn run_command(cli: Cli) -> Result<Ending> {
                 return cancel_launch(held, &command, session.log.as_deref()).map(|()| Ending::Done);
             }
             let pid = held.held.pid();
+            // The line is still in the terminal once the interface has closed.
+            if let Some(person) = &held.person {
+                say!("{}", person.runs_it());
+            }
             watch(pid, &poll, &session, launched_summary(pid, &command), Some(held))
         }
         #[cfg(feature = "collect")]

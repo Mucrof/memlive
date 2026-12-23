@@ -12,8 +12,9 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+use mlv_testkit::person::Person;
 use mlv_testkit::terminal::Terminal;
-use mlv_testkit::{Need, skip, skip_part};
+use mlv_testkit::{Need, is_root, skip, skip_part};
 
 const MEMLIVE: &str = env!("CARGO_BIN_EXE_memlive");
 
@@ -29,19 +30,31 @@ fn for_everyone(path: &Path) {
 
 /// A directory of the test's own, removed when dropped. Anyone may write in it:
 /// as root, memlive writes its files as the user who ran sudo.
-struct Dir(PathBuf);
+struct Dir {
+    path: PathBuf,
+    /// The test's programs are root if the test is. Others run as the user who ran
+    /// sudo, under memlive as well as alone.
+    root: bool,
+}
 
 impl Dir {
     fn new(what: &str) -> Dir {
-        let dir = std::env::temp_dir().join(format!("memlive-ordinary-{what}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        for_everyone(&dir);
-        Dir(dir)
+        let path = std::env::temp_dir().join(format!("memlive-ordinary-{what}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        for_everyone(&path);
+        Dir { path, root: false }
+    }
+
+    /// For programs that need root, or the same user as memlive.
+    fn for_root(what: &str) -> Dir {
+        let mut dir = Dir::new(what);
+        dir.root = true;
+        dir
     }
 
     /// The path of the file `name` in it.
     fn path(&self, name: &str) -> String {
-        self.0.join(name).to_str().expect("a temporary path in UTF-8").to_string()
+        self.path.join(name).to_str().expect("a temporary path in UTF-8").to_string()
     }
 
     /// Writes the file `name`; its path.
@@ -53,13 +66,32 @@ impl Dir {
 
     /// Runs a compiler with `args`; whether it built what it was to build.
     fn build(&self, compiler: &str, args: &[&str]) -> bool {
-        Command::new(compiler).args(args).current_dir(&self.0).status().is_ok_and(|s| s.success())
+        Command::new(compiler).args(args).current_dir(&self.path).status().is_ok_and(|s| s.success())
+    }
+
+    /// `env`, which stands where memlive does: it starts a program for a test without it.
+    fn env(&self) -> Command {
+        let mut cmd = Command::new("/usr/bin/env");
+        if let Some(person) = Person::who_ran_sudo().filter(|_| !self.root) {
+            person.runs(&mut cmd);
+        }
+        cmd
+    }
+
+    /// `memlive COMMAND`, which starts a program.
+    fn memlive(&self, command: &[&str]) -> Command {
+        let mut cmd = Command::new(MEMLIVE);
+        cmd.args(command);
+        if self.root && is_root() {
+            cmd.arg("--as-root");
+        }
+        cmd
     }
 }
 
 impl Drop for Dir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(&self.path);
     }
 }
 
@@ -162,7 +194,7 @@ impl Files {
     fn new(dir: &Dir) -> Files {
         static RUNS: AtomicU32 = AtomicU32::new(0);
         let n = RUNS.fetch_add(1, Ordering::Relaxed);
-        let path = |what: &str| dir.0.join(format!("{n}.{what}"));
+        let path = |what: &str| dir.path.join(format!("{n}.{what}"));
         Files { output: path("output"), errors: path("errors"), status: path("status"), recording: path("mlvr") }
     }
 
@@ -199,8 +231,7 @@ const CHILD: &str = r#""$@" >"$OUTPUT" 2>"$ERRORS" </dev/null; echo $? >"$STATUS
 
 fn alone(dir: &Dir, program: &[&str]) -> Did {
     let files = Files::new(dir);
-    // `env` stands where memlive does.
-    let mut cmd = Command::new("/usr/bin/env");
+    let mut cmd = dir.env();
     files.shell(&mut cmd, EXEC, program);
     files.did(as_shell(Reap(cmd.spawn().unwrap()).wait("the program alone")))
 }
@@ -213,12 +244,12 @@ fn as_shell(status: ExitStatus) -> i32 {
 /// What `program` did under memlive, and what memlive said.
 fn recorded(dir: &Dir, how: How, program: &[&str]) -> (Did, String) {
     let files = Files::new(dir);
-    let mut cmd = Command::new(MEMLIVE);
     let mut status = None;
     let said = match how {
         How::Recorded | How::Child => {
             let script = if let How::Recorded = how { EXEC } else { CHILD };
-            files.shell(cmd.arg("record").arg("-o").arg(&files.recording).arg("--"), script, program);
+            let mut cmd = dir.memlive(&["record"]);
+            files.shell(cmd.arg("-o").arg(&files.recording).arg("--"), script, program);
             let said = files.recording.with_extension("said");
             cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(fs::File::create(&said).unwrap());
             let ended = Reap(cmd.spawn().expect("starting memlive")).wait("memlive");
@@ -229,15 +260,17 @@ fn recorded(dir: &Dir, how: How, program: &[&str]) -> (Did, String) {
             said
         }
         How::Followed => {
-            files.shell(cmd.args(["run", "-f", "--"]), CHILD, program);
+            let mut cmd = dir.memlive(&["run", "-f"]);
+            files.shell(cmd.arg("--"), CHILD, program);
             in_terminal(&mut cmd, || files.status().is_some())
         }
         How::Attached | How::Probed => {
-            let mut alone = Command::new("/usr/bin/env");
+            let mut alone = dir.env();
             files.shell(&mut alone, WITH_INPUT, program);
             let mut running = Reap(alone.stdin(Stdio::piped()).spawn().unwrap());
             until("the program is ready", || files.did(0).output.starts_with("ready\n"));
             let said = files.recording.with_extension("said");
+            let mut cmd = Command::new(MEMLIVE);
             cmd.args(["record", "-p", &running.0.id().to_string(), "-o"]).arg(&files.recording);
             cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(fs::File::create(&said).unwrap());
             let mut memlive = Reap(cmd.spawn().expect("starting memlive"));
@@ -279,8 +312,8 @@ fn events_of_each(dir: &Dir, program: &[&str], processes: usize) -> Vec<String> 
     // memlive puts the recordings of the children beside the first one.
     let recordings = files.recording.with_extension("recordings");
     for_everyone(&recordings);
-    let mut cmd = Command::new(MEMLIVE);
-    cmd.args(["run", "-f", "--record"]).arg(recordings.join("shell.mlvr"));
+    let mut cmd = dir.memlive(&["run", "-f"]);
+    cmd.arg("--record").arg(recordings.join("shell.mlvr"));
     files.shell(cmd.arg("--"), CHILD, program);
     // The recording of a child begins some time after the child has started.
     let recorded = || fs::read_dir(&recordings).unwrap().count() == processes;
@@ -444,7 +477,7 @@ fn programs_and_libraries_find_their_plugins() {
     let says = |n: u32| format!("#include <stdlib.h>\nint says(void) {{ free(malloc(100)); return {n}; }}\n");
     let (first, second) = (dir.file("first.c", &says(1)), dir.file("second.c", &says(2)));
     for name in ["one", "two"] {
-        fs::create_dir(dir.0.join(name)).unwrap();
+        fs::create_dir(dir.path.join(name)).unwrap();
     }
     let built = dir.build("gcc", &["-shared", "-fPIC", "-o", "one/libplugin.so", &first])
         && dir.build("gcc", &["-shared", "-fPIC", "-o", "two/libplugin.so", &second])
@@ -790,7 +823,8 @@ fn python_starts_programs() {
 /// that it starts. They run as if memlive had never been there.
 #[test]
 fn a_shell_outlives_memlive() {
-    let dir = Dir::new("outlives");
+    // The shell can only end memlive if both have the same user.
+    let dir = Dir::for_root("outlives");
     let files = Files::new(&dir);
     let script = r#"
         exec >"$OUTPUT" 2>"$ERRORS"
@@ -800,8 +834,8 @@ fn a_shell_outlives_memlive() {
         sh -c 'env | grep -E "LD_PRELOAD|MEMLIVE|ASAN"; echo "$?"'
         echo done >"$STATUS"
     "#;
-    let mut cmd = Command::new(MEMLIVE);
-    files.shell(cmd.arg("record").arg("-o").arg(&files.recording).arg("--"), script, &[]);
+    let mut cmd = dir.memlive(&["record"]);
+    files.shell(cmd.arg("-o").arg(&files.recording).arg("--"), script, &[]);
     let ended = Reap(cmd.stdin(Stdio::null()).stderr(Stdio::null()).spawn().expect("starting memlive")).wait("memlive");
     assert_eq!(ended.signal(), Some(libc::SIGKILL));
     until("the shell is done", || fs::read_to_string(&files.status).is_ok_and(|s| s == "done\n"));
@@ -842,7 +876,7 @@ fn a_user_without_a_home_directory() {
 /// memlive would wait for ever, and hold the program up.
 #[test]
 fn a_program_that_does_not_see_the_agents_file() {
-    let dir = Dir::new("container");
+    let dir = Dir::for_root("container");
     let pipes = r#"mkdir /run/memlive; for n in $names; do mkfifo "/run/memlive/$n"; done"#;
     for theirs in ["", pipes] {
         let script = format!(
@@ -865,9 +899,9 @@ fn a_program_that_becomes_another_in_a_sandbox() {
         return skip(Need::Gcc, "gcc could not build the program");
     }
     let program = dir.path("allocates");
-    let records = |sandbox: &[&str]| {
-        let alone = alone(&dir, sandbox);
-        let (did, said) = recorded(&dir, How::Recorded, sandbox);
+    let records = |dir: &Dir, sandbox: &[&str]| {
+        let alone = alone(dir, sandbox);
+        let (did, said) = recorded(dir, How::Recorded, sandbox);
         assert_eq!(did, alone, "{sandbox:?} (left) does not do what it does alone (right); memlive:\n{said}");
         assert!(allocations(&said) >= 1000, "{sandbox:?}: these are not the program's allocations:\n{said}");
     };
@@ -880,7 +914,7 @@ fn a_program_that_becomes_another_in_a_sandbox() {
     };
     let sandbox = ["unshare", "--user"];
     if works(&sandbox) {
-        records(&[&sandbox[..], &[&program]].concat());
+        records(&dir, &[&sandbox[..], &[&program]].concat());
     }
     // bwrap starts the program in a child of its own. AppArmor has a profile for
     // bwrap on some systems, and none for the program.
@@ -897,11 +931,12 @@ fn a_program_that_becomes_another_in_a_sandbox() {
         return skip_part(Need::Root, "only root can mount something (run the test binary with sudo)");
     }
     // The library is in /run for root.
+    let root = Dir::for_root("mounts");
     let hidden = "mount -t tmpfs none /run";
-    records(&["unshare", "--mount", "/bin/sh", "-c", &format!(r#"{hidden}; exec "$0""#), &program]);
+    records(&root, &["unshare", "--mount", "/bin/sh", "-c", &format!(r#"{hidden}; exec "$0""#), &program]);
     // Without /proc, no library can be named to the program. It runs, untraced.
     let script = format!(r#"{hidden}; mount -t tmpfs none /proc; exec "$0""#);
-    same(&dir, &[How::Recorded], &["unshare", "--mount", "/bin/sh", "-c", &script, &program]);
+    same(&root, &[How::Recorded], &["unshare", "--mount", "/bin/sh", "-c", &script, &program]);
 }
 
 /// A program that makes a child with a system call, as sandboxes do, so that the C
@@ -1076,9 +1111,10 @@ fn a_program_with_another_loader() {
     if unsafe { libc::geteuid() } != 0 {
         return skip_part(Need::Root, "only root can give a program another root (run the test binary with sudo)");
     }
-    fs::copy(&loader, dir.path("ld-linux.so.2")).unwrap();
-    assert!(dir.build("gcc", &["-Wl,--dynamic-linker=/ld-linux.so.2", "-o", "in_root", &sources[1]]));
-    let did = same(&dir, &EVERY_WAY, &["chroot", &dir.0.display().to_string(), "/in_root"]);
+    let root = Dir::for_root("root");
+    fs::copy(&loader, root.path("ld-linux.so.2")).unwrap();
+    assert!(root.build("gcc", &["-Wl,--dynamic-linker=/ld-linux.so.2", "-o", "in_root", &sources[1]]));
+    let did = same(&root, &EVERY_WAY, &["chroot", &root.path.display().to_string(), "/in_root"]);
     assert_eq!((did.output.as_str(), did.status), ("nothing is to be loaded\n", 0));
 }
 
@@ -1113,7 +1149,7 @@ fn a_program_with_an_older_c_library_of_its_own() {
     let dir = Dir::new("own");
     let source = dir.file("own.c", WITHOUT_STARTUP_CODE);
     let loader = if cfg!(target_arch = "aarch64") { "ld-linux-aarch64.so.1" } else { "ld-linux-x86-64.so.2" };
-    let named = |what: &str| format!("-Wl,{what}{}", dir.0.display());
+    let named = |what: &str| format!("-Wl,{what}{}", dir.path.display());
     let linked = [&named("-rpath,"), &format!("{}/{loader}", named("--dynamic-linker="))];
     if !dir.build("gcc", &["-O1", "-nostartfiles", linked[0], linked[1], "-o", "own", &source]) {
         return skip(Need::Gcc, "gcc could not build the program");
@@ -1606,7 +1642,7 @@ fn a_program_that_locks_its_memory() {
     if unsafe { libc::geteuid() } != 0 {
         return skip(Need::Root, "a program may lock all its memory as root (run the test binary with sudo)");
     }
-    let dir = Dir::new("locks-memory");
+    let dir = Dir::for_root("locks-memory");
     let source = dir.file("locks.c", LOCKS_MEMORY);
     if !dir.build("gcc", &["-O1", "-pthread", "-o", "locks", &source]) {
         return skip(Need::Gcc, "gcc could not build the program");
@@ -1660,7 +1696,8 @@ fn a_program_in_a_small_container() {
     if unsafe { libc::geteuid() } != 0 {
         return skip(Need::Root, "memlive attaches to a running program as root (run the test binary with sudo)");
     }
-    let dir = Dir::new("container");
+    // systemd puts it there, for root.
+    let dir = Dir::for_root("small");
     let source = dir.file("threads.c", MANY_THREADS);
     if !dir.build("gcc", &["-O1", "-pthread", "-o", "threads", &source]) {
         return skip(Need::Gcc, "gcc could not build the program");

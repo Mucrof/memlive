@@ -539,6 +539,14 @@ pub(super) struct LaunchArgs {
     /// agent costs about a tenth less.
     #[arg(long)]
     pub(super) no_free_stacks: bool,
+    /// With sudo, run the program as root too, and not only memlive.
+    ///
+    /// By default, `sudo memlive` runs the program as you: with your user, your
+    /// groups and your home directory. Some programs need root for their work. As
+    /// root, a program can change everything on this machine, so only use this
+    /// option for a program that you trust.
+    #[arg(long)]
+    pub(super) as_root: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]

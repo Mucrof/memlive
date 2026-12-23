@@ -45,6 +45,11 @@
 //! [`corefile`] makes core files as the kernel and gdb write them, for the
 //! tests that read some, cut them short or damage them.
 //!
+//! # The person who ran sudo
+//!
+//! [`person`] knows them, and runs programs as them, for the tests that run as root
+//! through sudo.
+//!
 //! # Terminals
 //!
 //! [`terminal`] runs a program in a terminal of its own, for the tests of what
@@ -73,6 +78,7 @@ use std::io::Write;
 pub mod corefile;
 pub mod elf;
 pub mod form;
+pub mod person;
 pub mod terminal;
 
 /// What a test needs that a machine, or the way a run was started, may

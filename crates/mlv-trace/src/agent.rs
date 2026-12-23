@@ -44,6 +44,7 @@ use mlv_ebpf_common::{Record, kind};
 use mlv_proc::inject::{Arg, Thread, copy_fd};
 use mlv_proc::limits;
 use mlv_proc::poller::AgentPresence;
+use mlv_proc::stand_in::StandIn;
 use mlv_proc::stored::{self, Stored};
 
 use crate::grace::Grace;
@@ -106,6 +107,8 @@ pub struct AgentConfig {
     /// Give a program that memlive starts a descriptor of the agent's library,
     /// because it cannot open the one on disk (see [`library_on_disk`]).
     pub library_inherited: bool,
+    /// The user as whom memlive starts the program, if not as its own.
+    pub user: Option<mlv_proc::launch::Identity>,
 }
 
 impl Default for AgentConfig {
@@ -128,6 +131,7 @@ impl Default for AgentConfig {
             free_stacks: true,
             exit_scan: false,
             library_inherited: false,
+            user: None,
         }
     }
 }
@@ -311,6 +315,10 @@ pub struct Agent {
     exit_scan: bool,
     /// The program, pinned when collection started (see [`Agent::with_pin`]).
     pin: Option<Arc<mlv_proc::target::Pin>>,
+    /// See [`AgentConfig::user`].
+    user: Option<u32>,
+    /// Where the programs of that user find the files.
+    stand_in: Option<StandIn>,
 }
 
 /// A thread of the program is stopping the agent there, for a memlive that is
@@ -507,11 +515,17 @@ impl Agent {
             (Library::At(..), Some(copy)) => described(copy)?,
             (Library::At(..), None) => LibraryFile::default(),
         };
+        // If it cannot be started, a program still finds the rings if it has a descriptor
+        // of them, or its parent has.
+        let stand_in = cfg.user.as_ref().and_then(|user| {
+            let files = [&rings, library.file()].into_iter().chain(&library_copy);
+            StandIn::start(user, files.map(AsRawFd::as_raw_fd).collect()).ok()
+        });
         let place = Place {
             dev: file.st_dev,
             ino: file.st_ino,
             inherited,
-            pid: std::process::id() as i32,
+            pid: stand_in.as_ref().map_or_else(std::process::id, StandIn::pid) as i32,
             fd: rings.as_raw_fd(),
         };
         // SAFETY: a plain call on our own descriptor; the result is checked.
@@ -571,7 +585,8 @@ impl Agent {
         const _: () = assert!(HEADER_BYTES >= size_of::<Header>());
         let exit_scan = cfg.exit_scan;
         let shared = Arc::new(shared);
-        Ok(Agent { rings, place, library, library_copy, shared, injected: None, exit_scan, pin: None })
+        let user = cfg.user.as_ref().map(|user| user.uid);
+        Ok(Agent { rings, place, library, library_copy, shared, injected: None, exit_scan, pin: None, user, stand_in })
     }
 
     /// Loads the agent into running process `pid`, as root: one of its threads,
@@ -786,7 +801,9 @@ impl Agent {
             refusals: Vec::new(),
             more_refusals: 0,
             refused_records: 0,
-            owner: kin(pid).and_then(|k| k.owner),
+            // While the program is held, /proc does not say who it will be (see
+            // `Pin::held`).
+            owner: self.user.or_else(|| kin(pid)?.owner),
             streams,
             clock,
             times,
@@ -836,6 +853,7 @@ impl Agent {
             shared,
             rings: self.rings,
             _library: (self.library, self.library_copy),
+            _stand_in: self.stand_in,
             injected: self.injected,
             _symbols: symbols,
         })
@@ -1458,6 +1476,8 @@ pub struct AgentReader {
     rings: OwnedFd,
     /// Open for the programs that are executed, which find them through memlive.
     _library: (Library, Option<OwnedFd>),
+    /// See [`AgentConfig::user`].
+    _stand_in: Option<StandIn>,
     injected: Option<Injected>,
     /// Stops after the reader, which holds its sender.
     _symbols: Symbols,
@@ -1786,7 +1806,7 @@ struct Reader {
     more_refusals: u64,
     refused_records: u64,
     /// Who owned the target's files in /proc when reading began (see
-    /// [`Kin::owner`]).
+    /// [`Kin::owner`]), or will own them once it runs (see [`AgentConfig::user`]).
     owner: Option<u32>,
     /// Where the events of child processes go, when they are followed.
     streams: Option<Arc<dyn crate::Streams>>,

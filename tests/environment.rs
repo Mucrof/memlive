@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use mlv_core::contents::{Capture, PageCopy};
 use mlv_core::ledger::NoteKind;
 use mlv_core::{Collector, Model};
+use mlv_testkit::person::keeps_files;
 use mlv_testkit::{Need, is_root, skip};
 
 const MEMLIVE: &str = env!("CARGO_BIN_EXE_memlive");
@@ -212,13 +213,14 @@ fn pending(pid: u32, signal: i32) -> bool {
         .any(|m| u64::from_str_radix(m.trim(), 16).is_ok_and(|m| m & (1 << (signal - 1)) != 0))
 }
 
-/// The children of process `pid`.
+/// The children of process `pid`, without the one that only keeps files open.
 fn children(pid: u32) -> Vec<u32> {
     let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else { return Vec::new() };
     tasks
         .flatten()
         .filter_map(|t| std::fs::read_to_string(t.path().join("children")).ok())
         .flat_map(|c| c.split_whitespace().filter_map(|p| p.parse().ok()).collect::<Vec<u32>>())
+        .filter(|&child| !keeps_files(child))
         .collect()
 }
 

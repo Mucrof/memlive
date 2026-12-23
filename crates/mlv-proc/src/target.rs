@@ -454,6 +454,15 @@ impl Pin {
         }
     }
 
+    /// Pins a program that memlive started and holds, and that runs as user `uid`
+    /// once it executes. Until then its files in /proc say root: it has changed its
+    /// user, and nobody else may read it.
+    pub fn held(pid: u32, uid: u32) -> io::Result<Pin> {
+        let mut pin = Pin::new(pid)?;
+        pin.owner = Some(uid);
+        Ok(pin)
+    }
+
     /// A pin of `pid` by `by`, with the owner of its files in /proc now:
     /// the pinned process's if the pin still holds once it is read, which
     /// whoever made the pin asks before trusting anything read by the pid.
@@ -466,7 +475,8 @@ impl Pin {
     }
 
     /// Who owned the process's files in /proc when it was pinned (see
-    /// [`owner`]); `None` if they could not be read.
+    /// [`owner`]), or owns them once it runs (see [`Pin::held`]); `None` if they
+    /// could not be read.
     pub fn owner(&self) -> Option<u32> {
         self.owner
     }
@@ -474,7 +484,8 @@ impl Pin {
     /// Whether the process, which has not ended, is now another user's
     /// than when it was pinned: its files in /proc have another owner (see
     /// [`owner`]), executing a set-user-ID program, say, or making itself
-    /// undumpable. Once seen, it stays so, also if the owner changes back.
+    /// undumpable. Once seen, it stays so, also if the owner changes back. Not to
+    /// be asked while the process is held.
     /// A process that has ended has not changed its owner: it has ended.
     /// Nor has one whose every thread has begun to exit, before its pidfd
     /// tells the end: its files went to root with its memory.

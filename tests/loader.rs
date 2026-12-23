@@ -192,6 +192,10 @@ fn run_executes_a_program_on_another_loader_once() {
         .stdin(Stdio::from(slave.try_clone().unwrap()))
         .stdout(Stdio::from(slave.try_clone().unwrap()))
         .stderr(Stdio::from(slave));
+    // As root, the program is root's: the directory is, where the loader writes.
+    for var in ["SUDO_UID", "SUDO_GID", "PKEXEC_UID", "DOAS_USER"] {
+        cmd.env_remove(var);
+    }
     // SAFETY: only system calls between fork and exec.
     unsafe {
         use std::os::unix::process::CommandExt;

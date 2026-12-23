@@ -135,8 +135,9 @@ root, how to start a program there, and how to use podman, docker and kubectl.
 ¹ Or any of your processes, if `kernel.yama.ptrace_scope` is 0.
 
 So without root, use `memlive run` to see the allocations of a program. With
-`sudo memlive run`, the program itself runs as root too. Never do that with a
-program that you don't trust (see [SECURITY.md](SECURITY.md)).
+`sudo memlive run`, only memlive runs as root, and the program runs as you. With
+`--as-root`, the program runs as root too: never use that for a program that you
+don't trust (see [SECURITY.md](SECURITY.md)).
 
 ## The screen
 

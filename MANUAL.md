@@ -184,8 +184,8 @@ get back. Press `q` to leave the lesson. You then see the list again, with the
 report that memlive prints when a program ends. `memlive demo LESSON` starts a
 lesson directly.
 
-The example program is built into memlive. memlive writes it to a private
-directory and deletes it when you quit. It uses the first of these places that
+The example program is built into memlive. memlive writes it to a directory of
+its own and deletes it when you quit. It uses the first of these places that
 allows programs to run: your runtime directory (`/run/user/UID`), the temporary
 directory, your home directory.
 
@@ -319,7 +319,7 @@ a password because it has no terminal. There are two ways:
   /usr/local/sbin/memlive-pid PID`.
 
 Don't allow `memlive` itself in sudo this way, unless the user may be root on
-that machine anyway: memlive can start programs, and with sudo they run as root.
+that machine anyway: with `--as-root`, memlive starts programs that run as root.
 Also remember that anyone who may run the script can read the memory of every
 process there (see [SECURITY.md](SECURITY.md#through-ssh-or-into-a-container)).
 Giving capabilities to the memlive file (`setcap`) is not a replacement for sudo:
@@ -883,6 +883,18 @@ Some words in this table:
 - **The agent** is a small library that memlive loads into a program (through `LD_PRELOAD`
   when it starts the program). It records every allocation from inside the program.
 - **pagemap** is the file of the kernel that says which pages are in RAM.
+
+**Programs that you start with sudo.** With `sudo memlive run`, `record` or `serve`, only
+memlive runs as root. The program runs as you, as if you had started it yourself: with your
+user and groups, and your own `HOME`, `USER`, `LOGNAME` and `SHELL`. It is the same with doas
+and pkexec. A few things are not as in your shell, because sudo doesn't tell memlive about them:
+`PATH` is the one that sudo sets, and most other variables are missing. You can give the program
+a variable with `sudo memlive run -- env NAME=VALUE CMD`.
+
+Some programs need root for their own work. Start those with `--as-root`, but only if you trust
+them: as root, a program can change everything on the machine. You also need this option in a
+root shell that you opened with `sudo -i` or `sudo -s`. If you logged in as root, without sudo,
+the programs that you start are root's anyway.
 
 **The file of the agent.** Programs load the agent from a file that memlive keeps in
 `~/.cache/memlive`, or in `/run/memlive` if you run memlive as root. The file stays there
@@ -1510,6 +1522,7 @@ You can use these with `run`, `record` and `serve`:
 | `--on-full drop` | if the agent has data that memlive has not read yet, drop it instead of making the program wait. memlive then counts the lost calls, and the heap view can be wrong. By default, the program waits and nothing is lost |
 | `--unwind fp` | only use frame pointers for call stacks. See [Call stacks](#call-stacks) |
 | `--no-free-stacks` | don't record the call stack of frees. This makes the agent about a tenth faster, but a double free then shows only one call stack |
+| `--as-root` | with sudo, run the program as root too. By default, it runs as you (see [With or without root](#with-or-without-root)) |
 | `--program-output FILE` (`run`, `record`) | write what the program prints to this file. memlive adds to the end of an existing file. You can also use a terminal, `/dev/null` or a named pipe. Without this option, `run` throws the program's output away, and `record` doesn't touch it. `run` doesn't have `-o` (`record` does), and memlive tells you which option you need instead |
 
 ### Environment variables
@@ -1556,6 +1569,8 @@ what was lost and why. Some common problems:
 
 - **`sudo: memlive: command not found`.** Install memlive where sudo looks for programs (see [Building
   and installing](#building-and-installing)), or use its path.
+- **A program that needs root doesn't work with `sudo memlive run`.** memlive runs it as you, not as
+  root. Add `--as-root` before the `--` if you trust the program.
 - **You don't see any allocations without root.** `attach` can only trace allocations as root. Use
   `memlive run` to start the program instead. If `run` cannot trace them either, memlive tells you why:
   - a statically linked program cannot load the agent;
