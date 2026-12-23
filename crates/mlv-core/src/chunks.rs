@@ -584,6 +584,37 @@ mod tests {
         assert_eq!(m.overhead_and_free(MAPPED + 0x2000, MAPPED + 0x3000), (0, 64), "the block seen freed");
     }
 
+    /// Another allocator is told by any part of its heap: also where most
+    /// pages hold blocks that glibc could have put there, and after the
+    /// program has freed most of a large heap.
+    #[test]
+    fn another_allocators_heap_is_told_by_any_part_of_it() {
+        let traced = || {
+            let mut m = Model::default();
+            m.apply(Event::new(1, Source::Ebpf, Body::HeapTraced { from_start: true }));
+            map(&mut m, MAPPED, 0x4000_0000, None);
+            m
+        };
+        let mut m = traced();
+        for page in 0..256 {
+            let (size, place) = if page % 10 == 5 { (64, 64) } else { (24, 32) };
+            for at in (0..PAGE_SIZE).step_by(place) {
+                alloc(&mut m, MAPPED + page * PAGE_SIZE + at, size);
+            }
+        }
+        assert!(!m.heap().in_glibc_chunks(), "one page in ten holds blocks side by side");
+
+        let mut m = traced();
+        let far_apart = |i: u64| MAPPED + i * 0x8_0000;
+        for i in 0..2000 {
+            (0..10).for_each(|n| alloc(&mut m, far_apart(i) + 64 * n, 64));
+        }
+        for i in 0..1990 {
+            (0..10).for_each(|n| free(&mut m, far_apart(i) + 64 * n));
+        }
+        assert!(!m.heap().in_glibc_chunks(), "after the program freed all but the last blocks");
+    }
+
     /// A few blocks too close to each other, left by frees that were lost, do
     /// not make the heap another allocator's.
     #[test]

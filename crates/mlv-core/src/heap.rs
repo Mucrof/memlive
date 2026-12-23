@@ -729,6 +729,13 @@ struct PageGroup {
     held: Box<Holdings>,
 }
 
+/// Up to `n` of the `wanted` ones in `all`, from all over the list. It looks at
+/// `n` places evenly apart, and at those between them only while it needs more.
+fn spread<T>(all: &[T], n: usize, wanted: impl Fn(&T) -> bool) -> impl Iterator<Item = &T> {
+    let step = all.len().div_ceil(n).max(1);
+    (0..step).flat_map(move |first| all.iter().skip(first).step_by(step)).filter(move |&t| wanted(t)).take(n)
+}
+
 /// What the records of a group hold in all.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Sums {
@@ -2664,15 +2671,19 @@ impl Heap {
     /// each past the end of the chunk of the block before (see
     /// [`crate::chunks`]). In the heap of another allocator many do not.
     ///
-    /// Looks at some pages from all over the heap, so it takes as long for a
-    /// heap of any size. One pair of blocks in fifty may lie too close: a
-    /// block whose free was lost stays where newer blocks come to be.
+    /// Looks at some pages from all over the heap, so it takes about as long for
+    /// a heap of any size, unless the program has freed most of a large one. One
+    /// pair of blocks in fifty may lie too close: a block whose free was lost
+    /// stays where newer blocks come to be.
     pub fn in_glibc_chunks(&self) -> bool {
-        const GROUPS: usize = 32;
-        let groups = &self.pages.groups;
+        // A page of tcmalloc's holds blocks of one size, and not every size is
+        // too close. With 64 pages, the answer is wrong for some heaps.
+        const PAGES: usize = 256;
+        let groups: Vec<_> = spread(&self.pages.groups, 32, |g| g.sums.taken > 0).collect();
+        let of_each = PAGES / groups.len().max(1);
         let (mut pairs, mut too_close) = (0u64, 0u64);
-        for g in groups.iter().step_by((groups.len() / GROUPS).max(1)) {
-            for page in g.pages.iter().step_by((g.pages.len() / 2).max(1)) {
+        for g in groups {
+            for page in spread(&g.pages, of_each, |p| p.blocks().len() > 1) {
                 for two in page.blocks().windows(2) {
                     pairs += 1;
                     too_close += u64::from(two[0].0.saturating_add(chunk_for(two[0].1.size)) > two[1].0);
