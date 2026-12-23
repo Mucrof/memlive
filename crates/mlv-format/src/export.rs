@@ -25,7 +25,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use mlv_core::heap::{StackId, TCACHE_STRUCT, WALKED, stackless};
 use mlv_core::stacks::SourceId;
-use mlv_core::{Body, Collector, Event, Model};
+use mlv_core::{Body, Collector, Event, Model, Vma};
 
 use crate::file::{ChunkKind, ChunkMeta, Header, Reader, Writer, WriterConfig};
 use crate::player::Player;
@@ -238,6 +238,8 @@ impl Strings {
 ///   the one mapped (see [`build_id`]). A program that executed another
 ///   while watched gets none: the stacks of the program before would be
 ///   given the files of the one after. Nor does an address of two sources.
+///   The first is the program's own file, whether it holds a frame or not:
+///   pprof takes it for that, and names the profile by it.
 /// - The frames of memlive's agent are left out (see
 ///   [`StackRef::lines`](mlv_core::stacks::StackRef::lines)).
 /// - A stack cut at the frames kept ends in a location of its own, with no
@@ -262,6 +264,10 @@ fn profile(
         bytes_field(&mut out, 1, &vt);
     }
     let mut ids = Ids { with_mappings: model.execs().is_empty(), ..Ids::default() };
+    // The kernel places the libraries above the program.
+    if let Some(program) = model.vmas().find(|v| v.perms.exec && v.is_file_backed()) {
+        ids.mapping_of(program);
+    }
     for st in samples.iter().filter_map(|(id, _)| heap.stack(*id)) {
         for (i, &addr) in st.frames.iter().enumerate() {
             let Some(source) = st.source_id(i) else { continue };
@@ -422,10 +428,17 @@ impl Ids {
     /// The mapping of the file mapping that holds the return address
     /// `addr` in `model`, or 0.
     fn mapping(&mut self, model: &Model, addr: u64) -> u64 {
-        if !self.with_mappings || self.reused.contains(&addr) {
+        if self.reused.contains(&addr) {
             return 0;
         }
-        let Some(v) = model.vma_at(addr.saturating_sub(1)) else { return 0 };
+        model.vma_at(addr.saturating_sub(1)).map_or(0, |v| self.mapping_of(v))
+    }
+
+    /// The mapping of `v`, or 0 if it maps no file, or if frames get none.
+    fn mapping_of(&mut self, v: &Vma) -> u64 {
+        if !self.with_mappings {
+            return 0;
+        }
         let Some(path) = v.name.as_deref().filter(|p| p.starts_with('/') && v.inode != 0) else { return 0 };
         if let Some(&id) = self.mapping_at.get(&v.start) {
             return id;
@@ -1363,6 +1376,30 @@ mod tests {
         of(2)
             .map(|s| (packed(&s, 1).iter().map(|&l| locations[&(l as usize)].clone()).collect(), packed(&s, 2)))
             .collect()
+    }
+
+    /// pprof names a profile by the file of its first mapping. That is the program's
+    /// own, also if every frame lies in a library.
+    #[test]
+    fn a_profile_is_named_by_the_program() {
+        let mut m = Model::default();
+        let ev = |body| Event { ts_ns: 5, tid: 9, src: Source::Agent, body };
+        let perms = mlv_core::Perms::parse("r-xp").unwrap();
+        for (start, inode, path) in [(0x7000, 7, "/lib/libshelf.so"), (0x1000, 5, "/bin/shop")] {
+            let (end, name, kind) = (start + 0x2000, Some(path.into()), mlv_core::VmaKind::Code);
+            m.apply(ev(Body::map(Vma { start, end, perms, offset: 0, dev: (8, 1), inode, name, kind })));
+        }
+        m.apply(ev(Body::HeapTraced { from_start: true }));
+        m.apply(ev(Body::Stack { id: 1, frames: vec![0x7010], cut: false }));
+        m.apply(ev(Body::StackNames { id: 1, names: vec!["put_on_shelf".into()] }));
+        m.apply(ev(Body::Alloc { addr: 0x10, size: 100, stack: 1 }));
+        let profile = pprof_profile(&m, 5);
+        let all = fields(&profile);
+        let strings: Vec<&[u8]> = all.iter().filter(|f| f.0 == 6).map(|f| f.2).collect();
+        let file = |mapping: &[u8]| fields(mapping).iter().find(|f| f.0 == 5).map(|f| strings[f.1 as usize]).unwrap();
+        let files: Vec<&[u8]> = all.iter().filter(|f| f.0 == 3).map(|f| file(f.2)).collect();
+        assert_eq!(files, [&b"/bin/shop"[..], b"/lib/libshelf.so"]);
+        assert_eq!(samples_of(&profile), [(vec![("put_on_shelf".to_string(), 2)], vec![1, 100])]);
     }
 
     /// Blocks that no call stack is known for are in a profile and in a table
