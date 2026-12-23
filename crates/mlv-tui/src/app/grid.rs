@@ -7,6 +7,7 @@ use std::rc::Rc;
 use mlv_core::Vma;
 use mlv_core::layout::{Fold, Geometry, Layout, Line, MAX_BYTES_PER_CELL, MIN_BYTES_PER_CELL, Span};
 use mlv_core::search::Pattern;
+use mlv_core::site::is_in_agent;
 use mlv_core::symbols::MappedFile;
 use mlv_core::units::{format_size, parse_addr, parse_size};
 use mlv_core::vma::file_path;
@@ -184,6 +185,35 @@ fn short_path(path: &str) -> &str {
     path.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or(path)
 }
 
+/// How well the name of a mapping fits what `g` looks for, the best first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum NameFit {
+    /// The name of its file is the text, or its own name, with or without the
+    /// brackets (`heap` for `[heap]`).
+    Whole,
+    /// The name of its file, or its own name, contains the text.
+    PartOfFile,
+    /// The rest of its name does: a directory, or ` (deleted)`.
+    Elsewhere,
+    /// The file is memlive's agent, which is not the program's.
+    Agent,
+}
+
+/// How well the name of `vma` fits `needle`, a text in lowercase.
+fn name_fit(vma: &Vma, needle: &str) -> Option<NameFit> {
+    let name = vma.name.as_deref()?.to_lowercase();
+    if !name.contains(needle) {
+        return None;
+    }
+    let (path, file) = (file_path(&name), short_path(file_path(&name)));
+    Some(match file.contains(needle) {
+        _ if is_in_agent(path) => NameFit::Agent,
+        _ if [path, file, file.trim_matches(['[', ']'])].contains(&needle) => NameFit::Whole,
+        true => NameFit::PartOfFile,
+        false => NameFit::Elsewhere,
+    })
+}
+
 /// State of the memory grid.
 #[derive(Clone, Debug)]
 pub struct GridState {
@@ -316,7 +346,8 @@ fn lines_fitting(layout: &Layout, top: u64, term_rows: u64, dense: bool) -> u64 
 
 impl App {
     /// What the search matches in the model shown, `(address, length,
-    /// what)`, in address order. Contents are no part of the model: none.
+    /// what)`, in address order, or in that of [`Query::Places`]. Contents are
+    /// no part of the model: none.
     pub fn matches(&self, query: &Query) -> Vec<(u64, u64, String)> {
         match query {
             Query::Places(places) => return places.clone(),
@@ -379,7 +410,7 @@ impl App {
         match query {
             Ok(query) => {
                 self.contents = None;
-                self.search = Some(Search { query, text: input.trim().to_string() });
+                self.search = Some(Search::new(query, input));
                 self.go_to_match(true, true);
             }
             Err(e) => self.set_status(e),
@@ -419,12 +450,19 @@ impl App {
             (None, Some(c)) => (c, self.grid.bytes_per_cell),
             (None, None) => (0, 1),
         };
-        let i = if forward {
-            let first = if here_too { from } else { from.saturating_add(step) };
-            hits.iter().position(|h| h.0 >= first).unwrap_or(0)
-        } else {
-            hits.iter().rposition(|h| h.0 < from).unwrap_or(hits.len() - 1)
+        let i = match (&search.query, search.shown) {
+            (Query::Places(_), None) => 0,
+            (Query::Places(_), Some(shown)) if forward => (shown + 1) % hits.len(),
+            (Query::Places(_), Some(shown)) => shown.checked_sub(1).unwrap_or(hits.len() - 1),
+            _ if forward => {
+                let first = if here_too { from } else { from.saturating_add(step) };
+                hits.iter().position(|h| h.0 >= first).unwrap_or(0)
+            }
+            _ => hits.iter().rposition(|h| h.0 < from).unwrap_or(hits.len() - 1),
         };
+        if let Some(search) = &mut self.search {
+            search.shown = Some(i);
+        }
         let (addr, _, what) = hits[i].clone();
         if self.hex.is_some() {
             self.hex_jump(addr, false);
@@ -944,8 +982,10 @@ impl App {
         self.hex_jump(addr, true);
     }
 
-    /// The `g` prompt: a hex address, or else part of a mapping's name
-    /// (searched forward from the cursor, wrapping around).
+    /// The `g` prompt: a hex address, or else part of the name of a mapping, a
+    /// function or a variable. A mapping comes first if the name of its file has
+    /// the text in it. If only the file's directories have it, the functions and
+    /// variables come first: a program in `/src/visitor` may have a `visit`.
     pub(super) fn goto(&mut self, input: &str) {
         let input = input.trim();
         if input.is_empty() {
@@ -964,33 +1004,37 @@ impl App {
             }
             return;
         }
-        let needle = input.to_lowercase();
-        let after = self.grid.cursor.unwrap_or(0);
-        let matches = |v: &&Vma| v.name.as_deref().is_some_and(|n| n.to_lowercase().contains(&needle));
-        let hit = self
-            .view()
-            .vmas()
-            .filter(|v| v.start > after)
-            .find(matches)
-            .or_else(|| self.view().vmas().find(matches))
-            .map(|v| (v.start, v.display_name().to_string()));
-        match hit {
-            Some((start, name)) => {
-                self.jump_to(start);
-                self.set_status(format!("{name} at {start:#x}"));
+        let hit = self.mapping_named(input);
+        if !matches!(hit, Some((NameFit::Whole | NameFit::PartOfFile, ..))) {
+            match self.goto_symbol(input) {
+                Ok(()) => return,
+                Err(why) if hit.is_none() => return self.set_status(why),
+                Err(_) => {}
             }
-            None => self.goto_symbol(input),
+        }
+        if let Some((_, start, name)) = hit {
+            self.jump_to(start);
+            self.set_status(format!("{name} at {start:#x}"));
         }
     }
 
-    /// `g` with a name no mapping has: the functions and variables named
-    /// so in the files the program maps, or failing any, those whose names
-    /// contain it. `n` and `N` then go through them.
-    fn goto_symbol(&mut self, input: &str) {
-        let Some(finder) = self.symbols.clone() else {
-            self.set_status(format!("no mapping matches {input:?}"));
-            return;
-        };
+    /// The mapping whose name fits `input` best, with how well, its start and its
+    /// name. Of several that fit as well, it is the next after the cursor, around
+    /// the end.
+    fn mapping_named(&self, input: &str) -> Option<(NameFit, u64, String)> {
+        let needle = input.to_lowercase();
+        let after = self.grid.cursor.unwrap_or(0);
+        let fits = self.view().vmas().filter_map(|v| Some((name_fit(v, &needle)?, v.start <= after, v)));
+        let (fit, _, v) = fits.min_by_key(|(fit, before, v)| (*fit, *before, v.start))?;
+        Some((fit, v.start, v.display_name().to_string()))
+    }
+
+    /// `g` with a name that no mapping's file has: the functions and variables
+    /// named so in the files the program maps, or failing any, those whose names
+    /// contain it. `n` and `N` then go through them. If there are none, the error
+    /// says so.
+    fn goto_symbol(&mut self, input: &str) -> Result<(), String> {
+        let Some(finder) = self.symbols.clone() else { return Err(format!("no mapping matches {input:?}")) };
         let files: Vec<MappedFile> = self
             .view()
             .vmas()
@@ -1012,11 +1056,10 @@ impl App {
             more => format!("; {} files not searched, such as {} ({})", more.len(), short_path(&more[0].0), more[0].1),
         };
         if found.found.is_empty() {
-            self.set_status(format!(
+            return Err(format!(
                 "no mapping, function or variable matches {input:?} (a function that was inlined everywhere has no \
                  address){skipped}"
             ));
-            return;
         }
         let places = found
             .found
@@ -1027,7 +1070,7 @@ impl App {
             })
             .collect();
         self.contents = None;
-        self.search = Some(Search { query: Query::Places(places), text: input.to_string() });
+        self.search = Some(Search::new(Query::Places(places), input));
         self.go_to_match(true, true);
         let mut notes = String::new();
         if !found.exact {
@@ -1040,6 +1083,7 @@ impl App {
         if let Some((text, _)) = self.status.as_mut() {
             text.push_str(&notes);
         }
+        Ok(())
     }
 
     pub(super) fn set_granularity(&mut self, input: &str) {

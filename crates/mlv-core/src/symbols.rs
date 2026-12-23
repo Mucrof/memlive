@@ -50,11 +50,11 @@ pub struct FoundSymbol {
 /// What a search by name found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SymbolSearch {
-    /// In address order: the symbols named exactly so (or whose qualified
-    /// name ends with it, `grow` for `Cache::grow`), or failing any, those
-    /// whose names contain it.
+    /// The symbols named exactly so (or whose qualified name ends with it,
+    /// `grow` for `Cache::grow`), or failing any, those whose names contain it.
+    /// The best comes first (see [`SymbolFinder::find`]).
     pub found: Vec<FoundSymbol>,
-    /// Whether `found` holds exact matches.
+    /// Whether `found` holds the symbols named exactly so.
     pub exact: bool,
     /// More matched than `found` holds.
     pub more: usize,
@@ -66,6 +66,11 @@ pub struct SymbolSearch {
 
 /// Finds functions and variables by name in the files a program maps.
 pub trait SymbolFinder: Send + Sync {
+    /// The matches in `files`, the best first: those in the program's own file,
+    /// then those in the libraries, in the order of `files`. Of one file, the name
+    /// with the least around `name` comes first, then the lowest address.
+    /// memlive's agent comes after every other file. Nobody looks for its
+    /// functions, but some have names that a program's functions have too.
     fn find(&self, name: &str, files: &[MappedFile]) -> SymbolSearch;
 }
 

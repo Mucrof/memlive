@@ -339,8 +339,9 @@ fn goto_accepts_addresses_and_names() {
     assert_eq!(app.grid.cursor, Some(0x10000), "name search wraps around");
 }
 
-/// Two functions named `grow`, and one whose name only contains
-/// `mal`, in the program's executable.
+/// Two functions named `grow`, two named `visit`, of which the better match is
+/// at the higher address, and one whose name only contains `mal`, in the
+/// program's executable.
 struct FakeSymbols;
 
 impl SymbolFinder for FakeSymbols {
@@ -357,6 +358,11 @@ impl SymbolFinder for FakeSymbols {
         match name {
             "grow" => SymbolSearch {
                 found: vec![at(0x12000, "Cache::grow()"), at(0x18000, "Pool::grow()")],
+                exact: true,
+                ..SymbolSearch::default()
+            },
+            "visit" => SymbolSearch {
+                found: vec![at(0x18000, "visit(int)"), at(0x12000, "Tree::visit()")],
                 exact: true,
                 ..SymbolSearch::default()
             },
@@ -386,11 +392,55 @@ fn goto_finds_functions_by_name_and_n_goes_through_them() {
     assert!(app.status().unwrap().contains("function Cache::grow() (x, 16 B)"), "{:?}", app.status());
     app.handle_key(key(KeyCode::Char('n')));
     assert_eq!(app.grid.cursor, Some(0x18000), "n goes to the next one");
+    type_in(&mut app, "ggrow");
+    assert_eq!(app.grid.cursor, Some(0x12000), "the best match, not the one at the cursor");
+    // The best match, though the other one is the next after the cursor. The
+    // matches are gone through in their own order.
+    type_in(&mut app, "g10000");
+    type_in(&mut app, "gvisit");
+    assert_eq!(app.grid.cursor, Some(0x18000));
+    assert!(app.status().unwrap().starts_with("match 1 of 2 for visit: 0x18000"), "{:?}", app.status());
+    for (key_pressed, shown) in [('n', 0x12000), ('n', 0x18000), ('N', 0x12000), ('N', 0x18000)] {
+        app.handle_key(key(KeyCode::Char(key_pressed)));
+        assert_eq!(app.grid.cursor, Some(shown), "{key_pressed}");
+    }
     type_in(&mut app, "gmal");
     assert_eq!(app.grid.cursor, Some(0x14000));
     assert!(app.status().unwrap().contains("these names contain it"), "{:?}", app.status());
     type_in(&mut app, "gnothing");
     assert!(app.status().unwrap().contains("no mapping, function or variable"), "{:?}", app.status());
+}
+
+/// `g` goes to the mapping whose name fits best. A directory is the worst fit: all
+/// that lies in it has its name, and a function is likelier meant.
+#[test]
+fn goto_prefers_a_mapping_s_own_name_to_that_of_its_directory() {
+    let (program, heap, kit) = (0x10000, 0x40000, 0x7f00_0000_0000);
+    let mut app = app_with(&[
+        (program, 0x20000, "/src/visitor/shop"),
+        (heap, 0x50000, "[heap]"),
+        (kit, kit + 0x10000, "/src/visitor/libshopkit.so"),
+        (kit + 0x20000, kit + 0x30000, "/src/visitor/libheap.so"),
+    ]);
+    let mut exe = app.view().vma_at(program).unwrap().clone();
+    exe.inode = 42;
+    app.apply_live(Event::new(1, Source::ProcPoll, Body::map(exe)));
+    app = app.with_symbols(Arc::new(FakeSymbols));
+    fixed_grid(&mut app);
+    let mut goes_to = |text: &str| {
+        for c in "g".chars().chain(text.chars()) {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        app.grid.cursor.unwrap()
+    };
+    assert_eq!(goes_to("heap"), heap);
+    assert_eq!(goes_to("heap"), heap, "not the library after it");
+    assert_eq!(goes_to("shop"), program, "from the heap, below which it is mapped");
+    assert_eq!(goes_to("lib"), kit);
+    assert_eq!(goes_to("lib"), kit + 0x20000, "the next that fits as well");
+    assert_eq!(goes_to("visit"), 0x18000, "the function");
+    assert_eq!(goes_to("visitor"), kit, "no function has this name");
 }
 
 #[test]

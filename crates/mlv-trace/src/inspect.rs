@@ -2,7 +2,7 @@
 //! a program maps and of their debug files, read with blazesym, the names
 //! demangled, and each address moved to where the program loaded its file.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::ControlFlow;
@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use blazesym::SymType;
 use blazesym::inspect::{Inspector, SymInfo};
+use mlv_core::site::is_in_agent;
 use mlv_core::symbols::{FoundSymbol, MappedFile, SymbolFinder, SymbolKind, SymbolSearch, bare_name, named};
 use mlv_proc::corefile::{CoreFile, OnDisk};
 use mlv_proc::debugfile::Places;
@@ -25,6 +26,21 @@ use crate::symbols::places;
 
 /// At most this many matches are kept.
 const MAX_FOUND: usize = 200;
+
+/// The mappings of each of `files` with its path, in the order in which the files
+/// first stand there.
+fn by_file(files: &[MappedFile]) -> Vec<(&str, Vec<&MappedFile>)> {
+    let mut by_file: Vec<(&str, Vec<&MappedFile>)> = Vec::new();
+    let mut places: HashMap<&str, usize> = HashMap::new();
+    for f in files {
+        let place = *places.entry(&f.path).or_insert(by_file.len());
+        if place == by_file.len() {
+            by_file.push((&f.path, Vec::new()));
+        }
+        by_file[place].1.push(f);
+    }
+    by_file
+}
 
 /// Finds symbols in the files a program maps. blazesym's inspector is
 /// not shared between threads, so each search makes its own and parses
@@ -86,10 +102,7 @@ impl SymbolFinder for ElfSymbols {
         if key.is_empty() {
             return search;
         }
-        let mut by_path: BTreeMap<&str, Vec<&MappedFile>> = BTreeMap::new();
-        for f in files {
-            by_path.entry(&f.path).or_default().push(f);
-        }
+        // Each match with the place of its file.
         let (mut exact, mut partial) = (Vec::new(), Vec::new());
         let inspector = Inspector::new();
         let now = self.pid.and_then(|pid| mapped::read(pid).ok()).unwrap_or_default();
@@ -97,7 +110,7 @@ impl SymbolFinder for ElfSymbols {
             Some(core) => places_of_core(core),
             None => places(self.pid),
         };
-        for (path, maps) in by_path {
+        for (place, (path, maps)) in by_file(files).into_iter().enumerate() {
             // A core file tells which files are data, with nothing to search.
             let info = self.core.as_ref().and_then(|core| core.file_info(maps[0].inode));
             if info.is_some_and(|f| f.on_disk == OnDisk::Data) {
@@ -117,6 +130,10 @@ impl SymbolFinder for ElfSymbols {
             // Files that are not ELF (data the program maps) have no load
             // segment: nothing to search.
             let Some(bias) = load_bias(&file, &maps) else { continue };
+            let headers = ElfHeaders::read(&opened).unwrap_or_default();
+            // The program's own file comes first wherever the libraries are mapped,
+            // and memlive's agent last.
+            let place = (is_in_agent(path), !headers.is_program(), place);
             let mut each = |sym: &SymInfo<'_>| {
                 if sym.addr == 0 || !sym.name.contains(key.as_str()) {
                     return ControlFlow::Continue(());
@@ -134,22 +151,30 @@ impl SymbolFinder for ElfSymbols {
                     path: path.to_string(),
                 };
                 if named(&found.name, name) {
-                    exact.push(found);
+                    exact.push((place, found));
                 } else if found.name.contains(name) {
-                    partial.push(found);
+                    partial.push((place, found));
                 }
                 ControlFlow::Continue(())
             };
-            for table in tables(opened, Path::new(path), &debug_files) {
+            for table in tables(opened, headers, Path::new(path), &debug_files) {
                 let result = table.and_then(|t| t.for_each_symbol(&inspector, &mut each));
                 if let Err(why) = result {
                     search.skipped.push((path.to_string(), why));
                 }
             }
         }
-        (search.found, search.exact) = if exact.is_empty() { (partial, false) } else { (exact, true) };
+        // What only the agent has by this name comes after what the program has by
+        // a name that contains it.
+        let of_program = |found: &[(_, FoundSymbol)]| found.iter().any(|(_, f)| !is_in_agent(&f.path));
+        search.exact = of_program(&exact) || !exact.is_empty() && !of_program(&partial);
+        let mut found = exact;
+        if !search.exact {
+            found.append(&mut partial);
+        }
+        found.sort_by_cached_key(|(place, f)| (*place, bare_name(&f.name).len(), f.addr, f.name.clone()));
+        search.found = found.into_iter().map(|(_, f)| f).collect();
         // A symbol can be in both the full and the dynamic symbol table.
-        search.found.sort_by(|a, b| (a.addr, &a.name).cmp(&(b.addr, &b.name)));
         search.found.dedup_by(|a, b| a.addr == b.addr && a.name == b.name);
         search.more = search.found.len().saturating_sub(MAX_FOUND);
         search.found.truncate(MAX_FOUND);
@@ -157,10 +182,15 @@ impl SymbolFinder for ElfSymbols {
     }
 }
 
-/// The symbol tables of `file`, which the program has at `path`: its own, and
-/// where that does not name all it has, its debug file's.
-fn tables(file: mapped::MappedFile, path: &Path, debug_files: &Places) -> Vec<Result<Readable, String>> {
-    let (headers, file) = (ElfHeaders::read(&file).unwrap_or_default(), Rc::new(file));
+/// The symbol tables of `file` with these `headers`, which the program has at
+/// `path`: its own, and where that does not name all it has, its debug file's.
+fn tables(
+    file: mapped::MappedFile,
+    headers: ElfHeaders,
+    path: &Path,
+    debug_files: &Places,
+) -> Vec<Result<Readable, String>> {
+    let file = Rc::new(file);
     let readable = |file: &Rc<_>, headers| Readable::tables_of(file, headers).map_err(|e| e.to_string());
     let mut tables = vec![readable(&file, &headers)];
     if !headers.has_symbols()
@@ -223,6 +253,13 @@ mod tests {
 
     #[unsafe(no_mangle)]
     pub static mut MLV_INSPECT_TEST_BSS: [u64; 64] = [0; 64];
+
+    /// Its name contains that of a function of the program that
+    /// `programs::split_code` builds.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn mlv_inspect_test_split_work(x: u64) -> u64 {
+        x + 1
+    }
 
     /// The test program's own file mappings, as /proc says.
     fn own_files() -> Vec<MappedFile> {
@@ -346,6 +383,63 @@ mod tests {
         let _ = (child.kill(), child.wait());
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!([moved, replaced, deleted], [before.clone(), before.clone(), before]);
+    }
+
+    /// The first match is what `g` goes to: one of the program's own file before
+    /// those of the libraries, which are mapped below it when the stack has no
+    /// limit. memlive's agent is mapped among them, and has functions of names as
+    /// common as `visit`.
+    #[test]
+    fn the_best_match_comes_first() {
+        let Some(built) = programs::split_code() else { return };
+        let data = std::fs::read(built).unwrap();
+        let work = object::File::parse(&*data).unwrap().symbol_by_name("split_work").unwrap().address();
+        let dir = std::env::temp_dir().join(format!("mlv-inspect-best-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // The same file as a library: with the type of one, and without the flag
+        // that marks a program in its dynamic section (`DT_FLAGS_1`).
+        let mut as_library = data.clone();
+        as_library[16] = 3;
+        for at in (0..data.len() - 16).step_by(8) {
+            if data[at..at + 8] == 0x6fff_fffb_u64.to_le_bytes() {
+                as_library[at + 8..at + 16].fill(0);
+            }
+        }
+        let mapped = |name: &str, start: u64| {
+            let path = dir.join(name);
+            std::fs::write(&path, if name == "b" { &data } else { &as_library }).unwrap();
+            let inode = std::os::unix::fs::MetadataExt::ino(&path.metadata().unwrap());
+            MappedFile { path: path.to_str().unwrap().to_string(), start, end: start + 0x1000, offset: 0, inode }
+        };
+        let (agent, below, program, above) = (0x1000_0000, 0x2000_0000_0000, 0x5500_0000_0000, 0x7f00_0000_0000);
+        let mut files = vec![
+            mapped("libmlv_agent.so.1", agent),
+            mapped("c.so", below),
+            mapped("b", program),
+            mapped("a.so", above),
+        ];
+        let finder = ElfSymbols::new(None);
+        let find = |files: &[MappedFile]| {
+            let found = finder.find("split_work", files);
+            (found.found.iter().map(|f| f.addr).collect::<Vec<u64>>(), found.exact)
+        };
+        let everywhere = find(&files);
+        files.truncate(1);
+        let in_agent_alone = find(&files);
+        // The program has a longer name with this one in it.
+        files.extend(own_files());
+        let (part_of_a_name, exact) = find(&files);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(everywhere, (vec![program + work, below + work, above + work, agent + work], true));
+        assert_eq!(in_agent_alone, (vec![agent + work], true));
+        let longer = mlv_inspect_test_split_work as *const () as u64;
+        assert_eq!(mlv_inspect_test_split_work(1), 2);
+        // The agent's file has a part of this function under a longer name too.
+        assert!(!exact && part_of_a_name.starts_with(&[longer, agent + work]), "{part_of_a_name:x?}");
+        // Of one file, the shortest name is the closest: these tests have many.
+        let names = finder.find("inspect::tests", &own_files()).found;
+        let lengths: Vec<usize> = names.iter().map(|f| bare_name(&f.name).len()).collect();
+        assert!(lengths.len() > 2 && lengths.is_sorted(), "{names:?}");
     }
 
     #[test]

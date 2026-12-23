@@ -123,9 +123,11 @@ fn is_in_library(file: &str) -> bool {
         || file.split('/').any(|part| part.contains(".so") && is_library_file(part))
 }
 
-/// Whether `file`, the source file of a function, is in memlive's preload agent.
-fn is_in_agent(file: &str) -> bool {
-    file.split('/').any(|part| part.starts_with("libmlv_agent"))
+/// Whether `file`, the source file of a function or a file that a program maps,
+/// is memlive's preload agent. Loaded into a running program, that is a file in
+/// memory: `/memfd:libmlv_agent.so`.
+pub fn is_in_agent(file: &str) -> bool {
+    file.split(['/', ':']).any(|part| part.starts_with("libmlv_agent"))
 }
 
 /// Whether the file at `path` is a library whose functions are no sites: the C

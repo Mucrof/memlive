@@ -152,7 +152,7 @@ impl App {
             Pattern::Bytes(b) if typed.trim_start().starts_with('"') => format!("\"{}\"", String::from_utf8_lossy(b)),
             _ => typed.trim().to_string(),
         };
-        self.search = Some(Search { query: Query::Contents(pattern.clone()), text: text.clone() });
+        self.search = Some(Search::new(Query::Contents(pattern.clone()), &text));
         let searched = self.searched_now();
         let (tx, rx) = channel();
         let started = match &searched {

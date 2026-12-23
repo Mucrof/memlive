@@ -18,8 +18,18 @@ const SEGMENT_HEADER: usize = 56;
 /// bytes.
 const MAX_NAMES: u64 = 4 << 20;
 
+/// What is read of a dynamic section at most: it takes a few hundred bytes.
+const MAX_DYNAMIC: u64 = 64 << 10;
+
+/// The type of a program built for a fixed address.
+const ET_EXEC: u16 = 2;
 const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
 const PT_NOTE: u32 = 4;
+/// An entry of the dynamic section, and the flag in it that a program has which
+/// can be loaded at any address.
+const DT_FLAGS_1: u64 = 0x6fff_fffb;
+const DF_1_PIE: u64 = 0x800_0000;
 const SHT_NOTE: u32 = 7;
 const SHT_NOBITS: u32 = 8;
 
@@ -56,6 +66,7 @@ pub struct ElfHeaders {
     sections: Vec<Section>,
     loads: Vec<Load>,
     build_id: Option<Vec<u8>>,
+    program: bool,
 }
 
 impl ElfHeaders {
@@ -77,7 +88,21 @@ impl ElfHeaders {
         let build_id = (sections.iter().filter(|s| s.kind == SHT_NOTE))
             .find_map(|s| build_id_in(&read, s.offset, s.size, 4))
             .or_else(|| of_kind(PT_NOTE).find_map(|p| build_id_in(&read, u64_at(p, 8), u64_at(p, 32), u64_at(p, 48))));
-        Some(ElfHeaders { loads: loads.collect(), build_id, sections, header })
+        let has_program_flag = |p: &[u8; SEGMENT_HEADER]| {
+            let mut entries = vec![0; u64_at(p, 32).min(MAX_DYNAMIC) as usize];
+            read(u64_at(p, 8), &mut entries)
+                && (entries.as_chunks::<16>().0.iter())
+                    .any(|e| u64_at(e, 0) == DT_FLAGS_1 && u64_at(e, 8) & DF_1_PIE != 0)
+        };
+        let program = u16_at(&header, 16) == ET_EXEC || of_kind(PT_DYNAMIC).any(has_program_flag);
+        Some(ElfHeaders { loads: loads.collect(), build_id, program, sections, header })
+    }
+
+    /// Whether the file is a program and not a library. A program that can be
+    /// loaded at any address has the type of a library, and libc can be started
+    /// like a program, so neither the type nor the loader it names tells.
+    pub fn is_program(&self) -> bool {
+        self.program
     }
 
     /// The file's first 64 bytes, its header.
@@ -221,6 +246,30 @@ mod tests {
         assert!(stripped.address_of(text).is_some_and(|a| Some(a) == whole.address_of(text)));
         assert_eq!(stripped.address_of(u64::MAX), None);
         assert!(headers_of(b"#!/bin/sh\nexit 0\n").is_none());
+    }
+
+    #[test]
+    fn a_program_is_told_from_a_library() {
+        let Some(path) = programs::split_code() else { return };
+        let mut contents = std::fs::read(path).unwrap();
+        let is_program = |contents: &[u8]| headers_of(contents).expect("an ELF file").is_program();
+        assert!(is_program(&contents));
+        // The type of a library, and without the flag.
+        contents[16] = 3;
+        let entry = DT_FLAGS_1.to_le_bytes();
+        for at in (0..contents.len() - 16).step_by(8) {
+            if contents[at..at + 8] == entry {
+                contents[at + 8..at + 16].fill(0);
+            }
+        }
+        assert!(!is_program(&contents));
+        contents[16] = ET_EXEC as u8;
+        assert!(is_program(&contents), "built for a fixed address");
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        let libc = maps.lines().filter_map(|l| l.split_whitespace().nth(5)).find(|path| path.contains("/libc.so"));
+        if let Some(libc) = libc {
+            assert!(!is_program(&std::fs::read(libc).unwrap()), "libc, which names a loader too");
+        }
     }
 
     proptest! {

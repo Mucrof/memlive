@@ -216,8 +216,8 @@ pub enum Query {
     Size { lo: u64, hi: u64 },
     /// Blocks a thread allocated, and its stack.
     Thread(u32),
-    /// Places found once and for all, `(address, length, what)` in address
-    /// order: the functions and variables `g` found by name.
+    /// Places found once and for all, `(address, length, what)`, the best
+    /// match first: the functions and variables `g` found by name.
     Places(Vec<(u64, u64, String)>),
     /// Blocks whose site, and pool blocks whose pool, and mappings whose
     /// name contain this (lowercase).
@@ -264,6 +264,15 @@ impl Query {
 pub struct Search {
     pub query: Query,
     pub text: String,
+    /// Which match was shown last. [`Query::Places`] have an order of their own,
+    /// which `n` and `N` follow wherever the cursor is.
+    shown: Option<usize>,
+}
+
+impl Search {
+    fn new(query: Query, text: &str) -> Search {
+        Search { query, text: text.trim().to_string(), shown: None }
+    }
 }
 
 #[derive(Clone, Debug)]

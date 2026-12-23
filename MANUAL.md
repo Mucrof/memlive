@@ -410,7 +410,7 @@ the cells in every row.
 | `0`, `Z` | show the whole address space (with at least 4 KiB per cell), or fit the mapping under the cursor |
 | `=` | set the size of a cell: a power of two from 1 byte to 64G |
 | `[` `]` | go to the previous or next mapping |
-| `g` | go to a hex address, to a mapping, or to a function or variable of the program. If several match, `n` and `N` go through them |
+| `g` | go to a hex address, to a mapping, or to a function or variable of the program. If several functions or variables match, memlive goes to the best one first, and `n` and `N` go through them |
 
 ### What the map shows
 
