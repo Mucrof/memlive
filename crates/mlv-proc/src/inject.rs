@@ -25,29 +25,46 @@
 //!
 //! # How the thread gets its state back
 //!
-//! The thread restores itself, from the stub. When it stops waiting, the
-//! stub closes its end of the pipe and unmaps its page with libc's
-//! `munmap`, which returns into `rt_sigreturn` (the C library's on x86-64,
-//! the vDSO's on aarch64). The stack pointer is then at a signal frame that
-//! memlive wrote below the thread's stack pointer when it stopped it: the
-//! frame a signal handler returns through, holding the thread's general,
-//! floating-point and vector registers and its signal mask. `rt_sigreturn`
-//! puts all of it back, and the system call the thread was stopped in is
-//! made again (on x86-64 the frame holds it rewound to the system call's
-//! instruction, as the kernel rewinds a call it restarts).
+//! memlive puts it back through ptrace, once it is done with the thread. The
+//! thread first takes the stub's way out: it closes its end of the pipe and
+//! unmaps the stub's page with libc's `munmap`. memlive stops it as that call
+//! ends, and gives it its general, floating-point and vector registers and its
+//! signal mask as they were. The kernel then goes on with the system call that
+//! the thread was stopped in, as after any other stop:
 //!
-//! The stub takes that path when its pipe hangs up, which happens when
-//! memlive's end is closed:
+//! - It remembers a wait with a time limit (`nanosleep`, `poll`, `futex`) in the
+//!   thread's `restart_block`, and goes on with it for the time that is left
+//!   (`restart_syscall`).
+//! - It makes any other call again, or ends it with EINTR if a signal handler
+//!   runs first that does not restart calls.
 //!
-//! - by memlive, when it is done with the thread (it then lets the thread
-//!   go with its exact state), or after a call that did not return in time;
-//! - by the kernel, when memlive dies.
+//! Nothing may delete the `restart_block` meanwhile: the wait would end at once,
+//! with EINTR. The end of a signal handler deletes it (`rt_sigreturn`), and
+//! another wait with a time limit replaces it. The stub's `ppoll` has no limit.
+//! A function that memlive calls can wait with one (some malloc libraries do,
+//! for their locks). If memlive sees that, the thread's own wait starts again
+//! with all of its time.
 //!
-//! So an injection leaves the program as it was even if memlive dies while
-//! a thread's registers are hijacked. The thread, resumed by the kernel once
-//! its tracer is gone, runs into the stub (or is already in it), finds the
-//! pipe hung up and puts its own state back. It neither faults at address 0
-//! and dies of SIGSEGV, nor stays parked for ever with its signals blocked.
+//! # When memlive dies
+//!
+//! The thread then puts its state back itself. The stub takes its way out when
+//! its pipe hangs up, which happens when memlive's end is closed: by the kernel,
+//! when memlive dies, or by memlive, after a call that did not return in time.
+//! `munmap` returns into `rt_sigreturn` (the C library's on x86-64, the vDSO's on
+//! aarch64). The stack pointer is then at a signal frame that memlive wrote below
+//! the thread's stack pointer when it stopped it: the frame a signal handler
+//! returns through, holding the thread's registers and its signal mask. The
+//! system call that the thread was stopped in is made again (on x86-64 the frame
+//! holds it rewound to its instruction, as the kernel rewinds a call it
+//! restarts). A wait with a time limit starts with all of its time, since
+//! `rt_sigreturn` has deleted what was left. One that had been stopped before
+//! ends with EINTR: the thread's registers don't tell its number any more.
+//!
+//! So an injection leaves the program alive even if memlive dies while a
+//! thread's registers are hijacked. The thread, resumed by the kernel once its
+//! tracer is gone, runs into the stub (or is already in it), and finds the pipe
+//! hung up. It neither faults at address 0 and dies of SIGSEGV, nor stays parked
+//! for ever with its signals blocked.
 //!
 //! One gap remains. The bootstrap `mmap` of the page returns to libc's
 //! `pause` (the one call whose result is read from the maps, not a
@@ -151,8 +168,6 @@ pub enum Arg<'a> {
 struct Park {
     /// The page, readable, writable and executable.
     page: u64,
-    /// Its length (one page).
-    len: u64,
     /// Where the stub saves a call's result; read after the call parks.
     slot: u64,
     /// The stub's wait, past the instruction that saves the result: a
@@ -161,18 +176,14 @@ struct Park {
     /// the save instruction does not, so it is not counted as parked).
     loop_start: u64,
     loop_end: u64,
-    /// The stub's way out: it unmaps the page and puts the thread's state
-    /// back from the signal frame.
+    /// The stub's way out: it unmaps the page with libc's `munmap`, which
+    /// returns into the code of `rt_sigreturn`, the page being gone by then.
     exit: u64,
     /// The stub's system call, its number and up to five arguments in the
     /// registers of a call's: for the calls that must not go through the C
     /// library's functions, some of which act on a pending cancellation of
     /// the thread.
     syscall: u64,
-    /// libc's `munmap`, and the code of `rt_sigreturn` it returns into on
-    /// the way out: the stub's page is gone by then.
-    munmap: u64,
-    sigreturn: u64,
 }
 
 /// The parking page: the stub's code ([`regs::stub`]) up to [`SLOT`](page::SLOT),
@@ -242,15 +253,13 @@ pub struct Thread {
     /// `masked` says whether it was changed.
     mask: u64,
     masked: bool,
+    /// Whether the kernel remembers the wait that the thread was stopped in,
+    /// with the time that is left of it (see the module documentation).
+    remembered: bool,
     /// The stub, once [`Thread::prepare`] has made it.
     park: Option<Park>,
-    /// The signal frame below the thread's stack pointer (see the module
-    /// documentation), written by [`Thread::prepare`], and the registers it
-    /// puts back.
-    frame: Option<(u64, regs::Regs)>,
     /// The thread's floating-point and vector registers as it stopped, read
-    /// by [`Thread::prepare`]: put back through ptrace with its general
-    /// registers where the frame does not put them back (a fault).
+    /// by [`Thread::prepare`]: put back with its general registers.
     vectors: Option<Vectors>,
     /// Where the thread's `errno` is, and what it was as the thread stopped,
     /// read by [`Thread::prepare`]. The calls change it, and the program may
@@ -405,6 +414,9 @@ enum Stop {
     Interrupt,
     /// A job-control stop of the program (see the module documentation).
     Job,
+    /// The thread enters a system call, or leaves it: asked for with
+    /// `PTRACE_SYSCALL` (see [`Thread::leave_by_stub`]).
+    SystemCall,
     /// A signal on its way to the thread, delivered as it goes on.
     Signal(i32),
 }
@@ -414,9 +426,12 @@ impl Stop {
     /// thread attached with `PTRACE_SEIZE` reports the interrupt and a
     /// job-control stop as event stops (`PTRACE_EVENT_STOP` in the code's
     /// second byte): with SIGTRAP for the interrupt, with the signal that
-    /// stopped the program for a job-control stop.
+    /// stopped the program for a job-control stop. A system call has the code
+    /// that `PTRACE_O_TRACESYSGOOD` gives it.
     fn of(si: &libc::siginfo_t) -> Stop {
-        if (si.si_code >> 8) != libc::PTRACE_EVENT_STOP {
+        if si.si_signo == libc::SIGTRAP && si.si_code == libc::SIGTRAP | 0x80 {
+            Stop::SystemCall
+        } else if (si.si_code >> 8) != libc::PTRACE_EVENT_STOP {
             Stop::Signal(si.si_signo)
         } else if si.si_signo == libc::SIGTRAP {
             Stop::Interrupt
@@ -453,6 +468,7 @@ impl Thread {
     /// for the stop asked for (see [`Thread::stop`]).
     fn seize(pid: u32, tid: u32, limit: Duration) -> Result<Thread> {
         let lock = wait_lock();
+        let asleep = thread_state(pid, tid) == Some('S');
         let t = tid as libc::pid_t;
         // SAFETY: plain ptrace requests on a thread id; results checked.
         unsafe {
@@ -477,8 +493,8 @@ impl Thread {
             saved: regs::zero(),
             mask: 0,
             masked: false,
+            remembered: false,
             park: None,
-            frame: None,
             vectors: None,
             errno: None,
             hangup: None,
@@ -492,6 +508,9 @@ impl Thread {
         };
         thread.wait_stop(limit)?;
         thread.saved = regs::own(tid).with_context(|| format!("cannot read the registers of thread {tid}"))?;
+        // A thread that was about to make a call looks as one that waited in it
+        // on aarch64. It did not sleep, and the kernel remembers nothing of it.
+        thread.remembered = (asleep || cfg!(target_arch = "x86_64")) && thread.wait_remembered(&thread.saved);
         // Asked again with the thread held: had the process ended before it
         // was stopped, it may be another process's, let go at once as
         // `thread` is dropped.
@@ -527,9 +546,10 @@ impl Thread {
         if !self.has_stack_room() {
             bail!("the thread's stack has less than {} bytes free", STACK_ROOM + FRAME_ROOM);
         }
-        // The frame, below the red zone, the calls' stack below it: the
-        // thread's registers set to make its system call again, its
-        // floating-point and vector registers, and its signal mask.
+        // The frame for a thread that memlive's death leaves alone, below the
+        // red zone, the calls' stack below it: the thread's registers set to
+        // make its system call again, its floating-point and vector registers,
+        // and its signal mask.
         let mask = get_sigmask(self.tid).context("cannot read the thread's signal mask")?;
         let vectors = vectors::get(self.tid).context("cannot read the thread's floating-point registers")?;
         let sp = regs::sp(&self.saved);
@@ -540,7 +560,6 @@ impl Thread {
         }
         let bytes = regs::frame(&resume, mask, &vectors, frame, sigreturn);
         self.write(frame, &bytes).context("cannot write the signal frame")?;
-        self.frame = Some((frame, resume));
         self.vectors = Some(vectors);
         // One readable, writable and executable page, its return the libc
         // `pause`; its address is read from the maps, not a register
@@ -580,14 +599,11 @@ impl Thread {
         let at = |off: usize| page + off as u64;
         self.park = Some(Park {
             page,
-            len,
             slot: at(page::SLOT),
             loop_start: at(stub.loop_start),
             loop_end: at(stub.loop_end),
             exit: at(stub.exit),
             syscall: at(stub.syscall),
-            munmap,
-            sigreturn,
         });
         self.make_pipe().context("cannot create the pipe the parked thread waits on")?;
         // A child the program forks gets no copy of the page.
@@ -676,7 +692,8 @@ impl Thread {
         let start = std::time::Instant::now();
         loop {
             match self.wait(limit.saturating_sub(start.elapsed()))? {
-                Stop::Interrupt => return Ok(()),
+                // No stop at a system call was asked for.
+                Stop::Interrupt | Stop::SystemCall => return Ok(()),
                 Stop::Job => return Err(JobStopped.into()),
                 // A signal on its way to the thread: delivered, as it would
                 // have been without memlive; the thread goes on to the
@@ -696,6 +713,9 @@ impl Thread {
     /// status, which belongs to whoever started the program, never is, as
     /// in `stop`.
     fn wait(&self, limit: Duration) -> Result<Stop> {
+        /// A thread that runs stops within microseconds, and the program waits
+        /// for it to go on. So memlive looks again without a pause at first.
+        const NO_PAUSE: Duration = Duration::from_micros(200);
         let start = std::time::Instant::now();
         let tid = self.tid;
         loop {
@@ -728,6 +748,10 @@ impl Thread {
             }
             if r != 0 {
                 bail!("waiting for thread {tid}: {}", std::io::Error::last_os_error());
+            }
+            if start.elapsed() < NO_PAUSE {
+                std::thread::yield_now();
+                continue;
             }
             if !std::path::Path::new(&format!("/proc/{}/task/{tid}", self.pid)).exists() {
                 bail!("thread {tid} ended");
@@ -851,12 +875,22 @@ impl Thread {
         }
         #[cfg(target_arch = "aarch64")]
         {
-            const SVC: u32 = 0xd400_0001;
             let pc = regs::pc(&self.saved);
             let [word, _] = self.read_words(pc.checked_sub(4)?)?;
             let (before, at) = (word as u32, (word >> 32) as u32);
-            (before == SVC || at == SVC).then_some(self.saved.x[8] as i64)
+            (before == regs::SVC || at == regs::SVC).then_some(self.saved.x[8] as i64)
         }
+    }
+
+    /// Whether the kernel remembers the wait that the thread, stopped with
+    /// registers `r`, was in (see the module documentation).
+    fn wait_remembered(&self, r: &regs::Regs) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        let rewound = true;
+        // The kernel has rewound the thread to the call's instruction.
+        #[cfg(target_arch = "aarch64")]
+        let rewound = self.read_words(regs::pc(r)).is_some_and(|[w, _]| w as u32 == regs::SVC);
+        rewound && regs::remembered(r)
     }
 
     fn read_words(&self, at: u64) -> Option<[u64; 2]> {
@@ -972,6 +1006,16 @@ impl Thread {
     /// too after a call that did not return as it should (a fault), the
     /// thread's state being in doubt.
     fn launch(&mut self, func: u64, args: &[Arg], ret: u64) -> Result<()> {
+        self.set_call(func, args, ret)?;
+        // SAFETY: the thread is stopped under our ptrace.
+        unsafe { libc::ptrace(libc::PTRACE_CONT, self.tid as libc::pid_t, 0, 0) };
+        self.running = true;
+        Ok(())
+    }
+
+    /// Sets the thread's registers as [`Thread::launch`] does, the thread left
+    /// stopped.
+    fn set_call(&mut self, func: u64, args: &[Arg], ret: u64) -> Result<()> {
         if self.stranded {
             bail!(
                 "thread {} is still inside a call that did not return in time: no other call is made through it",
@@ -1011,9 +1055,6 @@ impl Thread {
         if !regs::set(self.tid, &r) {
             bail!("cannot set the registers of thread {}", self.tid);
         }
-        // SAFETY: the thread is stopped under our ptrace.
-        unsafe { libc::ptrace(libc::PTRACE_CONT, self.tid as libc::pid_t, 0, 0) };
-        self.running = true;
         Ok(())
     }
 
@@ -1037,6 +1078,11 @@ impl Thread {
                     self.read_words(park.slot).ok_or_else(|| anyhow!("could not read the call's result"))?;
                 return Ok(result);
             }
+            // The call waits with a time limit: the kernel remembers this wait
+            // now, and has forgotten the thread's own.
+            if self.wait_remembered(&now) {
+                self.remembered = false;
+            }
             if Instant::now() >= deadline {
                 self.stranded = true;
                 bail!(
@@ -1056,19 +1102,24 @@ impl Thread {
     /// group-stop it asks for. A fault in the hijacked thread, never
     /// expected, ends it with an error, its signal dropped: it is the
     /// call's, not the program's. Another signal the thread takes on the
-    /// way is delivered at once, as it would have been without memlive
-    /// (see [`Thread::settle`]): while its registers are hijacked, the C
+    /// way is delivered at once, as it would have been without memlive: the C
     /// library's SIGSETXID, or a fault's signal sent by another process
     /// (whose handler then runs on the hijacked registers, and returns to
-    /// them); any once its own mask is back.
+    /// them).
     fn interrupt(&mut self) -> Result<()> {
         // SAFETY: the thread is under our ptrace.
         unsafe { libc::ptrace(libc::PTRACE_INTERRUPT, self.tid as libc::pid_t, 0, 0) };
+        self.interrupted()
+    }
+
+    /// Waits for the stop that was asked for (see [`Thread::interrupt`]).
+    fn interrupted(&mut self) -> Result<()> {
         loop {
             let sig = match self.wait(Duration::from_secs(10))? {
                 // A job-control stop holds the thread as well: the
-                // interrupt merges into it (see the module documentation).
-                Stop::Interrupt | Stop::Job => {
+                // interrupt merges into it (see the module documentation). No
+                // stop at a system call was asked for.
+                Stop::Interrupt | Stop::Job | Stop::SystemCall => {
                     self.running = false;
                     return Ok(());
                 }
@@ -1082,72 +1133,76 @@ impl Thread {
                      lock there"
                 );
             }
-            if sig != 0 {
-                self.settle();
-            }
             // SAFETY: the thread is in a ptrace stop.
             unsafe { libc::ptrace(libc::PTRACE_CONT, self.tid as libc::pid_t, 0, sig as libc::c_long) };
         }
     }
 
-    /// Gives the thread, stopped right where the frame put its state back
-    /// ([`regs::returned`]), its registers as it stopped, the kernel's
-    /// state of the system call it was in with them, before a signal is
-    /// delivered or the thread is let go: the kernel then makes the call
-    /// again, or ends it with `EINTR` for a handler that does not restart
-    /// calls, as it would have without memlive, where the frame alone would
-    /// make it again whatever the handler. Not for a call the kernel goes
-    /// on with through `restart_syscall` (`ERESTART_RESTARTBLOCK`), whose
-    /// state `rt_sigreturn` drops: the frame makes it again from its start.
-    fn settle(&self) {
-        if let Some((_, resume)) = self.frame
-            && regs::restartable(&self.saved)
-            && regs::get(self.tid).is_some_and(|now| regs::returned(&now, &resume))
-        {
-            regs::set(self.tid, &self.saved);
+    /// Gives the thread its own state back through ptrace, as far as it was
+    /// changed. The registers are those that it stopped with, for a kernel that
+    /// is about to go on with the system call the thread was in (see the module
+    /// documentation).
+    ///
+    /// The mask comes before the registers: with its registers back and its
+    /// signals blocked, a thread that memlive's death leaves alone would never
+    /// let them in again. `at_frame` says that the thread is about to take the
+    /// frame. If the kernel does not take the vector registers, the frame puts
+    /// all of the state back.
+    fn restore(&self, at_frame: bool) {
+        if self.masked {
+            set_sigmask(self.tid, self.mask);
+        }
+        let taken = self.vectors.as_ref().is_none_or(|v| vectors::set(self.tid, v));
+        // Only once a call has set them: until then they are the thread's own,
+        // and `saved` may not hold them yet.
+        if self.borrowed && (taken || !at_frame) {
+            regs::set(self.tid, &regs::going_on(&self.saved, self.remembered));
         }
     }
 
-    /// Puts the thread's own registers back through ptrace: the general ones,
-    /// and the floating-point and vector ones once read, so that a fault does
-    /// not leave the injected calls' values in them.
-    fn restore(&self) {
-        regs::set(self.tid, &self.saved);
-        if let Some(v) = &self.vectors {
-            vectors::set(self.tid, v);
-        }
-    }
-
-    /// Lets the thread leave the stub with its own state, on a clean
-    /// detach: sent into the stub's way out, it closes the pipe's read end,
-    /// unmaps the page and puts its registers, floating-point registers and
-    /// mask back from the frame. Watched until the thread is back in its
-    /// own code, stopped there; false if it is not within two seconds, or
-    /// faults.
+    /// Sends the thread out of the stub: it closes the pipe's read end and
+    /// unmaps the page. Holds it where it can get its own state back, before it
+    /// takes the frame (see the module documentation). False if the thread is
+    /// not there within two seconds, or faults.
     fn leave_by_stub(&mut self, park: &Park) -> bool {
-        if self.launch(park.exit, &[], park.exit).is_err() {
+        let tid = self.tid as libc::pid_t;
+        // SAFETY: the thread is stopped under our ptrace.
+        let told = unsafe { libc::ptrace(libc::PTRACE_SETOPTIONS, tid, 0, libc::PTRACE_O_TRACESYSGOOD) } == 0;
+        if !told || self.set_call(park.exit, &[], park.exit).is_err() {
             return false;
         }
-        let on_way = |pc: u64| {
-            (park.page..park.page + park.len).contains(&pc)
-                || (park.munmap..park.munmap + 64).contains(&pc)
-                || (park.sigreturn..park.sigreturn + 16).contains(&pc)
-        };
         let deadline = Instant::now() + Duration::from_secs(2);
+        // From one stop at a system call to the next, up to the end of the
+        // page's `munmap`.
+        let (mut unmaps, mut signal) = (false, 0);
         loop {
-            std::thread::sleep(Duration::from_micros(200));
-            if self.interrupt().is_err() {
-                return false;
-            }
-            match regs::own(self.tid) {
-                Some(now) if !on_way(regs::pc(&now)) => return true,
-                Some(_) if Instant::now() < deadline => {}
-                _ => return false,
-            }
-            // SAFETY: the thread is stopped under our ptrace.
-            unsafe { libc::ptrace(libc::PTRACE_CONT, self.tid as libc::pid_t, 0, 0) };
+            // SAFETY: the thread is in a ptrace stop.
+            unsafe { libc::ptrace(libc::PTRACE_SYSCALL, tid, 0, signal as libc::c_long) };
             self.running = true;
+            signal = 0;
+            let Ok(stop) = self.wait(deadline.saturating_duration_since(Instant::now())) else { return false };
+            self.running = false;
+            match stop {
+                Stop::SystemCall if unmaps => break,
+                Stop::SystemCall => {
+                    let entered = regs::get(self.tid).map(|now| regs::entered(&now));
+                    unmaps = entered == Some((libc::SYS_munmap, park.page));
+                }
+                Stop::Signal(sig) if is_fault(self.tid, sig) => return false,
+                Stop::Signal(sig) => signal = sig,
+                Stop::Interrupt | Stop::Job => {}
+            }
         }
+        // The kernel makes a call again where it looks for signals, on the way
+        // back to the program. An interrupt asked for now stops the thread
+        // there.
+        // SAFETY: the thread is in a ptrace stop.
+        unsafe {
+            libc::ptrace(libc::PTRACE_INTERRUPT, tid, 0, 0);
+            libc::ptrace(libc::PTRACE_CONT, tid, 0, 0);
+        }
+        self.running = true;
+        self.interrupted().is_ok()
     }
 }
 
@@ -1277,6 +1332,26 @@ mod regs {
         super::Stub { code: c, loop_start, loop_end, exit, syscall }
     }
 
+    /// The system call that a thread enters, and its first argument.
+    pub fn entered(r: &Regs) -> (i64, u64) {
+        (r.orig_rax as i64, r.rdi)
+    }
+
+    /// Whether the kernel remembers the wait that a thread stopped in, by the
+    /// result it left there: `ERESTART_RESTARTBLOCK`.
+    pub fn remembered(r: &Regs) -> bool {
+        r.orig_rax as i64 >= 0 && r.rax as i64 == -516
+    }
+
+    /// The registers with which a thread that stopped with `saved` goes on from
+    /// a stop in which the kernel looks for signals: its own, by which the kernel
+    /// then makes the system call again, ends it with `EINTR` for a handler that
+    /// does not restart calls, or goes on with the wait that it remembers. One
+    /// that it has forgotten (`remembered` is false) is made again from its start.
+    pub fn going_on(saved: &Regs, remembered: bool) -> Regs {
+        if self::remembered(saved) && !remembered { resume(saved) } else { *saved }
+    }
+
     /// The registers the thread resumes with from the frame: its own, but
     /// a system call that the stop interrupted, and that the kernel would
     /// make again, rewound to its instruction with its number back in
@@ -1291,26 +1366,6 @@ mod regs {
             (r.rax, r.rip) = (r.orig_rax, r.rip - 2);
         }
         r
-    }
-
-    /// Whether `now`, the registers of a stopped thread, are those the
-    /// frame put back (`resume`), the thread not having run on: as
-    /// `rt_sigreturn` leaves them, not in a system call (`orig_rax` -1).
-    pub fn returned(now: &Regs, resume: &Regs) -> bool {
-        let all = |r: &Regs| {
-            [
-                r.r15, r.r14, r.r13, r.r12, r.rbp, r.rbx, r.r11, r.r10, r.r9, r.r8, r.rax, r.rcx, r.rdx, r.rsi, r.rdi,
-                r.rip, r.rsp,
-            ]
-        };
-        now.orig_rax == u64::MAX && all(now) == all(resume)
-    }
-
-    /// Whether the kernel's state of the system call a thread stopped in
-    /// (`saved`) can be given back to it in place of the frame's registers
-    /// (see `Thread::settle`): not for `ERESTART_RESTARTBLOCK`.
-    pub fn restartable(saved: &Regs) -> bool {
-        saved.rax as i64 != -516
     }
 
     /// The signal frame's bytes before its floating-point state: the
@@ -1523,23 +1578,46 @@ mod regs {
         super::Stub { code: c, loop_start, loop_end, exit, syscall }
     }
 
+    /// The instruction of a system call: `svc #0`.
+    pub const SVC: u32 = 0xd400_0001;
+
+    /// The system call that a thread enters, and its first argument.
+    pub fn entered(r: &Regs) -> (i64, u64) {
+        (r.x[8] as i64, r.x[0])
+    }
+
+    /// Whether the kernel remembers the wait that a thread stopped in, rewound
+    /// to its instruction. The call's result is lost here, so its number and its
+    /// arguments tell: a wait until a point in time, or without a limit, is made
+    /// again.
+    pub fn remembered(r: &Regs) -> bool {
+        let futex = r.x[1] as i32 & !(libc::FUTEX_PRIVATE_FLAG | libc::FUTEX_CLOCK_REALTIME);
+        match r.x[8] as i64 {
+            libc::SYS_restart_syscall | libc::SYS_nanosleep => true,
+            libc::SYS_clock_nanosleep => r.x[1] as i32 & libc::TIMER_ABSTIME == 0,
+            libc::SYS_futex => matches!(futex, libc::FUTEX_WAIT | libc::FUTEX_WAIT_BITSET) && r.x[3] != 0,
+            _ => false,
+        }
+    }
+
+    /// The registers with which a thread that stopped with `saved` goes on: its
+    /// own. For a wait that the kernel remembers, the number of the call is that
+    /// of `restart_syscall`, as the kernel sets it after a stop. It makes a call
+    /// again even for a signal handler that does not restart calls: the call's
+    /// result, by which the kernel tells, is lost.
+    pub fn going_on(saved: &Regs, remembered: bool) -> Regs {
+        let mut r = *saved;
+        if remembered {
+            r.x[8] = libc::SYS_restart_syscall as u64;
+        }
+        r
+    }
+
     /// The registers the thread resumes with from the frame: its own, as
     /// it stopped (the kernel had already rewound a system call it makes
     /// again to its instruction, its first argument back in `x0`).
     pub fn resume(saved: &Regs) -> Regs {
         *saved
-    }
-
-    /// Never: the kernel rewound the system call before the stop, its
-    /// result (which says whether a handler restarts it) lost, so there is
-    /// no state to give back in place of the frame's registers, which make
-    /// the call again whatever the handler.
-    pub fn returned(_: &Regs, _: &Regs) -> bool {
-        false
-    }
-
-    pub fn restartable(_: &Regs) -> bool {
-        true
     }
 
     /// The signal frame's length: the kernel's `struct rt_sigframe`
@@ -1574,15 +1652,14 @@ mod regs {
 }
 
 impl Drop for Thread {
-    /// Lets the thread go on with its own state. Prepared, it leaves the
-    /// stub by its way out (see the module documentation); a call that did
-    /// not return in time is let go inside, to park and leave by itself
-    /// once memlive's end of the pipe is closed; otherwise (a fault, a way
-    /// out that did not bring it back, or a stop before the stub was made)
-    /// its registers, if a call has set them, and its mask are put back
-    /// through ptrace, and the page, if any, is left in place. A thread that
-    /// cannot be let go (it died meanwhile) is left to the kernel, which
-    /// lets go of it when this thread ends (see `let_go`).
+    /// Lets the thread go on with its own state (see the module
+    /// documentation). Prepared, it leaves the stub first. After a fault, a way
+    /// out that did not bring it back, or a stop before the stub was made, it
+    /// gets its state back where it is, and the page, if any, is left in place.
+    /// A call that did not return in time is let go inside, to park and leave by
+    /// itself once memlive's end of the pipe is closed. A thread that cannot be
+    /// let go (it died meanwhile) is left to the kernel, which lets go of it when
+    /// this thread ends (see `let_go`).
     fn drop(&mut self) {
         if self.stranded {
             self.hangup = None;
@@ -1596,25 +1673,9 @@ impl Drop for Thread {
         if let Some((at, value)) = self.errno {
             let _ = self.write(at, &value.to_ne_bytes());
         }
-        if self.healthy
-            && let Some(park) = self.park
-            && self.leave_by_stub(&park)
-        {
-            self.hangup = None;
-            self.settle();
-            let_go(self.pid, self.tid);
-            return;
-        }
+        let left = self.healthy && self.park.is_some_and(|park| self.leave_by_stub(&park));
         self.hangup = None;
-        // The mask right after the registers, for the same reason. The
-        // registers only once a call has set them: until then they are the
-        // thread's own, and `saved` may not hold them yet.
-        if self.borrowed {
-            self.restore();
-        }
-        if self.masked {
-            set_sigmask(self.tid, self.mask);
-        }
+        self.restore(left);
         let_go(self.pid, self.tid);
     }
 }
@@ -2405,12 +2466,164 @@ mod tests {
         }
     }
 
-    /// A child of the test, a fork of it that runs [`hold`]: killed when
-    /// dropped.
-    #[cfg(target_arch = "x86_64")]
+    /// How a child of the test waits, with a limit of the time that it waits.
+    #[derive(Clone, Copy, Debug)]
+    enum Wait {
+        /// `nanosleep`, not told where to write the time that is left.
+        Sleep,
+        SleepAndRest,
+        /// `clock_nanosleep`, until a point in time.
+        SleepUntil,
+        Poll,
+        Ppoll,
+        Select,
+        Futex,
+        /// `futex`, until a point in time, as `pthread_cond_timedwait` waits.
+        FutexUntil,
+    }
+
+    impl Wait {
+        const ALL: [Wait; 8] = [
+            Wait::Sleep,
+            Wait::SleepAndRest,
+            Wait::SleepUntil,
+            Wait::Poll,
+            Wait::Ppoll,
+            Wait::Select,
+            Wait::Futex,
+            Wait::FutexUntil,
+        ];
+
+        /// Waits for `time`, with system calls alone. Whether the wait says that
+        /// the time is over.
+        fn over(self, time: Duration) -> bool {
+            use std::ptr::{null, null_mut};
+            let spec =
+                |t: Duration| libc::timespec { tv_sec: t.as_secs() as _, tv_nsec: t.subsec_nanos() as libc::c_long };
+            let limit = spec(time);
+            let until = spec(Duration::from_nanos(crate::clock::monotonic_ns()) + time);
+            let futex = |op: i32, t: &libc::timespec| {
+                let word = 0u32;
+                // SAFETY: a wait for a word of this function's, with a valid
+                // limit; `errno` is this thread's.
+                unsafe {
+                    let op = op | libc::FUTEX_PRIVATE_FLAG;
+                    let any = libc::FUTEX_BITSET_MATCH_ANY;
+                    libc::syscall(libc::SYS_futex, &word, op, 0, t as *const libc::timespec, 0usize, any) == -1
+                        && *libc::__errno_location() == libc::ETIMEDOUT
+                }
+            };
+            // SAFETY: calls that only wait, with valid pointers or none.
+            unsafe {
+                match self {
+                    Wait::Sleep => libc::nanosleep(&limit, null_mut()) == 0,
+                    Wait::SleepAndRest => {
+                        let mut rest = limit;
+                        libc::nanosleep(&limit, &mut rest) == 0
+                    }
+                    Wait::SleepUntil => {
+                        let clock = libc::CLOCK_MONOTONIC;
+                        libc::clock_nanosleep(clock, libc::TIMER_ABSTIME, &until, null_mut()) == 0
+                    }
+                    Wait::Poll => libc::poll(null_mut(), 0, time.as_millis() as i32) == 0,
+                    Wait::Ppoll => libc::ppoll(null_mut(), 0, &limit, null()) == 0,
+                    Wait::Select => {
+                        let (tv_sec, tv_usec) = (limit.tv_sec, limit.tv_nsec / 1000);
+                        let mut limit = libc::timeval { tv_sec, tv_usec };
+                        libc::select(0, null_mut(), null_mut(), null_mut(), &mut limit) == 0
+                    }
+                    Wait::Futex => futex(libc::FUTEX_WAIT, &limit),
+                    Wait::FutexUntil => futex(libc::FUTEX_WAIT_BITSET, &until),
+                }
+            }
+        }
+    }
+
+    /// A wait with a time limit lasts as long as it would without memlive:
+    /// through calls made by the waiting thread, a stop without calls as the heap
+    /// walk makes it, and calls again. Each child of the test waits in one way,
+    /// and tells by its exit status how the wait ended. A wait that the calls
+    /// made start again ends too late. One that the kernel has forgotten ends
+    /// too early, with EINTR.
+    #[test]
+    fn a_wait_goes_on_for_the_time_that_is_left_after_the_calls() {
+        const TIME: Duration = Duration::from_millis(2000);
+        // A wait started again at the first calls is later than this.
+        const LATE: Duration = Duration::from_millis(400);
+        let sigreturn = signal_return(std::process::id()).expect("the code of rt_sigreturn in the test");
+        // Forks: the C library is where it is in this process.
+        let code = c_library_code(|f| f, sigreturn);
+        let getpid = libc::getpid as unsafe extern "C" fn() -> libc::pid_t as usize as u64;
+        let children = Wait::ALL.map(|wait| {
+            // SAFETY: the child makes system calls alone, then ends.
+            let child = unsafe { libc::fork() };
+            if child == 0 {
+                let from = Instant::now();
+                let over = wait.over(TIME);
+                let took = from.elapsed();
+                let status = match () {
+                    () if !over => 1,
+                    () if took < TIME => 2,
+                    () if took > TIME + LATE => 3,
+                    () => 0,
+                };
+                // SAFETY: ends the child at once, without the exit functions of
+                // the test.
+                unsafe { libc::_exit(status) };
+            }
+            assert!(child > 0, "fork failed: {}", std::io::Error::last_os_error());
+            (wait, Holder(child))
+        });
+        let started = Instant::now();
+        for (at_ms, calls) in [(500, true), (800, false), (1100, true)] {
+            std::thread::sleep(Duration::from_millis(at_ms).saturating_sub(started.elapsed()));
+            for (wait, child) in &children {
+                let pid = child.0 as u32;
+                assert_eq!(thread_state(pid, pid), Some('S'), "{wait:?} does not wait at {at_ms} ms");
+                let stopped = on_tracer_thread(|| {
+                    let mut t = Thread::stop(pid, pid, LIMIT).map_err(|e| format!("{e:#}"))?;
+                    if calls {
+                        t.prepare(&code).expect("preparing the thread for calls");
+                        assert_eq!(t.call(getpid, &[]).expect("calling getpid"), pid as u64);
+                    }
+                    Ok::<(), String>(())
+                });
+                if let Err(e) = stopped.expect("the thread that made the calls") {
+                    return skip(Need::Ptrace, format!("the test could not stop its child: {e}"));
+                }
+            }
+        }
+        for (wait, child) in &children {
+            let status = loop {
+                if let Some(status) = child.ended() {
+                    break status;
+                }
+                assert!(started.elapsed() < Duration::from_secs(20), "{wait:?} does not end");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            let how = ["", "it ended with an error", "it ended early", "it ended late"];
+            assert_eq!(status, 0, "{wait:?}: {}", how.get(status as usize).unwrap_or(&"the child died"));
+        }
+    }
+
+    /// A child of the test, a fork of it: killed when dropped.
     struct Holder(libc::pid_t);
 
-    #[cfg(target_arch = "x86_64")]
+    impl Holder {
+        /// The status that the child ended with, if it has. It stays a zombie,
+        /// so that its pid is not another's when it is dropped.
+        fn ended(&self) -> Option<i32> {
+            // SAFETY: plain data, filled by waitid.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+            // SAFETY: a valid out-parameter; waitid sets what is read then.
+            unsafe {
+                let r = libc::waitid(libc::P_PID, self.0 as libc::id_t, &mut info, options);
+                (r == 0 && info.si_pid() != 0).then(|| info.si_status())
+            }
+        }
+    }
+
     impl Drop for Holder {
         fn drop(&mut self) {
             // SAFETY: plain system calls on the test's own child.

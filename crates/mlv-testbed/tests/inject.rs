@@ -3618,3 +3618,121 @@ fn a_thread_waiting_in_a_signal_handler_is_not_chosen() {
     };
     refused_below(Command::new(&exe), "handling", "in a signal handler");
 }
+
+/// Waits for as many seconds as its second argument says, in the way that the
+/// first one names. Says "waiting" before, and "waited" after with the seconds
+/// that it took, followed by "in time" if the wait says that the time was over,
+/// or by its error.
+const TIMED_WAITS: &str = r#"
+#define _GNU_SOURCE
+#include <errno.h>
+#include <linux/futex.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/select.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+static double now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec / 1e9;
+}
+static int futex(int op, struct timespec *limit) {
+    static int word;
+    long r = syscall(SYS_futex, &word, op | FUTEX_PRIVATE_FLAG, 0, limit, 0, FUTEX_BITSET_MATCH_ANY);
+    if (r == -1 && errno == ETIMEDOUT) return 0;
+    return r == -1 ? errno : -1;
+}
+int main(int argc, char **argv) {
+    if (argc != 3) return 2;
+    const char *how = argv[1];
+    int seconds = atoi(argv[2]);
+    struct timespec limit = {seconds, 0}, rest = limit, until;
+    struct timeval tv = {seconds, 0};
+    void *volatile kept = malloc(1000);
+    printf("waiting\n");
+    fflush(stdout);
+    double from = now();
+    clock_gettime(CLOCK_MONOTONIC, &until);
+    until.tv_sec += seconds;
+    int e = -1;
+    if (!strcmp(how, "sleep")) e = nanosleep(&limit, 0) ? errno : 0;
+    else if (!strcmp(how, "sleep-and-rest")) e = nanosleep(&limit, &rest) ? errno : 0;
+    else if (!strcmp(how, "sleep-until")) e = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &until, 0);
+    else if (!strcmp(how, "poll")) e = poll(0, 0, seconds * 1000) ? errno : 0;
+    else if (!strcmp(how, "ppoll")) e = ppoll(0, 0, &limit, 0) ? errno : 0;
+    else if (!strcmp(how, "select")) e = select(0, 0, 0, 0, &tv) ? errno : 0;
+    else if (!strcmp(how, "futex")) e = futex(FUTEX_WAIT, &limit);
+    else if (!strcmp(how, "futex-until")) e = futex(FUTEX_WAIT_BITSET, &until);
+    printf("waited %.3f %s\n", now() - from, e ? strerror(e) : "in time");
+    free(kept);
+    return 0;
+}
+"#;
+
+/// A thread's wait with a time limit lasts as long as without memlive, though
+/// the thread loads the agent and detaches it, and a stop comes in between, as
+/// for a heap walk: not less, with EINTR, and not longer. So it does in a program
+/// that was stopped with SIGSTOP and continued during the same wait, before
+/// memlive came.
+#[test]
+fn a_wait_lasts_as_long_with_the_agent_loaded_as_without() {
+    if !able() {
+        return;
+    }
+    let Some(exe) = build("timed_waits", TIMED_WAITS) else {
+        return skip(Need::Gcc, "gcc could not build the program");
+    };
+    const SECONDS: f64 = 4.0;
+    // A wait that memlive made start again when it loaded the agent is longer.
+    const LATE: f64 = 0.8;
+    let waits = |how: &str, stopped_before: bool| -> Result<(), String> {
+        let mut cmd = Command::new(&exe);
+        cmd.args([how, &SECONDS.to_string()]);
+        let (child, _stdin, lines) = spawn(cmd);
+        let pid = child.0.id();
+        wait_for(&lines, "waiting");
+        let sleep = |ms| std::thread::sleep(Duration::from_millis(ms));
+        sleep(500);
+        if stopped_before {
+            for signal in [libc::SIGSTOP, libc::SIGCONT] {
+                // SAFETY: a plain system call, to a child of the test.
+                unsafe { libc::kill(pid as libc::pid_t, signal) };
+                sleep(200);
+            }
+        }
+        sleep(500);
+        let agent = Agent::inject(pid, &AgentConfig::default()).map_err(|e| format!("loading the agent: {e:#}"))?;
+        let (tx, rx) = mlv_core::pipeline();
+        let clock = mlv_proc::clock::monotonic_ns;
+        let reader = agent.start(pid, tx, clock, None).map_err(|e| format!("starting the reader: {e:#}"))?;
+        std::thread::spawn(move || for _ in rx {});
+        sleep(300);
+        drop(mlv_proc::stop::Stopped::all(pid, Duration::from_secs(1)).map_err(|e| format!("a stop: {e:#}"))?);
+        sleep(300);
+        drop(reader);
+        let line = lines.recv_timeout(Duration::from_secs(30)).map_err(|_| "it does not end".to_string())?;
+        let took = after::<f64>(&line, "waited").ok_or_else(|| format!("it said {line:?}"))?;
+        let right = line.ends_with("in time") && (SECONDS..SECONDS + LATE).contains(&took);
+        right.then_some(()).ok_or(line)
+    };
+    let hows = ["sleep", "sleep-and-rest", "sleep-until", "poll", "ppoll", "select", "futex", "futex-until"];
+    let wrong: Vec<String> = std::thread::scope(|s| {
+        let running: Vec<_> = hows
+            .iter()
+            .flat_map(|&how| [(how, false), (how, true)])
+            .map(|(how, before)| (how, before, s.spawn(move || waits(how, before))))
+            .collect();
+        running
+            .into_iter()
+            .filter_map(|(how, before, thread)| {
+                let what = thread.join().expect("the thread of a program").err()?;
+                Some(format!("{how}{}: {what}", if before { ", stopped before" } else { "" }))
+            })
+            .collect()
+    });
+    assert!(wrong.is_empty(), "of waits of {SECONDS} s:\n{}", wrong.join("\n"));
+}
