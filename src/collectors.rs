@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 use mlv_core::computer::Board;
 use mlv_core::focus::Focus;
 use mlv_core::ledger::UNTRACED;
+use mlv_core::python::ALL_OBJECTS;
 use mlv_core::{Message, Vma};
 use mlv_proc::computer::{ComputerReader, Whose};
 use mlv_proc::{Poller, ProcessMemory, ResidencyConfig, ResidencyWatcher, SharedMaps, launch, target};
@@ -20,6 +21,7 @@ use crate::family::{Family, Feed};
 use crate::follow::Follower;
 use crate::left_running::Descendants;
 use crate::monotonic_ns;
+use crate::python;
 use crate::record::{finish_recording, record_path, start_recording, stopped_by};
 use crate::rewind::{Buffers, RewindSize, invoking_user};
 use crate::run_as::{self, Lent, Person};
@@ -457,6 +459,8 @@ pub(super) struct Launch {
     program: Option<String>,
     /// Things the user should know about how the program is traced.
     pub(super) notes: Vec<String>,
+    /// Python programs ask malloc for every object (see [`python`]).
+    python_objects: bool,
     /// As whom the program runs, if not as memlive.
     pub(super) person: Option<Person>,
     /// The terminal that the program runs in, if it was root's.
@@ -727,6 +731,12 @@ pub(super) fn prepare_launch(
             lent = Lent::to(person);
         }
     }
+    if args.python_objects
+        && let Err(why) = python::show_objects(&mut cmd, &path)
+    {
+        notes.push(why.into());
+    }
+    let python_objects = python::shows_objects(&cmd);
     let mut inherit = Vec::new();
     if let Some(a) = &agent {
         cmd.envs(a.env());
@@ -737,7 +747,8 @@ pub(super) fn prepare_launch(
     if let Some(a) = &agent {
         a.set_target(held.pid());
     }
-    Ok(Launch { held, agent, allocator_objects, program: program_file, notes, person, lent, before_it_runs: None })
+    let program = program_file;
+    Ok(Launch { held, agent, allocator_objects, program, notes, python_objects, person, lent, before_it_runs: None })
 }
 
 /// Ends the program `launch` holds without letting it run, a signal having
@@ -948,7 +959,7 @@ impl Collectors {
         }
         // Then the agent, and only then is a launched program let go.
         if agent_injected {
-            sources.push("agent (malloc), loaded into the program".to_string());
+            sources.push(format!("{}, loaded into the program", python::traces("malloc", python::has_objects(pid))));
         }
         let mut lent = None;
         let held = match launch {
@@ -959,7 +970,7 @@ impl Collectors {
                     if tracer.is_none() {
                         agent.report_mappings();
                     }
-                    let what = if agent.reports_mappings() { "agent (malloc, mmap)" } else { "agent (malloc)" };
+                    let what = if agent.reports_mappings() { "malloc, mmap" } else { "malloc" };
                     // With -f, the agent goes on in the program's children,
                     // followed from their fork.
                     if let Some(f) = family {
@@ -975,7 +986,7 @@ impl Collectors {
                         f.set_agent(reader.presence());
                     }
                     agent_reader = Some(reader);
-                    sources.push(what.to_string());
+                    sources.push(python::traces(what, l.python_objects));
                 }
                 for note in l.notes.drain(..) {
                     send_unblocked(&tx, Message::warning(monotonic_ns(), mlv_core::Collector::Setup, note));
@@ -997,7 +1008,8 @@ impl Collectors {
                 (true, false) => "eBPF",
                 _ => "agent",
             };
-            sources.push(format!("{by} from the fork"));
+            let objects = if agent && python::has_objects(pid) { format!(", {ALL_OBJECTS}") } else { String::new() };
+            sources.push(format!("{by} from the fork{objects}"));
         }
         // A child that the agent of its parent is not in.
         let alone = fed.is_none() && target.parent.is_some() && family.is_some_and(|f| f.streaming());

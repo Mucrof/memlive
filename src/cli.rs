@@ -629,6 +629,15 @@ pub(super) struct LaunchArgs {
     /// agent costs about a tenth less.
     #[arg(long)]
     pub(super) no_free_stacks: bool,
+    /// Also show the small objects of Python programs.
+    ///
+    /// Python keeps objects of up to 512 bytes in memory that it manages itself, so
+    /// memlive only sees the larger ones. With this option, Python asks malloc for
+    /// every object: memlive sets PYTHONMALLOC=malloc for the program. That makes it
+    /// slower: code that creates many objects takes 6 to 12 times as long.
+    /// `python3 -I` and `python3 -E` ignore the setting.
+    #[arg(long)]
+    pub(super) python_objects: bool,
     /// With sudo, run the program as root too, and not only memlive.
     ///
     /// By default, `sudo memlive` runs the program as you: with your user, your
@@ -1086,6 +1095,9 @@ fn belongs(command: &str, option: &str) -> Option<&'static str> {
         }
         ("serve", "--log") => "--log only works with attach, top, ram, run and record",
         ("serve", "--site-skip") => "use --site-skip with `memlive view`",
+        ("attach" | "top" | "ram", "--python-objects") => {
+            "Python only looks at this setting when it starts. Start the program with `memlive run --python-objects`"
+        }
         ("view", "--debuginfod") => "use --debuginfod with `memlive serve`, on the machine where the program runs",
         ("replay" | "export", "--debuginfod") => {
             "a recording already has the names of its functions. Use --debuginfod when you record"
@@ -1468,6 +1480,20 @@ mod tests {
         if cfg!(feature = "collect") {
             let text = skip(&["serve", "--site-skip", "xmalloc", "sleep", "1"]).unwrap_err();
             assert!(text.contains("tip: use --site-skip with `memlive view`"), "{text}");
+        }
+    }
+
+    /// Python is told as it starts whether it asks malloc for every object, so only the
+    /// commands that start a program take the option for it.
+    #[test]
+    #[cfg(feature = "collect")]
+    fn python_objects_goes_to_the_commands_that_start_a_program() {
+        for command in [&["run"][..], &["serve"], &["record", "-o", "r.mlvr"]] {
+            assert!(parsed(&[command, &["--python-objects", "--", "python3", "a.py"]].concat()).is_ok(), "{command:?}");
+        }
+        for command in [&["attach", "1234"][..], &["top"], &["ram"]] {
+            let Err((_, text)) = parsed(&[command, &["--python-objects"]].concat()) else { panic!("{command:?}") };
+            assert!(text.contains("Start the program with `memlive run --python-objects`"), "{text}");
         }
     }
 

@@ -18,7 +18,7 @@ use crate::ui::corefile::draw_nothing;
 use crate::ui::fit::{cuts_a_number, first_parts_of, indented};
 use crate::ui::table::{Column, ListRow, Listing, draw_listing};
 use crate::ui::threads::{SPARK_COLUMNS, SPARK_STEP_NS};
-use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, count_text, dim, names, signed_size, table_block};
+use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, count_text, dim, names, python, signed_size, table_block};
 
 /// The trend column of a site: its live bytes over the 32 s ending at
 /// `playhead`, 16 cells of 2 s each, scaled to its own peak there, after `↗`
@@ -147,8 +147,14 @@ pub(super) fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
         return draw_nothing(f, area, "sites", &why);
     }
     let narrow = area.width < MIN_WIDTH_FOR_INSPECTOR;
-    // The bottom line: the lifetimes of the selected site or path.
-    let [area, lifetimes_area] = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(area);
+    // The bottom lines: the lifetimes of the selected site or path, and what a Python
+    // program allocates that is in no site.
+    let missing = python::missing_objects(app.view(), area.width);
+    let lines = [Constraint::Min(3), Constraint::Length(1), Constraint::Length(missing.is_some().into())];
+    let [area, lifetimes_area, missing_area] = Layout::vertical(lines).areas(area);
+    if let Some(missing) = missing {
+        f.render_widget(missing, missing_area);
+    }
     let rows_visible = area.height.saturating_sub(3) as u64;
     app.grid.rows_visible = rows_visible.max(1);
     let heap = app.view().heap();

@@ -72,6 +72,8 @@ mod full_command;
 #[cfg(feature = "collect")]
 mod left_running;
 #[cfg(feature = "collect")]
+mod python;
+#[cfg(feature = "collect")]
 mod ram;
 mod record;
 mod remote;

@@ -964,6 +964,12 @@ impl Ledger {
         self.method.as_ref().map(|(t, m)| (*t, &**m))
     }
 
+    /// Whether the small objects of a Python program are among what was traced (see
+    /// [`crate::python::ALL_OBJECTS`]).
+    pub fn has_python_objects(&self) -> bool {
+        self.method().is_some_and(|(_, method)| method.contains(crate::python::ALL_OBJECTS))
+    }
+
     /// Nothing lost, failed or said.
     pub fn is_empty(&self) -> bool {
         self.losses.is_empty() && self.layers.is_empty() && self.notes.is_empty() && self.more == 0

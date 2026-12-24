@@ -28,6 +28,11 @@ pub use mlv_ebpf_common::python::{ITSELF, is_frame};
 /// How the interpreter reads as a site.
 pub const ITSELF_NAME: &str = "Python itself";
 
+/// Among what a session says of its data ([`crate::Body::Collection`]): Python asks malloc
+/// for every object. Without it, the objects of up to 512 bytes are missing, which Python
+/// keeps in memory that it manages itself.
+pub const ALL_OBJECTS: &str = "all Python objects";
+
 /// Whether the function `function` of the file `file` is a library's:
 ///
 /// - The interpreter has some of its modules in itself: `<frozen importlib._bootstrap>`.
@@ -54,6 +59,16 @@ pub fn is_library(function: &str, file: &str) -> bool {
 fn is_versioned(dir: &str, end: &str) -> bool {
     let version = dir.strip_prefix("python").and_then(|rest| rest.strip_suffix(end));
     version.is_some_and(|v| v.starts_with('3') && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '.'))
+}
+
+/// Whether the file at `path` is an interpreter that runs threads at the same time: the
+/// program `python3.14t`, or the library `libpython3.14t.so.1.0`. It manages the memory of
+/// all its objects itself, also of the large ones, and does not start with an environment
+/// that says otherwise.
+pub fn is_free_threaded(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let version = name.strip_prefix("lib").unwrap_or(name).strip_prefix("python3.");
+    version.is_some_and(|v| v.trim_start_matches(|c: char| c.is_ascii_digit()).starts_with('t'))
 }
 
 /// Whether the file at `path`, which a Python program maps, was installed with a
@@ -156,6 +171,17 @@ mod tests {
         }
         for path in ["/srv/shop/_fast.cpython-314-x86_64-linux-gnu.so", "/srv/shop/lib.so", "/usr/bin/gdb"] {
             assert!(!is_installed(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_free_threaded_interpreter_is_told_by_its_name() {
+        for path in ["/usr/bin/python3.14t", "/opt/lib/libpython3.13t.so.1.0", "python3.15td"] {
+            assert!(is_free_threaded(path), "{path}");
+        }
+        for path in ["/usr/bin/python3.14", "/usr/lib/libpython3.14.so.1.0", "/usr/bin/python3", "/srv/python3.14t/run"]
+        {
+            assert!(!is_free_threaded(path), "{path}");
         }
     }
 
