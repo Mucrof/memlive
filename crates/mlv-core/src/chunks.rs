@@ -44,7 +44,7 @@ pub const ALIGNMENT: u64 = 16;
 /// The smallest block that glibc maps on its own, unless the program sets
 /// another limit (`M_MMAP_THRESHOLD`).
 pub const MAPPED_FROM: u64 = 128 << 10;
-/// The most mappings that [`Model::overhead_and_free`] looks at one by one.
+/// The most mappings that [`Model::besides_blocks`] looks at one by one.
 const MANY_MAPPINGS: usize = 64;
 
 /// The chunk size glibc gives a request of `size` bytes: room for the
@@ -127,6 +127,18 @@ impl ArenaUse {
             self.largest_free = self.largest_free.max(gap);
         }
     }
+}
+
+/// What a range of memory has besides the bytes of live blocks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Besides {
+    /// What malloc takes for itself.
+    pub overhead: u64,
+    /// What malloc could give out.
+    pub free: u64,
+    /// Whether the rest of an arena there can have blocks that memlive does not know:
+    /// those from before tracing, or those left out.
+    pub partly_unknown: bool,
 }
 
 impl Model {
@@ -214,42 +226,47 @@ impl Model {
         (after_records && heap.is_fresh(start, first - WORD)).then_some(first)
     }
 
-    /// How much of `[start, end)` malloc takes besides the bytes of live
-    /// blocks, and how much of it malloc could give out. They are those of
-    /// [`Model::arena_use`] in an arena of glibc's that tracing knows whole.
+    /// What `[start, end)` has besides the bytes of live blocks. In an arena of
+    /// glibc's that tracing knows whole, it is what [`Model::arena_use`] says.
     /// Elsewhere, only blocks seen freed count as free, or nothing where blocks
     /// are left out, and another allocator's overhead as 0.
     ///
     /// Reads sums, so it takes as long for a range of any size. Of a range with
     /// very many mappings, it does not ask which are arenas.
-    pub fn overhead_and_free(&self, start: u64, end: u64) -> (u64, u64) {
+    pub fn besides_blocks(&self, start: u64, end: u64) -> Besides {
         let heap = self.heap();
         let chunks = heap.in_glibc_chunks();
-        let by_blocks = |from: u64, to: u64| {
+        let by_blocks = |from: u64, to: u64, arena: bool| {
             let s = heap.summary(from, to);
-            (if chunks { s.taken.saturating_sub(s.allocated) } else { 0 }, s.known_free)
+            let overhead = if chunks { s.taken.saturating_sub(s.allocated) } else { 0 };
+            let all = s.allocated + overhead + s.known_free >= to - from;
+            // Another allocator's memory is where its blocks are.
+            let arena = arena || !chunks && s.allocated > 0;
+            Besides { overhead, free: s.known_free, partly_unknown: arena && !all && !heap.is_fresh(from, to) }
         };
-        if !chunks || self.overlapping(start, end).nth(MANY_MAPPINGS).is_some() {
-            return by_blocks(start, end);
+        if self.overlapping(start, end).nth(MANY_MAPPINGS).is_some() {
+            return by_blocks(start, end, true);
         }
-        let (mut overhead, mut free) = (0, 0);
+        let mut sum = Besides::default();
         let arenas = self.arenas();
         for v in self.overlapping(start, end).filter(|v| !v.perms.is_none()) {
             let (from, to) = (v.start.max(start), v.end.min(end));
             let arena = matches!(arenas.of(v), Some(ArenaId::Main | ArenaId::At(_)));
-            let (more, left) = if arena && heap.is_fresh(from, to) {
+            let part = if arena && chunks && heap.is_fresh(from, to) {
                 let first_live = heap.overlapping(v.start, v.end).next().map_or(v.end, |(addr, _)| addr);
                 let records_end = self.first_given_out(v.start, v.end, first_live).unwrap_or(v.start);
                 let records = records_end.min(to).saturating_sub(from);
                 let s = heap.summary(from, to);
-                let left = (to - from).saturating_sub(records + s.taken);
-                ((to - from - left).saturating_sub(s.allocated), left)
+                let free = (to - from).saturating_sub(records + s.taken);
+                Besides { overhead: (to - from - free).saturating_sub(s.allocated), free, partly_unknown: false }
             } else {
-                by_blocks(from, to)
+                by_blocks(from, to, arena)
             };
-            (overhead, free) = (overhead + more, free + left);
+            sum.overhead += part.overhead;
+            sum.free += part.free;
+            sum.partly_unknown |= part.partly_unknown;
         }
-        (overhead, free)
+        sum
     }
 }
 
@@ -307,6 +324,11 @@ mod tests {
     fn used(m: &Model, addr: u64) -> ArenaUse {
         let vma = m.vma_at(addr).unwrap();
         m.arena_use(vma, m.arena_of(vma).unwrap(), m.heap().in_glibc_chunks())
+    }
+
+    fn besides(m: &Model, start: u64, end: u64) -> (u64, u64, bool) {
+        let Besides { overhead, free, partly_unknown } = m.besides_blocks(start, end);
+        (overhead, free, partly_unknown)
     }
 
     /// The sizes glibc documents: 8 bytes more than asked for, rounded up to
@@ -378,6 +400,28 @@ mod tests {
         assert_eq!(parts.iter().map(|part| part.live).sum::<u64>(), 300 + 0x22000);
         let left = HEAP + 0x42000 - (top + chunk_for(0x22000) + WORD);
         assert_eq!(parts.map(|part| part.free), [0, left]);
+    }
+
+    /// In a program that ran before, a page can have blocks that nobody saw. It is not
+    /// called free, nor full, until a walk has read it or blocks fill it.
+    #[test]
+    fn what_may_hold_older_blocks_is_unknown() {
+        let mut m = Model::default();
+        map(&mut m, HEAP, 0x21000, Some("[heap]"));
+        m.apply(Event::new(1, Source::Agent, Body::HeapTraced { from_start: false }));
+        let (block, page) = (HEAP + 0x1010, HEAP + 0x1000);
+        alloc(&mut m, block, 100);
+        assert_eq!(besides(&m, page, page + PAGE_SIZE), (12, 0, true));
+        assert_eq!(besides(&m, page + 0x20, page + 0x40), (0, 0, false), "all of it is in the block");
+        free(&mut m, block);
+        assert_eq!(besides(&m, page, page + PAGE_SIZE), (0, 100, true), "the block seen freed");
+        // Memory that malloc gets while it is traced is known whole.
+        let more = Vma { start: HEAP + 0x21000, end: HEAP + 0x42000, ..m.vma_at(HEAP).unwrap().clone() };
+        m.apply(Event::new(2, Source::Agent, Body::map(more)));
+        alloc(&mut m, HEAP + 0x22010, 100);
+        let Besides { free, partly_unknown, .. } = m.besides_blocks(HEAP + 0x22000, HEAP + 0x23000);
+        assert!(free > PAGE_SIZE - 200 && !partly_unknown, "{free}");
+        assert!(m.besides_blocks(HEAP, HEAP + 0x42000).partly_unknown);
     }
 
     /// When the rest of a free chunk is too small to be a chunk, malloc gives
@@ -485,7 +529,7 @@ mod tests {
             for start in (from..HEAP + len - cell).step_by(cell as usize).take(3000) {
                 let end = start + cell;
                 let (free, s) = (free_of(start, end), m.heap().summary(start, end));
-                assert_eq!(m.overhead_and_free(start, end), (s.taken - s.allocated, cell - s.taken));
+                assert_eq!(besides(&m, start, end), (s.taken - s.allocated, cell - s.taken, false));
                 if cell < PAGE_SIZE {
                     assert_eq!(s.taken, cell - free, "{cell} bytes at {start:#x}");
                     continue;
@@ -507,8 +551,8 @@ mod tests {
         let [missed, full] = full;
         assert!(full > 100 * missed && others > 200, "{full} cells full, {missed} not, {others} with free memory");
         // The start of the heap is malloc's own, up to the first block.
-        assert_eq!(m.overhead_and_free(HEAP, first), (first - HEAP, 0));
-        let (overhead, free) = m.overhead_and_free(HEAP, HEAP + PAGE_SIZE);
+        assert_eq!(besides(&m, HEAP, first), (first - HEAP, 0, false));
+        let (overhead, free, _) = besides(&m, HEAP, HEAP + PAGE_SIZE);
         assert!(free.abs_diff(free_of(HEAP, HEAP + PAGE_SIZE)) <= 2 * ALIGNMENT, "{free} bytes free in the first page");
         assert_eq!(overhead + free + m.heap().allocated_in(HEAP, HEAP + PAGE_SIZE), PAGE_SIZE);
         // Over all of the heap.
@@ -599,7 +643,7 @@ mod tests {
         assert_eq!((u.live, u.free, u.overhead()), (128 * 24 + 300 * 64, 0x1_0000 - u.live, 0));
         assert_eq!(u.largest_free, 0x1_0000 - 0x2000 - 300 * 64);
         free(&mut m, MAPPED + 0x2000);
-        assert_eq!(m.overhead_and_free(MAPPED + 0x2000, MAPPED + 0x3000), (0, 64), "the block seen freed");
+        assert_eq!(besides(&m, MAPPED + 0x2000, MAPPED + 0x3000), (0, 64, false), "the block seen freed");
     }
 
     /// Another allocator is told by any part of its heap: also where most

@@ -893,6 +893,29 @@ fn the_inspector_says_what_malloc_adds_to_the_blocks() {
     assert!(screen.contains(" blocks, 0B free") && !screen.contains("overhead"), "{screen}");
 }
 
+/// In a program that ran before memlive came, a page can have blocks that nobody saw.
+/// The inspector does not call what is left of it free, nor say that nothing is.
+#[test]
+fn the_inspector_says_where_older_blocks_can_be() {
+    let page = 0x5555_5557_1000u64;
+    let mut app = sample_app();
+    let ebpf = |body| Event { ts_ns: 2, tid: 4242, src: Source::Ebpf, body };
+    app.ingest(Message::Events(vec![
+        ebpf(Body::HeapTraced { from_start: false }),
+        ebpf(Body::Alloc { addr: page + 0x10, size: 40, stack: 1 }),
+        ebpf(Body::Alloc { addr: page + 0x40, size: 40, stack: 1 }),
+    ]));
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 4096;
+    app.jump_to(page);
+    let screen = render(&mut app, 140, 40);
+    assert!(screen.contains("heap    80B in 2 blocks") && screen.contains("16B overhead, rest unknown"), "{screen}");
+    app.ingest(Message::Events(vec![ebpf(Body::Free { addr: page + 0x10, size: None, stack: 0 })]));
+    let screen = render(&mut app, 140, 40);
+    let lines = ["8B overhead, 40B free ", "        rest unknown "];
+    assert!(lines.iter().all(|line| screen.contains(line)) && !screen.contains(" 0B free"), "{screen}");
+}
+
 /// A block whose stack went deeper than the frames kept: the inspector ends
 /// its stack with the cut, after the frames it shows.
 #[test]

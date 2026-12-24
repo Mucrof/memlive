@@ -4,6 +4,7 @@
 //! legend under it or on a wide terminal beside it, and whole over the map
 //! and the timeline (`e`).
 
+use mlv_core::chunks::Besides;
 use mlv_core::heap::{HeapErrorKind, TCACHE_STRUCT, WALKED};
 use mlv_core::pages::{PAGE_SIZE, PageFlags};
 use mlv_core::units::{counted, format_size, format_size_short};
@@ -441,6 +442,9 @@ fn look_lines(app: &App, look: &Look) -> Vec<Line<'static>> {
     lines
 }
 
+/// Of the part of a cell in which blocks can be that memlive does not know.
+const REST_UNKNOWN: &str = "rest unknown";
+
 /// The traced heap blocks in the cursor's cell: for a small cell each block
 /// with its size, age, thread and site, and the call stack of the one picked
 /// with `i`, in the `room` rows the panel has left; for a large one the
@@ -451,7 +455,7 @@ fn block_lines(app: &App, start: u64, end: u64, width: usize, room: usize, limit
         return Vec::new();
     }
     let s = heap.summary(start, end);
-    let (overhead, free) = app.view().overhead_and_free(start, end);
+    let Besides { overhead, free, partly_unknown } = app.view().besides_blocks(start, end);
     let mut lines = Vec::new();
     if s.allocated + s.known_free + overhead == 0 && heap.pool_blocks_in(start, end).next().is_none() {
         return lines;
@@ -463,9 +467,10 @@ fn block_lines(app: &App, start: u64, end: u64, width: usize, room: usize, limit
     let count = if end - start <= BLOCK_LIST_MAX_CELL { heap.overlapping(start, end).count() as u64 } else { s.count };
     let blocks = if count == 1 { "1 block".to_string() } else { format!("{count} blocks") };
     let live = format!("{} in {blocks}", format_size_short(s.allocated));
-    let free = match heap.omitted() {
-        Some(_) if s.allocated + overhead < end - start => "rest unknown".to_string(),
-        _ => format!("{} free", format_size_short(free)),
+    let and_more = partly_unknown && free > 0;
+    let free = match partly_unknown && free == 0 {
+        true => REST_UNKNOWN.to_string(),
+        false => format!("{} free", format_size_short(free)),
     };
     let rest = format!("{} overhead, {free}", format_size_short(overhead));
     match (s.allocated, overhead) {
@@ -473,6 +478,9 @@ fn block_lines(app: &App, start: u64, end: u64, width: usize, room: usize, limit
         // Bytes that malloc keeps for itself, or what it rounds a block up to.
         (0, _) => lines.push(kv("heap", rest)),
         _ => lines.extend([kv("heap", live), kv("", rest)]),
+    }
+    if and_more {
+        lines.push(kv("", REST_UNKNOWN));
     }
     if end - start > BLOCK_LIST_MAX_CELL {
         lines.extend(mostly(app, start, end).map(|who| kv("mostly", clip(&who, width.saturating_sub(8)))));
