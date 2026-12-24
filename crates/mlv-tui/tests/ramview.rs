@@ -256,6 +256,17 @@ fn enter_goes_from_a_page_in_ram_to_the_map() {
     assert!(app.ram_view.is_none() && app.tab == Tab::Map);
     let cell = app.geometry().cell_base(page);
     assert_eq!(app.grid.cursor, Some(cell));
+    assert!(app.status().unwrap().ends_with("in the RAM of the computer (Esc: back to the RAM)"), "{:?}", app.status());
+    // Esc leads back to the page in the RAM, and then closes the view.
+    press(&mut app, "\x1b");
+    draw_ram(&board);
+    let shown = text(&mut app, 80, 24);
+    assert!(shown.contains("4 KiB per cell") && shown.contains(&format!("the page {page:#x} of demo")), "{shown}");
+    // A moment of the past has no such view.
+    press(&mut app, "\n \x1b");
+    assert!(app.ram_view.is_none());
+    assert!(app.status().unwrap().contains("Press $ to go back to the present"), "{:?}", app.status());
+    press(&mut app, " ");
     // Where the program has nothing, the key says so.
     press(&mut app, "r");
     draw_ram(&board);

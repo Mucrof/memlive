@@ -30,7 +30,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::app::mouse::Presses;
-use crate::app::{App, Prompt};
+use crate::app::{App, Prompt, Trail};
 use crate::history::{Mode, Moment};
 use crate::messages::{SessionEnd, keep_heap};
 use crate::share::screen::off_screen;
@@ -633,23 +633,52 @@ impl Processes {
     /// Shows the next process (`by` = 1) or the previous one (-1), the way
     /// the one shown so far was shown (see [`App::adopt_look`]).
     pub fn switch(&mut self, by: isize) {
-        let n = self.list.len() as isize;
         let from = self.active;
-        self.active = (self.active as isize + by).rem_euclid(n) as usize;
-        if from != self.active {
-            let (a, b) = (from.min(self.active), from.max(self.active));
-            let (left, right) = self.list.split_at_mut(b);
-            let (old, new) = if from < self.active { (&left[a], &mut right[0]) } else { (&right[0], &mut left[a]) };
-            new.app.adopt_look(&old.app);
-            if self.shared_clock {
-                new.app.adopt_playback(&old.app);
-            }
+        let to = (from as isize + by).rem_euclid(self.list.len() as isize) as usize;
+        if to != from {
+            let trail = self.list[from].app.leave_process(from);
+            self.show_process(to, trail);
         }
+        self.say_shown(None);
+    }
+
+    /// Shows process number `to` of the list instead of the one shown so far, from
+    /// where `trail` leads back.
+    fn show_process(&mut self, to: usize, trail: Trail) {
+        let from = std::mem::replace(&mut self.active, to);
+        let Ok([old, new]) = self.list.get_disjoint_mut([from, to]) else { return };
+        new.app.adopt_look(&old.app);
+        new.app.set_trail(trail);
+        if self.shared_clock {
+            new.app.adopt_playback(&old.app);
+        }
+    }
+
+    /// Goes back to the process from which a step led to the one shown, if `Esc`
+    /// took that back in the session shown.
+    fn go_back(&mut self) {
+        let from = self.active;
+        let Some((step, trail)) = self.list[from].app.back_elsewhere() else { return };
+        let Some((at, pid)) = step.process() else { return };
+        // Those before it in the list can be gone by now.
+        let is_it = |p: &Process| p.app.target.pid == pid;
+        let to = Some(at).filter(|&at| self.list.get(at).is_some_and(is_it));
+        let Some(to) = to.or_else(|| self.list.iter().position(is_it)) else {
+            return self.list[from].app.cannot_go_back_to(pid, trail);
+        };
+        self.show_process(to, trail);
+        let changed = self.shown().return_to(step);
+        self.say_shown(changed);
+    }
+
+    /// Says which process is shown now, and what `changed` there.
+    fn say_shown(&mut self, changed: Option<String>) {
         self.sync_focus();
-        let moment = self.moment();
+        let (moment, n) = (self.moment(), self.list.len());
         let app = &mut self.list[self.active].app;
         let t = &app.target;
         let mut text = format!("process {} ({}), {} of {}", t.pid, t.name, self.active + 1, n);
+        changed.into_iter().for_each(|changed| text.push_str(&format!(". {changed}")));
         // The moment shown stays, unless the process had not started yet:
         // every process then goes to its start.
         if let (Some(Moment::At(at)), Some(start)) = (moment, app.timeline.start)
@@ -705,6 +734,7 @@ impl Processes {
             return;
         }
         self.list[self.active].app.handle_key(key);
+        self.go_back();
     }
 
     /// The screen as it is shown now, for a file: without the memory contents
@@ -742,6 +772,7 @@ impl Processes {
             true => self.click_bar(ev, now),
             false => self.shown().handle_mouse_at(ev, now),
         };
+        self.go_back();
         if acted {
             self.with_tour(|tour, procs| tour.clicked(procs));
         }

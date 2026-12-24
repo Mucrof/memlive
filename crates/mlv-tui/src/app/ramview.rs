@@ -36,7 +36,7 @@ impl App {
     }
 
     /// Why there is no view of the RAM, if there is none.
-    fn why_no_ram_view(&self) -> Option<&'static str> {
+    pub(super) fn why_no_ram_view(&self) -> Option<&'static str> {
         Some(if self.core.is_some() {
             "a core file does not say where in the computer's RAM the memory of the program was"
         } else if self.replay {
@@ -167,7 +167,8 @@ impl App {
             Some(Page { addr, .. }) => {
                 self.ram_view = None;
                 self.jump_to(addr);
-                self.set_status(format!("the page {addr:#x} is at {place:#x} in the RAM of the computer"));
+                let text = format!("the page {addr:#x} is at {place:#x} in the RAM of the computer");
+                self.say_with_way_back(text, "");
             }
             None => self.set_status(format!(
                 "there is no page of {} at this place in the RAM, so there is nothing to show on the map",

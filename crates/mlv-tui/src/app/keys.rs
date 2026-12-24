@@ -24,7 +24,7 @@ impl App {
         // What a key changes is drawn before a click can be meant for it.
         self.spots.get_mut().clear();
         self.touch_contents();
-        self.handle_key_inner(key);
+        self.stepping(|app| app.handle_key_inner(key));
         self.sync_focus(true);
     }
 
@@ -49,9 +49,8 @@ impl App {
                 _ => {}
             };
         }
-        // Before anything else that Esc ends: the status line says so.
-        if key.code == KeyCode::Esc && self.stop_search() {
-            return;
+        if key.code == KeyCode::Esc {
+            return self.escape();
         }
         if self.time_view.is_some() && self.handle_time_view_key(key) {
             return;
@@ -73,7 +72,7 @@ impl App {
             KeyCode::Tab => self.show_tab(Tab::ALL[(self.tab.index() + 1) % Tab::ALL.len()]),
             KeyCode::BackTab => self.show_tab(Tab::ALL[(self.tab.index() + Tab::ALL.len() - 1) % Tab::ALL.len()]),
             KeyCode::Char(d @ '1'..='7') => self.show_tab(Tab::ALL[(d as u8 - b'1') as usize]),
-            KeyCode::Char('?') if self.tab == Tab::Help => self.tab = self.help.from,
+            KeyCode::Char('?') if self.tab == Tab::Help => self.go_back_or(|app| app.tab = Tab::Map),
             KeyCode::Char('?') => self.show_tab(Tab::Help),
             KeyCode::Char(' ') => self.toggle_pause(),
             KeyCode::Char(',') => self.step(false),
@@ -104,7 +103,7 @@ impl App {
             KeyCode::Char('A') => self.request_walk(WalkBound::Whole),
             KeyCode::Char('X') => self.capture_contents(),
             KeyCode::Char('B') if self.tab == Tab::Events && self.findings.is_none() && self.biography.is_some() => {
-                self.biography = None;
+                self.go_back_or(|app| app.biography = None);
             }
             KeyCode::Char('B') => self.open_biography(),
             KeyCode::Char('p') => self.who_points_here(),
@@ -122,22 +121,6 @@ impl App {
             KeyCode::Char('y') => self.offer_copies(),
             KeyCode::Char('n') => self.next_match(true),
             KeyCode::Char('N') => self.next_match(false),
-            KeyCode::Esc if self.tab == Tab::Events && self.findings.is_some() => self.close_findings(),
-            KeyCode::Esc if self.tab == Tab::Events && self.biography.is_some() => self.biography = None,
-            KeyCode::Esc if self.tab == Tab::Events && !self.events.filter.is_empty() => {
-                self.events.filter = EventFilter::default();
-                self.events.scroll = 0;
-                self.set_status("events: no filter");
-            }
-            KeyCode::Esc if self.tab == Tab::Help => self.tab = self.help.from,
-            KeyCode::Esc if self.tab == Tab::Map && self.hex.is_none() && self.selection.is_some() => {
-                self.selection = None;
-                self.set_status("selection ended");
-            }
-            KeyCode::Esc => {
-                self.status = None;
-                self.unmark_contents();
-            }
             _ => match self.tab {
                 Tab::Map => self.handle_map_key(key),
                 Tab::Mappings => self.handle_mappings_key(key),
@@ -193,15 +176,16 @@ impl App {
         self.set_status(format!("{named}{why}"));
     }
 
-    /// Shows the tab `to`. Opening Help remembers the tab it was opened from,
-    /// whatever key opened it, so that `?` and Esc on Help go back there.
+    /// Shows the tab `to`. From another one than Help, nothing leads back: `?` and
+    /// Esc close Help whichever key opened it.
     fn show_tab(&mut self, to: Tab) {
-        if to == Tab::Help && self.tab != Tab::Help {
-            self.help.from = self.tab;
+        if to == Tab::Help {
             // The messages that are not read yet are at its top.
-            if self.unread() > 0 {
+            if self.tab != Tab::Help && self.unread() > 0 {
                 self.help.scroll = 0;
             }
+        } else if to != self.tab {
+            self.trail.start_afresh();
         }
         self.tab = to;
     }
@@ -318,7 +302,7 @@ impl App {
         let view = &mut self.inspector;
         let page = view.rows.saturating_sub(1).max(1);
         match key.code {
-            KeyCode::Char('e') | KeyCode::Esc => view.open = false,
+            KeyCode::Char('e') => self.close_inspector(),
             // The hex view, or the map it closes to, is what `x` asks for.
             KeyCode::Char('x') => {
                 view.open = false;
@@ -427,7 +411,7 @@ impl App {
                     Some(a) => self.jump_to(a),
                     None => self.show_map(),
                 }
-                self.set_status(format!("solo: {} (press s on the map to end it)", heapview::short_name(&name)));
+                self.say_with_way_back(format!("solo: {}", heapview::short_name(&name)), "s: end");
             }
             _ if !is_scroll_key(key) => self.unbound(key),
             _ => {

@@ -174,7 +174,7 @@ impl App {
             Spot::Minimap(per_row, per_column) => {
                 let at = rows as u64 * per_row + columns as u64 * per_column;
                 let Some(addr) = address_at(self.view(), at) else { return false };
-                self.jump_to(addr);
+                self.stepping(|app| app.jump_to(addr));
             }
             Spot::Order(order) => self.sort_by(order),
             // A click that only meant to bring the terminal to the front must

@@ -585,7 +585,7 @@ impl App {
     /// playback, which moves the playhead the cursor follows.
     pub(super) fn handle_time_view_key(&mut self, key: KeyEvent) -> bool {
         match key.code {
-            KeyCode::Char('t') | KeyCode::Esc => {
+            KeyCode::Char('t') => {
                 self.time_view = None;
                 self.status = None;
                 return true;

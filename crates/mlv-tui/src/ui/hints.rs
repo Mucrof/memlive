@@ -7,7 +7,7 @@ use ratatui::layout::Rect;
 use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 
-use crate::app::{App, Tab};
+use crate::app::{App, EscDoes, Tab};
 use crate::spots::Spot;
 use crate::tour::presses;
 use crate::ui::fit::drop_to_fit;
@@ -51,6 +51,10 @@ fn hints(app: &App, width: u16) -> Vec<Hint> {
                 None => [&list[..2], &[(2, "l", "open its stack"), (5, "r", "registers")], &list[2..]].concat(),
             };
         }
+    }
+    if let Some(what) = app.esc_hint().filter(|_| app.tab != Tab::Help) {
+        let last = list.iter().position(|&(_, keys, _)| keys == "q").unwrap_or(list.len());
+        list.insert(last, (1, "Esc", what));
     }
     list
 }
@@ -108,7 +112,8 @@ fn hints_of_a_program(app: &App, width: u16) -> Vec<Hint> {
                 v.push((5, "X", "save to the recording"));
             }
             v.extend(inspector);
-            v.extend([(2, "x Esc", "close"), (6, "q", "quit")]);
+            let closes = if app.esc() == EscDoes::CloseHex { "x Esc" } else { "x" };
+            v.extend([(2, closes, "close"), (6, "q", "quit")]);
             v
         }
         Tab::Map => {
@@ -173,7 +178,6 @@ fn hints_of_a_program(app: &App, width: u16) -> Vec<Hint> {
             (1, "j k", "select"),
             (2, "Enter", "go there"),
             (3, "s", "show its blocks on the map"),
-            (4, "Esc", "back"),
             (7, "y", "copy"),
             (6, "Tab", "next tab"),
             (5, "q", "quit"),
@@ -181,7 +185,6 @@ fn hints_of_a_program(app: &App, width: u16) -> Vec<Hint> {
         Tab::Events if app.findings.is_some() => vec![
             (1, "j k", "select"),
             (2, "Enter", "go there"),
-            (3, "Esc", "back to the list"),
             (6, "y", "copy"),
             (5, "Tab", "next tab"),
             (4, "q", "quit"),
@@ -189,20 +192,18 @@ fn hints_of_a_program(app: &App, width: u16) -> Vec<Hint> {
         Tab::Events if app.biography.is_some() => vec![
             (1, "j k", "select"),
             (2, "Enter", "go to that moment"),
-            (3, "B Esc", "back to the list"),
             (4, "f", "filter"),
             (7, "y", "copy"),
             (6, "Tab", "next tab"),
             (5, "q", "quit"),
         ],
-        Tab::Events => {
-            let mut v = vec![(1, "j k", "scroll"), (2, "f", "filter"), (3, "B", "history")];
-            if !app.events.filter.is_empty() {
-                v.push((4, "Esc", "clear the filter"));
-            }
-            v.extend([(6, "Tab", "next tab"), (5, "q", "quit")]);
-            v
-        }
+        Tab::Events => vec![
+            (1, "j k", "scroll"),
+            (2, "f", "filter"),
+            (3, "B", "history"),
+            (6, "Tab", "next tab"),
+            (5, "q", "quit"),
+        ],
         Tab::Heap => {
             let mut v = Vec::new();
             let any_arena = !app.arenas().rows.is_empty();

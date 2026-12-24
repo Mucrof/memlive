@@ -324,7 +324,7 @@ fn enter_goes_to_what_a_row_stands_for() {
     press(&mut app, "⏎");
     render(&mut app, 120, 40);
     assert_eq!((app.tab, app.cursor_cell().map(|c| c.0 <= SESSIONS && SESSIONS < c.1)), (Tab::Map, Some(true)));
-    assert_eq!(app.status(), Some("sessions is at 0x555555559100 (5: back to the results)"));
+    assert_eq!(app.status(), Some("sessions is at 0x555555559100 (Esc: back to the results)"));
 
     press(&mut app, "5j⏎");
     let leaked = render(&mut app, 120, 40);
@@ -335,7 +335,7 @@ fn enter_goes_to_what_a_row_stands_for() {
 
     press(&mut app, "jjj⏎");
     render(&mut app, 120, 40);
-    let said = "a register of thread 2 http-0 has the pointer (5: back to the results)";
+    let said = "a register of thread 2 http-0 has the pointer (Esc: back to the results)";
     assert_eq!((app.tab, app.threads.selected, app.status()), (Tab::Threads, 1, Some(said)));
     press(&mut app, "5⎋");
     assert!(app.findings.is_none());

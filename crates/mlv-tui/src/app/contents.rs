@@ -31,6 +31,7 @@ use mlv_core::units::format_size;
 use mlv_format::Player;
 
 use crate::app::hex::read_resident;
+use crate::app::trail::Jump;
 use crate::app::{App, Query, Search};
 use crate::history::Mode;
 
@@ -144,6 +145,11 @@ impl App {
         self.contents.as_ref().filter(|c| c.marked && c.searched == self.searched_now())
     }
 
+    /// What the search looked for whose hits are marked, if it found any.
+    pub(super) fn marked_text(&self) -> Option<&str> {
+        self.marked_contents().filter(|c| !c.hits.is_empty()).map(|c| c.text())
+    }
+
     /// Looks for `pattern`, typed as `typed`, in what is shown. The search of
     /// before ends.
     pub(super) fn search_contents(&mut self, pattern: Pattern, typed: &str) {
@@ -152,6 +158,7 @@ impl App {
             Pattern::Bytes(b) if typed.trim_start().starts_with('"') => format!("\"{}\"", String::from_utf8_lossy(b)),
             _ => typed.trim().to_string(),
         };
+        self.trail.new_search();
         self.search = Some(Search::new(Query::Contents(pattern.clone()), &text));
         let searched = self.searched_now();
         let (tx, rx) = channel();
@@ -259,6 +266,10 @@ impl App {
 
     /// Takes what the search sent; true if anything.
     pub(super) fn poll_contents(&mut self) -> bool {
+        self.is_searching() && self.stepping(App::take_steps)
+    }
+
+    fn take_steps(&mut self) -> bool {
         let Some(c) = self.contents.as_mut() else { return false };
         let Some(steps) = c.steps.take() else { return false };
         let mut news = false;
@@ -392,6 +403,7 @@ impl App {
         } else {
             self.jump_to(hit.at);
         }
+        self.trail.went(Jump::Match);
         let what = self.hit_name(hit);
         self.set_status(format!("{place} {what}{notes} (n, N: next, previous)"));
     }

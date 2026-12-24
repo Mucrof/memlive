@@ -52,7 +52,7 @@ impl SortKey {
 }
 
 /// Said where the row that a key acts on stands for nothing any more.
-const GONE: &str = "what was selected is gone by now. Select another row";
+pub(super) const GONE: &str = "what was selected is gone by now. Select another row";
 
 /// An order of a tab's list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,6 +138,7 @@ pub struct HeapTab {
 }
 
 /// The Events tab's state.
+#[derive(Clone)]
 pub struct EventsTab {
     /// Lines scrolled up from the newest event; 0 follows new events.
     pub scroll: usize,
@@ -147,7 +148,7 @@ pub struct EventsTab {
 
 /// The whole inspector (`e` on the map): everything there is to say of the
 /// cursor's cell, over the map and the timeline.
-#[derive(Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct InspectorView {
     pub open: bool,
     /// The first row shown.
@@ -163,8 +164,6 @@ pub struct InspectorView {
 pub struct HelpTab {
     /// The first line shown.
     pub scroll: u16,
-    /// The tab Help was opened from: `?` and Esc on Help go back to it.
-    pub from: Tab,
 }
 
 impl App {
@@ -295,6 +294,17 @@ impl App {
             (None, Some(tid)) => threads.get(tid),
             (None, None) => threads.values().nth(self.threads.selected),
         }
+    }
+
+    /// Whether the row chosen in the tab shown stood for something that is gone.
+    pub(super) fn row_is_gone(&self) -> bool {
+        let nothing = match self.tab {
+            Tab::Mappings => self.selected_mapping().is_none(),
+            Tab::Sites => self.selected_site().is_none(),
+            Tab::Threads => self.selected_thread().is_none(),
+            _ => false,
+        };
+        nothing && self.why_nothing() == GONE
     }
 
     /// Why no row is selected in the list of the tab shown.

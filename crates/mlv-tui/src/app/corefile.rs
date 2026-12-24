@@ -70,7 +70,7 @@ impl App {
                 self.set_status("memlive is still reading the stack of this thread")
             }
             (KeyCode::Right | KeyCode::Char('l'), Some(_)) => {}
-            (KeyCode::Left | KeyCode::Char('h') | KeyCode::Esc, Some(_)) => self.threads.in_stack = None,
+            (KeyCode::Left | KeyCode::Char('h'), Some(_)) => self.threads.in_stack = None,
             (KeyCode::Char('r'), _) => {
                 (self.threads.in_stack, self.threads.registers) = (None, !self.threads.registers);
             }

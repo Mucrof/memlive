@@ -70,7 +70,6 @@ impl App {
         match (key.code, self.ripple.as_mut().filter(|_| shown)) {
             (KeyCode::Char('O'), None) => self.start_ripple(),
             (KeyCode::Char('O'), Some(_)) => self.end_ripple(),
-            (KeyCode::Esc, Some(_)) if !selecting => self.end_ripple(),
             (KeyCode::Char('Z'), Some(_)) if !selecting => self.fit_ripple(),
             // Shades and flashes are brightness as well.
             (KeyCode::Char('o' | 'F'), Some(_)) => {
@@ -90,7 +89,7 @@ impl App {
         true
     }
 
-    fn end_ripple(&mut self) {
+    pub(super) fn end_ripple(&mut self) {
         self.ripple = None;
         self.set_status("the ripples have ended");
     }

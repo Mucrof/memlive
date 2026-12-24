@@ -12,6 +12,7 @@ use mlv_core::symbols::MappedFile;
 use mlv_core::units::{format_size, parse_addr, parse_size};
 use mlv_core::vma::file_path;
 
+use crate::app::trail::Jump;
 use crate::app::{App, Query, Search, Tab};
 use crate::heapview::{self, Baseline, CellBlock, CountBy, Holder, Holders, Solo};
 use crate::history::Mode;
@@ -541,6 +542,7 @@ impl App {
         match query {
             Ok(query) => {
                 self.contents = None;
+                self.trail.new_search();
                 self.search = Some(Search::new(query, input));
                 self.go_to_match(true, true);
             }
@@ -600,6 +602,7 @@ impl App {
         } else {
             self.jump_to(addr);
         }
+        self.trail.went(Jump::Match);
         self.set_status(format!(
             "match {} of {} for {}: {addr:#x} {what} (n, N: next, previous)",
             i + 1,
@@ -1125,6 +1128,7 @@ impl App {
     /// `v`: starts a selection at the cursor's cell, or ends it.
     pub(super) fn toggle_selection(&mut self) {
         if self.selection.take().is_some() {
+            self.forget_selection();
             self.set_status("selection ended");
             return;
         }
@@ -1242,7 +1246,7 @@ impl App {
         }
         let target = if forward { self.view().next_vma(end - 1) } else { self.view().prev_vma(start) };
         match target.map(|v| v.start) {
-            Some(addr) => self.jump_to(addr),
+            Some(addr) => self.move_to(addr),
             None => self.set_status(if forward { "this is the last mapping" } else { "this is the first mapping" }),
         }
     }
@@ -1267,9 +1271,15 @@ impl App {
         self.tab = Tab::Map;
     }
 
+    /// Goes to `addr` on the Map tab, from where `Esc` leads back.
+    pub fn jump_to(&mut self, addr: u64) {
+        self.trail.went(Jump::Place);
+        self.move_to(addr);
+    }
+
     /// Puts the cursor on `addr` and shows the Map tab. The hex view, if it is
     /// open there, shows `addr` too, and Backspace what it showed.
-    pub fn jump_to(&mut self, addr: u64) {
+    pub(super) fn move_to(&mut self, addr: u64) {
         self.show_map();
         self.grid.cursor = Some(self.geometry().cell_base(addr));
         self.grid.aim = Some(addr);
@@ -1278,6 +1288,22 @@ impl App {
         let layout = self.layout();
         self.scroll_to_cursor(&layout);
         self.hex_jump(addr, true);
+    }
+
+    /// Looks at the map as `then` did: at its scale, from its place, and with or
+    /// without the memory that is not in RAM. How the map is drawn stays as the user
+    /// has it by now.
+    pub(super) fn look_again(&mut self, then: GridState) {
+        let GridState { packed, other, came_from, lane, .. } = then;
+        let GridState { bytes_per_cell, fit, cursor, placed, aim, top_line, top_addr, history, .. } = then;
+        let now = std::mem::take(&mut self.grid);
+        let switches = packed != now.packed;
+        self.grid = GridState { bytes_per_cell, fit, cursor, placed, aim, top_line, top_addr, history, ..now };
+        (self.grid.packed, self.grid.other) = (packed, other);
+        (self.grid.came_from, self.grid.lane) = (came_from, lane);
+        if switches {
+            self.fit_anew();
+        }
     }
 
     /// The `g` prompt: a hex address, or else part of the name of a mapping, a
@@ -1291,6 +1317,7 @@ impl App {
         }
         if let Some(addr) = parse_addr(input) {
             if self.hex.is_some() {
+                self.trail.went(Jump::Place);
                 self.hex_jump(addr, true);
                 return;
             }
@@ -1368,6 +1395,7 @@ impl App {
             })
             .collect();
         self.contents = None;
+        self.trail.new_search();
         self.search = Some(Search::new(Query::Places(places), input));
         self.go_to_match(true, true);
         let mut notes = String::new();
@@ -1582,7 +1610,7 @@ impl App {
             Some(_) => String::new(),
             None => format!(" of {}", heapview::short_name(&heapview::site_name(heap, al.stack))),
         };
-        self.jump_to(a);
+        self.move_to(a);
         self.set_status(format!("{a:#x}: {} block{of} ({{: previous, }}: next)", format_size(al.size)));
     }
 }

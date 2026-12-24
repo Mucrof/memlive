@@ -17,6 +17,7 @@
 //! - `ramview`: the RAM of the computer.
 //! - `ripples`: what a block points to, which `O` lights up step by step.
 //! - `tabs`: what the tables of the tabs list.
+//! - `trail`: what `Esc` does: it ends what is open, and then goes back.
 
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender};
@@ -71,6 +72,7 @@ mod screen;
 mod tabs;
 #[cfg(test)]
 mod tests;
+mod trail;
 
 pub use contents::ContentSearch;
 pub(crate) use contents::{NOT_IN_THE_CORE_FILE, not_searched, parts_shown};
@@ -87,6 +89,7 @@ pub use keys::BIG_STEP;
 pub use screen::TakenScreen;
 pub use tabs::{EventsTab, HeapTab, HelpTab, InspectorView, MappingsTab, SitesTab, SortKey, ThreadsTab};
 pub(crate) use tabs::{Order, SitesThing};
+pub(crate) use trail::{EscDoes, Trail};
 
 const STATUS_TTL: Duration = Duration::from_secs(4);
 
@@ -527,6 +530,8 @@ pub struct App {
     rate_sample: Option<(Instant, u64)>,
     pub events: EventsTab,
     pub help: HelpTab,
+    /// Where `Esc` goes back to.
+    trail: Trail,
     /// The hex view, when open (it replaces the grid on the Map tab).
     pub hex: Option<HexState>,
     /// A frame is drawn for a file: the hex view leaves out the bytes a
@@ -664,7 +669,8 @@ impl App {
             heap_rate: 0.0,
             rate_sample: None,
             events: EventsTab { scroll: 0, filter: EventFilter::default() },
-            help: HelpTab { scroll: 0, from: Tab::Map },
+            help: HelpTab { scroll: 0 },
+            trail: Trail::default(),
             hex: None,
             leaving_out_kept: false,
             shown_at: None,
@@ -1324,7 +1330,7 @@ impl App {
         // was shown last.
         self.spots.get_mut().clear();
         self.pointer = mouse::Pointer::default();
-        (self.tab, self.help.from) = (other.tab, other.help.from);
+        self.tab = other.tab;
         let mode = other.color_mode;
         if mode != ColorMode::Diff && (!mode.is_heap() || self.live.heap().since_ns.is_some()) {
             self.color_mode = mode;

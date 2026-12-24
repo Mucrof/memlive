@@ -168,15 +168,16 @@ impl App {
             Some(row) => {
                 self.tab = Tab::Threads;
                 self.choose_row(List::Threads, row);
-                self.set_status(format!("a register of thread {thread} has the pointer (5: back to the results)"));
+                self.threads.in_stack = None;
+                self.say_with_way_back(format!("a register of thread {thread} has the pointer"), "");
             }
             None => self.set_status(format!("thread {thread} has ended since the scan")),
         }
     }
 
-    /// Esc on what a scan found: from the blocks that leaked back to what keeps
-    /// the others, and from there to the events.
-    pub(super) fn close_findings(&mut self) {
+    /// Closes the list that the Events tab shows instead of the events: that of the
+    /// blocks that leaked shows what keeps the others again.
+    pub(super) fn close_list(&mut self) {
         let back = match &mut self.findings {
             Some(view) if view.what == FindingsKind::Leaks => {
                 view.what = FindingsKind::Keepers;
@@ -186,7 +187,7 @@ impl App {
             _ => false,
         };
         if !back {
-            self.findings = None;
+            (self.findings, self.biography) = (None, None);
         }
     }
 }

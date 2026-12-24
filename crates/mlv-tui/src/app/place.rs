@@ -28,16 +28,16 @@ impl App {
 
     /// Has the tab shown stand at `[start, end)`, so that these keys act on it.
     pub(crate) fn go_to_place(&mut self, start: u64, end: u64) {
-        match self.tab {
+        self.stepping(|app| match app.tab {
             Tab::Mappings => {
-                let row = self.sorted_mappings().iter().position(|v| v.start < end && start < v.end);
+                let row = app.sorted_mappings().iter().position(|v| v.start < end && start < v.end);
                 if let Some(row) = row {
-                    self.choose_row(List::Mappings, row);
+                    app.choose_row(List::Mappings, row);
                 }
             }
-            Tab::Events => self.open_biography_of(start, end),
-            _ => self.jump_to(start),
-        }
+            Tab::Events => app.open_biography_of(start, end),
+            _ => app.jump_to(start),
+        })
     }
 
     pub(super) fn place(&self, key: char) -> Result<(u64, u64), String> {

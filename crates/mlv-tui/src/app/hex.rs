@@ -11,6 +11,7 @@ use mlv_core::units::format_size;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::app::App;
+use crate::app::trail::Jump;
 use crate::heapview::{short_name, site_name};
 use crate::history::Mode;
 
@@ -91,6 +92,7 @@ impl App {
         let aim = self.grid.aim.filter(|a| (cursor..cell_end).contains(a) && self.view().vma_at(*a).is_some());
         let addr = aim.unwrap_or(first);
         let addr = addr.min(hex_top_limit(1));
+        self.trail.hex_opened();
         self.hex = Some(HexState {
             cursor: addr,
             top: (addr & !(HEX_ROW_BYTES - 1)).min(hex_top_limit(16)),
@@ -101,9 +103,9 @@ impl App {
     }
 
     /// Closes the hex view, leaving the grid cursor on the hex cursor's cell.
-    fn close_hex(&mut self) {
+    pub(super) fn close_hex(&mut self) {
         if let Some(hex) = self.hex.take() {
-            self.jump_to(hex.cursor);
+            self.move_to(hex.cursor);
         }
     }
 
@@ -263,6 +265,7 @@ impl App {
         match self.hex_word() {
             Ok(v) => match self.pointer_target(v) {
                 Some((target, what)) => {
+                    self.trail.went(Jump::Place);
                     self.hex_jump(v, true);
                     self.set_status(format!("followed {target} to {what} (Backspace: go back)"));
                 }
@@ -283,7 +286,7 @@ impl App {
         let times = if key.modifiers.contains(KeyModifiers::SHIFT) { 8 } else { 1 };
         let line = HEX_ROW_BYTES as i64;
         match key.code {
-            KeyCode::Esc | KeyCode::Char('x') => self.close_hex(),
+            KeyCode::Char('x') => self.close_hex(),
             KeyCode::Left | KeyCode::Char('h') => self.hex_jump(step(-times), false),
             KeyCode::Right | KeyCode::Char('l') => self.hex_jump(step(times), false),
             KeyCode::Up | KeyCode::Char('k') => self.hex_jump(step(-line * times), false),

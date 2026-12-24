@@ -137,7 +137,7 @@ pub struct Hits {
 }
 
 /// The view of the computer's RAM.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct RamView {
     /// The page frames of a square; `None` for the fewest that show all of the
     /// RAM.

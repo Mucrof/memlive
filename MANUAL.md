@@ -628,7 +628,7 @@ mapping.
 | `y` | copy an address, a block, a call stack or a gdb command (see [Copying](#copying-y)) |
 | Ctrl+L | draw the whole screen again, for example after another program wrote on it |
 | Ctrl+U, Ctrl+W | in a prompt: delete everything, or the last word |
-| Esc | close a prompt or clear a message |
+| Esc | close what is open, or go back to where you were (see [Going back](#going-back-esc)) |
 | `q`, Ctrl+C | quit; this also ends a program that memlive started. In a prompt, Ctrl+C only closes the prompt |
 
 In a list, `B`, `p`, `w` and `X` act on the selected row: on a mapping, on the
@@ -640,6 +640,25 @@ file is a picture. A `.html` file is a page with the picture and its text, which
 you can copy. Any browser can open both. memlive never overwrites a file. If the
 hex view is open, the picture shows its bytes, and the question warns you about
 that. It does not show contents that were saved with `X`.
+
+### Going back (Esc)
+
+Many keys take you somewhere else. `R`, `p` and `B` open a list, Enter on a row shows
+its memory on the map, `g` and `/` go to an address or to a match, `P` shows another
+process, and `?` opens the help. Esc takes you back to where you pressed the key: to the
+same tab and the same row, and on the map to the same place and zoom. If you went several
+steps, each press goes back one step, up to 16.
+
+- If something is open, such as a prompt, a search, the hex view, the inspector, a
+  selection or a filter, Esc closes that first.
+- If the key also changed something else, such as the color, the solo mode or the moment
+  that you see, Esc changes it back. What you changed yourself since then stays.
+- Moving the cursor, zooming and moving through time are not steps. Backspace goes back to
+  the previous zoom.
+- If you switch to another tab yourself, with its number, with Tab or with a click, you
+  start afresh there, and Esc does not go back. Only the Help tab keeps the way back.
+- The last line shows where Esc goes next, for example `Esc back to the map`. If there is
+  nothing to go back to, Esc does nothing. To quit memlive, press `q`.
 
 ### The mouse
 
@@ -972,7 +991,8 @@ previous one. The status line says what holds the match: the block, with its siz
 site and the offset (`24 B make_name +0x8`), or the mapping. On the map, a `•` marks
 every cell with a match, except in dense mode. In the hex view, matches are black on
 gray. While a search runs, the status line shows how far it is. Press Esc to stop it.
-Press Esc again to remove the marks; `n` brings them back.
+Press Esc again to go back to where you started the search. This also removes the marks;
+`n` brings them back.
 
 memlive only searches memory that is in RAM, at about 3 GiB per second, so the search
 does not change what the map shows. If some memory is swapped out, the message says how

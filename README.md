@@ -193,6 +193,7 @@ are: unmapped memory, reserved memory, or memory that memlive uses itself.
 | `y` | copy an address, a block, a call stack, or a gdb command that stops when the block changes |
 | `d` | set a baseline: what has grown since then is green, what has shrunk is orange |
 | `S` | save the screen as a picture |
+| Esc | close what is open, or go back to where you were |
 | `1`–`7`, `?`, `q` | switch tabs, help, quit |
 
 The Help tab lists every key. You can also use the mouse: click a tab, a row, a

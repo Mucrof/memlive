@@ -356,8 +356,8 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
             "Search the contents of memory for a text (\"text\"), for bytes (x:de ad be ef) or for a number (=42 =-1 \
              =0x7f00 =2.5). A whole number matches aligned words of 4 and 8 bytes, a number with a point matches a \
              float or a double. The status line says which block or mapping holds the match. A • marks its cell on \
-             the map, and the hex view shows it in black on gray. Esc stops the search; press it again to remove the \
-             marks.",
+             the map, and the hex view shows it in black on gray. Esc stops the search; press it again to go back \
+             and remove the marks.",
         ),
         also(
             "memlive only searches memory that is in RAM. The program keeps running, so memlive can miss data that it \
@@ -465,7 +465,7 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
              block, they act on the line.",
         ),
         key("X", "Save the contents on the screen to the recording, at a new mark (see X above)."),
-        key("x  Esc", "Close the hex view."),
+        key("x  Esc", "Close the hex view. If a list led you to these bytes, Esc goes back to the list."),
         also(
             "Behind each byte is the color of its block, as on the map (c). The headers that glibc writes between the \
              blocks are dimmed.",
@@ -557,7 +557,12 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         ),
         key("Ctrl+L", "Draw the whole screen again, for example after another program wrote on it."),
         key("Ctrl+U, Ctrl+W", "In a prompt: delete everything, or the last word."),
-        key("Esc", "Cancel a prompt, stop a search, or clear the message."),
+        key(
+            "Esc",
+            "Close what is open: a prompt, a search, the hex view, the inspector, a selection or a filter. If nothing \
+             is open, go back to where you were before a key brought you here: the same tab, the same row and the same \
+             place on the map. Each press goes back one step. The last line says what Esc does next.",
+        ),
         key(
             "q, Ctrl+C",
             "Quit. If memlive started the program, the program ends too, but not the processes that it started. In a \

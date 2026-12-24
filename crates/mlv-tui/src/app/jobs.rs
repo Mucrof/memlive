@@ -450,9 +450,7 @@ impl App {
             self.set_status(format!("cannot search for pointers: {e}"));
             return;
         }
-        self.biography = None;
-        self.findings = Some(FindingsView { what, state: FindingsState::Working(rx), selected: 0 });
-        self.tab = Tab::Events;
+        self.list_in_events(Some(FindingsView { what, state: FindingsState::Working(rx), selected: 0 }), None);
     }
 
     /// `p`: who points into the block, the cell or the row that is selected.
@@ -475,7 +473,7 @@ impl App {
             self.open_hex();
             self.hex_jump(addr, false);
         }
-        self.set_status(format!("{}{addr:#x} (5: back to the results)", variable.unwrap_or_default()));
+        self.say_with_way_back(format!("{}{addr:#x}", variable.unwrap_or_default()), "");
     }
 
     /// Takes what the thread reading a biography has sent; true if anything.
@@ -541,10 +539,8 @@ impl App {
             self.set_status(format!("cannot read the history: {e}"));
             return;
         }
-        self.findings = None;
-        self.biography =
-            Some(BiographyView { start, end, state: BiographyState::Reading { progress: 0.0, from: rx }, selected: 0 });
-        self.tab = Tab::Events;
+        let state = BiographyState::Reading { progress: 0.0, from: rx };
+        self.list_in_events(None, Some(BiographyView { start, end, state, selected: 0 }));
     }
 
     /// Enter on a biography line: the view moves to just after that event.
@@ -563,7 +559,7 @@ impl App {
                 self.name_shown();
                 self.show_map();
                 let t = self.timeline.rel(e.ts_ns);
-                self.set_status(format!("at +{t:.3}s, just after: {what} (5: back to the history)"));
+                self.say_with_way_back(format!("at +{t:.3}s, just after: {what}"), "");
             }
             Err(err) => self.set_status(format!("could not read the recording: {err:#}")),
         }
