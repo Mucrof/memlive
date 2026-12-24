@@ -16,9 +16,10 @@ const NAMED: usize = 5;
 
 /// The processes that a program has started, and those that these have started.
 /// Made before memlive ends the program: its children have another parent then.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Descendants(Vec<Descendant>);
 
+#[derive(Clone)]
 struct Descendant {
     pid: u32,
     name: Arc<str>,
@@ -43,11 +44,17 @@ impl Descendants {
         if program.ended() { Descendants::default() } else { Descendants(found) }
     }
 
+    /// Adds those of `others`, of the next run of the program, that still run.
+    pub(super) fn add(&mut self, others: Descendants) {
+        self.0.extend(others.0);
+        self.0.retain(Descendant::runs);
+    }
+
     /// Names those that still run now that memlive has ended the program, which
     /// is called `name`. None if none does.
     pub(super) fn still_running(&self, name: &str) -> Option<String> {
-        let runs = |d: &&Descendant| d.started.is_some() && start_time(d.pid) == d.started && is_alive(d.pid);
-        let run: Vec<String> = self.0.iter().filter(runs).map(|d| format!("{} ({})", d.pid, d.name)).collect();
+        let run = self.0.iter().filter(|d| d.runs());
+        let run: Vec<String> = run.map(|d| format!("{} ({})", d.pid, d.name)).collect();
         let (named, more) = run.split_at(run.len().min(NAMED));
         let more = if more.is_empty() { String::new() } else { format!(" and {} more", more.len()) };
         let (processes, them) = match run.len() {
@@ -58,6 +65,17 @@ impl Descendants {
         let list = named.join(", ");
         let text = format!("memlive ended {name}, but {processes}: {list}{more}. memlive does not end {them}");
         Some(mlv_core::text::printable(&text).into_owned())
+    }
+
+    /// The same as a line of a report, or nothing.
+    pub(super) fn line(&self, name: &str) -> String {
+        self.still_running(name).map(|text| text + "\n").unwrap_or_default()
+    }
+}
+
+impl Descendant {
+    fn runs(&self) -> bool {
+        self.started.is_some() && start_time(self.pid) == self.started && is_alive(self.pid)
     }
 }
 
@@ -94,9 +112,13 @@ mod tests {
             }
         };
         let pids: Vec<u32> = started.0.iter().map(|d| d.pid).collect();
+        let mut of_all_runs = Descendants::default();
+        of_all_runs.add(started.clone());
         let two = started.still_running("sh");
         end(pids[0]);
         let one = started.still_running("sh");
+        of_all_runs.add(Descendants::default());
+        let left = of_all_runs.0.iter().map(|d| d.pid).collect::<Vec<u32>>();
         end(pids[1]);
         assert_eq!(pids.len(), 2);
         let (a, b) = (pids[0], pids[1]);
@@ -106,6 +128,7 @@ mod tests {
         let said = format!("1 process that it started still runs: {b} (sleep). memlive does not end it");
         assert_eq!(one.unwrap(), format!("memlive ended sh, but {said}"));
         assert_eq!(started.still_running("sh"), None);
+        assert_eq!((left, of_all_runs.line("sh")), (vec![b], String::new()), "over several runs of the program");
         assert!(Descendants::of(&pin).0.is_empty(), "the pid of a program that ended is looked at");
     }
 }

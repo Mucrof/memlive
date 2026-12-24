@@ -824,9 +824,9 @@ pub(super) fn start_recording(
     // The recording belongs to the user memlive works for. The temporary
     // rewind buffer, whose name memlive chose, may be in a directory that
     // user can write while memlive runs as root: nothing that already
-    // exists there is opened. Nor is it for a child's recording, whose name
-    // memlive chose too. The buffer is capped; a recording asked for with
-    // --record is not.
+    // exists there is opened. Nor is it for a child's recording or a later
+    // run's, whose names memlive chose too, nor where nothing was a moment
+    // ago. The buffer is capped; a recording asked for with --record is not.
     let owner = invoking_user();
     // The recording of a live session takes its keyframes from the
     // interface's model rather than keep a model of its own: the interface
@@ -839,7 +839,7 @@ pub(super) fn start_recording(
     // that replaying it later need not read all of it: the interface's
     // timeline, handed over with its model, or the writer's.
     let summarizer = (*kept && !outside).then_some(mlv_tui::history::summarizer as mlv_format::SummarizerFactory);
-    let exclusive = !*kept || target.parent.is_some();
+    let exclusive = !*kept || target.parent.is_some() || std::fs::symlink_metadata(path).is_err();
     let cfg = WriterConfig { exclusive, owner, summarizer, ..WriterConfig::default() };
     // SAFETY: geteuid has no preconditions.
     let uid = owner.map_or_else(|| unsafe { libc::geteuid() }, |(uid, _)| uid);

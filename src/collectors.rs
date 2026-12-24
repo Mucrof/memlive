@@ -1285,22 +1285,58 @@ pub(super) fn watch(
     target: TargetSummary,
     launch: Option<Launch>,
 ) -> Result<()> {
-    let (result, report) = watch_with(pid, poll, session, target, launch, None)?;
+    let name = target.name.clone();
+    let ended = watch_with(pid, poll, session, target, launch, Turn::default())?;
     signals::end_at_once(&[libc::SIGTERM, libc::SIGHUP, libc::SIGINT]);
-    crate::wrapped::report(&report);
-    result
+    crate::wrapped::report(&ended.report(&name));
+    ended.result
 }
 
-/// As [`watch`], with a tour through the session (`memlive demo`). Returns how
-/// the interface ended, and what there is to say then.
+/// What a session has besides, as one of several that this memlive shows one after the
+/// other.
+#[derive(Default)]
+pub(super) struct Turn<'a> {
+    /// Leads through the session (`memlive demo`).
+    pub(super) tour: Option<mlv_tui::tour::Tour>,
+    /// Whether its program could be started again now, for `Ctrl+R` (`memlive run`).
+    pub(super) again: Option<mlv_tui::CanStart>,
+    /// The terminal that the last run of the program left, which the interface takes as it
+    /// starts, and what it says first.
+    pub(super) on: Option<(&'a mut Option<mlv_tui::Between>, String)>,
+}
+
+/// A session that has ended, and what there is to say of it once the terminal is given
+/// back: lines with their ends.
+pub(super) struct Watched {
+    /// How the interface ended.
+    pub(super) result: Result<()>,
+    /// Its messages, and what the heaps held of the programs that ended.
+    pub(super) said: String,
+    /// What it saved, and where that is.
+    pub(super) files: String,
+    /// What the program had started when memlive ended it.
+    pub(super) left: Descendants,
+    /// The terminal for the next run of the program, if the user asked for one.
+    pub(super) terminal: Option<mlv_tui::Between>,
+}
+
+impl Watched {
+    /// All there is to say of this session, whose program is called `name`.
+    pub(super) fn report(&self, name: &str) -> String {
+        [self.said.as_str(), &self.files, &self.left.line(name)].concat()
+    }
+}
+
+/// As [`watch`], for a session that has more to it (see [`Turn`]). The caller says what
+/// there is to say of it.
 pub(super) fn watch_with(
     pid: u32,
     poll: &PollArgs,
     session: &SessionArgs,
     mut target: TargetSummary,
     launch: Option<Launch>,
-    tour: Option<mlv_tui::tour::Tour>,
-) -> Result<(Result<()>, String)> {
+    turn: Turn,
+) -> Result<Watched> {
     let launched = launch.is_some();
     // A program started to be recorded does not run if it cannot be.
     if let Some(path) = &session.record {
@@ -1373,7 +1409,7 @@ pub(super) fn watch_with(
     // its SIGHUP having asked to leave.
     let leave = || mlv_tui::LEAVE.load(std::sync::atomic::Ordering::Relaxed);
     let mut procs = mlv_tui::Processes::new(vec![(app, rx)]);
-    procs.tour = tour;
+    (procs.tour, procs.again) = (turn.tour, turn.again);
     procs.name_of_child = Some(Box::new(|parent, child| {
         let status = mlv_proc::target::read_status(child).ok()?;
         (status.ppid == parent && !status.name.is_empty()).then_some(status.name)
@@ -1398,7 +1434,13 @@ pub(super) fn watch_with(
         drop(procs);
         (Ok(()), None)
     } else {
-        match mlv_tui::run_holding(procs, follower.as_mut().map(|f| f as &mut dyn mlv_tui::Follow)) {
+        let follow = follower.as_mut().map(|f| f as &mut dyn mlv_tui::Follow);
+        let before = turn.on.and_then(|(terminal, says)| Some((terminal.take()?, says)));
+        let ran = match before {
+            Some((terminal, says)) => Ok(mlv_tui::run_on(terminal, procs, follow, says)),
+            None => mlv_tui::run_holding(procs, follow),
+        };
+        match ran {
             Ok(mut stopping) => (stopping.result.take().unwrap_or(Ok(())), Some(stopping)),
             Err(_) if leave() => (Ok(()), None),
             Err(e) => (Err(e), None),
@@ -1430,27 +1472,25 @@ pub(super) fn watch_with(
         kept.extend(children.join().unwrap_or_default());
     }
     let ends = stopping.as_mut().map(|s| std::mem::take(&mut s.ends)).unwrap_or(unseen);
-    drop(stopping);
-    let mut report = mlv_tui::messages::exit_report(&ends);
+    // Without a next run, this gives the terminal back.
+    let terminal = stopping.and_then(mlv_tui::Stopping::between);
+    let mut files = String::new();
     let kept_reports = kept.iter().map(|k| k.report.as_str());
     for line in kept_reports.chain(ends.iter().flat_map(|e| &e.saved).map(String::as_str)) {
-        report.push_str(line);
-        report.push('\n');
+        files.push_str(line);
+        files.push('\n');
     }
     if kept.len() > 1 {
-        let files: Vec<String> = kept.iter().map(|k| k.path.display().to_string()).collect();
-        report.push_str(&format!("To replay them together: memlive replay {}\n", files.join(" ")));
+        let paths: Vec<String> = kept.iter().map(|k| k.path.display().to_string()).collect();
+        files.push_str(&format!("To replay them together: memlive replay {}\n", paths.join(" ")));
     }
     let late = family.as_ref().map_or(0, |f| f.late());
     if session.record.is_some() && late > 0 {
-        report.push_str(&crate::record::without_recording(late));
-        report.push('\n');
+        files.push_str(&crate::record::without_recording(late));
+        files.push('\n');
     }
-    if let Some(still) = ended_with.get().and_then(|d: &Descendants| d.still_running(&target.name)) {
-        report.push_str(&still);
-        report.push('\n');
-    }
-    Ok((result, report))
+    let left = ended_with.get().cloned().unwrap_or_default();
+    Ok(Watched { result, said: mlv_tui::messages::exit_report(&ends), files, left, terminal })
 }
 
 #[cfg(test)]

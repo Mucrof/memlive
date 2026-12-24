@@ -17,7 +17,7 @@ use mlv_tui::tour::list::List;
 use mlv_tui::tour::{Scenario, Tour};
 
 use crate::cli::{Cli, Command};
-use crate::collectors::{ProgramIo, cancel_launch, launched_summary, prepare_launch, watch_with};
+use crate::collectors::{ProgramIo, Turn, cancel_launch, launched_summary, prepare_launch, watch_with};
 use crate::rewind::is_gone;
 use crate::signals;
 
@@ -81,8 +81,10 @@ fn run(scenario: &'static Scenario, program: &mut Program) -> Result<(bool, Stri
     // The header and the report name the scenario, not the directory that its
     // program happens to be in.
     let target = TargetSummary { cmdline: scenario.name.into(), ..launched_summary(pid, &command) };
-    let (result, report) = watch_with(pid, &poll, &session, target, Some(held), Some(tour))?;
-    result?;
+    let name = target.name.clone();
+    let ended = watch_with(pid, &poll, &session, target, Some(held), Turn { tour: Some(tour), ..Turn::default() })?;
+    let report = ended.report(&name);
+    ended.result?;
     Ok((finished.load(Ordering::Relaxed), report))
 }
 

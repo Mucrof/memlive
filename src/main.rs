@@ -14,6 +14,8 @@ use clap::Parser as _;
 #[cfg(feature = "collect")]
 use mlv_proc::{launch, target};
 
+#[cfg(feature = "collect")]
+use crate::again::Run;
 use crate::cli::{Cli, Command, Level, ServeTarget, serve_target};
 #[cfg(feature = "collect")]
 use crate::collectors::{ProgramIo, cancel_launch, launched_summary, prepare_launch, summary, watch};
@@ -42,6 +44,8 @@ macro_rules! say {
     }};
 }
 
+#[cfg(feature = "collect")]
+mod again;
 mod as_root;
 #[cfg(feature = "collect")]
 mod attach;
@@ -196,17 +200,7 @@ fn run_command(cli: Cli) -> Result<Ending> {
             poll.config()?;
             needs_terminal(RECORD)?;
             signals::from_the_start();
-            let held = prepare_launch(&command, ProgramIo::Away(program_output.as_deref()), &poll, &launch)?;
-            // Told to leave meanwhile: the program never runs.
-            if signals::asked_to_leave() {
-                return cancel_launch(held, &command, session.log.as_deref()).map(|()| Ending::Done);
-            }
-            let pid = held.held.pid();
-            // The line is still in the terminal once the interface has closed.
-            if let Some(person) = &held.person {
-                say!("{}", person.runs_it());
-            }
-            watch(pid, &poll, &session, launched_summary(pid, &command), Some(held))
+            Run { command, output: program_output, poll, session, launch }.run()
         }
         #[cfg(feature = "collect")]
         Command::Record {
