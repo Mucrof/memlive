@@ -148,6 +148,32 @@ only this build works.
 | `export FILE --format FORMAT` | Turns a recording into a report or a terminal video, or exports it for other tools (see [Export](#export)). |
 | `core FILE` | Opens a core file, the memory of a program that crashed (see [Core files](#core-files)). |
 | `doctor [PID]` | Checks what memlive can do on this machine. With a PID, it checks whether memlive can watch that process, and how it would trace its allocations as root, or why it can't. As root, it also loads the eBPF programs and measures what it costs to trace an allocation. |
+| `completions SHELL` | Prints what bash, zsh or fish needs to complete memlive's commands with the Tab key (see [The Tab key](#the-tab-key)). |
+
+### The Tab key
+
+The Tab key can complete memlive's commands and options, the names of your
+processes and the names of recordings. To turn it on, add the line for your
+shell to its settings, and open a new terminal:
+
+```
+source <(memlive completions bash)     # bash: in ~/.bashrc
+source <(memlive completions zsh)      # zsh: at the end of ~/.zshrc
+memlive completions fish | source      # fish: in ~/.config/fish/config.fish
+```
+
+If memlive is not installed, use its path in this line. You don't need to change
+the line when you update memlive.
+
+Then type `memlive attach fir`, for example, and press Tab. You get the names of
+your processes that start with `fir`. If you type a digit first, you get process
+IDs instead. zsh and fish also show the command line of each process, and how much
+memory it has in RAM. After `replay`, `export` and `repair`, Tab completes
+recordings. After `run --`, it completes programs and their arguments, as usual
+in your shell.
+
+After `sudo`, you get the processes of all users. In bash, this needs the package
+`bash-completion`.
 
 ### The guided tour (demo)
 

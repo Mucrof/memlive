@@ -110,6 +110,9 @@ memlive core FILE            # look at a core file after a crash
 memlive doctor [PID]         # check what memlive can do on this machine
 ```
 
+`memlive completions --help` shows how to complete commands, processes and
+recordings with the Tab key.
+
 `memlive run` loads a small library into the program, the agent, which records
 every allocation. memlive needs the terminal for its interface, so the program
 gets no input, and what it prints is thrown away unless you use
