@@ -13,12 +13,14 @@
 //! - `keys`: the keys.
 //! - `copy`: what `y` hands to other programs.
 //! - `mouse`: the mouse.
+//! - `ramview`: the RAM of the computer.
 //! - `tabs`: what the tables of the tabs list.
 
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::time::{Duration, Instant};
 
+use mlv_core::computer::Board;
 use mlv_core::contents::CaptureRequest;
 use mlv_core::focus::Focus;
 use mlv_core::leaks::moment::HeapAsks;
@@ -40,6 +42,7 @@ use crate::history::{Mode, RecordingInfo, Sample, Timeline, Watch};
 use crate::legend::LegendMemory;
 use crate::lists::{Chosen, Lists};
 use crate::palette::{ColorMode, KeyedHues, detect_truecolor};
+use crate::ramview::RamView;
 use crate::spots::{Spot, Spots};
 use crate::timeview::TimeView;
 
@@ -56,6 +59,7 @@ mod keys;
 pub(crate) mod mouse;
 mod place;
 mod playback;
+mod ramview;
 mod save;
 mod screen;
 mod tabs;
@@ -69,6 +73,7 @@ pub(crate) use grid::FIT_MIN_BYTES_PER_CELL;
 pub use grid::{
     GridHits, GridState, HILBERT_SIDE, LandedOn, Landing, ScreenRow, ZOOM_FACTOR, ZOOM_STOPS, screen_rows, stop_name,
 };
+pub(crate) use grid::{zoomed_in, zoomed_out};
 pub use hex::{HEX_ROW_BYTES, HexSource, HexState, hex_top_limit, read_resident};
 pub use jobs::{BiographyNews, BiographyState, BiographyView, FindingsKind, FindingsState, FindingsView, Found};
 pub use keepers::{KeptBlocks, KeptThen};
@@ -403,6 +408,10 @@ pub struct App {
     pub timeline: Timeline,
     /// The full-screen timeline, while it is open (`t`).
     pub time_view: Option<TimeView>,
+    /// The RAM of the computer, while it is shown (`r`), and where a thread draws
+    /// it, if this session has one.
+    pub ram_view: Option<RamView>,
+    computer: Option<Arc<Board>>,
     /// While paused, the timeline holds still too (`T`): it stops growing
     /// and stops counting the seconds behind live. Off, it grows to the
     /// present, as by default.
@@ -592,6 +601,8 @@ impl App {
             delay: Default::default(),
             timeline: Timeline::default(),
             time_view: None,
+            ram_view: None,
+            computer: None,
             hold_timeline: false,
             write_heat: true,
             mode_seen: std::cell::Cell::new(None),
@@ -1288,6 +1299,7 @@ impl App {
             focus.set_access_heat(settled && self.color_mode == ColorMode::Accesses);
             focus.set_sharing(settled && self.color_mode == ColorMode::Sharing);
         }
+        self.sync_ram_view(shown);
     }
 
     /// Shows the map the way `other` does: the same tab, color mode and
@@ -1316,6 +1328,8 @@ impl App {
         // the same window of time.
         self.hold_timeline = other.hold_timeline;
         self.time_view = other.time_view.clone();
+        let ram = other.ram_view.is_some() && self.computer.is_some();
+        self.ram_view = ram.then(|| RamView::new(None));
     }
 
     /// Starts this session's view as `other`'s: its look, and where it

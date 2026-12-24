@@ -41,7 +41,7 @@ impl App {
         }
     }
 
-    fn place(&self, key: char) -> Result<(u64, u64), String> {
+    pub(super) fn place(&self, key: char) -> Result<(u64, u64), String> {
         match self.tab {
             Tab::Map => match &self.hex {
                 Some(hex) => Ok(self.block_at(hex.cursor)),

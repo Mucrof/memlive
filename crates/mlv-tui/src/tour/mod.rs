@@ -219,7 +219,7 @@ impl View {
             View::Tab(tab) => Some(tab),
         };
         if let Some(tab) = tab
-            && (app.tab != tab || app.time_view.is_some())
+            && (app.tab != tab || app.time_view.is_some() || app.ram_view.is_some())
         {
             return Some(tab_key(tab));
         }

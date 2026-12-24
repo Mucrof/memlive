@@ -1,5 +1,6 @@
 //! The keys: what each one does on each tab and in the prompt. The hex view's
-//! are in `hex`, the full-screen timeline's in `playback`.
+//! are in `hex`, the full-screen timeline's in `playback`, those of the view of
+//! the RAM in `ramview`.
 
 use mlv_core::site::SiteRule;
 use mlv_core::walk::WalkBound;
@@ -55,6 +56,9 @@ impl App {
         if self.time_view.is_some() && self.handle_time_view_key(key) {
             return;
         }
+        if self.ram_view.is_some() && self.handle_ram_view_key(key) {
+            return;
+        }
         if self.tab == Tab::Map && self.inspector.open && self.handle_inspector_key(key) {
             return;
         }
@@ -94,6 +98,7 @@ impl App {
                 self.time_view = Some(TimeView::default());
                 self.set_status("full-screen timeline (h l: move, + -: zoom, Enter: go to that moment, t: close)");
             }
+            KeyCode::Char('r') => self.open_ram_view(),
             KeyCode::Char('w') => self.toggle_watch(),
             KeyCode::Char('W') => self.request_walk(WalkBound::Budget),
             KeyCode::Char('A') => self.request_walk(WalkBound::Whole),

@@ -81,7 +81,8 @@ impl App {
     /// `S`: asks for the name of a file for the screen `cells`, offering one
     /// that is free.
     pub(crate) fn ask_where_to_save_screen(&mut self, cells: Buffer) {
-        let hex = self.hex.is_some() && self.tab == Tab::Map && self.time_view.is_none();
+        let covered = self.time_view.is_some() || self.ram_view.is_some();
+        let hex = self.hex.is_some() && self.tab == Tab::Map && !covered;
         let contents = match self.hex_source() {
             HexSource::Present if hex => Contents::Shown,
             HexSource::Captured { .. } if hex => Contents::LeftOut,

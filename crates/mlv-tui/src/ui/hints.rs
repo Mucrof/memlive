@@ -20,7 +20,8 @@ type Hint = (u8, &'static str, &'static str);
 
 /// The hint always shown, last: the way to Help, or on Help the way back.
 fn pinned(app: &App) -> (&'static str, &'static str) {
-    if app.tab == Tab::Help && app.time_view.is_none() { ("? Esc", "back") } else { ("?", "help") }
+    let covered = app.time_view.is_some() || app.ram_view.is_some();
+    if app.tab == Tab::Help && !covered { ("? Esc", "back") } else { ("?", "help") }
 }
 
 /// The keys of what is shown on a terminal `width` columns wide, in the
@@ -71,6 +72,20 @@ fn hints_of_a_program(app: &App, width: u16) -> Vec<Hint> {
             (2, "t Esc", "close"),
             (9, "q", "quit"),
         ];
+    }
+    if let Some(view) = &app.ram_view {
+        let page = view.cell_bytes() == mlv_core::pages::PAGE_SIZE;
+        let close = if view.is_open { ("e Esc", "close") } else { ("r Esc", "close") };
+        let mut list = vec![
+            (1, "hjkl", "move"),
+            (2, "+ -", "zoom"),
+            (4, "0", "all of the RAM"),
+            (3, "Enter", if page { "show the page on the map" } else { "zoom in" }),
+            (2, close.0, close.1),
+        ];
+        list.extend((width < MIN_WIDTH_FOR_INSPECTOR && !view.is_open).then_some((5, "e", "inspector")));
+        list.extend([(7, "* _", "larger cells"), (6, "q", "quit")]);
+        return list;
     }
     match app.tab {
         Tab::Map if app.inspector.open => vec![

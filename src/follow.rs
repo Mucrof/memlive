@@ -178,6 +178,9 @@ impl Follower {
         if let Some(p) = &c.pointers {
             app = app.with_pointer_scanner(p.clone());
         }
+        if let Some(board) = c.computer(child) {
+            app = app.with_computer(board);
+        }
         self.children.push(FollowedChild { recorder, record, ..FollowedChild::new(child, c) });
         Ok((app, rx))
     }

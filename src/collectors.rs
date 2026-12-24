@@ -7,9 +7,11 @@ use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use mlv_core::computer::Board;
 use mlv_core::focus::Focus;
 use mlv_core::ledger::UNTRACED;
 use mlv_core::{Message, Vma};
+use mlv_proc::computer::ComputerReader;
 use mlv_proc::{Poller, ProcessMemory, ResidencyConfig, ResidencyWatcher, SharedMaps, launch, target};
 use mlv_tui::{App, TargetSummary};
 
@@ -786,6 +788,8 @@ pub(super) struct Collectors {
     /// Only the sequencer runs, on what was traced of a child that had
     /// ended (see [`Collectors::traced_only`]).
     pub(super) traced_only: bool,
+    /// Reads the RAM of the computer while the interface shows it.
+    computer: Option<ComputerReader>,
     /// The program's pin, which guards its pid for as long as anything
     /// here may stop the program's threads (see `Pin::guard`).
     pub(super) pin: Option<Arc<mlv_proc::target::Pin>>,
@@ -1145,6 +1149,7 @@ impl Collectors {
             tracer,
             family: family.filter(|_| fed.is_some()).map(|f| (f.clone(), pid)),
             traced_only: false,
+            computer: None,
             pin,
             _lent: lent,
         })
@@ -1200,6 +1205,7 @@ impl Collectors {
             tracer: None,
             family: Some((family.clone(), pid)),
             traced_only: true,
+            computer: None,
             pin: None,
             _lent: None,
         }
@@ -1213,6 +1219,18 @@ impl Collectors {
     /// for as long as it has not ended.
     pub(super) fn searcher(&self, pid: u32) -> Arc<mlv_proc::search::ProcessContents> {
         Arc::new(mlv_proc::search::ProcessContents::new(pid).with_pin(self.pin.clone()))
+    }
+
+    /// Where the interface sees the RAM of the computer, with the pages of
+    /// `pid`, the process collected from. The kernel tells only root of it.
+    pub(super) fn computer(&mut self, pid: u32) -> Option<Arc<Board>> {
+        // SAFETY: geteuid has no preconditions.
+        if self.traced_only || unsafe { libc::geteuid() } != 0 {
+            return None;
+        }
+        let board = Arc::new(Board::default());
+        self.computer = Some(ComputerReader::spawn(pid, self.pin.clone(), board.clone()));
+        Some(board)
     }
 
     /// Stops what collects from the program: tracing, scans and polling,
@@ -1245,6 +1263,7 @@ impl Collectors {
         }
         drop(self.walker.take());
         drop(self.capturer.take());
+        drop(self.computer.take());
         self.release_target();
         mlv_core::fault::join(self.sequencer);
     }
@@ -1322,6 +1341,9 @@ pub(super) fn watch_with(
     }
     if let Some(p) = &c.pointers {
         app = app.with_pointer_scanner(p.clone());
+    }
+    if let Some(board) = c.computer(pid) {
+        app = app.with_computer(board);
     }
     let mut follower = family.clone().map(|family| {
         buffers.add(pid, limit, recorder.as_ref());

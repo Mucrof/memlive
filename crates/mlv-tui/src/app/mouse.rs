@@ -209,7 +209,8 @@ impl App {
     /// Where the map itself is shown, rather than another tab or something over
     /// it.
     fn on_map(&self) -> bool {
-        self.tab == Tab::Map && self.hex.is_none() && self.time_view.is_none() && !self.inspector.open
+        let covered = self.hex.is_some() || self.time_view.is_some() || self.ram_view.is_some();
+        self.tab == Tab::Map && !covered && !self.inspector.open
     }
 
     /// The map's cell or fold drawn at `(x, y)`.
@@ -218,6 +219,9 @@ impl App {
     }
 
     fn click_map(&mut self, x: u16, y: u16, again: bool) -> bool {
+        if self.ram_view.is_some() {
+            return self.click_ram(x, y, again);
+        }
         let Some(addr) = self.pointed(x, y) else { return false };
         (self.selection, self.grid.cursor, self.grid.aim) = (None, Some(addr), None);
         if again {
@@ -273,6 +277,13 @@ impl App {
     fn wheel(&mut self, x: u16, y: u16, up: bool, by_a_page: bool) -> bool {
         if self.on_map() && !by_a_page {
             return self.zoom_at(x, y, up);
+        }
+        if self.ram_view.is_some() && by_a_page {
+            self.press_key(if up { KeyCode::PageUp } else { KeyCode::PageDown });
+            return true;
+        }
+        if self.ram_view.is_some() {
+            return self.wheel_ram(x, y, up);
         }
         if self.time_view.is_some() && by_a_page {
             // Through time, where the wheel alone zooms.

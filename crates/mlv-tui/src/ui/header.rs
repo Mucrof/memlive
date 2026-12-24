@@ -77,9 +77,11 @@ pub(super) fn draw_header(f: &mut Frame, area: Rect, app: &App) {
     // The cell's size, with the name of the stop it is ("page"), whether
     // the overview chose it, and where zooming in lands unless on the
     // cell's first data (`z`).
-    let b = app.grid.bytes_per_cell;
-    let notes: Vec<&str> =
-        stop_name(b).into_iter().chain(app.grid.shows_all().then_some("fit")).chain(app.grid.landing.note()).collect();
+    let (b, fits, landing) = match app.ram_view.as_ref().filter(|view| view.cell_bytes() > 0) {
+        Some(view) => (view.cell_bytes(), view.fits(), None),
+        None => (app.grid.bytes_per_cell, app.grid.shows_all(), app.grid.landing.note()),
+    };
+    let notes: Vec<&str> = stop_name(b).into_iter().chain(fits.then_some("fit")).chain(landing).collect();
     let notes = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join(", ")) };
     let zoom = format!("cell {}{notes} ", format_size(b));
     let mut right = Line::from(vec![Span::raw("  "), state, Span::styled(zoom, dim())]);

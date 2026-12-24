@@ -203,7 +203,7 @@ pub fn code_behind(e: &Event, stack: StackId, models: &[&Model]) -> Option<Strin
 }
 
 /// "thread 12 (worker)", or without the name where `model` does not know it.
-fn thread(tid: u32, model: &Model) -> String {
+pub(crate) fn thread(tid: u32, model: &Model) -> String {
     match model.threads().get(&tid).filter(|t| !t.name.is_empty()) {
         Some(t) => format!("thread {tid} ({})", t.name),
         None => format!("thread {tid}"),

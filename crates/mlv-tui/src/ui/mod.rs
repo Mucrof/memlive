@@ -19,6 +19,7 @@
 //! - `mappings`, `threads`, `sites`, `stats`, `malloc`, `events` and
 //!   `help`: the other tabs, with `findings` for the pointer scans and the
 //!   biographies the Events tab shows.
+//! - `ramview`: the RAM of the computer.
 //! - `show`: no panel, but the map and its figures as `memlive show` prints them.
 //! - `fit` and `table`: what a line, and what a table, leaves out where it
 //!   has no room for all of it.
@@ -71,6 +72,7 @@ mod map;
 mod mappings;
 mod minimap;
 pub(crate) mod names;
+pub(crate) mod ramview;
 pub mod show;
 mod sites;
 mod stats;
@@ -178,18 +180,22 @@ pub fn draw_in(f: &mut Frame, area: Rect, app: &mut App) {
     // What the frame does with the map tab's body, as the loop planned it:
     // drawn unless planned otherwise.
     let plan = app.body_plan.replace(BodyPlan::Draw);
-    if app.time_view.is_some() {
+    if app.time_view.is_some() || app.ram_view.is_some() {
         app.forget_redraw();
         app.kept_body.borrow_mut().take();
-        // The full-screen timeline takes the place of the tab and the
-        // panel.
+        // The full-screen timeline, or the RAM of the computer, takes the place
+        // of the tab and the panel.
         let [header, tabs, body, status] =
             Layout::vertical([Constraint::Length(2), Constraint::Length(1), Constraint::Min(3), Constraint::Length(1)])
                 .areas(area);
-        if let Some(view) = app.time_view.as_mut() {
-            view.columns = body.width.saturating_sub(2 + timeview::GUTTER);
+        if app.ram_view.is_some() {
+            app.draw_ram_view(f, body);
+        } else {
+            if let Some(view) = app.time_view.as_mut() {
+                view.columns = body.width.saturating_sub(2 + timeview::GUTTER);
+            }
+            timeview::draw_full(f, body, app);
         }
-        timeview::draw_full(f, body, app);
         app.update_rates();
         draw_header(f, header, app);
         draw_tabs(f, tabs, app);
