@@ -32,7 +32,7 @@ pub(super) fn tip(words: &[OsString]) -> Option<String> {
 fn names_a_program(word: &OsStr) -> bool {
     match mlv_proc::launch::resolve(&word.to_os_string()) {
         Ok(_) => true,
-        Err(e) => e.missing && word.as_encoded_bytes().contains(&b'/'),
+        Err(e) => e.is_missing() && word.as_encoded_bytes().contains(&b'/'),
     }
 }
 

@@ -121,15 +121,20 @@ pub fn launch(program: &OsString, args: &[OsString], output: Option<File>) -> Re
 /// The error of a program that could not be executed.
 #[derive(Debug)]
 pub struct NotExecuted {
-    /// There is no such file. Otherwise the kernel did not take the one that is
-    /// there.
-    pub missing: bool,
+    /// What was wrong with its file, as the kernel says it.
+    pub kind: io::ErrorKind,
     why: String,
 }
 
 impl NotExecuted {
-    fn new(program: &str, e: &io::Error) -> NotExecuted {
-        NotExecuted { missing: e.kind() == io::ErrorKind::NotFound, why: format!("cannot start {program}: {e}") }
+    pub(crate) fn new(program: &str, e: &io::Error) -> NotExecuted {
+        NotExecuted { kind: e.kind(), why: format!("cannot start {program}: {e}") }
+    }
+
+    /// Whether there is no such file. Otherwise the kernel did not take the one that
+    /// is there.
+    pub fn is_missing(&self) -> bool {
+        self.kind == io::ErrorKind::NotFound
     }
 
     /// The same error, which goes on to say `more`.
@@ -354,7 +359,8 @@ pub fn resolve(program: &OsString) -> Result<PathBuf, NotExecuted> {
     if program.as_encoded_bytes().contains(&b'/') {
         return match p.metadata() {
             Ok(m) if m.is_dir() => {
-                Err(NotExecuted { missing: false, why: format!("cannot start {name}: it is a directory") })
+                let kind = io::ErrorKind::IsADirectory;
+                Err(NotExecuted { kind, why: format!("cannot start {name}: it is a directory") })
             }
             Ok(_) => executable(p).map_err(|e| NotExecuted::new(&name, &e)),
             Err(e) => Err(NotExecuted::new(&name, &e)),
@@ -365,7 +371,7 @@ pub fn resolve(program: &OsString) -> Result<PathBuf, NotExecuted> {
     std::env::split_paths(&path)
         .map(|dir| dir.join(p))
         .find(|c| c.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
-        .ok_or_else(|| NotExecuted { missing: true, why: format!("{name}: command not found") })
+        .ok_or_else(|| NotExecuted { kind: io::ErrorKind::NotFound, why: format!("{name}: command not found") })
 }
 
 /// Whether this user may execute the file `path`.

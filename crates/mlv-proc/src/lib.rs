@@ -42,6 +42,7 @@ pub mod stand_in;
 pub mod stop;
 pub mod stored;
 pub mod target;
+pub mod trial;
 #[cfg(target_arch = "x86_64")]
 mod waits;
 /// On aarch64 no call can be made again that a stop ended, so none needs the

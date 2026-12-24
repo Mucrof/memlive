@@ -50,7 +50,7 @@ impl Ending {
 pub(super) fn beside_a_program(e: &anyhow::Error) -> u8 {
     #[cfg(feature = "collect")]
     if let Some(e) = e.downcast_ref::<mlv_proc::launch::NotExecuted>() {
-        return if e.missing { 127 } else { 126 };
+        return if e.is_missing() { 127 } else { 126 };
     }
     let _ = e;
     OWN_FAILURE
