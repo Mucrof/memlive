@@ -225,19 +225,16 @@ pub fn inspect(pid: u32) -> Result<TargetInfo> {
     if maps.trim().is_empty() && !matches!(status.state, 'Z' | 'X') {
         bail!("{pid} ({}) is a kernel thread, so it has no memory of its own to show", status.name);
     }
-    // The arguments are in the program's memory: read through a thread
-    // that shows it.
-    let cmdline = fs::read(memory_file(pid, "cmdline"))
-        .map(|raw| {
-            raw.split(|&b| b == 0)
-                .filter(|a| !a.is_empty())
-                .map(|a| String::from_utf8_lossy(a).into_owned())
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .unwrap_or_default();
-    let exe = read_exe(pid);
-    Ok(TargetInfo { pid, name: status.name, cmdline, exe })
+    Ok(TargetInfo { pid, name: status.name, cmdline: read_cmdline(pid), exe: read_exe(pid) })
+}
+
+/// The command line of process `pid`, its arguments separated by spaces; empty
+/// if there is none to read. The arguments are in the program's memory: they
+/// are read through a thread that shows it.
+pub fn read_cmdline(pid: u32) -> String {
+    let raw = fs::read(memory_file(pid, "cmdline")).unwrap_or_default();
+    let arguments = raw.split(|&b| b == 0).filter(|a| !a.is_empty());
+    arguments.map(|a| String::from_utf8_lossy(a).into_owned()).collect::<Vec<_>>().join(" ")
 }
 
 /// The path of the executable of process `pid`, if its link may be followed (it
@@ -677,13 +674,16 @@ fn thread_owner(stat: &Path) -> ThreadOwner {
 }
 
 /// Whether the thread whose `stat` file in /proc reads `stat` has begun
-/// to exit: `PF_EXITING` in its flags, the field after the terminal's
-/// foreground process group.
+/// to exit.
 fn exiting(stat: &str) -> bool {
     const PF_EXITING: u64 = 0x4;
-    stat.rsplit_once(')')
-        .and_then(|(_, rest)| rest.split_whitespace().nth(6)?.parse::<u64>().ok())
-        .is_some_and(|flags| flags & PF_EXITING != 0)
+    flags_of(stat).is_some_and(|flags| flags & PF_EXITING != 0)
+}
+
+/// The kernel's flags of the thread whose `stat` file in /proc reads `stat`: the
+/// field after the terminal's foreground process group.
+fn flags_of(stat: &str) -> Option<u64> {
+    stat.rsplit_once(')')?.1.split_whitespace().nth(6)?.parse().ok()
 }
 
 /// The pins that guard their pid (see [`Pin::guard`]).
@@ -724,6 +724,27 @@ pub fn unstoppable(pid: u32) -> Option<String> {
 /// stat file), and whether it still runs (it is neither a zombie nor dead).
 fn started(pid: u32) -> Option<(u64, bool)> {
     start_of(&read_text(proc_path(pid, "stat")).ok()?)
+}
+
+/// How long ago process `pid` started, to the 10 ms in which the kernel counts
+/// it. The time in which the computer slept counts too.
+pub fn runs_for(pid: u32) -> Option<Duration> {
+    let (start, _) = started(pid)?;
+    // SAFETY: sysconf has no preconditions, and `now` is a valid, writable timespec.
+    let (per_second, now) = unsafe {
+        let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut now);
+        (libc::sysconf(libc::_SC_CLK_TCK), now)
+    };
+    let per_second = u64::try_from(per_second).ok().filter(|&n| n > 0)?;
+    let start = Duration::from_millis(start.checked_mul(1000)? / per_second);
+    Some(Duration::new(now.tv_sec as u64, now.tv_nsec as u32).saturating_sub(start))
+}
+
+/// Whether `pid` runs in the kernel, with no program and no memory of its own.
+pub fn is_kernel_thread(pid: u32) -> bool {
+    const PF_KTHREAD: u64 = 0x0020_0000;
+    read_text(proc_path(pid, "stat")).is_ok_and(|stat| flags_of(&stat).is_some_and(|flags| flags & PF_KTHREAD != 0))
 }
 
 /// Whether thread `tid` of process `pid` has begun to exit, or has exited:

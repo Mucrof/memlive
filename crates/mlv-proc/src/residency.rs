@@ -165,7 +165,7 @@ impl SharedMaps {
     /// in one for `PAGEMAP_SCAN`, which skips the holes between them, but a
     /// mapping at a time for reading pagemap, which costs 8 bytes for every
     /// page of a hole too.
-    fn pieces(&self, method: Method) -> Arc<Vec<(u64, u64)>> {
+    pub(crate) fn pieces(&self, method: Method) -> Arc<Vec<(u64, u64)>> {
         let p = self.published.lock().map(|p| p.clone()).unwrap_or_default();
         match method {
             Method::Scan => p.calls,
@@ -589,7 +589,7 @@ fn open_again(pid: u32) -> Option<Result<PageScanner>> {
 
 /// Scans `[start, end)` piece by piece (see [`SharedMaps::pieces`]), in
 /// calls of [`MAX_PAGES_A_CALL`] pages at most.
-fn scan_pieces(
+pub(crate) fn scan_pieces(
     scanner: &mut PageScanner,
     targets: &[(u64, u64)],
     start: u64,
