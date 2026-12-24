@@ -190,26 +190,6 @@ fn what_a_program_has_in_ram_is_found() {
     assert_eq!(hits.iter().map(|h| h.at - BASE - 10 * PAGE).collect::<Vec<_>>(), [8, 20], "as a word of 4 bytes");
 }
 
-/// A page that the kernel is moving is back after a moment. One that is swapped out
-/// is not, and is not waited for much longer.
-#[test]
-fn what_seems_to_be_swapped_out_is_looked_at_again() {
-    let look = |back_at: u32, mut patience: Duration| {
-        let (had, mut looks) = (patience, 0);
-        let swapped = settled(&mut patience, || {
-            looks += 1;
-            (looks < back_at, looks < back_at)
-        });
-        (looks, swapped, had - patience)
-    };
-    let all = Duration::from_millis(200);
-    assert_eq!(look(1, all), (1, false, Duration::ZERO));
-    assert_eq!(look(4, all), (4, false, 7 * FIRST_NAP));
-    let (looks, swapped, waited) = look(u32::MAX, all);
-    assert!(swapped && looks < 15 && waited < 2 * LAST_NAP, "{looks} looks, {waited:?}");
-    assert_eq!(look(4, Duration::ZERO), (1, true, Duration::ZERO));
-}
-
 /// A search through all of a program's memory maps none of it: what the
 /// program has in RAM stays as it was, its page tables too, and what it never
 /// touched stays untouched.

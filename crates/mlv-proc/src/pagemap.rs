@@ -22,11 +22,20 @@
 //! without an error. Newer ones fail it with ESRCH. Reading the file tells on
 //! every kernel: it gives no bytes from the moment the memory is let go (see
 //! [`PageScanner::in_use`]).
+//!
+//! # Pages on the move
+//!
+//! Now and then the kernel moves pages to another place in RAM, to make room for
+//! huge ones. Meanwhile, for microseconds as a rule and for some milliseconds at
+//! times, the page map says of them what it says of pages that are swapped out.
+//! Whoever leaves out memory for that reason asks again first (see
+//! [`PageScanner::settle`]).
 
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use mlv_core::pages::{PAGE_SIZE, PageFlags, PageRun};
@@ -137,6 +146,15 @@ const ANY_OF: u64 = PAGE_IS_PRESENT | PAGE_IS_SWAPPED;
 /// would only split otherwise identical runs.
 const RETURNED: u64 = PAGE_IS_PRESENT | PAGE_IS_SWAPPED | PAGE_IS_FILE | PAGE_IS_PFNZERO | PAGE_IS_HUGE;
 
+/// How long to wait before the page map is asked again about pages that may be on
+/// the move: at first, and at most. Each time it is twice as long.
+const FIRST_NAP: Duration = Duration::from_micros(20);
+const LAST_NAP: Duration = Duration::from_millis(30);
+
+/// How long [`PageScanner::settle`] may take in all while the program's threads
+/// stand still for it.
+pub(crate) const PATIENCE_WHILE_STOPPED: Duration = Duration::from_millis(25);
+
 /// Runs are collected this many at a time per ioctl call.
 const REGIONS_PER_CALL: usize = 4096;
 /// Raw pagemap entries are read this many at a time (512 KiB of entries).
@@ -195,6 +213,32 @@ fn push_run(out: &mut Vec<PageRun>, run: PageRun) {
         return;
     }
     out.push(run);
+}
+
+/// Asks with `look` again about the pages of `runs` that seem to be swapped out,
+/// until none does or it has asked long enough (see [`PageScanner::settle`]).
+fn settle(
+    runs: &mut Vec<PageRun>,
+    patience: &mut Duration,
+    mut look: impl FnMut(u64, u64, &mut Vec<PageRun>) -> io::Result<u64>,
+) {
+    let swapped = |r: &PageRun| r.flags.has(PageFlags::SWAPPED);
+    let (mut nap, mut found) = (FIRST_NAP, Vec::new());
+    while nap <= LAST_NAP && nap <= *patience && runs.iter().any(swapped) {
+        let began = Instant::now();
+        std::thread::sleep(nap);
+        for run in std::mem::take(runs) {
+            found.clear();
+            // Without an answer, what was known stays.
+            if swapped(&run) && began.elapsed() < *patience && look(run.start, run.end, &mut found).is_ok() {
+                found.drain(..).for_each(|run| push_run(runs, run));
+            } else {
+                push_run(runs, run);
+            }
+        }
+        *patience = patience.saturating_sub(began.elapsed());
+        nap *= 2;
+    }
 }
 
 /// Reads the entries of `pagemap` from page `first` on, eight bytes each, of
@@ -351,6 +395,14 @@ impl PageScanner {
         }
     }
 
+    /// Asks again about the pages of `runs`, which a scan found, that seem to be
+    /// swapped out: the kernel may only be moving them. It asks until none does, but
+    /// for 40 ms at most and no longer than `patience`, since they may be swapped out
+    /// after all. The time that it takes is taken off `patience`.
+    pub(crate) fn settle(&mut self, runs: &mut Vec<PageRun>, patience: &mut Duration) {
+        settle(runs, patience, |start, end, found| self.scan(start, end, 0, found));
+    }
+
     fn scan_ioctl(&mut self, start: u64, end: u64, max_pages: u64, out: &mut Vec<PageRun>) -> io::Result<u64> {
         let mut pos = start;
         let mut reported = 0u64;
@@ -479,5 +531,40 @@ mod tests {
         push_run(&mut v, PageRun { start: 8192, end: 12288, flags: PageFlags(PageFlags::SWAPPED) });
         assert_eq!(v.len(), 2);
         assert_eq!(v[0].end, 8192);
+    }
+
+    /// A page that the kernel is moving is back after a moment, and only this page is
+    /// asked about again. One that is swapped out is not, and is not waited for much
+    /// longer. If the page map does not answer, or there is no time, what was known
+    /// stays.
+    #[test]
+    fn what_seems_to_be_swapped_out_is_looked_at_again() {
+        let run = |start, end, flags| PageRun { start, end, flags: PageFlags(flags) };
+        const HERE: u8 = PageFlags::PRESENT;
+        let found = || vec![run(0, 4, HERE), run(4, 5, PageFlags::SWAPPED), run(5, 9, HERE), run(12, 13, HERE)];
+        let settled = |back_at: u32, answers: bool, mut patience: Duration| {
+            let (mut runs, mut looks) = (found(), 0);
+            settle(&mut runs, &mut patience, |start, end, out| {
+                assert_eq!((start, end), (4, 5));
+                looks += 1;
+                if !answers {
+                    return Err(io::Error::from_raw_os_error(libc::ESRCH));
+                }
+                push_run(out, run(start, end, if looks < back_at { PageFlags::SWAPPED } else { HERE }));
+                Ok(end)
+            });
+            (runs, looks, patience)
+        };
+        let all = Duration::from_secs(10);
+        let (runs, looks, left) = settled(3, true, all);
+        assert_eq!((runs, looks), (vec![run(0, 9, HERE), run(12, 13, HERE)], 3));
+        assert!(left < all);
+        for answers in [true, false] {
+            let (runs, looks, left) = settled(u32::MAX, answers, all);
+            // It naps 11 times, the last time for 20 ms.
+            assert_eq!((runs, looks), (found(), 11));
+            assert!(left < all);
+        }
+        assert_eq!(settled(1, true, Duration::ZERO), (found(), 0, Duration::ZERO));
     }
 }

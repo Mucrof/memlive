@@ -22,7 +22,7 @@ use mlv_core::vma::Vma;
 use mlv_core::{Body, Event, Message, Source};
 
 use crate::ProcessMemory;
-use crate::pagemap::PageScanner;
+use crate::pagemap::{PATIENCE_WHILE_STOPPED, PageScanner};
 use crate::stop::Stopped;
 use crate::target::{MapsRead, Pin, read_maps};
 
@@ -63,6 +63,7 @@ pub fn capture(pid: u32, pin: Option<&Pin>, req: &CaptureRequest, clock: fn() ->
     // First what each page is, then the copy, once it is known to fit.
     let mut parts: Vec<(u64, u64, Option<PageCopy>)> = Vec::new();
     let mut runs: Vec<PageRun> = Vec::new();
+    let mut patience = PATIENCE_WHILE_STOPPED;
     for v in maps.iter().filter(|v| v.start < end && v.end > start) {
         let (s, e) = (v.start.max(start), v.end.min(end));
         runs.clear();
@@ -71,6 +72,7 @@ pub fn capture(pid: u32, pin: Option<&Pin>, req: &CaptureRequest, clock: fn() ->
             parts.push((s, e, Some(PageCopy::Unreadable)));
             continue;
         }
+        scanner.settle(&mut runs, &mut patience);
         let mut pos = s;
         for r in &runs {
             if r.start > pos {

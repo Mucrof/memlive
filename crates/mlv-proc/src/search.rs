@@ -9,14 +9,6 @@
 //! memlive measures. So the page map is asked about each few MiB right before
 //! they are read. Memory swapped out is counted, so that the user is told.
 //!
-//! # Pages on the move
-//!
-//! Now and then the kernel moves pages to another place in RAM, to make room for
-//! huge ones. Meanwhile, for microseconds as a rule and for some milliseconds at
-//! times, the page map says of them what it says of pages that are swapped out.
-//! So it is asked again about what seems to be swapped out, but not for long, as
-//! that may be so.
-//!
 //! # A running program goes on
 //!
 //! It is not stopped: some GiB take a second to go through, too long to hold a
@@ -64,11 +56,6 @@ const PAGES: u64 = 1024;
 /// read for each page, whether the program touched it or not (kernels before
 /// 6.7).
 const SPAN: u64 = 16 << 20;
-
-/// How long to wait before the page map is asked again about pages that may be on
-/// the move: at first, and at most. Each time it is twice as long.
-const FIRST_NAP: Duration = Duration::from_micros(20);
-const LAST_NAP: Duration = Duration::from_millis(30);
 
 /// The mappings searched: those the program can read, but for the kernel's own
 /// pages (`[vvar]`, `[vdso]`) and for what memlive's agent mapped.
@@ -148,38 +135,20 @@ impl Live {
     }
 }
 
-/// What `look` returns, which also tells whether some of it seems to be swapped
-/// out. If so, it looks again a few times, for as long as there is `patience`.
-fn settled<T>(patience: &mut Duration, mut look: impl FnMut() -> (T, bool)) -> T {
-    let mut nap = FIRST_NAP;
-    loop {
-        let (found, swapped) = look();
-        if !swapped || nap > LAST_NAP || nap > *patience {
-            return found;
-        }
-        std::thread::sleep(nap);
-        *patience -= nap;
-        nap *= 2;
-    }
-}
-
 impl Memory for Live {
     fn next_part(&mut self, pos: u64, end: u64, parts: &mut Vec<(u64, u64)>) -> Result<u64, String> {
         let end = match self.pages.method() {
             Method::Scan => end,
             Method::Read => end.min(pos.saturating_add(SPAN)),
         };
-        let (pages, runs) = (&mut self.pages, &mut self.runs);
-        let stop = settled(&mut self.patience, || {
-            runs.clear();
-            let stop = match pages.scan(pos, end, PAGES, runs) {
-                Ok(stop) if stop > pos => Ok(stop),
-                Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Err(memory::explain(&e)),
-                // The mapping has gone since the list of them was read.
-                _ => Ok(end),
-            };
-            (stop, runs.iter().any(|r| r.flags.has(PageFlags::SWAPPED)))
-        })?;
+        self.runs.clear();
+        let stop = match self.pages.scan(pos, end, PAGES, &mut self.runs) {
+            Ok(stop) if stop > pos => stop,
+            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Err(memory::explain(&e)),
+            // The mapping has gone since the list of them was read.
+            _ => end,
+        };
+        self.pages.settle(&mut self.runs, &mut self.patience);
         if !self.pages.in_use() {
             return Err(memory::explain(&std::io::Error::from_raw_os_error(libc::ESRCH)));
         }

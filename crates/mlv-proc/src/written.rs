@@ -11,7 +11,7 @@
 use std::ops::ControlFlow;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use mlv_core::leaks::image::{Area, AreaKind, ImageThread, MemoryImage, Part};
 use mlv_core::pages::{PAGE_SIZE, PageFlags, PageRun};
@@ -19,7 +19,7 @@ use mlv_core::units::format_size;
 use mlv_core::vma::Vma;
 
 use crate::limits;
-use crate::pagemap::{Method, PageScanner};
+use crate::pagemap::{Method, PATIENCE_WHILE_STOPPED, PageScanner};
 use crate::stop::StoppedThread;
 
 /// The most address space whose pages are looked at one by one, as kernels
@@ -128,6 +128,8 @@ pub(crate) fn what_it_wrote(pid: u32, maps: &[Vma], also: Also, deadline: Instan
     let mut scanner = PageScanner::open(pid).map_err(|e| Unknown::Failed(format!("{e:#}")))?;
     let mut out = Written::default();
     let mut runs: Vec<PageRun> = Vec::new();
+    // What is swapped out is read as well if it is asked for.
+    let mut patience = if also.swapped { Duration::ZERO } else { PATIENCE_WHILE_STOPPED };
     // Before Linux 6.7, the page map takes as long to read as the mappings
     // are large, whatever is in them: 2 ms a GiB.
     let size: u64 = maps.iter().filter(|v| its(v)).map(Vma::len).sum();
@@ -140,6 +142,7 @@ pub(crate) fn what_it_wrote(pid: u32, maps: &[Vma], also: Also, deadline: Instan
         runs.clear();
         let looked = scanner.scan(v.start, v.end, 0, &mut runs);
         looked.map_err(|e| Unknown::Failed(format!("memlive could not read its page map: {e}")))?;
+        scanner.settle(&mut runs, &mut patience);
         runs.iter().for_each(|r| out.add(v, r, also));
     }
     Ok(out)
