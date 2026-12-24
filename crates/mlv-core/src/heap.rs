@@ -3524,7 +3524,11 @@ impl Heap {
                 continue;
             }
             summary.in_use += 1;
-            if self.block(block).is_some() || being_freed.contains(&block) {
+            // Nobody sees the end of a block that a walk found where calls of malloc are not
+            // traced, nor glibc free the cache of a thread that has ended. Another block can
+            // lie there by now.
+            let same = |al: &Allocation| !matches!(al.stack, WALKED | TCACHE_STRUCT) || al.size == c.usable();
+            if self.block(block).is_some_and(same) || being_freed.contains(&block) {
                 continue;
             }
             summary.stale += self.evict_for_walk(block, end, ts);
@@ -4142,6 +4146,45 @@ mod tests {
         // Allocating in a walked free chunk retires what the walk said of it.
         h.alloc(0x1080, 0x40, 3, 5, 31);
         assert!(h.walked_free_at(0x1090).is_none());
+    }
+
+    /// Where nobody sees the program's calls of malloc, another block can lie at the
+    /// address of one that an earlier walk found, and in what was the next one's memory.
+    #[test]
+    fn a_walk_replaces_the_blocks_that_an_earlier_one_found() {
+        use ChunkState::{InUse, TcacheStruct, Top};
+        let then = [
+            (0x1000, 0x300, TcacheStruct { tid: 3 }),
+            (0x1300, 0x40, InUse),
+            (0x1340, 0x40, InUse),
+            (0x1380, 0x40, InUse),
+            (0x13c0, 0x40, InUse),
+            (0x1400, 0x300, TcacheStruct { tid: 4 }),
+            (0x1700, 0x900, Top),
+        ];
+        // The first block takes the memory of the second as well, the third is smaller,
+        // and the last is the same. The second thread has ended.
+        let now = [
+            (0x1000, 0x300, TcacheStruct { tid: 3 }),
+            (0x1300, 0x80, InUse),
+            (0x1380, 0x20, InUse),
+            (0x13a0, 0x20, InUse),
+            (0x13c0, 0x40, InUse),
+            (0x1400, 0x40, InUse),
+            (0x1440, 0xbc0, Top),
+        ];
+        let (mut h, mut only_now) = (Heap::default(), Heap::default());
+        h.apply_walk(&walk(&then), 10);
+        h.apply_walk(&walk(&now), 20);
+        only_now.apply_walk(&walk(&now), 20);
+        let blocks = |h: &Heap| h.overlapping(0x1000, 0x2000).map(|(a, al)| (a, al.size, al.stack)).collect::<Vec<_>>();
+        assert_eq!(blocks(&h), blocks(&only_now));
+        assert_eq!((h.total().live_bytes, h.total().live_count), (0x2f8 + 0x78 + 2 * 0x18 + 2 * 0x38, 6));
+        assert_eq!(h.last_walk.map(|w| (w.in_use, w.found, w.stale)), Some((6, 4, 3)));
+        assert_eq!(h.at(0x13d0).map(|(_, al)| al.born_ns), Some(10));
+        // A walk that comes later than a newer one changes none of its blocks.
+        h.apply_walk(&walk(&then), 15);
+        assert_eq!(blocks(&h), blocks(&only_now));
     }
 
     #[test]
