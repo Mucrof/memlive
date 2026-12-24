@@ -12,34 +12,57 @@
 //! # What it costs
 //!
 //! The flags of a frame take the kernel about 80 ns to put together on the
-//! development machine, 0.25 s for 12 GB. A page of the program takes about as
-//! long. The thread reads them in pieces of a few milliseconds ([`PIECE`]) and
-//! rests in between, so that it keeps to its share of a processor ([`SHARE`]).
-//! While the interface shows no RAM, it sleeps.
+//! development machine, 0.25 s for 12 GB. To find a page of a program and the frame
+//! that it lies in takes about 0.2 µs. The thread does both in pieces of a few
+//! milliseconds ([`PIECE`]) and rests in between, so that it keeps to its share of a
+//! processor ([`Pace`]). While the interface shows no RAM, it sleeps.
+//!
+//! # All programs
+//!
+//! Without a watched program, a look goes through the pages of all processes, one
+//! after the other. Those with the most memory come first, so that the largest
+//! programs are soon in the picture. Processes come and go meanwhile: one that has
+//! ended is passed over, and one that has begun has its turn in the next look.
 //!
 //! The program goes on meanwhile. The kernel locks its page tables for the time
 //! that it takes to read a few MiB of them, as for every reader of pagemap.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use mlv_core::computer::{BLOCK, Board, Memory, Page, Pages, Picture, Ram, Use, Wanted};
+use mlv_core::computer::{BLOCK, Board, Memory, Page, Pages, Picture, Program, Ram, Use, Wanted};
 use mlv_core::fault;
 use mlv_core::pages::{PAGE_SIZE, PageFlags, PageRun, USER_END};
 
 use crate::clock::thread_time;
 use crate::idle::{KPAGEFLAGS, KPF_COMPOUND_TAIL, KPF_LRU};
-use crate::pagemap::{PM_EXCLUSIVE, PM_PFN, PM_PRESENT, PageScanner, read_words};
-use crate::target::{Pin, has_memory};
+use crate::pagemap::{PM_EXCLUSIVE, PM_PFN, PM_PRESENT, PageScanner, end_of_scans, read_words};
+use crate::programs::{Numbers, processes};
+use crate::target::{MapsRead, Pin, has_memory, read_maps};
 
-/// The share of one processor that the thread takes at most.
-const SHARE: f64 = 0.03;
-/// What it may take at once after it had less than its share, as when the view
-/// is opened: enough to read 12 GB, which it would else need 8 s for.
-const CREDIT: Duration = Duration::from_millis(300);
+/// How much of one processor the thread takes.
+#[derive(Clone, Copy)]
+struct Pace {
+    /// This share of it at most.
+    share: f64,
+    /// What it may take at once after it had less than that, as when the view is
+    /// opened.
+    credit: Duration,
+    /// How much of its time goes into the look at the programs' pages, compared with
+    /// each of the other things that it does.
+    look: f64,
+}
+
+/// With a watched program. The credit is enough to read 12 GB, which would else take
+/// 8 s.
+const WATCHED: Pace = Pace { share: 0.03, credit: Duration::from_millis(300), look: 2.0 };
+/// With all programs. To find their pages takes about as long as to read what the RAM is
+/// used for, so everything takes twice as long.
+const ALL_PROGRAMS: Pace = Pace { share: 0.05, credit: Duration::from_millis(600), look: 1.0 };
 /// How long it works at a time.
 const PIECE: Duration = Duration::from_micros(2500);
 /// The time from one look at the program's pages to the next, and from one
@@ -50,6 +73,9 @@ const SHOWN_EVERY: Duration = Duration::from_millis(250);
 const ALL_EVERY: Duration = Duration::from_secs(1);
 /// Pages of the program that are looked for at a time.
 const PAGES: u64 = 4096;
+/// Entries of pagemap that are read at a time. A read takes the kernel about as long as
+/// it needs for some hundred entries of pages that are not there.
+const ENTRIES: usize = 512;
 
 // Bits of /proc/kpageflags (include/uapi/linux/kernel-page-flags.h, and for the
 // last one include/linux/kernel-page-flags.h).
@@ -176,27 +202,48 @@ trait Source {
     /// Reads the flags of the frames from `first` on. Returns how many frames
     /// there were.
     fn flags(&mut self, first: u64, out: &mut [u64]) -> Result<usize, String>;
-    /// Turns to the program's memory as it is now, for a look at its pages.
-    /// False once the program has ended.
-    fn turn_to_program(&mut self) -> Result<bool, String>;
+    /// Begins a look. Gives the programs whose pages it finds, by their numbers, if
+    /// they are all of the computer's.
+    fn begin(&mut self) -> Vec<Program>;
+    /// Turns to the memory that the next process has now, `watched` if it is the
+    /// watched program, and gives the parts of it to look through. `None` if there
+    /// is no other process.
+    fn next(&mut self, watched: &Arc<[Memory]>) -> Result<Option<Arc<[Memory]>>, String>;
     /// Finds pages in RAM from `start` on and before `end`, with their entries of
     /// pagemap. Returns the address up to which it looked, or `None` if the
     /// program has let go of that memory since.
     fn pages(&mut self, start: u64, end: u64, out: &mut Vec<(u64, u64)>) -> Result<Option<u64>, String>;
+    /// Whether the watched program has ended.
+    fn ended(&self) -> bool;
+}
+
+/// Whose pages the picture tells apart.
+pub enum Whose {
+    /// Those of a process, by the kinds of its memory. With a pin, the reader knows
+    /// when it has ended: its pid may name another process by then.
+    Watched(u32, Option<Arc<Pin>>),
+    /// Those of all programs of the computer.
+    All,
 }
 
 /// The kernel's files.
-struct Files {
-    pid: u32,
-    pin: Option<Arc<Pin>>,
+struct Files<'a> {
+    whose: &'a Whose,
     kpageflags: File,
+    /// The process that the look has turned to, and its pages.
+    pid: u32,
     scanner: Option<PageScanner>,
     runs: Vec<PageRun>,
     buf: Vec<u8>,
+    ended: bool,
+    numbers: Numbers,
+    /// The processes that the look goes on with, from the last to the first, each
+    /// with the number of its program.
+    next: Vec<(u32, u8)>,
 }
 
-impl Files {
-    fn open(pid: u32, pin: Option<Arc<Pin>>) -> Result<Files, String> {
+impl<'a> Files<'a> {
+    fn open(whose: &'a Whose) -> Result<Files<'a>, String> {
         let kpageflags = match File::open(KPAGEFLAGS) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -206,11 +253,21 @@ impl Files {
             }
             Err(e) => return Err(cannot_read(KPAGEFLAGS, &e)),
         };
-        Ok(Files { pid, pin, kpageflags, scanner: None, runs: Vec::new(), buf: Vec::new() })
+        Ok(Files::new(whose, kpageflags))
     }
 
-    fn ended(&self) -> bool {
-        self.pin.as_ref().is_some_and(|pin| pin.ended()) || !has_memory(self.pid)
+    fn new(whose: &'a Whose, kpageflags: File) -> Files<'a> {
+        Files {
+            whose,
+            kpageflags,
+            pid: 0,
+            scanner: None,
+            runs: Vec::new(),
+            buf: Vec::new(),
+            ended: false,
+            numbers: Numbers::default(),
+            next: Vec::new(),
+        }
     }
 
     /// What `read` gave, or `None` if the program has let go of the memory.
@@ -223,21 +280,62 @@ impl Files {
     }
 }
 
-impl Source for Files {
+/// The parts of the memory of process `pid` that can have pages in RAM, all of which are
+/// of the program with the number `owner`.
+fn parts_of(pid: u32, owner: u8) -> Vec<Memory> {
+    // One scan goes over all of it. Where the kernel has none, the file would have to be
+    // read for each page that a program could have.
+    if let Some(end) = end_of_scans() {
+        return vec![Memory { start: 0, end, owner }];
+    }
+    match read_maps(pid) {
+        Ok(MapsRead::Live(maps)) => maps.iter().map(|v| Memory { start: v.start, end: v.end, owner }).collect(),
+        _ => Vec::new(),
+    }
+}
+
+impl Source for Files<'_> {
     fn flags(&mut self, first: u64, out: &mut [u64]) -> Result<usize, String> {
         read_words(&self.kpageflags, &mut self.buf, first * 8, out).map_err(|e| cannot_read(KPAGEFLAGS, &e))
     }
 
-    fn turn_to_program(&mut self) -> Result<bool, String> {
-        let opened = PageScanner::open(self.pid);
-        // What was opened is the program's if it had not ended yet: no other
-        // process could have its pid until then.
-        if self.ended() {
-            self.scanner = None;
-            return Ok(false);
+    fn begin(&mut self) -> Vec<Program> {
+        let Whose::Watched(pid, _) = self.whose else {
+            let programs = self.numbers.of(processes());
+            let all = programs.iter().flat_map(|program| program.processes.iter().map(|&pid| (pid, program.owner)));
+            self.next = all.rev().collect();
+            return programs;
+        };
+        self.next = vec![(*pid, 0)];
+        Vec::new()
+    }
+
+    fn next(&mut self, watched: &Arc<[Memory]>) -> Result<Option<Arc<[Memory]>>, String> {
+        self.scanner = None;
+        while let Some((pid, owner)) = self.next.pop() {
+            self.pid = pid;
+            let opened = PageScanner::open(pid);
+            if let Whose::Watched(_, pin) = self.whose {
+                // What was opened is the program's if it had not ended yet: no other
+                // process could have its pid until then.
+                self.ended = pin.as_ref().is_some_and(|pin| pin.ended()) || !has_memory(pid);
+                if self.ended {
+                    return Ok(None);
+                }
+                self.scanner = Some(opened.map_err(|e| format!("memlive cannot find the program's pages: {e:#}"))?);
+                return Ok(Some(watched.clone()));
+            }
+            // It may have ended since the list was made.
+            if let Ok(scanner) = opened {
+                self.scanner = Some(scanner);
+                return Ok(Some(parts_of(pid, owner).into()));
+            }
         }
-        self.scanner = Some(opened.map_err(|e| format!("memlive cannot find the program's pages: {e:#}"))?);
-        Ok(true)
+        Ok(None)
+    }
+
+    fn ended(&self) -> bool {
+        self.ended
     }
 
     fn pages(&mut self, start: u64, end: u64, out: &mut Vec<(u64, u64)>) -> Result<Option<u64>, String> {
@@ -245,20 +343,27 @@ impl Source for Files {
         self.runs.clear();
         let scanned = scanner.scan(start, end, PAGES, &mut self.runs);
         let Some(stopped) = self.unless_gone(scanned)? else { return Ok(None) };
-        let mut entries = [0; 512];
-        for run in &self.runs {
+        // The entries of the pages from `first` on, as far as they were read.
+        let (mut entries, mut first, mut got) = ([0; ENTRIES], 0, 0);
+        for (i, run) in self.runs.iter().enumerate() {
             // The page of zeros is none of the program's own.
             if !run.flags.has(PageFlags::PRESENT) || run.flags.has(PageFlags::ZERO) {
                 continue;
             }
-            let mut addr = run.start;
-            while addr < run.end {
-                let pages = ((run.end - addr) / PAGE_SIZE).min(entries.len() as u64) as usize;
-                let read = scanner.entries(addr, &mut self.buf, &mut entries[..pages]);
-                let Some(got) = self.unless_gone(read)? else { return Ok(None) };
-                let in_ram = entries[..got].iter().enumerate().filter(|(_, entry)| **entry & PM_PRESENT != 0);
-                out.extend(in_ram.map(|(i, &entry)| (addr + i as u64 * PAGE_SIZE, entry)));
-                addr += got as u64 * PAGE_SIZE;
+            for addr in (run.start..run.end).step_by(PAGE_SIZE as usize) {
+                if addr >= first + got as u64 * PAGE_SIZE {
+                    // With the runs that follow soon, and the gaps between them.
+                    let end = addr + ENTRIES as u64 * PAGE_SIZE;
+                    let soon = self.runs[i..].iter().take_while(|run| run.start < end).last();
+                    let pages = (soon.map_or(run.end, |run| run.end).min(end) - addr) / PAGE_SIZE;
+                    let read = scanner.entries(addr, &mut self.buf, &mut entries[..pages as usize]);
+                    let Some(read) = self.unless_gone(read)? else { return Ok(None) };
+                    (first, got) = (addr, read);
+                }
+                let entry = entries[((addr - first) / PAGE_SIZE) as usize];
+                if entry & PM_PRESENT != 0 {
+                    out.push((addr, entry));
+                }
             }
         }
         self.scanner = Some(scanner);
@@ -268,21 +373,23 @@ impl Source for Files {
 
 /// What the thread may still use of a processor.
 struct Budget {
+    pace: Pace,
     /// Seconds. Below zero, it has to rest.
     left: f64,
     at: Instant,
 }
 
 impl Budget {
-    fn new(now: Instant) -> Budget {
-        Budget { left: CREDIT.as_secs_f64(), at: now }
+    fn new(pace: Pace, now: Instant) -> Budget {
+        Budget { pace, left: pace.credit.as_secs_f64(), at: now }
     }
 
     /// How long the thread has to rest from `now` on before it may work again.
     fn rest(&mut self, now: Instant) -> Duration {
         let passed = now.saturating_duration_since(self.at).as_secs_f64();
-        (self.left, self.at) = ((self.left + passed * SHARE).min(CREDIT.as_secs_f64()), now);
-        Duration::from_secs_f64((-self.left / SHARE).max(0.0))
+        let Pace { share, credit, .. } = self.pace;
+        (self.left, self.at) = ((self.left + passed * share).min(credit.as_secs_f64()), now);
+        Duration::from_secs_f64((-self.left / share).max(0.0))
     }
 
     fn spend(&mut self, busy: Duration) {
@@ -321,26 +428,54 @@ impl Tour {
     }
 }
 
-/// The places of the tours in [`Reader::tours`]: the look at the program's
+/// The places of the tours in [`Reader::tours`]: the look at the programs'
 /// pages, and the reading of the frames on the screen and of all frames.
 const LOOK: usize = 0;
 const SHOWN: usize = 1;
 const ALL: usize = 2;
 
-/// A look at all pages of the program.
+/// A look at all pages of the watched program, or of all programs.
 #[derive(Default)]
 struct Look {
+    /// The memory of the process that it has turned to.
     memory: Arc<[Memory]>,
     /// The part of the memory to go on with, and the address if it lies there.
     part: usize,
     addr: u64,
+    /// The pages that the watched program has.
     pages: Pages,
-    ended: bool,
+    /// Of the frames that several programs had at the last look: those of which this one
+    /// has found one program so far, with its number.
+    once: HashMap<usize, u8>,
+    /// It has been through all processes.
+    through: bool,
+}
+
+/// A look at all programs finds the frame at `index` in the memory of the one with the
+/// number `owner`. It is that program's, or if the look found it in another's before, that
+/// of several.
+///
+/// One that was so at the last look is drawn so on, until the look is over: each would
+/// otherwise show the pages of the libraries for a while as the first program's alone.
+fn found_by(owner: u8, index: usize, once: &mut HashMap<usize, u8>, picture: &mut Picture) {
+    match picture.find(index) {
+        None if picture.use_at(index) == Use::Several => _ = once.insert(index, owner),
+        Some(Use::Several) => {
+            if once.get(&index).is_some_and(|&first| first != owner) {
+                once.remove(&index);
+            }
+        }
+        Some(Use::Owned(first)) if first != owner => picture.own(index, Use::Several),
+        // Nobody had it, or the kernel has said since that it was given back.
+        _ => picture.own(index, Use::Owned(owner)),
+    }
 }
 
 /// Draws the picture, one piece at a time.
 struct Reader<S> {
     source: S,
+    /// The owners are programs, and not the kinds of one program's memory.
+    tells_programs: bool,
     ram: Ram,
     /// How many blocks the picture has.
     blocks: usize,
@@ -358,13 +493,15 @@ struct Reader<S> {
 }
 
 impl<S: Source> Reader<S> {
-    fn new(source: S, picture: &Picture) -> Reader<S> {
+    fn new(source: S, tells_programs: bool, picture: &Picture) -> Reader<S> {
+        let pace = if tells_programs { ALL_PROGRAMS } else { WATCHED };
         Reader {
             source,
+            tells_programs,
             ram: picture.ram().clone(),
             blocks: picture.blocks(),
-            budget: Budget::new(Instant::now()),
-            tours: [Tour::new(LOOK_EVERY, 2.0), Tour::new(SHOWN_EVERY, 1.0), Tour::new(ALL_EVERY, 1.0)],
+            budget: Budget::new(pace, Instant::now()),
+            tours: [Tour::new(LOOK_EVERY, pace.look), Tour::new(SHOWN_EVERY, 1.0), Tour::new(ALL_EVERY, 1.0)],
             look: Look::default(),
             given_back: Vec::new(),
             shown: (0, 0),
@@ -430,9 +567,19 @@ impl<S: Source> Reader<S> {
     fn read(&mut self, block: usize, board: &Board) -> Result<(), Stop> {
         let now = Instant::now();
         let got = self.source.flags(self.ram.frame_at(block * BLOCK), &mut self.words)?;
-        let mut uses = [Use::Other; BLOCK];
-        uses_of(&self.words[..got], &mut uses);
+        let uses = self.uses(got);
         board.draw(|picture| picture.read(block, &uses, now)).ok_or(Stop::Closed)
+    }
+
+    /// What the first `count` of the flags in `words` say.
+    fn uses(&self, count: usize) -> [Use; BLOCK] {
+        let mut uses = [Use::Other; BLOCK];
+        uses_of(&self.words[..count], &mut uses[..count]);
+        if self.tells_programs {
+            // Only a look at the programs' pages can say whose they are.
+            uses.iter_mut().filter(|what| **what == Use::Programs).for_each(|what| *what = Use::Unattributed);
+        }
+        uses
     }
 
     /// Reads what the kernel uses the last of the frames for that were given back, with
@@ -450,8 +597,7 @@ impl<S: Source> Reader<S> {
             // What a group is used for may only be told of its first frame.
             return self.read(block, board).map(|()| true);
         }
-        let mut uses = [Use::Other; BLOCK];
-        uses_of(&self.words[..got], &mut uses[..count]);
+        let uses = self.uses(got);
         board.draw(|picture| picture.read_frames(first, &uses[..count])).ok_or(Stop::Closed)?;
         Ok(true)
     }
@@ -471,16 +617,25 @@ impl<S: Source> Reader<S> {
         Ok(())
     }
 
-    /// Goes on with the look at the program's pages, until about `until`.
+    /// Goes on with the look at the programs' pages, until about `until`.
     fn look_on(&mut self, begins: bool, wanted: &Wanted, board: &Board, until: Instant) -> Result<(), Stop> {
         if begins {
-            let ended = !self.source.turn_to_program()?;
-            let memory = if ended { Arc::default() } else { wanted.memory.clone() };
-            self.look = Look { memory, ended, ..Look::default() };
+            self.look = Look::default();
+            let programs = self.source.begin().into();
+            board.draw(|picture| picture.programs = programs).ok_or(Stop::Closed)?;
         }
         while Instant::now() < until {
             let look = &mut self.look;
-            let Some(part) = look.memory.get(look.part) else { return self.end_look(board, until) };
+            if look.through {
+                return self.end_look(board, until);
+            }
+            let Some(part) = look.memory.get(look.part) else {
+                match self.source.next(&wanted.memory)? {
+                    Some(memory) => (look.memory, look.part, look.addr) = (memory, 0, 0),
+                    None => look.through = true,
+                }
+                continue;
+            };
             let start = look.addr.max(part.start);
             let mut stopped = Some(part.end);
             self.found.clear();
@@ -492,6 +647,10 @@ impl<S: Source> Reader<S> {
                 for &(addr, entry) in &self.found {
                     // A device can have memory of its own mapped, which is no RAM.
                     let Some(index) = self.ram.index_of(entry & PM_PFN) else { continue };
+                    if self.tells_programs {
+                        found_by(part.owner, index, &mut look.once, picture);
+                        continue;
+                    }
                     look.pages.push(Page { addr, index, shared: entry & PM_EXCLUSIVE == 0 });
                     // What the program has mapped twice counts where it is first.
                     if picture.find(index).is_none() {
@@ -503,20 +662,26 @@ impl<S: Source> Reader<S> {
             match stopped {
                 Some(stopped) if start < stopped && stopped < part.end => look.addr = stopped,
                 Some(_) => look.part += 1,
-                // The program ended, or it runs another now, with memory of its
-                // own: the next look finds out.
+                // The process ended, or it runs another program now, with memory of
+                // its own: the next look finds out.
                 None => look.part = look.memory.len(),
             }
         }
         Ok(())
     }
 
-    /// The look has been through all of the program's memory. What it did not find
+    /// The look has been through all of the programs' memory. What it did not find
     /// any more was given back.
     fn end_look(&mut self, board: &Board, until: Instant) -> Result<(), Stop> {
         let tour = &mut self.tours[LOOK];
         if tour.done < self.blocks {
             let draw = |picture: &mut Picture| {
+                // Several programs had these, and only one has them still.
+                for (index, owner) in std::mem::take(&mut self.look.once) {
+                    if picture.use_at(index) == Use::Several {
+                        picture.own(index, Use::Owned(owner));
+                    }
+                }
                 while tour.done < self.blocks {
                     picture.end_look_at(tour.done, &mut self.given_back);
                     tour.done += 1;
@@ -525,7 +690,7 @@ impl<S: Source> Reader<S> {
                     }
                 }
                 let pages = Arc::new(std::mem::take(&mut self.look.pages));
-                picture.end_look(pages, tour.began.unwrap_or(until), self.look.ended);
+                picture.end_look(pages, tour.began.unwrap_or(until), self.source.ended());
             };
             board.draw(draw).ok_or(Stop::Closed)?;
         }
@@ -540,10 +705,10 @@ impl<S: Source> Reader<S> {
 }
 
 /// Draws the RAM of this computer on `board` while the interface shows it.
-fn draw(pid: u32, pin: Option<Arc<Pin>>, board: &Board) -> Result<(), Stop> {
+fn draw(whose: &Whose, board: &Board) -> Result<(), Stop> {
     let mut picture = Picture::new(find_ram()?);
     picture.is_virtual = is_virtual();
-    let mut reader = Reader::new(Files::open(pid, pin)?, &picture);
+    let mut reader = Reader::new(Files::open(whose)?, matches!(whose, Whose::All), &picture);
     board.begin(picture);
     while let Some(wanted) = board.wanted() {
         let rest = reader.step(&wanted, board)?;
@@ -562,13 +727,12 @@ pub struct ComputerReader {
 
 impl ComputerReader {
     /// Starts the thread, which sleeps until the interface wants to see something
-    /// on `board`. It looks for the pages of process `pid`. With `pin`, it knows
-    /// when the program has ended: its pid may name another process by then.
-    pub fn spawn(pid: u32, pin: Option<Arc<Pin>>, board: Arc<Board>) -> ComputerReader {
+    /// on `board`. It looks for the pages of `whose`.
+    pub fn spawn(whose: Whose, board: Arc<Board>) -> ComputerReader {
         let shared = board.clone();
         let read = move || {
             while shared.wait_until_shown() {
-                let why = match fault::contained(|| draw(pid, pin.clone(), &shared)) {
+                let why = match fault::contained(|| draw(&whose, &shared)) {
                     Ok(Ok(()) | Err(Stop::Closed)) => continue,
                     Ok(Err(Stop::Refused(why))) => why,
                     Err(panic) => format!("memlive failed as it read the RAM, by a mistake of its own: it {panic}"),
@@ -582,6 +746,34 @@ impl ComputerReader {
         let thread = thread::Builder::new().name("mlv-computer".into()).spawn(read);
         ComputerReader { board, thread: Some(thread.expect("spawning the thread that reads the RAM")) }
     }
+}
+
+/// Which of `processes` has the most pages in the frames from `first` to before `end`,
+/// if one has any. After about `limit` it gives the best that it has found until then.
+pub fn most_of(processes: &[u32], first: u64, end: u64, limit: Duration) -> Option<u32> {
+    let until = Instant::now() + limit;
+    let mut files = Files::open(&Whose::All).ok()?;
+    files.next = processes.iter().rev().map(|&pid| (pid, 0)).collect();
+    let (mut best, mut found) = ((0, None), Vec::new());
+    while let Ok(Some(parts)) = files.next(&Arc::default()) {
+        let mut pages = 0;
+        for part in parts.iter() {
+            let mut at = part.start;
+            while at < part.end && Instant::now() < until {
+                found.clear();
+                let Ok(Some(stopped)) = files.pages(at, part.end, &mut found) else { break };
+                pages += found.iter().filter(|(_, entry)| (first..end).contains(&(entry & PM_PFN))).count();
+                if stopped <= at {
+                    break;
+                }
+                at = stopped;
+            }
+        }
+        if pages > best.0 {
+            best = (pages, Some(files.pid));
+        }
+    }
+    best.1
 }
 
 impl Drop for ComputerReader {
@@ -665,8 +857,12 @@ fee00000-fee00fff : Local APIC
     /// Two stretches of 32 MiB, with a program in it.
     struct Computer {
         flags: BTreeMap<u64, u64>,
-        /// The frame of each page of the program, until it ends.
+        /// The frame of each page of the watched program, until it ends.
         pages: Option<BTreeMap<u64, u64>>,
+        /// All programs with the frames of their pages, if none is watched, and how many
+        /// the look has turned to.
+        programs: Vec<(Program, BTreeMap<u64, u64>)>,
+        turned: usize,
         /// The first frame of each stretch that was read, and how many it has.
         read: Vec<(u64, usize)>,
     }
@@ -684,13 +880,30 @@ fee00000-fee00fff : Local APIC
             Ok(out.len())
         }
 
-        fn turn_to_program(&mut self) -> Result<bool, String> {
-            Ok(self.0.lock().unwrap().pages.is_some())
+        fn begin(&mut self) -> Vec<Program> {
+            let mut computer = self.0.lock().unwrap();
+            computer.turned = 0;
+            computer.programs.iter().map(|(program, _)| program.clone()).collect()
+        }
+
+        fn next(&mut self, watched: &Arc<[Memory]>) -> Result<Option<Arc<[Memory]>>, String> {
+            let mut computer = self.0.lock().unwrap();
+            computer.turned += 1;
+            if computer.programs.is_empty() {
+                return Ok((computer.turned == 1 && computer.pages.is_some()).then(|| watched.clone()));
+            }
+            let next = computer.programs.get(computer.turned - 1);
+            Ok(next.map(|(program, _)| Arc::from([Memory { start: 0, end: USER_END, owner: program.owner }])))
+        }
+
+        fn ended(&self) -> bool {
+            self.0.lock().unwrap().pages.is_none()
         }
 
         fn pages(&mut self, start: u64, end: u64, out: &mut Vec<(u64, u64)>) -> Result<Option<u64>, String> {
             let computer = self.0.lock().unwrap();
-            let Some(pages) = &computer.pages else { return Ok(None) };
+            let of_all = computer.programs.get(computer.turned - 1).map(|(_, pages)| pages);
+            let Some(pages) = of_all.or(computer.pages.as_ref()) else { return Ok(None) };
             // A few at a time, as the kernel gives them.
             out.extend(pages.range(start..end).take(100).map(|(&addr, &frame)| (addr, PM_PRESENT | frame)));
             Ok(Some(out.last().filter(|_| out.len() == 100).map_or(end, |(addr, _)| addr + PAGE_SIZE)))
@@ -719,12 +932,13 @@ fee00000-fee00fff : Local APIC
         let wanted = Wanted { shown: (0, 32_768), memory };
         board.show(wanted.clone());
         board.begin(Picture::new(Ram::new(&[(0, 32 * MIB), (64 * MIB, 96 * MIB)])));
-        (Shared(Arc::new(Mutex::new(Computer { flags, pages: Some(pages), read: Vec::new() }))), board, wanted)
+        let computer = Computer { flags, pages: Some(pages), programs: Vec::new(), turned: 0, read: Vec::new() };
+        (Shared(Arc::new(Mutex::new(computer))), board, wanted)
     }
 
     /// Goes once through everything, and returns how many frames each use has.
     fn go_round(reader: &mut Reader<Shared>, wanted: &Wanted, board: &Board) -> Vec<(Use, u64)> {
-        reader.budget = Budget::new(Instant::now());
+        reader.budget = Budget::new(WATCHED, Instant::now());
         reader.tours.iter_mut().for_each(Tour::restart);
         while reader.tours.iter().any(|tour| tour.began.is_none() || tour.under_way) {
             reader.step(wanted, board).unwrap();
@@ -735,7 +949,7 @@ fee00000-fee00fff : Local APIC
     #[test]
     fn the_picture_follows_the_program() {
         let (computer, board, wanted) = computer();
-        let mut reader = board.see(|picture| Reader::new(computer.clone(), picture)).unwrap();
+        let mut reader = board.see(|picture| Reader::new(computer.clone(), false, picture)).unwrap();
         let all = 16_384;
         let rest = 490;
         let drawn = go_round(&mut reader, &wanted, &board);
@@ -776,16 +990,117 @@ fee00000-fee00fff : Local APIC
         assert_eq!(board.see(|p| (p.ended(), p.pages().len())).unwrap(), (true, 0));
         // Nobody looks any more.
         board.close();
-        reader.budget = Budget::new(Instant::now());
+        reader.budget = Budget::new(WATCHED, Instant::now());
         reader.tours[ALL].restart();
         assert_eq!(reader.step(&wanted, &board), Err(Stop::Closed));
+    }
+
+    /// Without a watched program, the picture tells apart whose the pages are, and calls
+    /// those of a library nobody's own.
+    #[test]
+    fn the_picture_tells_programs_apart() {
+        let (computer, board, _) = computer();
+        let program = |owner, name: &str| Program { owner, name: name.into(), processes: vec![owner as u32] };
+        let pages = |frames: &[(u64, u64)]| -> BTreeMap<u64, u64> {
+            let all = frames.iter().flat_map(|&(first, end)| first..end).enumerate();
+            all.map(|(i, frame)| (CODE + i as u64 * PAGE_SIZE, frame)).collect()
+        };
+        {
+            let mut computer = computer.0.lock().unwrap();
+            computer.flags = (600..1200).map(|frame| (frame, KPF_ANON | KPF_LRU)).collect();
+            computer.programs = vec![
+                (program(0, "a"), pages(&[(600, 900), (1100, 1200)])),
+                // It has the library's pages twice, as its two processes have them.
+                (program(1, "b"), pages(&[(900, 1000), (1100, 1200), (1100, 1200)])),
+            ];
+        }
+        let wanted = Wanted { shown: (0, 32_768), memory: Arc::default() };
+        let mut reader = board.see(|picture| Reader::new(computer.clone(), true, picture)).unwrap();
+        let free = 16_384 - 600;
+        let rest = (Use::Unattributed, 100);
+        let drawn = go_round(&mut reader, &wanted, &board);
+        let parts = [(Use::Free, free), rest, (Use::Several, 100), (Use::Owned(0), 300), (Use::Owned(1), 100)];
+        assert_eq!(drawn, parts);
+        let names = |picture: &Picture| picture.programs.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+        assert_eq!(board.see(names).unwrap(), ["a", "b"]);
+
+        // The second ends: the library is the first one's alone.
+        {
+            let mut computer = computer.0.lock().unwrap();
+            computer.programs.pop();
+            computer.flags.retain(|frame, _| !(900..1000).contains(frame));
+        }
+        let drawn = go_round(&mut reader, &wanted, &board);
+        assert_eq!(drawn, [(Use::Free, free + 100), rest, (Use::Owned(0), 400)]);
+    }
+
+    /// A look goes through the programs one after the other, and does not show a library
+    /// as the memory of the first until it has found the second.
+    #[test]
+    fn what_several_programs_have_stays_so_while_a_look_goes_on() {
+        let mut picture = Picture::new(Ram::new(&[(0, 2 * MIB)]));
+        let mut once = HashMap::new();
+        let mut look = |owners: &[u8], picture: &mut Picture| -> Vec<Use> {
+            let seen = owners.iter().map(|&owner| {
+                found_by(owner, 7, &mut once, picture);
+                picture.use_at(7)
+            });
+            let seen = seen.collect();
+            picture.end_look_at(0, &mut Vec::new());
+            seen
+        };
+        assert_eq!(look(&[1, 1, 2], &mut picture), [Use::Owned(1), Use::Owned(1), Use::Several]);
+        assert_eq!(look(&[1, 1, 2, 1], &mut picture), [Use::Several; 4]);
+        assert_eq!(look(&[2, 2], &mut picture), [Use::Several; 2]);
+        assert_eq!(once, HashMap::from([(7, 2)]), "and at its end the second program has it alone");
+    }
+
+    /// Each page that a process wrote to is found once, whether it lies alone, among
+    /// others, or beside pages that it has only read.
+    #[test]
+    fn the_pages_of_a_process_are_found() {
+        const ALL: u64 = 3000;
+        let (size, access) = ((ALL * PAGE_SIZE) as usize, libc::PROT_READ | libc::PROT_WRITE);
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+        // SAFETY: a new mapping of this test's own, which is unmapped at its end.
+        let mapping = unsafe { libc::mmap(std::ptr::null_mut(), size, access, flags, -1, 0) };
+        assert_ne!(mapping, libc::MAP_FAILED);
+        // SAFETY: that mapping. A huge page would bring pages that nothing wrote to.
+        unsafe { libc::madvise(mapping, size, libc::MADV_NOHUGEPAGE) };
+        let start = mapping as u64;
+        let written = |page: u64| page.is_multiple_of(7) || (1000..1700).contains(&page) || page == ALL - 1;
+        for page in 0..ALL {
+            // SAFETY: inside that mapping.
+            unsafe {
+                let at = mapping.cast::<u8>().add((page * PAGE_SIZE) as usize);
+                match written(page) {
+                    true => at.write_volatile(1),
+                    false if page % 7 == 3 => assert_eq!(at.read_volatile(), 0),
+                    false => {}
+                }
+            }
+        }
+        let whose = Whose::Watched(std::process::id(), None);
+        let mut files = Files::new(&whose, File::open("/dev/null").unwrap());
+        files.begin();
+        files.next(&Arc::default()).unwrap().expect("this process runs");
+        let (end, mut at, mut found) = (start + size as u64, start, Vec::new());
+        while at < end {
+            at = files.pages(at, end, &mut found).unwrap().expect("this process runs");
+        }
+        let found: Vec<u64> = found.iter().map(|(addr, _)| (addr - start) / PAGE_SIZE).collect();
+        // Without a scan, a page of zeros looks like any other.
+        let zeros = |page: u64| end_of_scans().is_none() && page % 7 == 3;
+        assert_eq!(found, (0..ALL).filter(|&page| written(page) || zeros(page)).collect::<Vec<u64>>());
+        // SAFETY: the mapping made above, which nothing uses any more.
+        unsafe { libc::munmap(mapping, size) };
     }
 
     /// The program's pages come first, and then what is on the screen.
     #[test]
     fn the_frames_on_the_screen_are_read_first() {
         let (computer, board, mut wanted) = computer();
-        let mut reader = board.see(|picture| Reader::new(computer.clone(), picture)).unwrap();
+        let mut reader = board.see(|picture| Reader::new(computer.clone(), false, picture)).unwrap();
         wanted.shown = (17_000, 18_500);
         reader.step(&wanted, &board).unwrap();
         assert!(board.see(|p| p.total().sum(|what| matches!(what, Use::Owned(_)))).unwrap() > 0);
@@ -795,7 +1110,7 @@ fee00000-fee00fff : Local APIC
         assert_eq!(computer.0.lock().unwrap().read[0], (17_000 / 512 * 512, 512));
         // It turns to something else at once.
         wanted.shown = (700, 800);
-        reader.budget = Budget::new(Instant::now());
+        reader.budget = Budget::new(WATCHED, Instant::now());
         let before = computer.0.lock().unwrap().read.len();
         while !computer.0.lock().unwrap().read[before..].contains(&(512, 512)) {
             reader.step(&wanted, &board).unwrap();
@@ -809,7 +1124,7 @@ fee00000-fee00fff : Local APIC
     #[test]
     fn the_frames_that_were_given_back_are_read_again() {
         let (computer, board, _) = computer();
-        let mut reader = board.see(|picture| Reader::new(computer.clone(), picture)).unwrap();
+        let mut reader = board.see(|picture| Reader::new(computer.clone(), false, picture)).unwrap();
         computer.0.lock().unwrap().flags =
             BTreeMap::from([(4, KPF_SLAB), (699, KPF_LRU), (700, KPF_COMPOUND_TAIL), (1024, KPF_SLAB)]);
         reader.given_back = vec![3, 4, 700, 701, 1022, 1023, 1024];
@@ -823,7 +1138,7 @@ fee00000-fee00fff : Local APIC
     #[test]
     fn the_thread_keeps_to_its_share() {
         let start = Instant::now();
-        let mut budget = Budget::new(start);
+        let mut budget = Budget::new(WATCHED, start);
         let (mut now, mut busy) = (start, Duration::ZERO);
         while now < start + Duration::from_secs(60) {
             let rest = budget.rest(now);
@@ -834,8 +1149,8 @@ fee00000-fee00fff : Local APIC
                 busy += PIECE;
             }
         }
-        let share = (busy - CREDIT).as_secs_f64() / 60.0;
-        assert!((SHARE - 0.001..SHARE + 0.001).contains(&share), "{share}");
+        let share = (busy - WATCHED.credit).as_secs_f64() / 60.0;
+        assert!((WATCHED.share - 0.001..WATCHED.share + 0.001).contains(&share), "{share}");
     }
 
     /// Of three that all want some time, each gets its part of it.
@@ -843,7 +1158,7 @@ fee00000-fee00fff : Local APIC
     fn no_tour_waits_for_the_others_to_be_through() {
         let (computer, board, mut wanted) = computer();
         wanted.shown = (0, 1024);
-        let mut reader = board.see(|picture| Reader::new(computer, picture)).unwrap();
+        let mut reader = board.see(|picture| Reader::new(computer, false, picture)).unwrap();
         for tour in &mut reader.tours {
             tour.had = 100.0;
         }

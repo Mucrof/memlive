@@ -70,6 +70,7 @@ pub(crate) fn name_of(what: Use) -> &'static str {
         Use::Free => "free",
         Use::Files => "files",
         Use::Programs | Use::Owned(_) => "other programs",
+        Use::Unattributed => "programs, not known which yet",
         Use::Several => "shared by several programs",
         Use::Kernel | Use::Zeros => "the kernel",
         Use::HugePool => "set aside for huge pages",
@@ -87,6 +88,7 @@ fn sentence(what: Use) -> &'static str {
         Use::Free => "it is free",
         Use::Files => "it holds a part of a file, which the kernel keeps at hand",
         Use::Programs | Use::Owned(_) => "it holds a page of another program",
+        Use::Unattributed => "it holds a page of a program, and memlive does not know yet of which one",
         Use::Several => "it holds a page that several programs share",
         Use::Kernel => "the kernel uses it for itself",
         Use::Zeros => "it is the kernel's page of zeros, which stands for all pages that were never written to",
@@ -106,7 +108,7 @@ fn ground(what: Use) -> Option<Rgb> {
         Use::Files => PageState::Absent.rgb(),
         Use::Programs | Use::Several | Use::HugePool | Use::Owned(_) => Hue::SoloOther.rgb(),
         Use::Kernel | Use::Zeros => InRam::None.apply(kind_rgb(VmaKind::Kernel)),
-        Use::Other => Hue::UnknownHeap.rgb(),
+        Use::Other | Use::Unattributed => Hue::UnknownHeap.rgb(),
     })
 }
 
@@ -128,7 +130,7 @@ impl Brush<'_> {
             Use::NotRead => Face::Unknown(color),
             Use::NoRam => Face::Nothing(FAINT),
             Use::Offline | Use::Broken => Face::Nothing(color),
-            Use::HugePool => Face::Hatched(color),
+            Use::HugePool | Use::Unattributed => Face::Hatched(color),
             _ => Face::Bar { color, share: 1.0 },
         }
     }

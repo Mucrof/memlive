@@ -11,7 +11,7 @@ use mlv_core::computer::Board;
 use mlv_core::focus::Focus;
 use mlv_core::ledger::UNTRACED;
 use mlv_core::{Message, Vma};
-use mlv_proc::computer::ComputerReader;
+use mlv_proc::computer::{ComputerReader, Whose};
 use mlv_proc::{Poller, ProcessMemory, ResidencyConfig, ResidencyWatcher, SharedMaps, launch, target};
 use mlv_tui::{App, TargetSummary};
 
@@ -1229,7 +1229,7 @@ impl Collectors {
             return None;
         }
         let board = Arc::new(Board::default());
-        self.computer = Some(ComputerReader::spawn(pid, self.pin.clone(), board.clone()));
+        self.computer = Some(ComputerReader::spawn(Whose::Watched(pid, self.pin.clone()), board.clone()));
         Some(board)
     }
 

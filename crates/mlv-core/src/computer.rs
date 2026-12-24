@@ -48,6 +48,9 @@ pub enum Use {
     /// Memory of programs: what each has for itself, and what they share
     /// without a file.
     Programs,
+    /// The same, where the reader tells the programs apart: taken since it last looked
+    /// at their pages, so it does not know yet by which of them.
+    Unattributed,
     /// Mapped by more than one program, where the reader looked at them all.
     Several,
     /// The kernel's own objects and page tables, and what it set aside for
@@ -67,7 +70,8 @@ pub enum Use {
     /// ready for a processor.
     Other,
     /// Holds a page of the owner with this number, below [`OWNERS`]: a kind of
-    /// the watched program's memory (see [`Memory::owner`]).
+    /// the watched program's memory (see [`Memory::owner`]), or without a watched
+    /// program, one of those that run on the computer (see [`Program`]).
     Owned(u8),
 }
 
@@ -77,9 +81,12 @@ const OWNED: u8 = 16;
 /// How many owners a picture can tell apart.
 pub const OWNERS: usize = 256 - OWNED as usize;
 
+/// The last owner: all programs together that are too many to have a number each.
+pub const OTHER_OWNER: u8 = OWNERS as u8 - 1;
+
 impl Use {
     /// All but the owners, by their bytes.
-    const ALL: [Use; 12] = [
+    const ALL: [Use; 13] = [
         Use::NotRead,
         Use::NoRam,
         Use::Free,
@@ -91,6 +98,7 @@ impl Use {
         Use::Offline,
         Use::Broken,
         Use::Other,
+        Use::Unattributed,
         Use::Several,
     ];
 
@@ -107,7 +115,8 @@ impl Use {
             Use::Offline => 8,
             Use::Broken => 9,
             Use::Other => 10,
-            Use::Several => 11,
+            Use::Unattributed => 11,
+            Use::Several => 12,
             Use::Owned(n) => OWNED + n.min(OWNERS as u8 - 1),
         }
     }
@@ -133,7 +142,7 @@ fn is_owned(code: u8) -> bool {
 
 const NOT_READ: u8 = 0;
 const NO_RAM: u8 = 1;
-const SEVERAL: u8 = 11;
+const SEVERAL: u8 = 12;
 
 /// Frames that follow each other, from `first` to the one before `end`, whose
 /// bytes in the picture begin at `index`.
@@ -295,6 +304,20 @@ impl Pages {
     }
 }
 
+/// A program that runs on the computer, with all processes whose programs have the
+/// same name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Program {
+    /// The number that [`Use::Owned`] has for its pages. It stays the same as long
+    /// as one of the processes runs.
+    pub owner: u8,
+    pub name: String,
+    /// The ids of the processes, the one with the most memory in RAM first. There
+    /// are none once the program has ended, and until its pages are gone from the
+    /// picture.
+    pub processes: Vec<u32>,
+}
+
 /// How many frames of a stretch of RAM each [`Use`] has.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Tally(Vec<(Use, u64)>);
@@ -348,6 +371,9 @@ pub struct Picture {
     ended: bool,
     /// The computer is a virtual machine: the RAM is what its host gave it.
     pub is_virtual: bool,
+    /// The programs that run on the computer, if it is their pages that the owners
+    /// are told apart by.
+    pub programs: Arc<[Program]>,
 }
 
 impl Picture {
@@ -375,6 +401,7 @@ impl Picture {
             looked: None,
             ended: false,
             is_virtual: false,
+            programs: Arc::default(),
         }
     }
 
@@ -465,6 +492,18 @@ impl Picture {
     /// program, which has none once it has `ended`.
     pub fn end_look(&mut self, pages: Arc<Pages>, began: Instant, ended: bool) {
         (self.pages, self.looked, self.ended) = (pages, Some(began), ended);
+    }
+
+    /// What the frame at `index` is used for.
+    pub fn use_at(&self, index: usize) -> Use {
+        Use::of(self.codes[index])
+    }
+
+    /// The first frame from `first` on and before `end` that is used for something of
+    /// which `of` is true.
+    pub fn first_of(&self, first: u64, end: u64, of: impl Fn(Use) -> bool) -> Option<u64> {
+        let mut found = self.ram.within(first, end).flatten().filter(|&index| of(self.use_at(index)));
+        found.next().map(|index| self.ram.frame_at(index))
     }
 
     /// The pages of the program that the last look found.

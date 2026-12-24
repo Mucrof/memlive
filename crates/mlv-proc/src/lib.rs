@@ -30,6 +30,7 @@ pub mod parse;
 pub mod pause;
 pub mod pointers;
 pub mod poller;
+mod programs;
 pub mod residency;
 pub mod rest;
 mod ripples;

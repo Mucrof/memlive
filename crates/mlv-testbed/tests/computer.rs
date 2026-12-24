@@ -1,6 +1,7 @@
 //! The RAM of the computer with a program in it whose pages are known: the squares
 //! of the view add up to them, follow the program as it gives pages back, and end
-//! with it. The amounts of everything else agree with /proc/meminfo.
+//! with it. The amounts of everything else agree with /proc/meminfo. Without a
+//! watched program, the pages are told apart by whose they are.
 //!
 //! The program is this test binary itself, run again with an environment
 //! variable that makes it the target. Needs root, as the kernel tells nobody else
@@ -11,14 +12,15 @@ mod common;
 
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Command, Stdio};
+use std::os::unix::fs::FileExt;
+use std::process::{ChildStdout, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{Pipeline, is_root, snapshot};
 use mlv_core::computer::{Board, Memory, Picture, Use, Wanted, memory_of};
 use mlv_core::pages::PAGE_SIZE;
-use mlv_proc::computer::ComputerReader;
+use mlv_proc::computer::{ComputerReader, Whose, most_of};
 use mlv_testkit::{Need, skip};
 
 const CHILD: &str = "MLV_COMPUTER_TARGET";
@@ -134,39 +136,133 @@ fn owned(picture: &Picture) -> u64 {
     picture.total().sum(|what| matches!(what, Use::Owned(_)))
 }
 
+/// What the target says after `want`.
+fn says(out: &mut BufReader<ChildStdout>, want: &str) -> String {
+    loop {
+        let mut line = String::new();
+        assert!(out.read_line(&mut line).unwrap() > 0, "the target said nothing");
+        if let Some((_, rest)) = line.split_once(want) {
+            return rest.trim().to_string();
+        }
+    }
+}
+
+/// Starts the target. Returns it with what it prints and where its memory is.
+fn target() -> (Reap, BufReader<ChildStdout>, [u64; 4]) {
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child.args(AS_TARGET).env(CHILD, "1").stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut child = Reap(child.spawn().expect("starting the target"));
+    let mut out = BufReader::new(child.0.stdout.take().unwrap());
+    let said = says(&mut out, "at 0x");
+    let places = said.split(' ').map(|hex| u64::from_str_radix(hex.trim_start_matches("0x"), 16).unwrap());
+    let places: Vec<u64> = places.collect();
+    (child, out, places[..].try_into().unwrap())
+}
+
+/// The page frame that process `pid` has at `addr`.
+fn frame(pid: u32, addr: u64) -> u64 {
+    let mut word = [0; 8];
+    let pagemap = std::fs::File::open(format!("/proc/{pid}/pagemap")).unwrap();
+    pagemap.read_exact_at(&mut word, addr / PAGE_SIZE * 8).unwrap();
+    let word = u64::from_ne_bytes(word);
+    assert!(word >> 63 == 1, "{addr:#x} is not in RAM");
+    word & ((1 << 55) - 1)
+}
+
+/// What /proc says that `pids` have of `what` together, in pages.
+fn rollup(pids: &[u32], what: &[&str]) -> u64 {
+    let texts = pids.iter().map(|pid| std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).unwrap());
+    let texts: Vec<String> = texts.collect();
+    let lines = texts.iter().flat_map(|text| text.lines()).filter_map(|line| line.split_once(':'));
+    let kib = lines.filter(|(name, _)| what.contains(name));
+    kib.map(|(_, kib)| kib.trim().trim_end_matches(" kB").parse::<u64>().unwrap()).sum::<u64>() * 1024 / PAGE_SIZE
+}
+
+/// Two processes of one program have one color, and what they have that no other
+/// program has is theirs. A library is nobody's own.
+#[test]
+fn the_programs_of_the_computer_are_told_apart() {
+    if !is_root() {
+        return skip(Need::Root, "the kernel tells only root which page frame a page lies in");
+    }
+    let targets = [target(), target()];
+    // This test runs the same program.
+    let pids = [targets[0].0.0.id(), targets[1].0.0.id(), std::process::id()];
+    let board = Arc::new(Board::default());
+    let began = Instant::now();
+    let reader = ComputerReader::spawn(Whose::All, board.clone());
+    board.show(Wanted { shown: (0, u64::MAX), memory: Arc::default() });
+
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+    let library = maps.lines().find(|line| line.contains("/libc.so") && line.contains("r-xp")).expect("no libc");
+    let library = u64::from_str_radix(library.split('-').next().unwrap(), 16).unwrap();
+    // SAFETY: the first byte of the library's code, which is readable.
+    unsafe { std::ptr::read_volatile(library as *const u8) };
+    // The library is shown as that of several from the second look on, too.
+    for _ in 0..2 {
+        look(&board, |picture| {
+            let program = picture.programs.iter().find(|program| program.processes.contains(&pids[0])).unwrap();
+            assert!(program.name.starts_with("computer-"), "{program:?}");
+            assert!(pids.iter().all(|pid| program.processes.contains(pid)), "{program:?}");
+            let at = |frame| picture.tally(frame, frame + 1).iter().map(|(what, _)| what).collect::<Vec<Use>>();
+            for (child, _, [written, _, twice, _]) in &targets {
+                for page in 0..TWICE {
+                    for start in [written, twice] {
+                        let frame = frame(child.0.id(), start + page * PAGE_SIZE);
+                        assert_eq!(at(frame), [Use::Owned(program.owner)], "page {page} at {start:#x}");
+                    }
+                }
+            }
+            assert_eq!(at(frame(pids[2], library)), [Use::Several], "the code of the C library");
+            // Those of its pages count that no other program has: more than those that one
+            // process has alone, and no more than the kernel divides among them.
+            let here = picture.total().sum(|what| what == Use::Owned(program.owner));
+            let (alone, divided) = (rollup(&pids, &["Private_Clean", "Private_Dirty"]), rollup(&pids, &["Pss"]));
+            println!("{here} pages; {alone} private and {divided} PSS in smaps_rollup");
+            // This process goes on meanwhile, and so does its picture's memory.
+            assert!(here + 500 > alone && here < divided + 500, "{here} {alone} {divided}");
+        });
+    }
+    let limit = Duration::from_secs(5);
+    for (child, _, [written, ..]) in &targets {
+        let frame = frame(child.0.id(), *written);
+        assert_eq!(most_of(&pids, frame, frame + 1, limit), Some(child.0.id()));
+    }
+    assert_eq!(most_of(&pids, 0, 1, limit), None, "no program has the first page of the RAM");
+
+    // One of them ends, and gives its memory back.
+    let pages = |picture: &Picture| {
+        let program = picture.programs.iter().find(|program| program.processes.contains(&pids[2])).unwrap();
+        (program.processes.len(), picture.total().sum(|what| what == Use::Owned(program.owner)))
+    };
+    let before = look(&board, pages);
+    let [first, _second] = targets;
+    drop(first);
+    let after = look(&board, pages);
+    assert_eq!((before.0, after.0), (3, 2));
+    assert!(after.1 + WRITTEN < before.1, "{before:?} {after:?}");
+    // It may take a little more than with a watched program, and at first twice as much.
+    let (elapsed, busy) = (began.elapsed().as_secs_f64(), busy("mlv-computer").as_secs_f64());
+    println!("{busy:.3} s of processor time in {elapsed:.1} s");
+    assert!(busy < 0.65 + 0.06 * elapsed, "{busy} s in {elapsed} s");
+    board.close();
+    drop(reader);
+}
+
 #[test]
 fn the_squares_add_up_to_the_pages_of_the_program() {
     if !is_root() {
         return skip(Need::Root, "the kernel tells only root which page frame a page lies in");
     }
-    let mut child = Reap(
-        Command::new(std::env::current_exe().unwrap())
-            .args(AS_TARGET)
-            .env(CHILD, "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("starting the target"),
-    );
+    let (mut child, mut out, [written, read, first, second]) = target();
     let pid = child.0.id();
-    let mut out = BufReader::new(child.0.stdout.take().unwrap());
-    let mut next = |want: &str| loop {
-        let mut line = String::new();
-        assert!(out.read_line(&mut line).unwrap() > 0, "the target said nothing");
-        if let Some((_, rest)) = line.split_once(want) {
-            break rest.trim().to_string();
-        }
-    };
-    let places: Vec<u64> =
-        next("at 0x").split(' ').map(|hex| u64::from_str_radix(hex.trim_start_matches("0x"), 16).unwrap()).collect();
-    let [written, read, first, second] = places[..] else { panic!("{places:x?}") };
 
     let mut p = Pipeline::new();
     p.feed(vec![snapshot(pid)], true);
     let memory: Arc<[Memory]> = memory_of(&p.model);
     let board = Arc::new(Board::default());
     let began = Instant::now();
-    let reader = ComputerReader::spawn(pid, None, board.clone());
+    let reader = ComputerReader::spawn(Whose::Watched(pid, None), board.clone());
     board.show(Wanted { shown: (0, u64::MAX), memory });
 
     let pages = |picture: &Picture, start: u64, pages: u64| {
@@ -211,7 +307,7 @@ fn the_squares_add_up_to_the_pages_of_the_program() {
 
     let before = look(&board, owned);
     writeln!(child.0.stdin.as_mut().unwrap()).unwrap();
-    next("done");
+    says(&mut out, "done");
     look(&board, |picture| {
         assert_eq!(pages(picture, written, WRITTEN).len() as u64, WRITTEN - GIVEN_BACK);
         // It may have taken a few for its own output.

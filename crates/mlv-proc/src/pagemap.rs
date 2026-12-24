@@ -309,6 +309,23 @@ pub fn scans_quickly() -> bool {
     PageScanner::open(std::process::id()).is_ok_and(|scanner| scanner.method() == Method::Scan)
 }
 
+/// Where the addresses end that one scan can go over: above all memory that a process
+/// can have. `None` where memlive does not scan (see [`Method`]). Asked once.
+///
+/// The kernel refuses a scan that goes on above the addresses that it gives to
+/// programs. Those end at a power of two, which depends on the processor and on how the
+/// kernel was built. On x86-64, the last page is left out, and by some kernels the one
+/// before it as well.
+pub(crate) fn end_of_scans() -> Option<u64> {
+    static END: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *END.get_or_init(|| {
+        let own = PageScanner::open(std::process::id()).ok();
+        let mut scanner = own.filter(|scanner| scanner.method() == Method::Scan)?;
+        let mut ends = (32..=57).rev().flat_map(|bits| [0, 1, 2].map(|pages| (1 << bits) - pages * PAGE_SIZE));
+        ends.find(|&end| scanner.scan(end - PAGE_SIZE, end, 1, &mut Vec::new()).is_ok())
+    })
+}
+
 pub struct PageScanner {
     file: File,
     method: Method,
@@ -557,6 +574,27 @@ mod tests {
         }
         // SAFETY: the mapping made above, which nothing uses any more.
         unsafe { libc::munmap(mapping, size) };
+    }
+
+    /// One scan goes over all memory that a process has, from its first mapping to its
+    /// stack, and the kernel would let none go on.
+    #[test]
+    fn a_scan_can_go_over_all_addresses() {
+        let Some(end) = end_of_scans() else { return assert!(!scans_quickly()) };
+        let mut scanner = PageScanner::open(std::process::id()).unwrap();
+        let (own, mut runs, mut at) = (Box::new(1u8), Vec::new(), 0);
+        while at < end {
+            at = scanner.scan(at, end, 4096, &mut runs).unwrap();
+        }
+        let on_stack = 1u8;
+        for addr in [&raw const *own as u64, &raw const on_stack as u64, end_of_scans as *const () as u64] {
+            assert!(runs.iter().any(|run| (run.start..run.end).contains(&addr)), "{addr:#x} below {end:#x}");
+        }
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        let ends = maps.lines().map(|line| line.split(['-', ' ']).nth(1).unwrap());
+        let last = ends.map(|end| u64::from_str_radix(end, 16).unwrap()).filter(|&end| end < 1 << 63).max();
+        assert!(last.is_some_and(|last| last <= end), "{last:x?} below {end:#x}");
+        assert!(scanner.scan(0, end + 4 * PAGE_SIZE, 1, &mut Vec::new()).is_err(), "{end:#x}");
     }
 
     #[test]
