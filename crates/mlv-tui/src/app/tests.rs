@@ -1474,6 +1474,9 @@ fn an_untraced_session_says_what_it_does_not_know() {
     }
     let help = screen(&mut app, Tab::Help, 120);
     assert!(help.contains("not traced. memlive can trace them only if it starts the program, or as root"), "{help}");
+    app.target.launched = true;
+    let help = screen(&mut app, Tab::Help, 120);
+    assert!(help.contains("not traced, because memlive was started with --alloc off"), "{help}");
     // The list of sites says how to trace them, or, once it is known, the reason.
     let sites = |app: &mut App| {
         let shown = screen(app, Tab::Sites, 80).replace('│', "");
@@ -1551,6 +1554,31 @@ fn the_blocks_of_a_walk_alone_are_said_to_be_of_that_moment() {
     let shown = screen(&mut app, Tab::Threads);
     assert!(shown.contains(" heap 4.0K in 1 block ") && !shown.contains("1 block at +"), "{shown}");
     assert!(shown.contains("7 worker 0B"), "{shown}");
+}
+
+/// Help names where the data is from once, also in a viewer and in a replay, which add
+/// something to it. Both are named where it changed since the start.
+#[test]
+fn the_help_names_the_source_of_the_data_once() {
+    let first = "agent (malloc) + /proc, read 10 times per second";
+    let named = |events: String, method: &str| {
+        let mut app = App::new(TargetSummary { events, ..TargetSummary::default() });
+        let method = Body::Collection { method: method.into() };
+        app.ingest(Message::Events(vec![Event::new(1, Source::Launcher, method)]));
+        app.tab = Tab::Help;
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(250, 44)).unwrap();
+        term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        let help = term.backend().to_string();
+        // A long one goes on in the line below.
+        let lines = help.lines().skip_while(|line| !line.contains("data from")).take(2);
+        lines.flat_map(|line| line.split([' ', '│', '"'])).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
+    };
+    for events in ["", first, &format!("{first} · served through ssh"), &format!("recorded with {first}")] {
+        let line = named(events.to_string(), first);
+        assert!(line.contains(events) && line.matches("agent (malloc)").count() == 1, "{line}");
+    }
+    let line = named(format!("eBPF + {first}"), "/proc, read 10 times per second (the eBPF reader failed)");
+    assert!(line.contains(&format!("reader failed) (since +0.0s; at the start: eBPF + {first})")), "{line}");
 }
 
 /// `W` is offered where it walks the heap, and not once the program has ended.

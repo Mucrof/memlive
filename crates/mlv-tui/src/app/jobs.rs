@@ -247,7 +247,7 @@ impl App {
         }
         if w.unguarded > 0 {
             text.push_str(&format!(
-                "; {} still unknown because the program freed too many blocks during the walk",
+                "; memlive still does not know {}, because the program freed too many blocks during the walk",
                 blocks(w.unguarded)
             ));
         }

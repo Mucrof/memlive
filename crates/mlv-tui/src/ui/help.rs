@@ -60,13 +60,16 @@ fn session_lines(app: &App) -> Vec<Piece> {
     let title = if app.replay { "This session (at the end of the recording)" } else { "This session" };
     let mut lines = vec![section(title)];
     let mut collected = Vec::new();
+    // The session's own words add to the method that it was recorded, or how it gets
+    // here from `memlive serve`.
+    let at_first = app.target.events.as_str();
     let method = match ledger.method() {
-        Some((since, m)) if m != app.target.events && !app.target.events.is_empty() => {
-            format!("{m} (since {}; at the start: {})", rel(since), app.target.events)
+        Some((since, m)) if !at_first.is_empty() && !at_first.contains(m) => {
+            format!("{m} (since {}; at the start: {at_first})", rel(since))
         }
+        _ if !at_first.is_empty() => at_first.to_string(),
         Some((_, m)) => m.to_string(),
-        None if app.target.events.is_empty() => "unknown".to_string(),
-        None => app.target.events.clone(),
+        None => "unknown".to_string(),
     };
     collected.push(field("data from", method));
     if !app.target.residency.is_empty() {
@@ -79,6 +82,8 @@ fn session_lines(app: &App) -> Vec<Piece> {
         collected.push(field("pages in RAM", pages.to_string()));
     }
     let heap = app.view().heap();
+    // Where memlive could trace them and names no reason, it was told not to.
+    let could = app.target.launched || app.view().is_traced();
     collected.push(field(
         "allocations",
         // A heap walk alone also gives the heap a time.
@@ -90,10 +95,9 @@ fn session_lines(app: &App) -> Vec<Piece> {
                 Some(left_out) => format!("traced since {}, but not all of them: {left_out}", rel(since)),
                 None => format!("traced since {}", rel(since)),
             },
-            (None, None) if ledger.notes().is_empty() => {
-                "not traced. memlive can trace them only if it starts the program, or as root".to_string()
-            }
-            (None, None) => "not traced (see the messages above)".to_string(),
+            (None, None) if ledger.why_untraced().is_some() => "not traced (see the messages above)".to_string(),
+            (None, None) if could => "not traced, because memlive was started with --alloc off".to_string(),
+            (None, None) => "not traced. memlive can trace them only if it starts the program, or as root".to_string(),
         },
     ));
     if app.view().is_traced() && app.view().syncs() > 0 {
