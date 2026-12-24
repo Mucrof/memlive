@@ -35,8 +35,16 @@ use crate::history::{Mode, Moment};
 use crate::messages::{SessionEnd, keep_heap};
 use crate::share::screen::off_screen;
 use crate::tour::{BACK, Band, NEXT, Tour, presses};
-use crate::typing::alone;
+use crate::typing::{alone, ctrl};
 use crate::ui::{self, dim};
+
+mod again;
+
+pub use again::CanStart;
+pub(crate) use again::{ONLY_AFTER_RUN, Told};
+
+/// How the messages begin that tell of a child process with a session of its own.
+const OF_A_CHILD: [&str; 2] = ["following child process ", "child process "];
 
 /// A session: its interface and the stream it shows.
 pub type Session = (App, Receiver<Message>);
@@ -158,6 +166,10 @@ pub struct Processes {
     pub signal_program: Option<Box<dyn Fn(i32)>>,
     /// The signals that memlive has sent it.
     signalled: Vec<i32>,
+    /// The program can be started again (`Ctrl+R`), if it can be started now.
+    pub again: Option<CanStart>,
+    /// The user asked for that: the interface ends, and with it this run.
+    restarts: bool,
     /// Leads through the session, in rows of its own under it.
     pub tour: Option<Tour>,
     /// The processes share one clock (see the module's documentation).
@@ -227,6 +239,8 @@ impl Processes {
             made_room: Vec::new(),
             signal_program: None,
             signalled: Vec::new(),
+            again: None,
+            restarts: false,
             tour: None,
             shared_clock: true,
             relayed: false,
@@ -431,6 +445,11 @@ impl Processes {
                 let traced_only = app.traced_only;
                 self.list.push(Process::new(app, rx));
                 self.sync_focus();
+                // The bar shows it too. Any other message is worth more.
+                let of_a_child = |said: &str| OF_A_CHILD.iter().any(|begins| said.starts_with(begins));
+                if self.shown().status().is_some_and(|said| !of_a_child(said)) {
+                    return;
+                }
                 if traced_only {
                     format!(
                         "child process {pid} ({}) ended before memlive could follow it. Its session shows what \
@@ -479,20 +498,23 @@ impl Processes {
         true
     }
 
-    /// The user quit: every session says "stopping…". Where the program
-    /// memlive started still runs, the status line says that it is being
-    /// ended: no key does anything until it has, which can take a second (see
-    /// [`Processes::end_program`]).
+    /// The user quit, or wants the program started again: every session says
+    /// "stopping…". Where the program memlive started still runs, the status line
+    /// says that it is being ended: no key does anything until it has, which can take a
+    /// second (see [`Processes::end_program`]).
     pub fn stopping(&mut self) {
         for p in &mut self.list {
             p.app.stopping = true;
         }
         if self.signal_program.is_some() && !self.program_ended() {
             let name = self.list[0].app.target.name.clone();
+            let for_what = if self.restarts { " to start it again" } else { "" };
             let shown = self.shown();
             // One left open takes no more keys, and would hide the status.
             shown.prompt = None;
-            shown.set_status(format!("stopping {name}. If it has not exited after a second, memlive kills it"));
+            shown.set_status(format!(
+                "stopping {name}{for_what}. If it has not exited after a second, memlive kills it"
+            ));
         }
     }
 
@@ -534,7 +556,7 @@ impl Processes {
         }
         let mut ends: Vec<SessionEnd> = self.list.iter().map(|p| p.app.end()).collect();
         if let Some(heap) = ends[0].heap.as_mut() {
-            heap.by_memlive(&self.signalled);
+            heap.by_memlive(&self.signalled, if self.restarts { "to start it again" } else { "when it closed" });
         }
         ends.append(&mut self.made_room);
         ends
@@ -751,6 +773,9 @@ impl Processes {
             self.list[self.active].app.ask_where_to_save_screen(cells);
             return;
         }
+        if pressed && ctrl(&key, 'r') {
+            return self.press_again();
+        }
         if self.with_tour(|tour, procs| tour.handle_key(procs, key)).is_none() {
             self.press(key);
         }
@@ -769,8 +794,12 @@ impl Processes {
         }
     }
 
-    /// A key for the session shown, or one that shows another.
+    /// A key for the session shown, or one that shows another or answers whether to start
+    /// the program again.
     pub(crate) fn press(&mut self, key: KeyEvent) {
+        if key.kind != KeyEventKind::Release && self.answer_again(&key) {
+            return;
+        }
         let app = &self.list[self.active].app;
         let pressed = key.kind != KeyEventKind::Release && app.prompt.is_none();
         if pressed && alone(&key) && key.code == KeyCode::Char('P') {
@@ -866,7 +895,7 @@ impl Processes {
     }
 
     pub fn quit(&self) -> bool {
-        self.list.iter().any(|p| p.app.quit)
+        self.restarts || self.list.iter().any(|p| p.app.quit)
     }
 
     /// Draws the session shown, below a line listing the processes when
@@ -879,6 +908,7 @@ impl Processes {
         };
         self.hint = hint;
         self.bar.clear();
+        self.list[self.active].app.offers_again = self.again.is_some() && self.program_ended();
         if self.list.len() < 2 {
             ui::draw_in(f, area, &mut self.list[self.active].app);
         } else {

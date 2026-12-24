@@ -25,6 +25,8 @@ pub(crate) enum Spot {
     Order(Order),
     /// A key where the screen says what it does.
     Key(KeyCode),
+    /// The same of `Ctrl+R`, which starts the program again.
+    Again,
     /// The columns of a timeline.
     Time(Columns),
     /// A mark or an exec on it, with its name, by the time it was at.

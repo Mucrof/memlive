@@ -26,6 +26,7 @@ use crate::app::mouse::Presses;
 use crate::input::{Next, TermInput};
 use crate::palette::{Hue, detect_truecolor, slot_rgb};
 use crate::ramview::{RamView, Taken};
+use crate::sessions::ONLY_AFTER_RUN;
 use crate::squares::SquareSize;
 use crate::terminal::Screen;
 use crate::typing::{alone, ctrl};
@@ -245,6 +246,7 @@ impl Ram<'_> {
         self.status = None;
         match key.code {
             _ if ctrl(&key, 'c') => return ControlFlow::Break(None),
+            _ if ctrl(&key, 'r') => self.status = Some(ONLY_AFTER_RUN.into()),
             _ if !alone(&key) => {}
             KeyCode::Esc if self.view.is_open => self.view.is_open = false,
             KeyCode::Char('q') | KeyCode::Esc => return ControlFlow::Break(None),
@@ -387,6 +389,7 @@ mod tests {
     use mlv_core::computer::{BLOCK, Ram as Frames};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::KeyModifiers;
 
     use super::*;
 
@@ -546,6 +549,10 @@ mod tests {
         assert_eq!(press(&mut ram, KeyCode::Enter), ControlFlow::Continue(()));
         assert_eq!(ram.status.as_deref(), Some("no program has memory of its own in this cell"));
         assert!(asked.take().iter().all(|(processes, ..)| processes.is_empty()), "nobody was looked for");
+        // No program of memlive's own is here, for it to start again.
+        let ctrl_r = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+        assert_eq!(ram.key(ctrl_r), ControlFlow::Continue(()));
+        assert!(screen(&mut ram, 100, 30).contains(ONLY_AFTER_RUN));
         assert_eq!(press(&mut ram, KeyCode::Esc), ControlFlow::Break(None));
     }
 

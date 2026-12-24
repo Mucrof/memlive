@@ -32,6 +32,7 @@
 pub mod app;
 pub mod arenas;
 mod bell;
+mod between;
 pub mod chunks;
 mod clipboard;
 pub mod computer;
@@ -80,11 +81,13 @@ use ratatui::crossterm::event::Event as TermEvent;
 
 pub use app::{App, TargetSummary};
 pub use bell::wake;
+pub use between::{Between, run_on};
 pub use input::quiet_if_hung_up;
-pub use sessions::{Follow, Processes, ShownKey};
+pub use sessions::{CanStart, Follow, Processes, ShownKey};
 pub use terminal::check_terminal;
 
 use crate::app::BodyPlan;
+use crate::between::Handed;
 use crate::input::{Next, TermInput};
 use crate::terminal::Screen;
 
@@ -136,9 +139,11 @@ pub fn run_with(procs: Processes, follow: Option<&mut dyn Follow>) -> Result<()>
 /// for has to be stopped by then. It holds the interface's result and what each
 /// session's ledger said at the end.
 pub struct Stopping {
-    _screen: Screen,
+    screen: Screen,
     pub result: Option<Result<()>>,
     pub ends: Vec<messages::SessionEnd>,
+    /// What the next run of the program starts from, if the user asked for one.
+    handed: Option<Handed>,
 }
 
 /// As [`run_with`], keeping the terminal once the user quits: the
@@ -154,14 +159,24 @@ pub fn run_holding(mut procs: Processes, follow: Option<&mut dyn Follow>) -> Res
     screen.clear();
     screen.take_mouse();
     procs.list.iter_mut().for_each(|p| p.app.start_size());
+    Ok(hold(screen, procs, follow))
+}
+
+/// Runs the interface on `screen` until the user quits or wants the program started
+/// again, and ends the program.
+fn hold(mut screen: Screen, mut procs: Processes, follow: Option<&mut dyn Follow>) -> Stopping {
     let result = event_loop(&mut screen, &mut procs, follow);
+    let mut handed = procs.restarts().then(|| Handed::by(&mut procs));
     procs.stopping();
     let _ = screen.draw(|f| procs.draw(f));
     procs.end_program();
+    if let Some(handed) = &mut handed {
+        handed.draw_last(&mut screen, &mut procs);
+    }
     // Recordings that are kept go on until the collectors stop, from the
     // interface's models.
     procs.leave();
-    Ok(Stopping { _screen: screen, result: Some(result), ends: procs.ends() })
+    Stopping { screen, result: Some(result), ends: procs.ends(), handed }
 }
 
 fn event_loop(screen: &mut Screen, procs: &mut Processes, mut follow: Option<&mut dyn Follow>) -> Result<()> {

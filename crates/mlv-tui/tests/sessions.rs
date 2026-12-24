@@ -43,6 +43,9 @@ struct FakeFollow {
     declined: Vec<u32>,
 }
 
+/// The children from this one on have ended before memlive could follow them.
+const SHORT: u32 = 88;
+
 impl FakeFollow {
     fn start_all(&mut self) {
         self.ready.extend(self.asked.iter().copied());
@@ -69,7 +72,9 @@ impl Follow for FakeFollow {
                 let (tx, rx) = mpsc::sync_channel(4);
                 tx.send(Message::Events(vec![heap(0x7000_0000)])).unwrap();
                 self.feeds.push(tx);
-                (child, Ok((App::new(target(child, "worker", Some(parent))), rx)))
+                let mut app = App::new(target(child, "worker", Some(parent)));
+                app.traced_only = child >= SHORT;
+                (child, Ok((app, rx)))
             })
             .collect()
     }
@@ -134,6 +139,7 @@ fn a_reported_child_gets_a_session_and_p_switches_to_it() {
     let bar = first.lines().next().unwrap();
     assert!(bar.contains("42 server") && bar.contains("77 worker"), "{bar}");
     assert!(first.contains("pid 42 · attach"), "the parent is shown");
+    assert!(first.contains("cannot follow child process 66 (gone)"), "the message of 77 is not over it");
 
     procs.handle_key(key('P'));
     assert_eq!(procs.active, 1);
@@ -152,6 +158,30 @@ fn a_reported_child_gets_a_session_and_p_switches_to_it() {
     assert_eq!(procs.active, 0, "P wraps around");
     assert_eq!(procs.shown().color_mode, mode);
     assert_ne!(procs.shown().grid.bytes_per_cell, zoom);
+}
+
+/// The bar shows that a child has a session. So that is said over the same of another
+/// child, but not over any other message.
+#[test]
+fn a_child_is_not_told_of_over_another_message() {
+    let (tx, rx) = mpsc::sync_channel(4);
+    let mut procs = Processes::new(vec![(App::new(target(42, "server", None)), rx)]);
+    let mut follow = FakeFollow::default();
+    let mut starts = |procs: &mut Processes, child: u32| {
+        let fork = Body::Fork { child, name: "worker".into() };
+        tx.send(Message::Events(vec![Event::new(3, Source::Ebpf, fork)])).unwrap();
+        procs.ingest(Instant::now() + Duration::from_secs(1));
+        procs.follow_children(Some(&mut follow));
+        follow.start_all();
+        procs.follow_children(Some(&mut follow));
+        follow.asked.clear();
+        procs.shown().status().unwrap_or_default().to_string()
+    };
+    assert!(starts(&mut procs, 77).starts_with("following child process 77 (worker)"));
+    assert!(starts(&mut procs, SHORT).starts_with("child process 88 (worker) ended before"));
+    assert!(starts(&mut procs, 78).starts_with("following child process 78 (worker)"));
+    procs.shown().set_status("saved");
+    assert_eq!([starts(&mut procs, 79), starts(&mut procs, SHORT + 1)], ["saved", "saved"]);
 }
 
 /// Without `-f`, a child is announced, by the name of the program that it executes. At

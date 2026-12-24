@@ -18,6 +18,9 @@ use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, dim, heap, ripples};
 /// given.
 pub(super) type Hint = (u8, &'static str, &'static str);
 
+/// The one key here that is pressed with another.
+const AGAIN: &str = "Ctrl+R";
+
 /// The hint always shown, last: the way to Help, or on Help the way back.
 fn pinned(app: &App, width: u16) -> (&'static str, &'static str) {
     // On a narrower screen, it leaves the place of other hints to them.
@@ -60,6 +63,11 @@ fn hints(app: &App, width: u16) -> Vec<Hint> {
     if let Some(what) = app.esc_hint().filter(|_| pinned(app, width).0 == "?") {
         let last = list.iter().position(|&(_, keys, _)| keys == "q").unwrap_or(list.len());
         list.insert(last, (1, "Esc", what));
+    }
+    if app.offers_again {
+        // Quitting is what else one does then.
+        list.iter_mut().filter(|(_, keys, _)| *keys == "q").for_each(|(rank, ..)| *rank = 1);
+        list.insert(0, (1, AGAIN, "start again"));
     }
     list
 }
@@ -259,6 +267,10 @@ pub(crate) fn note_keys(app: &App, line: Rect, x: u16, keys: &str, what: &str) {
         let area = Rect { x: line.x + x + from as u16, width: columns as u16, height: 1, ..line };
         app.note(area.intersection(line), Spot::Key(key));
     };
+    if keys == AGAIN {
+        let columns = (keys.len() + 1 + what.chars().count()) as u16;
+        return app.note(Rect { x: line.x + x, width: columns, height: 1, ..line }.intersection(line), Spot::Again);
+    }
     let mut named = Vec::new();
     let mut from = 0;
     for name in keys.split(' ') {

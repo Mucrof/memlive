@@ -35,7 +35,7 @@ use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 
-use crate::app::{App, BodyPlan, Offer, Prompt, PromptKind, Tab};
+use crate::app::{App, BodyPlan, Offer, PromptKind, Tab};
 use crate::history::Mode;
 use crate::legend;
 use crate::lists::List;
@@ -500,7 +500,7 @@ pub(crate) fn clock(app: &App, from: u64, to: u64, moving: bool) -> String {
 pub(crate) fn how_it_ended(app: &App) -> String {
     let Some((t, info)) = app.end_shown() else { return String::new() };
     let how = if info.known() || info.oom_killed {
-        format!(": {}", info.describe())
+        format!(": {}", app.describe_end(&info))
     } else {
         " (memlive does not know how)".to_string()
     };
@@ -557,8 +557,10 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
         return;
     }
     let width = area.width as usize;
-    if let Some(Prompt { kind: PromptKind::Copy(offers), .. }) = &app.prompt {
-        return draw_offers(f, area, app, offers);
+    match app.prompt.as_ref().map(|prompt| &prompt.kind) {
+        Some(PromptKind::Copy(offers)) => return draw_offers(f, area, app, offers),
+        Some(PromptKind::Again(name)) => return draw_again(f, area, app, name),
+        _ => {}
     }
     let line = if let Some(p) = &app.prompt {
         // A narrow terminal keeps its columns for what is typed.
@@ -575,7 +577,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
             PromptKind::Save if narrow => "save as: ".into(),
             PromptKind::Save => format!("save {} as (Esc: cancel): ", app.what_is_saved()),
             PromptKind::Screen(taken) => taken.question(width),
-            PromptKind::Copy(_) => String::new(),
+            PromptKind::Copy(_) | PromptKind::Again(_) => String::new(),
         };
         // Where its examples leave too little, a label goes without them.
         const TYPED: usize = 20;
@@ -591,24 +593,55 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
         };
         Line::from(vec![Span::styled(label, Style::new().fg(Color::Yellow)), Span::raw(shown), "█".into()])
     } else if let Some(s) = app.status() {
-        // A message longer than the line takes rows of the timeline above,
-        // for the seconds it stays.
-        let style = Style::new().fg(Color::Yellow);
-        let mut rows = fit::wrapped(Line::styled(format!(" {s}"), style), width);
-        let most = MESSAGE_ROWS.min(area.y as usize + 1);
-        if rows.len() > most {
-            rows.truncate(most);
-            rows[most - 1] = Line::styled(clip(&format!("{} …", rows[most - 1]), width), style);
-        }
-        let more = rows.len() as u16 - 1;
-        let area = Rect { y: area.y - more, height: area.height + more, ..area };
-        f.render_widget(Clear, area);
-        f.render_widget(Paragraph::new(rows), area);
+        let area = draw_message(f, area, s);
         app.note(area, Spot::Message);
         return;
     } else {
         return hints::draw(f, area, app);
     };
+    f.render_widget(Paragraph::new(line), area);
+}
+
+/// Draws a message on the last line, `area`. One that is longer takes rows of the
+/// timeline above, for the seconds it stays. Returns the rows that it takes.
+pub(crate) fn draw_message(f: &mut Frame, area: Rect, text: &str) -> Rect {
+    if area.is_empty() {
+        return area;
+    }
+    let width = area.width as usize;
+    let style = Style::new().fg(Color::Yellow);
+    let mut rows = fit::wrapped(Line::styled(format!(" {text}"), style), width);
+    let most = MESSAGE_ROWS.min(area.y as usize + 1);
+    if rows.len() > most {
+        rows.truncate(most);
+        rows[most - 1] = Line::styled(clip(&format!("{} …", rows[most - 1]), width), style);
+    }
+    let more = rows.len() as u16 - 1;
+    let area = Rect { y: area.y - more, height: area.height + more, ..area };
+    f.render_widget(Clear, area);
+    f.render_widget(Paragraph::new(rows), area);
+    area
+}
+
+/// The question of `Ctrl+R` while the program `name` runs, or once it has ended after
+/// that was asked, with the keys that answer it, as a click there does.
+fn draw_again(f: &mut Frame, area: Rect, app: &App, name: &str) {
+    let asks = match app.offers_again {
+        true => "has ended. Start it again?",
+        false => "is still running. End it and start it again?",
+    };
+    let rest = asks.len() + "    y yes  n no".len();
+    let name = clip(name, (area.width as usize).saturating_sub(rest).max(8));
+    let question = format!(" {name} {asks}");
+    let mut line = Line::from(question.fg(Color::Yellow));
+    for (key, what) in [('y', " yes"), ('n', " no")] {
+        line.push_span("  ");
+        let from = line.width() as u16;
+        line.push_span(Span::styled(key.to_string(), Style::new().fg(Color::White).bold()));
+        line.push_span(Span::styled(what, dim()));
+        let place = Rect { x: area.x + from, width: line.width() as u16 - from, ..area };
+        app.note(place.intersection(area), Spot::Answer(KeyCode::Char(key)));
+    }
     f.render_widget(Paragraph::new(line), area);
 }
 

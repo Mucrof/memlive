@@ -47,6 +47,8 @@ impl App {
             return match key.code {
                 _ if ctrl(&key, 's') => self.ask_where_to_save(),
                 _ if ctrl(&key, 'c') => self.quit = true,
+                // See [`App::take_key`].
+                _ if ctrl(&key, 'r') => self.not_mine = Some(key),
                 _ => {}
             };
         }
@@ -512,6 +514,10 @@ impl App {
         if prompt.kind == PromptKind::Help {
             return self.type_in_help(key);
         }
+        if let PromptKind::Again(_) = prompt.kind {
+            self.not_mine = Some(key);
+            return;
+        }
         if let PromptKind::Copy(offers) = &mut prompt.kind {
             let taken = offers.iter().position(|offer| alone(&key) && key.code == KeyCode::Char(offer.key));
             let taken = taken.map(|i| offers.swap_remove(i));
@@ -534,7 +540,7 @@ impl App {
                     PromptKind::Save => self.save_to(&input),
                     PromptKind::Screen(taken) => self.save_screen(&input, &taken),
                     // Answered above.
-                    PromptKind::Copy(_) | PromptKind::Help => {}
+                    PromptKind::Copy(_) | PromptKind::Help | PromptKind::Again(_) => {}
                     PromptKind::EventFilter => match EventFilter::parse(&input) {
                         Ok(f) => {
                             self.events.filter = f;

@@ -483,7 +483,7 @@ impl Moment {
 fn draw_moments(buf: &mut Buffer, x0: u16, y: u16, cols: Columns, app: &App) {
     let tl = &app.timeline;
     let crowd = crowded(tl, cols);
-    let ended = tl.ended.map(|(t, info)| (t, info.describe()));
+    let ended = tl.ended.map(|(t, info)| (t, app.describe_end(&info)));
     let mut points: Vec<(u16, Moment, &str, u64)> = tl
         .marks
         .iter()

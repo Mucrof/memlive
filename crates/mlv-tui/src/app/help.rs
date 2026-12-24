@@ -398,8 +398,9 @@ impl App {
         self.line_selected(&help(self)).is_some_and(HelpLine::has_a_key)
     }
 
-    /// The key that Enter in the help asked for, if it is none of the session's
-    /// own: it saves the screen, shows another process, or is the demo's.
+    /// The key that Enter in the help or a click asked for, if it is none of the
+    /// session's own: it saves the screen, shows another process, starts the program
+    /// again, or is the demo's.
     pub(crate) fn take_key(&mut self) -> Option<KeyEvent> {
         self.not_mine.take()
     }

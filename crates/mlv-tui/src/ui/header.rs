@@ -19,7 +19,7 @@ use crate::ui::help::MESSAGES;
 use crate::ui::{dim, format_count, time_state};
 
 pub(super) fn exit_text(app: &App) -> Option<String> {
-    Some(app.view().exited()?.describe())
+    app.view().exited().map(|exit| app.describe_end(&exit))
 }
 
 pub(super) fn draw_header(f: &mut Frame, area: Rect, app: &App) {

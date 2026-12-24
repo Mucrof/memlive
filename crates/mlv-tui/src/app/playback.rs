@@ -154,6 +154,12 @@ impl App {
         self.timeline.ended.filter(|_| self.view().exited().is_some())
     }
 
+    /// How the program ended, in a few words for the screen. The signal alone would leave
+    /// open who sent it.
+    pub(crate) fn describe_end(&self, exit: &ExitInfo) -> String {
+        if self.ended_by_memlive { "ended by memlive".into() } else { exit.describe() }
+    }
+
     /// The time of the latest event in the model shown, which the ages of what
     /// it holds count to: no later than the target's end.
     pub fn latest_shown(&self) -> u64 {

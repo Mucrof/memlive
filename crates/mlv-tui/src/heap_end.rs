@@ -247,11 +247,11 @@ impl HeapEnd {
         Some(end)
     }
 
-    /// memlive has `sent` these signals to the program as it closed. If one of them ended
-    /// it, the report says so: "killed by SIGTERM" would leave open who sent it.
-    pub fn by_memlive(&mut self, sent: &[i32]) {
+    /// memlive has `sent` these signals to the program, to end it `when`. If one of them did
+    /// that, the report says so: "killed by SIGTERM" would leave open who sent it.
+    pub fn by_memlive(&mut self, sent: &[i32], when: &str) {
         let Some(signal) = self.signal.filter(|signal| sent.contains(signal)) else { return };
-        self.ended = "memlive ended when it closed".to_string();
+        self.ended = format!("memlive ended {when}");
         let why = signalled(signal);
         for line in &mut self.lines {
             if let Some(rest) = line.strip_suffix(why.as_str()) {

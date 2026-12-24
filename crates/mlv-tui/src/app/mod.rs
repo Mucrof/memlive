@@ -233,6 +233,9 @@ pub enum PromptKind {
     Screen(Box<TakenScreen>),
     /// Which of these to copy (`y`): a key answers, and nothing is typed.
     Copy(Vec<Offer>),
+    /// Whether to end the program of this name and start it again (`Ctrl+R`). A key
+    /// answers, which is none of the session's own (see [`App::take_key`]).
+    Again(String),
 }
 
 /// What `/` looks for.
@@ -308,9 +311,10 @@ pub struct Prompt {
 }
 
 impl Prompt {
-    /// Whether something is typed into it: one key answers the question of `y`.
+    /// Whether something is typed into it: one key answers the questions of `y` and
+    /// `Ctrl+R`.
     pub(crate) fn takes_text(&self) -> bool {
-        !matches!(self.kind, PromptKind::Copy(_))
+        !matches!(self.kind, PromptKind::Copy(_) | PromptKind::Again(_))
     }
 }
 
@@ -496,6 +500,8 @@ pub struct App {
     log: Option<crate::messages::MessageLog>,
     /// The user quit: the collectors are stopping.
     pub stopping: bool,
+    /// It was memlive that ended the program.
+    pub(crate) ended_by_memlive: bool,
     /// Counts changes to what is shown that come neither from the model
     /// shown nor from a key: a message on the status line, the stream's end.
     changes: u64,
@@ -554,6 +560,8 @@ pub struct App {
     trail: Trail,
     /// Where the cursor was in the last run of the program, for it to go there.
     sought: Option<again::Sought>,
+    /// The program has ended, and `Ctrl+R` starts it again: the last line says so.
+    pub(crate) offers_again: bool,
     /// The hex view, when open (it replaces the grid on the Map tab).
     pub hex: Option<HexState>,
     /// A frame is drawn for a file: the hex view leaves out the bytes a
@@ -665,6 +673,7 @@ impl App {
             exit_heap: None,
             log: None,
             stopping: false,
+            ended_by_memlive: false,
             changes: 0,
             prompt_events: 0,
             redraw_at: std::cell::Cell::new(None),
@@ -696,6 +705,7 @@ impl App {
             not_mine: None,
             trail: Trail::default(),
             sought: None,
+            offers_again: false,
             hex: None,
             leaving_out_kept: false,
             shown_at: None,

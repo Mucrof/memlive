@@ -187,6 +187,7 @@ impl App {
             // not end the session.
             Spot::Key(KeyCode::Char('q')) => self.set_status("to quit, press q on the keyboard"),
             Spot::Key(key) => self.press_key(key),
+            Spot::Again => self.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
             Spot::Time(timeline) => {
                 self.pointer.held = Some(Held::Time);
                 let moved = self.point_at_time(timeline, columns);
