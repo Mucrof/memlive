@@ -533,8 +533,12 @@ fn pieces(app: &App) -> Vec<Piece> {
         key("Enter", "Show the selected mapping on the map.").words("find where"),
         key("s", "Sort by address, size, RSS or swap.").words("order largest biggest"),
         section("Sites tab").on(On::Only(&[Where::Sites])),
-        key("Enter", "Show the site on the map. ↗ marks a site whose memory keeps growing, which can be a leak.")
-            .words("find where"),
+        key(
+            "Enter",
+            "Show the site on the map. ↗ marks a site whose memory keeps growing, which can be a leak. After a \
+             minute, the list also says how much it grows by per minute.",
+        )
+        .words("find where fast speed rate"),
         key("s", "Sort by live bytes, blocks, allocations, temporary allocations, growth or growth rate.")
             .words("order most largest biggest leak"),
         also(

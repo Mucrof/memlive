@@ -1086,7 +1086,7 @@ mod tests {
             events.push((1, Body::Alloc { addr: 0x1000 * u64::from(id), size, stack: id }));
         }
         let m = traced(events);
-        let trend = |only_grows, rate| Trend { only_grows, rate };
+        let trend = |only_grows, rate| Trend { only_grows, rate, span_ns: 60_000_000_000 };
         let trends = Trends::from([("cache".into(), trend(false, 0.0)), ("leak".into(), trend(true, 3.0))]);
         let rows = site_rows_with(m.heap(), None, SiteSort::GrowthRate, Some(&trends));
         assert_eq!(rows.iter().map(|r| &*r.name).collect::<Vec<_>>(), ["leak", "young", "younger", "cache"]);

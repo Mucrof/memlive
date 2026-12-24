@@ -282,7 +282,28 @@ fn a_report_says_what_the_replay_shows() {
     assert!(html.contains("The program <strong>exited with code 3</strong>"), "{html}");
     let loss = html.find("lost: 12 allocator calls were dropped").expect("the loss is said");
     assert!(loss < html.find("The heap at the end").unwrap(), "before the figures it makes doubtful");
-    assert!(html.contains("grows demo") && html.contains("/s</td>"), "the site that only grows, with its rate");
+    let growing = &html[html.find("Sites that keep growing").expect("the list")..];
+    assert!(growing.contains("<code>grows demo</code>") && growing.contains("<td>not known yet</td>"), "{growing}");
+    assert!(growing.contains("To say how fast a site grows, memlive needs a minute of data."), "{growing}");
+}
+
+/// A report says how fast a site grew that still grew at the end, in the list of such
+/// sites and among the first sentences.
+#[test]
+fn a_report_says_how_fast_a_site_grows() {
+    let dir = Dir::new("speed");
+    let agent = |t, body| Event { tid: 7, ..Event::new(t * S, Source::Agent, body) };
+    let mut events = vec![
+        agent(1, Body::HeapTraced { from_start: true }),
+        agent(1, Body::Stack { id: 1, frames: vec![0x1010, 0x1020], cut: false }),
+        agent(1, Body::StackNames { id: 1, names: vec!["malloc".into(), "note".into()] }),
+    ];
+    events.extend((1..100).map(|t| agent(t, Body::Alloc { addr: ARENA + t * 0x10_0000, size: 1 << 17, stack: 1 })));
+    events.push(Event::new(100 * S, Source::ProcPoll, Body::Exit(ExitInfo { code: Some(0), ..Default::default() })));
+    let html = report(&written(&dir, "demo", WriterConfig::default(), None, events));
+    let growing = &html[html.find("Sites that keep growing").expect("the list")..];
+    assert!(growing.contains("<td>7.5 MiB per minute</td>") && !growing.contains("needs a minute"), "{growing}");
+    assert!(html.contains("till growing at the end: note, by about 7.5 MiB per minute"), "{html}");
 }
 
 /// A report of another moment has the sites live then.

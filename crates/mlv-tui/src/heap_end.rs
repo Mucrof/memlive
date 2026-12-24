@@ -19,10 +19,11 @@ use mlv_core::heap::{Omitted, StackId, Tally};
 use mlv_core::leaks::{ExitScan, Held, Leaks, Lost, LostFrom, Outcome};
 use mlv_core::ledger::{STORED_POINTERS, UNSEEN_CHILDREN, UNSEEN_EXEC};
 use mlv_core::text::printable;
-use mlv_core::units::{counted, format_size};
+use mlv_core::units::{about_size, counted, format_size};
 use mlv_core::{Collector, Gap, Layer, Model};
 
 use crate::heapview::{error_summary, site_name, site_text, stack_line};
+use crate::history::Timeline;
 
 /// Sites listed, those with the most leaked first.
 const MOST_SITES: usize = 10;
@@ -32,6 +33,12 @@ const MOST_REPLACED: usize = 3;
 
 /// Names listed of the processes that the program started.
 const MOST_STARTED: usize = 3;
+
+/// Sites named that were still growing at the end.
+const MOST_GROWING: usize = 3;
+
+/// How the line on the most that was live begins.
+const PEAK: &str = "peak: ";
 
 /// Said once after the reports that give a figure of leaks: what it counts,
 /// and how it can be wrong.
@@ -168,7 +175,7 @@ impl HeapEnd {
         let own = heap.own(total);
         if peak.bytes > 0 {
             end.lines.push(format!(
-                "peak: {} live at {}; {}, {}{}",
+                "{PEAK}{} live at {}; {}, {}{}",
                 format_size(peak.bytes),
                 at(peak.ts_ns),
                 counted(own.allocs, "allocation"),
@@ -227,10 +234,34 @@ impl HeapEnd {
     }
 
     /// As [`HeapEnd::with_scan`], once the program has ended: `None` while it
-    /// runs, when a session with the interface has nothing to report.
-    pub fn once_ended(model: &Model, scan: Option<&ExitScan>, start_ns: u64) -> Option<HeapEnd> {
+    /// runs, when a session with the interface has nothing to report. With the sites
+    /// that were still growing by the program's `timeline`.
+    pub fn once_ended(model: &Model, scan: Option<&ExitScan>, timeline: &Timeline) -> Option<HeapEnd> {
         let found = scan.is_some_and(|s| matches!(s.outcome, Outcome::Found(_)));
-        (model.exited().is_some() || found).then(|| HeapEnd::with_scan(model, scan, start_ns))?
+        let ended = model.exited().is_some() || found;
+        let mut end = ended.then(|| HeapEnd::with_scan(model, scan, timeline.start.unwrap_or(0)))??;
+        end.growing(timeline);
+        Some(end)
+    }
+
+    /// Names the sites that were still growing at the end by `timeline`, the program's.
+    /// A leak scan does not count their memory as leaked while something points to it,
+    /// such as a list that nobody ever empties.
+    pub fn growing(&mut self, timeline: &Timeline) {
+        let sites = timeline.growing_at_end();
+        let mut said: Vec<String> = Vec::new();
+        for (site, bytes) in sites.iter().take(MOST_GROWING) {
+            let minute = if said.is_empty() { " per minute" } else { "" };
+            said.push(format!("{}, by about {}{minute}", printable(site), about_size(*bytes)));
+        }
+        if said.is_empty() {
+            return;
+        }
+        if let Some(more) = sites.len().checked_sub(MOST_GROWING).filter(|&more| more > 0) {
+            said.push(format!("and {}", counted(more as u64, "more site")));
+        }
+        let at = self.lines.iter().position(|l| l.starts_with(PEAK)).unwrap_or(self.lines.len());
+        self.lines.insert(at, format!("still growing at the end: {}", said.join("; ")));
     }
 
     /// The lines of the report that are sentences: without the rows of its
@@ -566,6 +597,36 @@ mod tests {
             leaks.leaked = Held { bytes: leaks.leaked.bytes + bytes, blocks: leaks.leaked.blocks + blocks };
         }
         Body::ExitScan(Arc::new(ExitScan::copied(Default::default(), 1).with(leaks)))
+    }
+
+    /// What still grew at the end is named, before the peak, also where nothing leaked: a
+    /// list that nobody empties is no leak as long as something points to it.
+    #[test]
+    fn what_still_grew_at_the_end_is_named() {
+        let mut bodies = vec![Body::HeapTraced { from_start: true }];
+        bodies.extend(stack(1, "note"));
+        bodies.extend([alloc(0x1000, 1000, 1), found(&[]), exit(0)]);
+        let m = model(bodies);
+        let end = |speeds: &[(&str, u64)]| {
+            let mut tl = Timeline::default();
+            (tl.start, tl.end) = (Some(S), 121 * S);
+            for &(site, minute) in speeds {
+                let points = (1..=121).map(|t| (t * S, t * minute / 60)).collect();
+                tl.sites.insert(site.into(), crate::history::SiteSeries { points });
+            }
+            let scan = m.exit_scan().map(Arc::as_ref);
+            HeapEnd::once_ended(&m, scan, &tl).expect("the heap was traced").lines
+        };
+        let quiet = end(&[]);
+        assert!(quiet[0].starts_with("nothing leaked: 1000 B in 1 block still live"), "{quiet:?}");
+        let peak = quiet.iter().position(|l| l.starts_with("peak: ")).expect("the peak");
+        let mut one = end(&[("note", 7_969_178)]);
+        assert_eq!(one.remove(peak), "still growing at the end: note, by about 7.6 MiB per minute");
+        assert_eq!(one, quiet);
+        let many = end(&[("note", 60 << 20), ("fetch", 60 << 10), ("parse", 61 << 10), ("a", 600), ("b", 600)]);
+        let all = "still growing at the end: note, by about 60 MiB per minute; parse, by about 61 KiB; fetch, by about \
+                   60 KiB; and 2 more sites";
+        assert_eq!(many[peak], all);
     }
 
     fn exit(code: i32) -> Body {

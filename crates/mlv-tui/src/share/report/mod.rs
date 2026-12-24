@@ -24,7 +24,7 @@ use anyhow::Result;
 use mlv_core::Model;
 use mlv_core::heap::{Heap, HeapError, HeapErrorKind, Omitted, StackId};
 use mlv_core::leaks::{Held, Outcome};
-use mlv_core::units::{counted, format_size};
+use mlv_core::units::{about_size, counted, format_size};
 use mlv_format::{ChunkKind, Header};
 
 use crate::app::App;
@@ -89,7 +89,10 @@ pub fn html(app: &mut App, about: &About, at: Option<u64>) -> Result<String> {
     let mut page = Page::default();
     page.raw("<main>\n");
     // A replay starts at the recording's end, which says how it all went.
-    let end = HeapEnd::of(app.view(), start);
+    let mut end = HeapEnd::of(app.view(), start);
+    if let Some(end) = &mut end {
+        end.growing(&app.timeline);
+    }
     heading(&mut page, app, about, end.as_ref());
     missing(&mut page, app, about);
     if let Some(end) = &end {
@@ -440,14 +443,23 @@ fn sites(page: &mut Page, app: &mut App, moment: Option<u64>, all_known: bool) {
     } else {
         page.raw(
             "<p class=\"soft\">The memory of these sites never really went down, and it was still growing at \
-                  the end. This can be a leak.</p>\n<div class=\"wide\"><table><tr><th class=\"name\">Site and its \
-                  call paths</th><th>Grows by</th><th>Live</th><th>Over time</th></tr>\n",
+                  the end. This can be a leak.",
+        );
+        if growing.iter().any(|r| r.trend.is_some_and(|t| t.per_minute().is_none())) {
+            page.raw(" To say how fast a site grows, memlive needs a minute of data.");
+        }
+        page.raw(
+            "</p>\n<div class=\"wide\"><table><tr><th class=\"name\">Site and its call paths</th>\
+                  <th>Grows by</th><th>Live</th><th>Over time</th></tr>\n",
         );
         for r in growing {
             page.raw("<tr>");
             site_cell(page, app.view(), &r.name, &paths(heap, r));
-            let rate = r.trend.map_or(0.0, |t| t.rate).max(0.0) as u64;
-            page.around("<td>", format_size(rate), "/s</td>").around("<td>", format_size(r.live_bytes), "</td><td>");
+            match r.trend.and_then(|t| t.per_minute()) {
+                Some(bytes) => page.around("<td>", about_size(bytes), " per minute</td>"),
+                None => page.raw("<td>not known yet</td>"),
+            };
+            page.around("<td>", format_size(r.live_bytes), "</td><td>");
             curve_of(page, app, r);
             page.raw("</td></tr>\n");
         }

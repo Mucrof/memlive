@@ -875,7 +875,7 @@ impl App {
         // the stream.
         self.finish_judging();
         self.exit_ledger = Some(self.live.ledger().clone());
-        self.exit_heap = self.heap_at_end();
+        self.exit_heap = self.heap_at_end(&timeline);
         let model = Box::new(std::mem::take(&mut self.live));
         let summary = crate::history::summarizer_from(timeline, model.site_rule().clone());
         let _ = tx.send(mlv_format::FromViewer::Model(model, summary));
@@ -1126,7 +1126,7 @@ impl App {
             ledger: self.session_ledger().clone(),
             start_ns: self.timeline.start.unwrap_or(0),
             saved: self.saves_at_end(),
-            heap: self.exit_heap.clone().or_else(|| self.heap_at_end()),
+            heap: self.exit_heap.clone().or_else(|| self.heap_at_end(&self.timeline)),
         }
     }
 

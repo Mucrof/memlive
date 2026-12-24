@@ -44,6 +44,25 @@ pub fn format_size_short(bytes: u64) -> String {
     }
 }
 
+/// A size that is only roughly known: with two digits, or as many as it has before the
+/// point (`7.6 MiB`, `13 MiB`, `976 KiB`).
+pub fn about_size(bytes: u64) -> String {
+    rounded(format_size(bytes))
+}
+
+/// As [`about_size`], for tables: `7.6M`, `13M`.
+pub fn about_size_short(bytes: u64) -> String {
+    rounded(format_size_short(bytes))
+}
+
+/// `size` without its digit after the point, if two or more stand before that.
+fn rounded(size: String) -> String {
+    let Some(point) = size.find('.').filter(|&at| at > 1) else { return size };
+    let unit = size[point..].trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
+    let number: f64 = size[..size.len() - unit.len()].parse().unwrap_or(0.0);
+    format!("{number:.0}{unit}")
+}
+
 /// "1 block", "12 blocks": `n` of `what`, in the plural but for one.
 pub fn counted(n: u64, what: &str) -> String {
     format!("{n} {what}{}", if n == 1 { "" } else { "s" })
@@ -99,6 +118,16 @@ mod tests {
         assert_eq!(format_size(64 << 20), "64 MiB");
         assert_eq!(format_size_short(16 * 1024), "16K");
         assert_eq!(format_size_short(1536), "1.5K");
+        // Roughly: two digits, or as many as stand before the point.
+        for (bytes, about, short) in [
+            (900, "900 B", "900B"),
+            (1536, "1.5 KiB", "1.5K"),
+            (13_900_000, "13 MiB", "13M"),
+            ((1 << 20) - 1, "1024 KiB", "1024K"),
+            (16 << 20, "16 MiB", "16M"),
+        ] {
+            assert_eq!((about_size(bytes), about_size_short(bytes)), (about.into(), short.into()));
+        }
     }
 
     #[test]

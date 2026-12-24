@@ -476,7 +476,12 @@ pub(super) fn record(
     if let (Some(model), Some(kept)) = (&mut at_end, &header.filter) {
         model.keep_only(kept.as_str().into());
     }
-    if let Some(heap) = at_end.as_ref().and_then(|m| mlv_tui::heap_end::HeapEnd::of(m, start)) {
+    if let Some(mut heap) = at_end.as_ref().and_then(|m| mlv_tui::heap_end::HeapEnd::of(m, start)) {
+        // The recorder kept how much each site had over time in the file.
+        let recorded = kept.as_ref().filter(|k| k.complete);
+        if let Some(timeline) = recorded.and_then(|k| mlv_tui::history::Timeline::of_recording(&k.path)) {
+            heap.growing(&timeline);
+        }
         let report = mlv_tui::messages::heap_report([(pid, &*what, &heap)]);
         say!("{}", report.trim_end());
         if heap.started_others {

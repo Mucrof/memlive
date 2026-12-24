@@ -600,6 +600,40 @@ fn traced_heaps_show_sites_blocks_and_unknown_memory() {
     assert!(screen.contains("memlive does not know all blocks from before tracing started."), "{screen}");
 }
 
+/// The Sites tab says how fast a site grows that keeps growing, once it has a minute of
+/// data. Only then is there a column for it, also where there is little room.
+#[test]
+fn the_sites_tab_says_how_fast_a_site_grows() {
+    let mut app = sample_app();
+    let arena = 0x7f00_0000_0000u64;
+    let agent = |ts_ns, body| Event { ts_ns, tid: 4242, src: Source::Agent, body };
+    let name = |id: u32, site: &str| agent(2, Body::StackNames { id, names: vec!["malloc".into(), site.into()] });
+    app.ingest(Message::Events(vec![
+        agent(2, Body::HeapTraced { from_start: true }),
+        name(1, "add_session"),
+        name(2, "load_catalog"),
+        agent(2, Body::Alloc { addr: arena + 0x10_0000, size: 30_000, stack: 2 }),
+    ]));
+    app.tab = Tab::Sites;
+    let second = 1_000_000_000;
+    let row = |app: &mut App, until: u64, width: u16| -> [String; 2] {
+        let seen = app.view().last_ts_ns() / second + 1;
+        let blocks =
+            (seen..=until).map(|t| agent(t * second, Body::Alloc { addr: arena + t * 512, size: 400, stack: 1 }));
+        app.ingest(Message::Events(blocks.collect()));
+        let screen = render(app, width, 24);
+        ["add_session", "load_catalog"].map(|site| screen.lines().find(|l| l.contains(site)).expect(site).to_string())
+    };
+    let [grows, _] = row(&mut app, 50, 120);
+    assert!(grows.contains("↗ ") && !grows.contains("/min"), "{grows}");
+    // On a narrow terminal, the figure stays longer than the curve.
+    for (until, width, curve) in [(61, 120, true), (62, 80, false), (63, 200, true)] {
+        let [grows, stays] = row(&mut app, until, width);
+        assert!(grows.contains("↗ ") == curve && grows.contains(" +23K/min "), "{width}: {grows}");
+        assert!(!stays.contains("/min") && !stays.contains('↗'), "{width}: {stays}");
+    }
+}
+
 /// A cell is the site's that holds the most bytes in it, not the largest
 /// block's: thirty 64-byte blocks of one site outweigh a 1 KiB block of
 /// another. At 1 MiB a cell the inspector names that site with its share of

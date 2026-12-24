@@ -890,6 +890,9 @@ memlive records every malloc, free and realloc with its call stack and its threa
 - **Growth.** ↗ marks a site whose memory keeps growing. The mark disappears when the
   site has stopped growing for about as long as it grew before. The sort order
   "growth rate" (`s` in the Sites tab) puts these sites first. This is often a leak.
+  After a minute, the column `grows by` says how fast: `+7.6M/min`. That is the average
+  over the second half of the time that memlive has seen the site, so that the start of
+  the program doesn't count.
 - **Lines.** If the program has debug information (`-g`), every frame shows its file
   and line. Inlined functions have their own rows: `make_node (inlined) node.h:12`,
   then `build tree.cc:57`. The debug information can also be in a separate file: see
@@ -947,6 +950,15 @@ pointed to it, not from data, stacks, registers or another reachable block. The
 other blocks are still in use. That is normal, because most programs don't free
 everything before they exit. The report also shows the peak, the bad frees, and
 whether any data was lost.
+
+A list that grows and grows is no leak in this sense, because the program still points to
+it. If the program ran for at least a minute, the report names the sites that were still
+growing when it ended:
+
+```
+  nothing leaked: 6.8 MiB in 185014 blocks still live, but the program still points to them
+  still growing at the end: add_note, by about 7.6 MiB per minute
+```
 
 If the program loses a block that points to others, all of them leak. The report then
 names the block that was lost first:
@@ -1088,7 +1100,7 @@ keeps alive only it  blocks   held by
   block that was there when you pressed `R`:
   `held by sessions at +12.3s → 162.1K rehash → 64B add_session → this block`.
 - **The list names variables, not functions.** The Sites tab shows which functions allocate the
-  memory, and marks those whose memory keeps growing with ↗.
+  memory, marks those whose memory keeps growing with ↗, and says how fast they grow.
 - **If memlive does not know every block**, it cannot follow the pointers in the others, so a
   variable can keep more than the list says. The list then tells you so. With glibc's
   malloc, walk the heap first (`W`).

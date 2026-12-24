@@ -2,7 +2,7 @@
 //! lifetimes, and the call paths of an open site.
 
 use mlv_core::heap::{Lifetimes, StackId};
-use mlv_core::units::{counted, format_size_short};
+use mlv_core::units::{about_size_short, counted, format_size_short};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
@@ -42,6 +42,12 @@ fn trend_cell(series: Option<&crate::history::SiteSeries>, playhead: u64, trend:
         Span::styled(if grows { "↗ " } else { "  " }, Style::new().fg(Color::Indexed(209)).bold()),
         Span::styled(line, Style::new().fg(Color::Indexed(110))),
     ])
+}
+
+/// How fast a site grows, where that is known: `+7.6M/min`.
+fn speed_cell(trend: Option<Trend>) -> Line<'static> {
+    let Some(bytes) = trend.and_then(|t| t.per_minute()) else { return Line::from("") };
+    Line::from(format!("+{}/min", about_size_short(bytes)))
 }
 
 /// The histogram of `l` in one line, from its shortest lifetimes to its
@@ -88,26 +94,42 @@ pub(super) const HOW_TO_TRACE: &str =
 const BLOCKS: u16 = 8;
 const CALLS: u16 = 9;
 
-/// The columns: those of the site's growth and of what it leaked stand there
-/// once a baseline and a leak scan have filled them, and then stay longer
-/// than the others on a `narrow` terminal.
-fn columns(narrow: bool, growth: bool, leaked: bool) -> Vec<Column> {
+/// Where the column of how fast a site grows stands: after its trend.
+const SPEED_AT: usize = 3;
+
+/// The columns that are there only while they have something to say. On a `narrow`
+/// terminal they then stay longer than the others.
+#[derive(Clone, Copy)]
+struct Extra {
+    /// How fast the sites grow that keep growing.
+    speed: bool,
+    /// What each grew by since the baseline.
+    growth: bool,
+    /// What the latest leak scan found of each.
+    leaked: bool,
+}
+
+/// The columns, the names of the sites last.
+fn columns(narrow: bool, extra: Extra) -> Vec<Column> {
     let by = Order::Sites;
     let mut columns = vec![
         Column::new(0, "live", 9, 7).sorts(by(SiteSort::Live)),
-        Column::new(3, "share", 6, 4).sorts(by(SiteSort::Live)),
-        Column::new(4, "trend", 18, 18).sorts(by(SiteSort::GrowthRate)),
-        Column::new(2, "blocks", BLOCKS, BLOCKS).sorts(by(SiteSort::Count)),
-        Column::new(5, "allocs", CALLS, CALLS).sorts(by(SiteSort::Churn)),
-        Column::new(8, "frees", CALLS, CALLS),
-        Column::new(7, "total", 9, 7),
-        Column::new(9, "temp", 5, 4).sorts(by(SiteSort::Temporary)),
-        Column::new(6, "lifetime", 12, 12),
+        Column::new(4, "share", 6, 4).sorts(by(SiteSort::Live)),
+        Column::new(5, "trend", 18, 18).sorts(by(SiteSort::GrowthRate)),
+        Column::new(3, "blocks", BLOCKS, BLOCKS).sorts(by(SiteSort::Count)),
+        Column::new(6, "allocs", CALLS, CALLS).sorts(by(SiteSort::Churn)),
+        Column::new(9, "frees", CALLS, CALLS),
+        Column::new(8, "total", 9, 7),
+        Column::new(10, "temp", 5, 4).sorts(by(SiteSort::Temporary)),
+        Column::new(7, "lifetime", 12, 12),
     ];
-    if growth {
+    if extra.speed {
+        columns.insert(SPEED_AT, Column::new(2, "grows by", 10, 10).sorts(by(SiteSort::GrowthRate)));
+    }
+    if extra.growth {
         columns.push(Column::new(1, "growth", 9, 8).sorts(by(SiteSort::Growth)));
     }
-    if leaked {
+    if extra.leaked {
         columns.push(Column::new(1, "leaked", 9, 7));
     }
     let title = if narrow { "site" } else { "site (the function that allocated)" };
@@ -156,10 +178,10 @@ pub(super) fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
     }
     let lines = app.sites_lines();
     let playhead = app.playhead();
-    // Columns that would be empty: growth without a baseline, leaked
-    // without a leak scan.
     let scanned = app.leaked_stacks();
-    let (show_growth, show_leaked) = (app.diff.is_some(), scanned.is_some());
+    let speed =
+        |line: &SitesLine| matches!(line, SitesLine::Site(r) if r.trend.is_some_and(|t| t.per_minute().is_some()));
+    let extra = Extra { speed: lines.iter().any(speed), growth: app.diff.is_some(), leaked: scanned.is_some() };
     let total = heap.total();
     let size = |b: u64| format_size_short(b);
     let share = |b: u64| if total.live_bytes > 0 { 100.0 * b as f64 / total.live_bytes as f64 } else { 0.0 };
@@ -202,10 +224,13 @@ pub(super) fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
                     Line::from(temporary_percent(&r.lifetimes, r.allocs).map(|p| format!("{p}%")).unwrap_or_default()),
                     Line::from(r.lifetimes.median_bucket().map(lifetime_range).unwrap_or_default()),
                 ];
-                if show_growth {
+                if extra.speed {
+                    cells.insert(SPEED_AT, speed_cell(r.trend));
+                }
+                if extra.growth {
                     cells.push(Line::from(r.growth.map(signed_size).unwrap_or_default()));
                 }
-                if show_leaked {
+                if extra.leaked {
                     cells.push(Line::from(leaked_sites.get(&r.name).map(|&b| size(b)).unwrap_or_default()));
                 }
                 cells.push(Line::from(vec![Span::styled(open, dim()), Span::raw(r.name.clone())]));
@@ -234,10 +259,13 @@ pub(super) fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
                     ),
                     Line::from(path.lifetimes.median_bucket().map(lifetime_range).unwrap_or_default()),
                 ];
-                if show_growth {
+                if extra.speed {
+                    cells.insert(SPEED_AT, Line::from(""));
+                }
+                if extra.growth {
                     cells.push(Line::from(path.growth.map(signed_size).unwrap_or_default()));
                 }
-                if show_leaked {
+                if extra.leaked {
                     cells.push(Line::from(leaked_path(&path.stacks)));
                 }
                 cells.push(Line::from(vec![
@@ -268,7 +296,7 @@ pub(super) fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
         let split = if mlv_core::site::SiteRule::by_line() { " · split by line (L)" } else { " · L: by line" };
         format!(" sites · {n}{totals}{sort}{since}{leaked}{split} · l: call paths · Enter: show on map ")
     };
-    let columns = columns(narrow, show_growth, show_leaked);
+    let columns = columns(narrow, extra);
     let names = columns.len() - 1;
     let selected = app.sites.selected;
     let row = app.sites.chosen.row_now(selected, |thing| lines.iter().position(|line| thing.is(line)));

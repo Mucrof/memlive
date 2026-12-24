@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
@@ -321,10 +321,25 @@ pub struct Trend {
     pub only_grows: bool,
     /// Bytes a second in the second half of the history.
     pub rate: f64,
+    /// How long that history is.
+    pub span_ns: u64,
 }
 
 /// The least history a trend is told from.
 pub const TREND_MIN_NS: u64 = 10_000_000_000;
+
+/// The least history from which memlive says how fast a site grows. In its first
+/// seconds every program grows, much faster than it does later.
+pub const SPEED_MIN_NS: u64 = 60_000_000_000;
+
+impl Trend {
+    /// The bytes that it grows by in a minute, if it keeps growing and has a history
+    /// long enough to say how fast.
+    pub fn per_minute(&self) -> Option<u64> {
+        let bytes = (self.rate * 60.0).round() as u64;
+        (self.only_grows && self.span_ns >= SPEED_MIN_NS && bytes > 0).then_some(bytes)
+    }
+}
 
 impl SiteSeries {
     /// Adds `live` at `ts`, if it differs from the latest point. Past
@@ -354,7 +369,7 @@ impl SiteSeries {
     /// [`TREND_MIN_NS`].
     pub fn trend(&self, t: u64) -> Option<Trend> {
         let upto = &self.points[..self.points.partition_point(|p| p.0 <= t)];
-        let (&(t0, _), &(_, last)) = (upto.first()?, upto.last()?);
+        let (&(t0, _), &(last_at, last)) = (upto.first()?, upto.last()?);
         let span = t.saturating_sub(t0);
         if span < TREND_MIN_NS {
             return None;
@@ -373,8 +388,13 @@ impl SiteSeries {
         let (before, after) = (upto[at - 1], upto.get(at).copied().unwrap_or((t, upto[at - 1].1)));
         let part = (middle - before.0) as f64 / (after.0 - before.0).max(1) as f64;
         let then = before.1 as f64 + (after.1 as f64 - before.1 as f64) * part;
-        let rate = (last as f64 - then) / ((t - middle) as f64 / 1e9);
-        Some(Trend { only_grows: !dips && last > high_by_middle, rate })
+        // A site often grows in steps. The time since the last step says nothing until the
+        // next one is due, which is taken to be as long after the last as that one came
+        // after the step before it. Otherwise the figure would sink between any two steps.
+        let between = upto.iter().rev().nth(1).map_or(0, |before| last_at - before.0);
+        let until = t - (t - last_at).min(between);
+        let rate = (last as f64 - then) / (until.saturating_sub(middle).max(1) as f64 / 1e9);
+        Some(Trend { only_grows: !dips && last > high_by_middle, rate, span_ns: span })
     }
 }
 
@@ -382,6 +402,23 @@ impl Timeline {
     /// The trend of every site with enough history at `t`, by name.
     pub fn site_trends(&self, t: u64) -> HashMap<String, Trend> {
         self.sites.iter().filter_map(|(name, series)| Some((name.clone(), series.trend(t)?))).collect()
+    }
+
+    /// The sites that still grew at the end, by name, with the bytes that each grew by
+    /// in a minute, the fastest first (see [`Trend::per_minute`]).
+    pub fn growing_at_end(&self) -> Vec<(&str, u64)> {
+        let speed = |series: &SiteSeries| series.trend(self.end)?.per_minute();
+        let mut growing: Vec<(&str, u64)> =
+            self.sites.iter().filter_map(|(name, series)| Some((name.as_str(), speed(series)?))).collect();
+        growing.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        growing
+    }
+
+    /// The timeline that the finished recording at `path` keeps, if it keeps one
+    /// whose sites were named as this process names them.
+    pub fn of_recording(path: &Path) -> Option<Timeline> {
+        let mut reader = mlv_format::Reader::open(path).ok()?;
+        timeline_from_summary(&reader.summary()?, reader.budget(), &SiteRule::default())
     }
 }
 
@@ -1214,6 +1251,32 @@ struct Timeline
 
     fn series(points: &[(u64, u64)]) -> SiteSeries {
         SiteSeries { points: points.iter().map(|&(t, v)| (t * 1_000_000_000, v)).collect() }
+    }
+
+    /// How fast a site grows is said from a minute of its history on, by the later half of
+    /// it: what it took as it started does not count. One that does not keep growing
+    /// has no speed.
+    #[test]
+    fn how_fast_a_site_grows_is_known_after_a_minute() {
+        let seconds = |s: u64| s * 1_000_000_000;
+        // It takes a megabyte at once, then 100 bytes a second.
+        let points: Vec<(u64, u64)> = (1..=90).map(|t| (t, if t < 3 { 0 } else { 1_000_000 + 100 * t })).collect();
+        let leak = series(&points);
+        let speed = |s: &SiteSeries, t| s.trend(seconds(t)).unwrap().per_minute();
+        assert_eq!((speed(&leak, 59), speed(&leak, 61), speed(&leak, 90)), (None, Some(6000), Some(6000)));
+        // One block every 10 seconds, asked for between two of them.
+        let steps = series(&(0..=6).map(|n| (10 * n, 1000 * (n + 1))).collect::<Vec<_>>());
+        assert_eq!([60, 61, 65, 69, 70].map(|t| speed(&steps, t)), [Some(6000); 5]);
+        // The next block did not come: the longer that lasts, the slower the site grows.
+        let late = [75, 85, 100].map(|t| speed(&steps, t).expect("a speed"));
+        assert!(late.is_sorted_by(|a, b| a > b) && late[2] < 3000, "{late:?}");
+        assert_eq!(speed(&steps, 125), None, "it has stopped");
+        let cache = series(&[(1, 5_000), (40, 90_000), (50, 1_000), (61, 95_000)]);
+        assert_eq!(speed(&cache, 61), None, "it goes up and down");
+        let mut tl = Timeline { end: seconds(90), ..Timeline::default() };
+        let slower = series(&points.iter().map(|&(t, v)| (t, v / 2)).collect::<Vec<_>>());
+        tl.sites = HashMap::from([("slower".into(), slower), ("leak".into(), leak), ("cache".into(), cache)]);
+        assert_eq!(tl.growing_at_end(), [("leak", 6000), ("slower", 3000)]);
     }
 
     /// What a program loads as it starts and keeps is no leak, however large it

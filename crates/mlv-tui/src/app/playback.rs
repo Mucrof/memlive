@@ -90,7 +90,7 @@ impl App {
             timeline.end_at(t, info);
         }
         let scan = player.model().exit_scan().map(Arc::as_ref);
-        self.exit_heap = HeapEnd::once_ended(player.model(), scan, timeline.start.unwrap_or(0));
+        self.exit_heap = HeapEnd::once_ended(player.model(), scan, &timeline);
         self.timeline = timeline;
         self.player = Some(player);
         self.replay = true;

@@ -14,6 +14,7 @@ use mlv_core::{Body, Event, Message};
 
 use crate::app::App;
 use crate::heap_end::HeapEnd;
+use crate::history::Timeline;
 
 /// The bytes and blocks that leaked, by the call stack that allocated them.
 pub(crate) type LeakedStacks = HashMap<StackId, (u64, u64)>;
@@ -88,10 +89,11 @@ impl App {
     }
 
     /// What the program's heap held as it ended, for the report after exit:
-    /// `None` while it runs, or if its allocations were not traced.
-    pub(super) fn heap_at_end(&self) -> Option<HeapEnd> {
+    /// `None` while it runs, or if its allocations were not traced. `timeline` is
+    /// the program's.
+    pub(super) fn heap_at_end(&self, timeline: &Timeline) -> Option<HeapEnd> {
         let scan = self.judged.as_deref().or(self.live.exit_scan().map(Arc::as_ref));
-        HeapEnd::once_ended(&self.live, scan, self.timeline.start.unwrap_or(0))
+        HeapEnd::once_ended(&self.live, scan, timeline)
     }
 
     /// What leaked by the latest leak scan the view knows of, and which that
