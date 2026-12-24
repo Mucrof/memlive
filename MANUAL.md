@@ -1238,7 +1238,8 @@ the program and searches its data, its stacks, its registers and its heap.
 - **If memlive does not trace the allocations**, `R` walks the heap to find the blocks that the
   program has at that moment. The program is not stopped longer for that. The map and the Heap
   tab then show these blocks too. If memlive could not read a part of the heap, the list says
-  which part, and why.
+  which part, and why. With `--alloc state`, `R` walks the heap for itself too, because the
+  blocks that memlive read last can be a second old.
 
 ### Child processes (`-f`)
 

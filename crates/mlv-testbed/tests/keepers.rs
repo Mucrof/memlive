@@ -230,9 +230,10 @@ impl Rebuilds {
 }
 
 /// Where nobody sees the program's calls of malloc, what is known of its blocks can be
-/// old: some are freed, and new ones lead to others. The scan walks the heap itself. It
-/// names the blocks that the program lost, and no other. All others hang on the list,
-/// and only on that, but for `by_chance`: a number can look like a block's address.
+/// old: some are freed, and new ones lead to others. So it can where a list of them
+/// comes now and then. The scan walks the heap itself. It names the blocks that the
+/// program lost, and no other. All others hang on the list, and only on that, but for
+/// `by_chance`: a number can look like a block's address.
 fn names_what_was_lost(path: &str, by_chance: u64) {
     let mut program = Rebuilds::start(path);
     let pid = program.child.id();
@@ -240,12 +241,17 @@ fn names_what_was_lost(path: &str, by_chance: u64) {
     let (ts, walk) = walk_process(pid, WalkBound::Budget, monotonic_ns).expect("walking the heap");
     model.apply(Event::new(ts, Source::Walker, Body::HeapWalk(Arc::new(walk))));
     program.rebuild();
-    let scanner = ProcessPointers::new(pid).with_names(Arc::new(ElfSymbols::of_process(pid)));
-    let r = scanner.reachability(&KnownHeap::of(model.heap()), None).expect("leak scan");
-    let leaked: BTreeSet<u64> = r.unreachable.iter().map(|b| b.0).collect();
-    assert_eq!(leaked, program.lost);
-    let (all, only) = figures(&r.keepers, "list");
-    assert!(all == program.kept && only.blocks + by_chance >= all.blocks, "{:#?}", r.keepers.kept);
+    for late in [false, true] {
+        let names = Arc::new(ElfSymbols::of_process(pid));
+        let scanner = ProcessPointers::new(pid).with_names(names).with_late_blocks(late);
+        let mut known = KnownHeap::of(model.heap());
+        known.traced = late;
+        let r = scanner.reachability(&known, None).expect("leak scan");
+        let leaked: BTreeSet<u64> = r.unreachable.iter().map(|b| b.0).collect();
+        assert_eq!(leaked, program.lost, "late: {late}");
+        let (all, only) = figures(&r.keepers, "list");
+        assert!(all == program.kept && only.blocks + by_chance >= all.blocks, "{:#?}", r.keepers.kept);
+    }
 }
 
 #[test]

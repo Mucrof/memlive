@@ -11,9 +11,9 @@
 //!
 //! A leak scan judges the memory by the blocks of the very moment it is of. Where
 //! memlive sees the program's calls of malloc, a model has those. Elsewhere it has
-//! the ones that some earlier walk of the heap found. By those, a block freed since
-//! would be a leak, and so would one that only newer blocks lead to. So the scan
-//! walks the heap itself then:
+//! the ones that some earlier walk of the heap found, or that eBPF had listed up to a
+//! second ago (`--alloc state`). By those, a block freed since would be a leak, and so
+//! would one that only newer blocks lead to. So the scan walks the heap itself then:
 //!
 //! - in the copy that it makes of the memory anyway, once the program goes on. The
 //!   program stands still no longer for it.
@@ -23,7 +23,8 @@
 //!
 //! Either way the walk goes to the program's model as well, so that everything
 //! memlive shows of the heap is of the same moment. The scan is not done before the
-//! model has it.
+//! model has it. A model that gets eBPF's lists does without the walk: those say who
+//! allocated each block.
 
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
@@ -53,6 +54,11 @@ fn too_long(what: String) -> String {
     format!("{what} takes longer than {} s, the longest that memlive may stop the program for", SCAN_BUDGET.as_secs())
 }
 
+/// Why a scan that has to find the program's blocks itself is not made.
+fn no_walk(e: anyhow::Error) -> String {
+    format!("memlive could not walk the heap to find the program's blocks: {e:#}")
+}
+
 /// How long a scan looks for the memory that the heap is in, to copy no other. That is
 /// done in far less, but for a program with very many blocks that malloc mapped on
 /// their own, or with a lot of its own memory between them.
@@ -66,11 +72,13 @@ pub struct ProcessPointers {
     walks: Mutex<Option<SyncSender<Message>>>,
     /// Names the program's allocators that are not glibc's malloc.
     others: fn(u32) -> Vec<String>,
+    /// Whether the model learns of the blocks a while after the program has them.
+    late: bool,
 }
 
 impl ProcessPointers {
     pub fn new(pid: u32) -> ProcessPointers {
-        ProcessPointers { pid, pin: None, names: None, walks: Mutex::new(None), others: |_| Vec::new() }
+        ProcessPointers { pid, pin: None, names: None, walks: Mutex::new(None), others: |_| Vec::new(), late: false }
     }
 
     /// The program is pinned by `pin`: once it has ended, a scan neither
@@ -93,6 +101,12 @@ impl ProcessPointers {
     /// do, by `others`.
     pub fn with_walks(self, out: SyncSender<Message>, others: fn(u32) -> Vec<String>) -> ProcessPointers {
         ProcessPointers { walks: Mutex::new(Some(out)), others, ..self }
+    }
+
+    /// Says whether the model learns of the program's blocks only a while after the
+    /// program has them, as it does where eBPF lists the live ones now and then.
+    pub fn with_late_blocks(self, late: bool) -> ProcessPointers {
+        ProcessPointers { late, ..self }
     }
 
     /// Tells of no more walks: whoever reads them waits until nobody can.
@@ -171,21 +185,35 @@ impl ProcessPointers {
         Ok((found?, stopped_ns))
     }
 
-    /// Reads what a leak scan needs, and walks the heap as it was at that moment, which
-    /// is the walk's and is returned too (CLOCK_MONOTONIC).
-    fn read_and_walk(&self) -> Result<(LeakScan, HeapWalk, u64), String> {
+    /// The program's malloc, for a scan that walks the heap itself. `None` for one that
+    /// goes by the blocks of the model, which has seen the calls that made them if the
+    /// heap is `traced`.
+    fn malloc_to_walk(&self, traced: bool) -> Result<Option<Glibc>, String> {
+        if traced && !self.late {
+            return Ok(None);
+        }
         self.ended()?;
-        let no_walk = |e| format!("memlive could not walk the heap to find the program's blocks: {e:#}");
-        let glibc = check_glibc(self.pid, &self.mappings()?).map_err(no_walk)?;
+        let by_others = traced && !(self.others)(self.pid).is_empty();
+        match check_glibc(self.pid, &self.mappings()?) {
+            Ok(glibc) if !by_others => Ok(Some(glibc)),
+            Err(e) if !traced => Err(no_walk(e)),
+            // A walk finds no blocks of other allocators. The model has them, if late.
+            _ => Ok(None),
+        }
+    }
+
+    /// Reads what a leak scan needs, and walks the heap of `glibc` as it was at that
+    /// moment, which is the walk's and is returned too (CLOCK_MONOTONIC).
+    fn read_and_walk(&self, glibc: &Glibc) -> Result<(LeakScan, HeapWalk, u64), String> {
         let mut tries = Tries::within(SCAN_BUDGET);
         loop {
             let (stopped, deadline) = self.stop(tries.left().unwrap_or(SCAN_BUDGET))?;
             let at_ns = monotonic_ns();
             let maps = self.mappings()?;
-            let halfway = heapwalk::is_halfway(stopped.threads(), &glibc);
+            let halfway = heapwalk::is_halfway(stopped.threads(), glibc);
             let again = match halfway {
                 true => tries.allow_a_cleaner(&stopped),
-                false => heapwalk::is_locked(self.pid, &maps, &glibc, deadline) && tries.allow_another(&stopped),
+                false => heapwalk::is_locked(self.pid, &maps, glibc, deadline) && tries.allow_another(&stopped),
             };
             if again {
                 tries.let_go(stopped);
@@ -193,9 +221,9 @@ impl ProcessPointers {
                 continue;
             }
             // Until malloc changes its records, they are in the pages of its file.
-            let records = heapwalk::records(&maps, &glibc);
+            let records = heapwalk::records(&maps, glibc);
             let also = Also { files: &records, ..Also::default() };
-            let scan = |scan: &Scan| self.leaks(scan, &glibc, &records, deadline);
+            let scan = |scan: &Scan| self.leaks(scan, glibc, &records, deadline);
             let read = self.look(&stopped, &maps, also, deadline, scan);
             let threads = stopped.threads().to_vec();
             tries.let_go(stopped);
@@ -203,7 +231,7 @@ impl ProcessPointers {
             let (read, walk) = read?;
             let mut walk = match walk {
                 Some(walk) => walk.finish(),
-                None => read.walk(&maps, &threads, &glibc).map_err(no_walk)?,
+                None => read.walk(&maps, &threads, glibc).map_err(no_walk)?,
             };
             // What could not be read of a program that was killed meanwhile is no part of
             // its heap left out.
@@ -264,11 +292,11 @@ impl PointerScanner for ProcessPointers {
     }
 
     fn reachability(&self, heap: &KnownHeap, asker: Option<&HeapAsker>) -> Result<Reachability, String> {
-        if !heap.traced {
-            let (read, walk, at_ns) = self.read_and_walk()?;
-            let (heap, stopped_ns) = (KnownHeap::walked(&walk), walk.stopped_ns);
-            let told = self.tell(at_ns, walk);
-            let found = read.reachability(&heap, self.names.as_deref());
+        if let Some(glibc) = self.malloc_to_walk(heap.traced)? {
+            let (read, walk, at_ns) = self.read_and_walk(&glibc)?;
+            let (known, stopped_ns) = (KnownHeap::walked(&walk), walk.stopped_ns);
+            let told = !heap.traced && self.tell(at_ns, walk);
+            let found = read.reachability(&known, self.names.as_deref());
             if let Some(asker) = asker.filter(|_| told) {
                 asker.wait_for_walk(at_ns);
             }

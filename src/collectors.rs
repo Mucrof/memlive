@@ -1127,6 +1127,7 @@ impl Collectors {
         let pointers = can_stop.then(|| {
             let symbols = Arc::new(mlv_trace::inspect::ElfSymbols::of_process(pid));
             let scans = mlv_proc::pointers::ProcessPointers::new(pid).with_pin(pin.clone()).with_names(symbols);
+            let scans = scans.with_late_blocks(poll.alloc == Alloc::State && !agent_injected);
             Arc::new(scans.with_walks(tx.clone(), mlv_trace::allocators_beside_glibc))
         });
         // Copies of memory contents stop the threads too.
