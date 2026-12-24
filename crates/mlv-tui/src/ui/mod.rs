@@ -67,6 +67,7 @@ mod hex;
 mod hints;
 mod inspector;
 pub(crate) mod keepers;
+mod leaked;
 mod map;
 mod mappings;
 mod minimap;

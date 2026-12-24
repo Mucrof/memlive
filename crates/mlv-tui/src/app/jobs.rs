@@ -20,7 +20,7 @@ use mlv_format::biography::{self, Biography};
 use crate::app::keepers::{self, KeptThen};
 use crate::app::playback::tell;
 use crate::app::{App, HEX_ROW_BYTES, Tab};
-use crate::heapview::{sees_calls, untraced_program};
+use crate::heapview::{sees_calls, untraced, untraced_program};
 use crate::history::Mode;
 
 /// An address range's biography, being read from the recording or read.
@@ -53,6 +53,8 @@ pub struct FindingsView {
     pub what: FindingsKind,
     pub state: FindingsState,
     pub selected: usize,
+    /// Whether memlive saw one of the blocks that leaked allocated, and so knows its age.
+    pub ages: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -391,9 +393,9 @@ impl App {
         let Ok(result) = rx.try_recv() else { return false };
         if let Ok(Found::Leaks(r)) = &result {
             let heap = self.live.heap();
-            let blocks =
-                r.unreachable.iter().filter_map(|&(a, _)| heap.at(a).map(|(at, al)| (at, al.born_ns))).collect();
-            self.leaks = Some((self.live.last_ts_ns(), blocks));
+            let leaked = r.unreachable.iter().filter_map(|&(a, _)| heap.at(a));
+            let leaked = leaked.inspect(|(_, al)| view.ages |= !untraced(al.stack));
+            self.leaks = Some((self.live.last_ts_ns(), leaked.map(|(at, al)| (at, al.born_ns)).collect()));
             self.kept = Some(KeptThen { at_ns: r.at_ns, keepers: r.keepers.clone() });
         }
         view.state = match result {
@@ -467,7 +469,8 @@ impl App {
             self.set_status(format!("cannot search for pointers: {e}"));
             return;
         }
-        self.list_in_events(Some(FindingsView { what, state: FindingsState::Working(rx), selected: 0 }), None);
+        let state = FindingsState::Working(rx);
+        self.list_in_events(Some(FindingsView { what, state, selected: 0, ages: false }), None);
     }
 
     /// `p`: who points into the block, the cell or the row that is selected.

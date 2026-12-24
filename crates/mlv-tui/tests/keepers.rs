@@ -203,11 +203,21 @@ fn scanned(app: &mut App, width: u16, height: u16) -> String {
     panic!("no result")
 }
 
+/// `row` without the space between its columns.
+fn joined(row: &str) -> String {
+    row.trim_matches(['│', ' ']).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The table of the blocks that leaked, from its header on.
+fn table(screen: &str) -> Vec<&str> {
+    let rows = screen.lines().skip_while(|row| !row.contains("address"));
+    rows.map(|row| row.trim_matches('│').trim_end()).take_while(|row| !row.is_empty()).collect()
+}
+
 /// The rows of the list, without the space between their columns.
 fn rows(screen: &str) -> Vec<String> {
     let rows = screen.lines().skip_while(|row| !row.contains("held by")).skip(1);
-    let rows = rows.map(|row| row.trim_matches(['│', ' ']).split_whitespace().collect::<Vec<_>>().join(" "));
-    rows.take_while(|row| !row.is_empty()).collect()
+    rows.map(joined).take_while(|row| !row.is_empty()).collect()
 }
 
 #[test]
@@ -375,21 +385,29 @@ fn enter_goes_to_what_a_row_stands_for() {
     assert!(app.findings.is_none());
 }
 
-/// Nobody knows how old a block is that only a heap walk found.
+/// Nobody knows how old a block is that only a heap walk found. A list with no other
+/// blocks has no column for that.
 #[test]
 fn a_lost_block_has_an_age_if_it_was_seen_allocated() {
-    let mut app = shop_with(Scans { left_out: LeftOut::default(), glibcs: true }, Some(false));
-    let chunk = Chunk { addr: lost(3) - 16, size: 720, state: ChunkState::InUse };
-    let walk = HeapWalk { regions: vec![(chunk.addr, chunk.addr + 720)], chunks: vec![chunk], ..HeapWalk::default() };
-    app.ingest(Message::Events(vec![Event::new(9 * S, Source::Walker, Body::HeapWalk(Arc::new(walk)))]));
-    scanned(&mut app, 120, 40);
-    press(&mut app, "j⏎");
-    let screen = render(&mut app, 120, 40);
-    let row = |at: u64| {
-        let row = screen.lines().find(|row| row.contains(&format!("{at:x} "))).unwrap_or_else(|| panic!("{screen}"));
-        row.trim_matches(['│', ' ']).split_whitespace().skip(1).collect::<Vec<_>>().join(" ")
+    let listed = |freed: u64| {
+        let mut app = shop_with(Scans { left_out: LeftOut::default(), glibcs: true }, Some(false));
+        let free = |i| Event::new(8 * S, Source::Agent, Body::Free { addr: lost(i), size: None, stack: 0 });
+        let chunk = Chunk { addr: lost(3) - 16, size: 720, state: ChunkState::InUse };
+        let regions = vec![(chunk.addr, chunk.addr + chunk.size)];
+        let walk = HeapWalk { regions, chunks: vec![chunk], ..HeapWalk::default() };
+        let walk = Event::new(9 * S, Source::Walker, Body::HeapWalk(Arc::new(walk)));
+        app.ingest(Message::Events((0..freed).map(free).chain([walk]).collect()));
+        let kept = rows(&scanned(&mut app, 120, 40));
+        let leaked = kept.iter().position(|row| row.ends_with("nothing: these blocks leaked")).unwrap();
+        press(&mut app, &("j".repeat(leaked) + "⏎"));
+        let rows: Vec<String> = table(&render(&mut app, 120, 40)).iter().map(|row| joined(row)).collect();
+        (rows, app)
     };
-    assert_eq!([lost(2), lost(3)].map(row), ["700B audit 8.0s old", "712B (allocated before tracing)"]);
+    let walked = "55555558a900 712B (allocated before tracing)";
+    let seen = "55555558a600 700B audit 8.0s";
+    assert_eq!(listed(2).0, ["address size site age", walked, seen]);
+    let (rows, mut app) = listed(3);
+    assert_eq!(rows, ["address size site", walked]);
     // The copy gives it none either, and the inspector says what is known.
     press(&mut app, "yb");
     assert_eq!(app.take_copied().as_deref(), Some("0x55555558a900, 712 bytes"));

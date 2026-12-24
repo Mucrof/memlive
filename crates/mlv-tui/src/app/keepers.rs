@@ -5,7 +5,7 @@
 //! The list has the blocks that leaked as one of its rows, where their bytes
 //! put them. A program whose memory grows either lost it or still holds it, and
 //! the first rows tell which. Enter on that row lists the blocks (see
-//! `ui::findings`), and Esc leads back.
+//! `ui::leaked`), and Esc leads back.
 
 use std::sync::Arc;
 

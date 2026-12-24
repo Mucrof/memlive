@@ -95,6 +95,7 @@ fn show_findings(app: &mut App) {
         what: FindingsKind::WhoPoints { start: EXE, end: EXE + 8 },
         state: FindingsState::Done(Found::Pointers(Pointers { hits: found.collect(), ..Pointers::default() })),
         selected: 0,
+        ages: false,
     });
     app.tab = Tab::Events;
 }

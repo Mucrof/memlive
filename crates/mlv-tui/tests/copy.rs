@@ -258,6 +258,7 @@ fn each_tab_has_its_own_to_copy() {
         what: FindingsKind::WhoPoints { start: NODE, end: NODE + 24 },
         state: FindingsState::Done(Found::Pointers(Pointers { hits: vec![hit], ..Pointers::default() })),
         selected: 0,
+        ages: false,
     });
     app.tab = Tab::Events;
     assert_eq!(copied(&mut app, 'a').0, "0x7f0000002050");
