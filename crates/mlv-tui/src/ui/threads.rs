@@ -1,5 +1,7 @@
 //! The Threads tab: each thread's heap, allocations and stack.
 
+use std::time::Duration;
+
 use mlv_core::units::format_size_short;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -68,24 +70,7 @@ pub(super) fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
         })
         .collect();
     let spark_peak = spark.values().flatten().copied().fold(0.0, f64::max).max(1e-9);
-    // Which arena holds each thread's live bytes: a walk over every block,
-    // so done at most twice a second, and once more when the model shown
-    // changed since: its count of events, or the moment of its last.
-    let arenas = {
-        let mut cache = app.threads.arenas.borrow_mut();
-        let every = std::time::Duration::from_millis(500);
-        let state = (view.generation(), view.last_ts_ns());
-        let now = app.now();
-        if cache.as_ref().is_none_or(|(at, _, of)| *of != state && now.saturating_duration_since(*at) >= every) {
-            *cache = Some((now, crate::heapview::thread_arenas(view), state));
-        }
-        if let Some((at, _, of)) = cache.as_ref()
-            && *of != state
-        {
-            app.redraw_by(*at + every);
-        }
-        cache.as_ref().map(|(_, a, _)| a.clone()).unwrap_or_default()
-    };
+    let arenas = app.thread_arenas(Duration::from_millis(500));
     const LEVELS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     let count = |n: u64| if traced { count_text(n, COUNT_COLUMNS as usize) } else { String::new() };
     let rows: Vec<ListRow> = view

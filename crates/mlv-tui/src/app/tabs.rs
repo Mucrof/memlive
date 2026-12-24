@@ -5,7 +5,7 @@
 //! selection), is in `App` itself.
 
 use std::cell::RefCell;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use mlv_core::model::ThreadInfo;
 use mlv_core::{Event, Vma};
@@ -82,8 +82,7 @@ pub struct ThreadsTab {
     /// The registers stand in the stack's place, where there is no room for
     /// both (`r`).
     pub registers: bool,
-    /// The arenas last found: they are found again at most twice a second,
-    /// once the model shown changed.
+    /// The arenas last found (see [`App::thread_arenas`]).
     pub arenas: RefCell<Option<FoundArenas>>,
 }
 
@@ -240,6 +239,26 @@ impl App {
             List::Arenas => self.malloc.chosen.scrolled_to(to),
             List::Stack | List::Findings | List::Biography => {}
         }
+    }
+
+    /// Which arena holds the most of each thread's live bytes. Finding them walks
+    /// over every block. So once found, they are found again after `every` at the
+    /// earliest, and only if the model shown changed: its count of events, or the
+    /// moment of its last.
+    pub(crate) fn thread_arenas(&self, every: Duration) -> heapview::ThreadArenas {
+        let view = self.view();
+        let mut cache = self.threads.arenas.borrow_mut();
+        let state = (view.generation(), view.last_ts_ns());
+        let now = self.now();
+        if cache.as_ref().is_none_or(|(at, _, of)| *of != state && now.saturating_duration_since(*at) >= every) {
+            *cache = Some((now, heapview::thread_arenas(view), state));
+        }
+        if let Some((at, _, of)) = cache.as_ref()
+            && *of != state
+        {
+            self.redraw_by(*at + every);
+        }
+        cache.as_ref().map(|(_, arenas, _)| arenas.clone()).unwrap_or_default()
     }
 
     /// The mapping selected in the Mappings tab, wherever it is in the list by
