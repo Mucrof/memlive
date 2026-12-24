@@ -153,6 +153,7 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use crate::mapped;
 use crate::stop::{Refusal, thread_state, traced_by, wait_lock};
+use crate::waits::{End, Waits};
 
 /// An argument of a remote call: a number, or bytes copied below the
 /// thread's stack, whose address is passed.
@@ -256,6 +257,9 @@ pub struct Thread {
     /// Whether the kernel remembers the wait that the thread was stopped in,
     /// with the time that is left of it (see the module documentation).
     remembered: bool,
+    /// When the thread's wait ends, if it is one that memlive gives the time
+    /// that is left.
+    end: Option<End>,
     /// The stub, once [`Thread::prepare`] has made it.
     park: Option<Park>,
     /// The thread's floating-point and vector registers as it stopped, read
@@ -469,6 +473,7 @@ impl Thread {
     fn seize(pid: u32, tid: u32, limit: Duration) -> Result<Thread> {
         let lock = wait_lock();
         let asleep = thread_state(pid, tid) == Some('S');
+        let waits = Waits::of(pid, &[tid]);
         let t = tid as libc::pid_t;
         // SAFETY: plain ptrace requests on a thread id; results checked.
         unsafe {
@@ -494,6 +499,7 @@ impl Thread {
             mask: 0,
             masked: false,
             remembered: false,
+            end: None,
             park: None,
             vectors: None,
             errno: None,
@@ -511,6 +517,7 @@ impl Thread {
         // A thread that was about to make a call looks as one that waited in it
         // on aarch64. It did not sleep, and the kernel remembers nothing of it.
         thread.remembered = (asleep || cfg!(target_arch = "x86_64")) && thread.wait_remembered(&thread.saved);
+        thread.end = waits.end(pid, tid);
         // Asked again with the thread held: had the process ended before it
         // was stopped, it may be another process's, let go at once as
         // `thread` is dropped.
@@ -1153,10 +1160,16 @@ impl Thread {
             set_sigmask(self.tid, self.mask);
         }
         let taken = self.vectors.as_ref().is_none_or(|v| vectors::set(self.tid, v));
+        if at_frame && !taken {
+            return;
+        }
         // Only once a call has set them: until then they are the thread's own,
         // and `saved` may not hold them yet.
-        if self.borrowed && (taken || !at_frame) {
+        if self.borrowed {
             regs::set(self.tid, &regs::going_on(&self.saved, self.remembered));
+        }
+        if let Some(end) = &self.end {
+            end.give(self.tid);
         }
     }
 
@@ -2480,10 +2493,17 @@ mod tests {
         Futex,
         /// `futex`, until a point in time, as `pthread_cond_timedwait` waits.
         FutexUntil,
+        /// `epoll_wait`, which the kernel ends at a stop: memlive has it made again
+        /// with the time that is left.
+        #[cfg(target_arch = "x86_64")]
+        Epoll,
+        /// `sigtimedwait`, as `epoll_wait`, with a limit in the program's memory.
+        #[cfg(target_arch = "x86_64")]
+        Signal,
     }
 
     impl Wait {
-        const ALL: [Wait; 8] = [
+        const ALL: &[Wait] = &[
             Wait::Sleep,
             Wait::SleepAndRest,
             Wait::SleepUntil,
@@ -2492,6 +2512,10 @@ mod tests {
             Wait::Select,
             Wait::Futex,
             Wait::FutexUntil,
+            #[cfg(target_arch = "x86_64")]
+            Wait::Epoll,
+            #[cfg(target_arch = "x86_64")]
+            Wait::Signal,
         ];
 
         /// Waits for `time`, with system calls alone. Whether the wait says that
@@ -2534,6 +2558,17 @@ mod tests {
                     }
                     Wait::Futex => futex(libc::FUTEX_WAIT, &limit),
                     Wait::FutexUntil => futex(libc::FUTEX_WAIT_BITSET, &until),
+                    #[cfg(target_arch = "x86_64")]
+                    Wait::Epoll => {
+                        let mut event = libc::epoll_event { events: 0, u64: 0 };
+                        libc::epoll_wait(libc::epoll_create1(0), &mut event, 1, time.as_millis() as i32) == 0
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    Wait::Signal => {
+                        let mut set: libc::sigset_t = std::mem::zeroed();
+                        libc::sigaddset(&mut set, libc::SIGUSR2);
+                        libc::sigtimedwait(&set, null_mut(), &limit) == -1 && *libc::__errno_location() == libc::EAGAIN
+                    }
                 }
             }
         }
@@ -2543,28 +2578,32 @@ mod tests {
     /// through calls made by the waiting thread, a stop without calls as the heap
     /// walk makes it, and calls again. Each child of the test waits in one way,
     /// and tells by its exit status how the wait ended. A wait that the calls
-    /// made start again ends too late. One that the kernel has forgotten ends
-    /// too early, with EINTR.
+    /// made start again with all of its time ends too late. One that the kernel
+    /// has forgotten ends too early, with EINTR.
     #[test]
     fn a_wait_goes_on_for_the_time_that_is_left_after_the_calls() {
-        const TIME: Duration = Duration::from_millis(2000);
+        // All times are longer on the emulated arm64 machine, which takes a quarter
+        // of a second for each stop with calls: the waits have to last until the
+        // last stop.
+        let scale = std::env::var("MLV_STORM_SCALE").ok().and_then(|s| s.parse::<u32>().ok()).unwrap_or(1).max(1);
+        let time = Duration::from_millis(2000) * scale;
         // A wait started again at the first calls is later than this.
-        const LATE: Duration = Duration::from_millis(400);
+        let late = Duration::from_millis(400) * scale;
         let sigreturn = signal_return(std::process::id()).expect("the code of rt_sigreturn in the test");
         // Forks: the C library is where it is in this process.
         let code = c_library_code(|f| f, sigreturn);
         let getpid = libc::getpid as unsafe extern "C" fn() -> libc::pid_t as usize as u64;
-        let children = Wait::ALL.map(|wait| {
+        let children = Vec::from_iter(Wait::ALL.iter().map(|&wait| {
             // SAFETY: the child makes system calls alone, then ends.
             let child = unsafe { libc::fork() };
             if child == 0 {
                 let from = Instant::now();
-                let over = wait.over(TIME);
+                let over = wait.over(time);
                 let took = from.elapsed();
                 let status = match () {
                     () if !over => 1,
-                    () if took < TIME => 2,
-                    () if took > TIME + LATE => 3,
+                    () if took < time => 2,
+                    () if took > time + late => 3,
                     () => 0,
                 };
                 // SAFETY: ends the child at once, without the exit functions of
@@ -2573,10 +2612,10 @@ mod tests {
             }
             assert!(child > 0, "fork failed: {}", std::io::Error::last_os_error());
             (wait, Holder(child))
-        });
+        }));
         let started = Instant::now();
         for (at_ms, calls) in [(500, true), (800, false), (1100, true)] {
-            std::thread::sleep(Duration::from_millis(at_ms).saturating_sub(started.elapsed()));
+            std::thread::sleep((Duration::from_millis(at_ms) * scale).saturating_sub(started.elapsed()));
             for (wait, child) in &children {
                 let pid = child.0 as u32;
                 assert_eq!(thread_state(pid, pid), Some('S'), "{wait:?} does not wait at {at_ms} ms");

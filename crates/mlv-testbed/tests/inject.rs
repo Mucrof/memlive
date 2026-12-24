@@ -3628,10 +3628,14 @@ const TIMED_WAITS: &str = r#"
 #include <errno.h>
 #include <linux/futex.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
+#include <sys/ipc.h>
 #include <sys/select.h>
+#include <sys/sem.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -3645,6 +3649,23 @@ static int futex(int op, struct timespec *limit) {
     long r = syscall(SYS_futex, &word, op | FUTEX_PRIVATE_FLAG, 0, limit, 0, FUTEX_BITSET_MATCH_ANY);
     if (r == -1 && errno == ETIMEDOUT) return 0;
     return r == -1 ? errno : -1;
+}
+static int epoll(int ms) {
+    struct epoll_event event;
+    return epoll_wait(epoll_create1(0), &event, 1, ms) ? errno : 0;
+}
+static int a_signal(struct timespec *limit) {
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR2);
+    return sigtimedwait(&set, 0, limit) == -1 && errno == EAGAIN ? 0 : errno;
+}
+static int semaphore(struct timespec *limit) {
+    struct sembuf down = {0, -1, 0};
+    int id = semget(IPC_PRIVATE, 1, 0600);
+    int e = semtimedop(id, &down, 1, limit) == -1 && errno == EAGAIN ? 0 : errno;
+    semctl(id, 0, IPC_RMID);
+    return e;
 }
 int main(int argc, char **argv) {
     if (argc != 3) return 2;
@@ -3667,6 +3688,9 @@ int main(int argc, char **argv) {
     else if (!strcmp(how, "select")) e = select(0, 0, 0, 0, &tv) ? errno : 0;
     else if (!strcmp(how, "futex")) e = futex(FUTEX_WAIT, &limit);
     else if (!strcmp(how, "futex-until")) e = futex(FUTEX_WAIT_BITSET, &until);
+    else if (!strcmp(how, "epoll")) e = epoll(seconds * 1000);
+    else if (!strcmp(how, "signal")) e = a_signal(&limit);
+    else if (!strcmp(how, "semaphore")) e = semaphore(&limit);
     printf("waited %.3f %s\n", now() - from, e ? strerror(e) : "in time");
     free(kept);
     return 0;
@@ -3677,7 +3701,7 @@ int main(int argc, char **argv) {
 /// the thread loads the agent and detaches it, and a stop comes in between, as
 /// for a heap walk: not less, with EINTR, and not longer. So it does in a program
 /// that was stopped with SIGSTOP and continued during the same wait, before
-/// memlive came.
+/// memlive came, unless that ended the wait.
 #[test]
 fn a_wait_lasts_as_long_with_the_agent_loaded_as_without() {
     if !able() {
@@ -3686,16 +3710,21 @@ fn a_wait_lasts_as_long_with_the_agent_loaded_as_without() {
     let Some(exe) = build("timed_waits", TIMED_WAITS) else {
         return skip(Need::Gcc, "gcc could not build the program");
     };
-    const SECONDS: f64 = 4.0;
+    // All times are longer on the emulated arm64 machine. Loading the agent holds a
+    // thread for a second there, which `select` and `ppoll` do not count as waited,
+    // and these programs are loaded one after the other: they have to wait until
+    // memlive is done with the last.
+    let scale: u32 = common::storm_seconds(1).parse().expect("a number of seconds");
+    let seconds = if scale > 1 { 40.0 } else { 4.0 };
     // A wait that memlive made start again when it loaded the agent is longer.
-    const LATE: f64 = 0.8;
+    let late = 0.8 * f64::from(scale);
     let waits = |how: &str, stopped_before: bool| -> Result<(), String> {
         let mut cmd = Command::new(&exe);
-        cmd.args([how, &SECONDS.to_string()]);
+        cmd.args([how, &seconds.to_string()]);
         let (child, _stdin, lines) = spawn(cmd);
         let pid = child.0.id();
         wait_for(&lines, "waiting");
-        let sleep = |ms| std::thread::sleep(Duration::from_millis(ms));
+        let sleep = |ms| std::thread::sleep(scale * Duration::from_millis(ms));
         sleep(500);
         if stopped_before {
             for signal in [libc::SIGSTOP, libc::SIGCONT] {
@@ -3714,16 +3743,20 @@ fn a_wait_lasts_as_long_with_the_agent_loaded_as_without() {
         drop(mlv_proc::stop::Stopped::all(pid, Duration::from_secs(1)).map_err(|e| format!("a stop: {e:#}"))?);
         sleep(300);
         drop(reader);
-        let line = lines.recv_timeout(Duration::from_secs(30)).map_err(|_| "it does not end".to_string())?;
+        let line = lines.recv_timeout(Duration::from_secs(60)).map_err(|_| "it does not end".to_string())?;
         let took = after::<f64>(&line, "waited").ok_or_else(|| format!("it said {line:?}"))?;
-        let right = line.ends_with("in time") && (SECONDS..SECONDS + LATE).contains(&took);
+        let right = line.ends_with("in time") && (seconds..seconds + late).contains(&took);
         right.then_some(()).ok_or(line)
     };
     let hows = ["sleep", "sleep-and-rest", "sleep-until", "poll", "ppoll", "select", "futex", "futex-until"];
+    // SIGSTOP ends these with EINTR by itself. memlive has them made again on
+    // x86-64 only.
+    let ended_by_a_stop: &[&str] = if cfg!(target_arch = "x86_64") { &["epoll", "signal", "semaphore"] } else { &[] };
     let wrong: Vec<String> = std::thread::scope(|s| {
         let running: Vec<_> = hows
             .iter()
             .flat_map(|&how| [(how, false), (how, true)])
+            .chain(ended_by_a_stop.iter().map(|&how| (how, false)))
             .map(|(how, before)| (how, before, s.spawn(move || waits(how, before))))
             .collect();
         running
@@ -3734,5 +3767,5 @@ fn a_wait_lasts_as_long_with_the_agent_loaded_as_without() {
             })
             .collect()
     });
-    assert!(wrong.is_empty(), "of waits of {SECONDS} s:\n{}", wrong.join("\n"));
+    assert!(wrong.is_empty(), "of waits of {seconds} s:\n{}", wrong.join("\n"));
 }

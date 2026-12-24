@@ -31,6 +31,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 
+use crate::waits::{End, Waits};
+
 /// What letting the threads of a stop go is counted to take at least,
 /// whatever their number: a thread of memlive's ends with it, and what a
 /// walk read is freed before they go.
@@ -162,17 +164,18 @@ impl Stopped {
     /// zombie while its other threads run on.
     pub fn all(pid: u32, limit: Duration) -> Result<Stopped> {
         let guard = wait_lock();
-        let since = Instant::now();
         let (sent, stopped) = sync_channel(1);
         let (go, until_go) = sync_channel(1);
         let thread = std::thread::Builder::new()
             .name("mlv-stop".into())
-            .spawn(move || trace(pid, since, limit, sent, until_go))
+            .spawn(move || trace(pid, limit, sent, until_go))
             .context("cannot start a thread to stop the program's threads")?;
         let mut tracer = Tracer { go: Some(go), thread: Some(thread) };
         match stopped.recv() {
-            Ok(Ok(threads)) => Ok(Stopped { pid, threads, since, stopping: since.elapsed(), tracer, _guard: guard }),
-            Ok(Err(mut e)) => {
+            Ok((since, Ok(threads))) => {
+                Ok(Stopped { pid, threads, since, stopping: since.elapsed(), tracer, _guard: guard })
+            }
+            Ok((since, Err(mut e))) => {
                 let let_go = tracer.end(pid);
                 if let Some(too_long) = e.downcast_mut::<TooLong>() {
                     too_long.stood = let_go.map_or_else(|| since.elapsed(), |t| t.saturating_duration_since(since));
@@ -276,24 +279,32 @@ impl Tracer {
 }
 
 /// What the tracer of a stop does (see [`Tracer`]): it stops every thread
-/// of `pid` so that they can be let go within `limit` of `since`, sends
-/// them, or why it could not, and waits until told to let them go, or not
-/// if it could not; lets them go, each with the signal it stopped for, if
-/// any; and says what it could not let go, and when it was done.
+/// of `pid` so that they can be let go within `limit` of the first being asked
+/// to stop, sends when that was, and the threads, or why it could not stop
+/// them, and waits until told to let them go, or not if it could not; lets
+/// them go, each with the signal it stopped for, if any; and says what it could
+/// not let go, and when it was done.
 fn trace(
     pid: u32,
-    since: Instant,
     limit: Duration,
-    sent: SyncSender<Result<Vec<StoppedThread>>>,
+    sent: SyncSender<(Instant, Result<Vec<StoppedThread>>)>,
     go: Receiver<()>,
 ) -> Ended {
+    // The program does not stand still for this look.
+    let waits = Waits::of(pid, &task_ids(pid).unwrap_or_default());
+    let since = Instant::now();
     let (mut attached, mut threads) = (Vec::new(), Vec::new());
     let result = stop_threads(pid, since, limit, &mut attached, &mut threads);
-    let stopped = result.is_ok();
+    let (stopped, stopping) = (result.is_ok(), since.elapsed());
     // The signal each thread seen stopped stopped for, by thread id: a
     // program can have thousands of threads, and each is looked up.
     let signals: HashMap<u32, i32> = threads.iter().map(|t| (t.tid, t.signal)).collect();
-    let _ = sent.send(result.map(|()| threads));
+    let _ = sent.send((since, result.map(|()| threads)));
+    // While the caller does what the program was stopped for, and as many as
+    // there is time for.
+    let time = |_: &&u32| since.elapsed() + let_go_time(signals.len(), stopping) < limit;
+    let ends: HashMap<u32, End> =
+        signals.keys().take_while(time).filter_map(|&tid| Some((tid, waits.end(pid, tid)?))).collect();
     if stopped {
         // A message, or the sender dropped.
         let _ = go.recv();
@@ -308,6 +319,9 @@ fn trace(
                 read_registers(tid);
             }),
         };
+        if let Some(end) = ends.get(&tid) {
+            end.give(tid);
+        }
         // SAFETY: detaching resumes the thread, delivering `signal` if one
         // arrived while it was stopped. One that is not stopped, or has
         // exited, cannot be let go (ESRCH): the kernel does once this
@@ -952,10 +966,10 @@ pub(crate) mod tests {
     /// stay stopped as long as the thread that attached to it lives (the
     /// heap walker's, for the whole session).
     ///
-    /// A stop counts its time from before it starts its tracer thread. Given
+    /// A stop counts its time from before it lists the threads. Given
     /// 50 ms for one thread, it gives up before attaching it once about 15 ms
     /// have passed: that time, 5 ms of letting go and twice that time again
-    /// must fit in the 50. A loaded machine can stall the new thread, or its
+    /// must fit in the 50. A loaded machine can stall its thread, or its
     /// reads of /proc, that long. The stop then fails with [`TooLong`], which
     /// a stop of a program of one thread says only before attaching it, and
     /// the thread under test is never reached. The test tries again with a

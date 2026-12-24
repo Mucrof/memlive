@@ -42,6 +42,31 @@ pub mod stand_in;
 pub mod stop;
 pub mod stored;
 pub mod target;
+#[cfg(target_arch = "x86_64")]
+mod waits;
+/// On aarch64 no call can be made again that a stop ended, so none needs the
+/// time that is left.
+#[cfg(target_arch = "aarch64")]
+mod waits {
+    pub(crate) struct Waits;
+    pub(crate) enum End {}
+
+    impl Waits {
+        pub(crate) fn of(_pid: u32, _tids: &[u32]) -> Waits {
+            Waits
+        }
+
+        pub(crate) fn end(&self, _pid: u32, _tid: u32) -> Option<End> {
+            None
+        }
+    }
+
+    impl End {
+        pub(crate) fn give(&self, _tid: u32) {
+            match *self {}
+        }
+    }
+}
 mod written;
 
 pub use memory::ProcessMemory;

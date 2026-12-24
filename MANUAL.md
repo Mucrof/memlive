@@ -1292,11 +1292,13 @@ such a program is started by the program that you trace, it runs, but its alloca
 traced.
 
 Each time memlive stops a program, the system calls that its threads wait in go on afterwards.
-A wait with a time limit, such as `sleep` or `poll`, goes on for the time that is left.
-`epoll_wait` and a few other calls start again with all of their time. A program that writes a lot
-of data to a pipe or a socket at once can learn that only a part was written. It then has to write
-the rest itself, as it does after Ctrl-Z and `fg`. On aarch64, some calls fail with `EINTR`
-instead, as they do after Ctrl-Z and `fg`, too.
+A wait with a time limit, such as `sleep`, `poll` or `epoll_wait`, goes on for the time that is
+left. Some waits start again with all of their time: those on a socket with a time limit of its own
+(`SO_RCVTIMEO`), and `epoll_wait` and similar calls that a program does not make through a shared C
+library, as in Go. A program that writes a lot of data to a pipe or a socket at once can learn that
+only a part was written. It then has to write the rest itself, as it does after Ctrl-Z and `fg`. On
+aarch64, `epoll_wait` and some other calls fail with `EINTR` instead, as they do after Ctrl-Z and
+`fg`, too.
 
 The header shows what each call costs at the moment. The agent measures one call in 64, so
 the number appears after a while.

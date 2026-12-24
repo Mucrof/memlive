@@ -17,7 +17,9 @@
 //! This is only for calls that have done nothing yet when they end with EINTR.
 //! `close` is not one of them: its descriptor is closed by then.
 //!
-//! A wait with a time limit starts again with all of its time.
+//! A wait with a time limit gets the time that is left (see [`crate::waits`]). A
+//! call on a socket with a time limit starts again with all of its time: the
+//! limit is the socket's, not the call's.
 //!
 //! # Writes that have done a part
 //!
@@ -59,11 +61,14 @@ const AGAIN: [libc::c_long; 21] = [
     libc::SYS_sendmmsg,
 ];
 
+/// The result by which the kernel makes a call again, unless a signal handler
+/// runs first.
+pub(crate) const ERESTARTNOHAND: i64 = 514;
+
 /// Has the kernel make the call again that the stop ended, if there is one.
 /// `regs` are the registers of thread `tid`, stopped under the caller's ptrace;
 /// they are changed as the thread's own are.
 pub(crate) fn make_again(tid: u32, regs: &mut libc::user_regs_struct) {
-    const ERESTARTNOHAND: i64 = 514;
     // `orig_rax` is the call's number, or -1 outside of a call.
     if regs.rax as i64 != -i64::from(libc::EINTR) || !AGAIN.contains(&(regs.orig_rax as i64)) {
         return;
