@@ -60,6 +60,87 @@ pub fn without_error_numbers(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// `text` with its lines broken between words where they have more than `columns`
+/// characters, so that a terminal of that width need not break them inside one.
+///
+/// What follows stands below the last column of the line, as columns have two blanks or
+/// more between them, or else two blanks further in than the line begins. A command stays
+/// whole, so that it can be copied: what is in backquotes, and the end of a line after a
+/// colon, if it begins with `memlive`, or `sudo memlive`, and one of `commands`.
+pub fn wrapped(text: &str, columns: usize, commands: &[&str]) -> String {
+    let mut out = String::with_capacity(text.len() + text.len() / 16);
+    for line in text.split_inclusive('\n') {
+        let (line, end) = line.strip_suffix('\n').map_or((line, ""), |line| (line, "\n"));
+        if width(line) <= columns {
+            out.push_str(line);
+        } else {
+            break_line(line, columns, commands, &mut out);
+        }
+        out.push_str(end);
+    }
+    out
+}
+
+fn width(text: &str) -> usize {
+    text.chars().count()
+}
+
+/// Writes `line` to `out` in lines of at most `columns`, except for words that are longer
+/// (see [`wrapped`]).
+fn break_line(line: &str, columns: usize, commands: &[&str], out: &mut String) {
+    let behind_blanks = |at: usize| line.len() - line[at..].trim_start_matches(' ').len();
+    let margin = behind_blanks(0);
+    // A last column that begins too far to the right has no room for its text.
+    let last_column = line
+        .match_indices("  ")
+        .map(|(at, _)| behind_blanks(at))
+        .filter(|&at| at > margin && width(&line[..at]) <= columns / 2)
+        .last();
+    let start = last_column.unwrap_or(margin);
+    let below = last_column.map_or(margin + 2, |at| width(&line[..at]));
+
+    out.push_str(&line[..start]);
+    let (mut at, mut is_first) = (width(&line[..start]), true);
+    for word in words(&line[start..], commands) {
+        if !is_first && at + 1 + width(word) > columns {
+            out.push('\n');
+            out.extend(std::iter::repeat_n(' ', below));
+            (at, is_first) = (below, true);
+        }
+        if !is_first {
+            out.push(' ');
+            at += 1;
+        }
+        out.push_str(word);
+        at += width(word);
+        is_first = false;
+    }
+}
+
+/// The words of `text`, of which a command is one (see [`wrapped`]).
+fn words<'t>(text: &'t str, commands: &[&str]) -> Vec<&'t str> {
+    let is_command = |text: &str| {
+        let text = text.strip_prefix("sudo ").unwrap_or(text).strip_prefix("memlive ");
+        text.is_some_and(|rest| commands.contains(&rest.split(' ').next().unwrap_or_default()))
+    };
+    let mut ends = text.match_indices(": ").map(|(colon, blank)| colon + blank.len());
+    let command = ends.find(|&at| is_command(&text[at..])).unwrap_or(text.len());
+    let (mut words, mut start, mut is_quoted) = (Vec::new(), 0, false);
+    for (at, c) in text[..command].char_indices() {
+        match c {
+            '`' => is_quoted = !is_quoted && text[at + 1..].contains('`'),
+            ' ' if !is_quoted => {
+                words.push(&text[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    words.push(&text[start..]);
+    words.retain(|word| !word.is_empty());
+    words
+}
+
 fn escaped(text: &str, lines: bool) -> Cow<'_, str> {
     let escape = |c: char| is_unsafe(c) && !(lines && c == '\n');
     if !text.chars().any(escape) {
@@ -99,6 +180,39 @@ mod tests {
             "a\\u{1b}]0;title\\u{7}b\\u{1b}]52;c;cHduZWQ=\\u{1b}\\c\\u{9b}2Jd\\u{202e}txt.exe\\u{2066}e\\u{7f}\\u{d}\\u{a}\\u{9}"
         );
         assert_eq!(printable_lines("error: \u{1b}[2J\ncaused by: x\r"), "error: \\u{1b}[2J\ncaused by: x\\u{d}");
+    }
+
+    fn at(columns: usize, text: &str) -> String {
+        wrapped(text, columns, &["doctor", "replay"])
+    }
+
+    #[test]
+    fn long_lines_break_between_words() {
+        assert_eq!(at(12, "short\n\n  also short\n"), "short\n\n  also short\n");
+        assert_eq!(at(20, "the program was killed by SIGTERM"), "the program was\n  killed by SIGTERM");
+        assert_eq!(at(12, "  a list has a margin\nnext\n"), "  a list has\n    a margin\nnext\n");
+        assert_eq!(at(11, "exactly ten"), "exactly ten");
+        assert_eq!(at(10, "see /a/very/long/path now"), "see\n  /a/very/long/path\n  now", "a path stays whole");
+    }
+
+    /// As in the list of `memlive doctor`, whose last column holds sentences.
+    #[test]
+    fn a_long_text_in_a_table_goes_on_in_its_column() {
+        let line = "  ✓ soft-dirty bits  to color the map by recent writes";
+        assert_eq!(at(44, line), "  ✓ soft-dirty bits  to color the map by\n                     recent writes");
+        // Beside a wide first column there is no room.
+        assert_eq!(at(30, line), "  ✓ soft-dirty bits to color\n    the map by recent writes");
+    }
+
+    #[test]
+    fn a_command_stays_whole() {
+        let quoted = "to test this, run `sudo memlive doctor` once";
+        assert_eq!(at(26, quoted), "to test this, run\n  `sudo memlive doctor`\n  once");
+        let told = "wrote a.mlvr. To replay it: memlive replay '/tmp/a b.mlvr' /tmp/c.mlvr";
+        assert_eq!(at(30, told), "wrote a.mlvr. To replay it:\n  memlive replay '/tmp/a b.mlvr' /tmp/c.mlvr");
+        assert_eq!(at(20, "as root: sudo memlive doctor 1234"), "as root:\n  sudo memlive doctor 1234");
+        assert_eq!(at(20, "1: memlive can show all of it"), "1: memlive can show\n  all of it", "no command");
+        assert_eq!(at(12, "a lone ` is no quote"), "a lone ` is\n  no quote");
     }
 
     #[test]

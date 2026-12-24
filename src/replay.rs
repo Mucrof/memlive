@@ -180,7 +180,7 @@ pub(super) fn export(
             &out,
             WriterConfig { exclusive: named.is_none(), owner, ..Default::default() },
         )?;
-        kept_older(&wanted, &out).iter().chain(&damage).for_each(|said| eprintln!("{said}"));
+        kept_older(&wanted, &out).iter().chain(&damage).for_each(|said| say!("{said}"));
         return Ok(());
     }
     let (sink, out): (Box<dyn std::io::Write>, PathBuf) = if to_stdout {
@@ -246,11 +246,11 @@ pub(super) fn export(
     };
     let size = mlv_core::units::format_size(bytes);
     match events {
-        Some(n) => eprintln!("wrote {name} ({size}, {n} events){when}"),
-        None => eprintln!("wrote {name} ({size}){when}"),
+        Some(n) => say!("wrote {name} ({size}, {n} events){when}"),
+        None => say!("wrote {name} ({size}){when}"),
     }
-    empty.iter().for_each(|why| eprintln!("{why}"));
-    kept_older(&wanted, &out).iter().chain(&damage).for_each(|said| eprintln!("{said}"));
+    empty.iter().for_each(|why| say!("{why}"));
+    kept_older(&wanted, &out).iter().chain(&damage).for_each(|said| say!("{said}"));
     Ok(())
 }
 
@@ -285,7 +285,7 @@ fn write_recording(reader: &Reader, out: &Path, cfg: WriterConfig) -> Result<()>
         .with_context(|| format!("cannot write {}", out.display()))?;
     let size = mlv_core::units::format_size(std::fs::metadata(out)?.len());
     let what = if Player::new(reader.reopen()?).snapshots_only() { "snapshots" } else { "events" };
-    eprintln!("wrote {} ({size}, {kept} {what}). To replay it: memlive replay {}", out.display(), out.display());
+    say!("wrote {} ({size}, {kept} {what}). To replay it: memlive replay {}", out.display(), out.display());
     Ok(())
 }
 
@@ -397,9 +397,9 @@ pub(super) fn replay(files: &[PathBuf]) -> Result<()> {
     drop(stopping);
     // What the programs left in their heaps, as after the run itself. What
     // collection said then is in Help.
-    eprint!("{}", mlv_tui::messages::heap_reports(&ends));
+    crate::wrapped::report(&mlv_tui::messages::heap_reports(&ends));
     for line in ends.iter().flat_map(|e| &e.saved) {
-        eprintln!("{line}");
+        say!("{line}");
     }
     result
 }

@@ -46,7 +46,7 @@ pub(super) fn demo(name: Option<&str>) -> Result<()> {
         if signals::asked_to_leave() || mlv_tui::HUNG_UP.load(Ordering::Relaxed) {
             mlv_tui::quiet_if_hung_up();
             signals::end_at_once(&[libc::SIGTERM, libc::SIGHUP, libc::SIGINT]);
-            let _ = write!(std::io::stderr(), "{report}");
+            crate::wrapped::report(&report);
             return Ok(());
         }
         list.ended(scenario.name, finished, report);

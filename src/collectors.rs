@@ -1262,12 +1262,7 @@ pub(super) fn watch(
 ) -> Result<()> {
     let (result, report) = watch_with(pid, poll, session, target, launch, None)?;
     signals::end_at_once(&[libc::SIGTERM, libc::SIGHUP, libc::SIGINT]);
-    // The terminal may hang up after it was looked at, as the collectors
-    // stop: a write that fails is no panic.
-    {
-        use std::io::Write as _;
-        let _ = write!(std::io::stderr(), "{report}");
-    }
+    crate::wrapped::report(&report);
     result
 }
 

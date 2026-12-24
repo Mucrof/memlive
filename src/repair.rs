@@ -23,16 +23,16 @@ const MOST_PLACES: usize = 20;
 pub(super) fn repair(file: &Path, output: Option<PathBuf>, in_place: bool) -> Result<()> {
     let mut reader = Reader::open_to_repair(file)?;
     if !reader.was_recovered() && reader.holes().is_empty() && !reader.opening_is_damaged() {
-        eprintln!("{} is not damaged, so there is nothing to repair", file.display());
+        say!("{} is not damaged, so there is nothing to repair", file.display());
         return Ok(());
     }
-    found(file, &reader).iter().for_each(|line| eprintln!("{line}"));
+    found(file, &reader).iter().for_each(|line| say!("{line}"));
     let written_still = written_still(file);
     if in_place && written_still {
         bail!("memlive is still recording to {}. Stop that recording first", file.display());
     }
     if written_still {
-        eprintln!("memlive is still recording to it, so this is only the part so far");
+        say!("memlive is still recording to it, so this is only the part so far");
     }
     // The file behind a link, so that the link goes on leading to it.
     let target = if in_place { std::fs::canonicalize(file)? } else { PathBuf::new() };
@@ -83,8 +83,8 @@ pub(super) fn repair(file: &Path, output: Option<PathBuf>, in_place: bool) -> Re
     } else {
         &out
     };
-    eprintln!("wrote {} ({size}, {kept} {what}). To replay it: memlive replay {}", path.display(), path.display());
-    kept_older(&wanted, &out).iter().for_each(|said| eprintln!("{said}"));
+    say!("wrote {} ({size}, {kept} {what}). To replay it: memlive replay {}", path.display(), path.display());
+    kept_older(&wanted, &out).iter().for_each(|said| say!("{said}"));
     Ok(())
 }
 

@@ -869,10 +869,12 @@ fn ctrl_s_saves_the_rewind_buffer_where_memlive_started() {
     let status = session.ended("q");
     assert!(status.success(), "memlive ended with {status}: {}", session.screen());
     session.program_gone("memlive left");
-    let listed = format!(" of pid {pid} (sleep), +");
-    let replay = format!(", to {name}. To replay them: memlive replay {name}");
     let screen = session.screen();
-    assert!(screen.lines().any(|l| l.contains(&listed) && l.contains(&replay)), "listed at the end: {screen}");
+    let words = screen.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(words.contains(&format!(" of pid {pid} (sleep), +")), "listed at the end: {screen}");
+    let command = format!("memlive replay {name}");
+    assert!(words.contains(&format!(", to {name}. To replay them: {command}")), "listed at the end: {screen}");
+    assert!(screen.lines().any(|line| line.contains(&command)), "the command is cut: {screen}");
     let model = replayed(&dir.join(&name));
     assert!(model.events_applied() > 0 && model.vmas().count() > 0, "the session's start, replayed");
 }

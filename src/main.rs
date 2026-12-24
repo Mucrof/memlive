@@ -31,12 +31,14 @@ use crate::rewind::remove_stale_rewind_files;
 /// without a word to it, when the shell that leads its session ignores
 /// SIGHUP, and it goes on recording then; `serve` has to stop the program it
 /// started although the ssh connection its messages went through is gone;
-/// `main` prints its error. The numbers of the system's errors are left out.
+/// `main` prints its error. The numbers of the system's errors are left out, and a
+/// terminal gets lines that it need not break.
 macro_rules! say {
     ($($arg:tt)*) => {{
         use std::io::Write as _;
         let text = format!($($arg)*);
-        let _ = writeln!(std::io::stderr(), "{}", mlv_core::text::without_error_numbers(&text));
+        let text = mlv_core::text::without_error_numbers(&text);
+        let _ = writeln!(std::io::stderr(), "{}", crate::wrapped::for_output(&text, std::io::stderr()));
     }};
 }
 
@@ -75,6 +77,7 @@ mod run_as;
 mod show;
 #[cfg(feature = "collect")]
 mod signals;
+mod wrapped;
 
 /// CLOCK_MONOTONIC, the clock of every event (mlv-proc's, without needing
 /// mlv-proc).
@@ -324,7 +327,7 @@ fn run_command(cli: Cli) -> Result<Ending> {
             let at = report.sections.len().min(3);
             report.sections.insert(at, ebpf_checks());
             report.sections.insert(at, agent_checks());
-            print!("{report}");
+            print!("{}", wrapped::for_output(&report.to_string(), std::io::stdout()));
             Ok(())
         }
         Command::Completions(asked) => completions::print(&asked),

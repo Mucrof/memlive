@@ -54,7 +54,7 @@ pub(super) fn open(path: &Path, named: &[PathBuf]) -> Result<()> {
     drop(stopping);
     // The screens saved with `S`.
     for line in ends.iter().flat_map(|e| &e.saved) {
-        eprintln!("{line}");
+        say!("{line}");
     }
     result
 }
