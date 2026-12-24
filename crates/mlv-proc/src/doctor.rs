@@ -47,12 +47,15 @@ pub fn kernel_version(release: &str) -> Option<(u32, u32)> {
     Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
 }
 
-/// Looks up `CONFIG_<name>` in the kernel's build configuration, which most
-/// distributions ship as `/boot/config-<release>`.
-fn kernel_config(release: &str, name: &str) -> Option<bool> {
-    let text = fs::read_to_string(format!("/boot/config-{release}")).ok()?;
-    let key = format!("CONFIG_{name}=");
-    Some(text.lines().any(|l| l.starts_with(&key) && !l.ends_with("=n")))
+/// Whether the kernel has uprobes. It then lists them among the sources of its
+/// events, also in a container.
+fn uprobes() -> Status {
+    let sources = Path::new("/sys/bus/event_source/devices");
+    match (sources.exists(), sources.join("uprobe").exists()) {
+        (false, _) => Status::Unknown,
+        (true, true) => Status::Yes,
+        (true, false) => Status::No,
+    }
 }
 
 fn glibc_version() -> Option<String> {
@@ -74,7 +77,6 @@ pub fn run(pid: Option<u32>) -> Report {
     let root = unsafe { libc::geteuid() } == 0;
     let yes_no = |b: bool| if b { Status::Yes } else { Status::No };
     let by_version = |v: Option<bool>| v.map_or(Status::Unknown, yes_no);
-    let by_config = |name: &str| kernel_config(&release, name).map_or(Status::Unknown, yes_no);
 
     report.sections.push((
         "System".into(),
@@ -90,37 +92,20 @@ pub fn run(pid: Option<u32>) -> Report {
     ));
 
     let ptrace_scope = read_trimmed("/proc/sys/kernel/yama/ptrace_scope");
-    let paranoid = read_trimmed("/proc/sys/kernel/perf_event_paranoid");
-    let unpriv_bpf = read_trimmed("/proc/sys/kernel/unprivileged_bpf_disabled");
     report.sections.push((
         "Security settings".into(),
-        vec![
-            check(
-                "kernel.yama.ptrace_scope",
-                Status::Info,
-                match ptrace_scope.as_deref() {
-                    Some("0") => "0: memlive can read the memory of all your processes".to_string(),
-                    Some("1") => "1: memlive can show the mappings of all your processes, but only read the memory \
-                                  of programs that it started (as root: of all)"
-                        .to_string(),
-                    Some(v) => format!("{v}: memlive needs root to read memory contents"),
-                    None => "not set: memlive can read the memory of all your processes".to_string(),
-                },
-            ),
-            check(
-                "perf_event_paranoid",
-                Status::Info,
-                format!("{}: eBPF tracing needs root, unless this is 1 or less", paranoid.as_deref().unwrap_or("?")),
-            ),
-            check(
-                "unprivileged_bpf_disabled",
-                Status::Info,
-                format!(
-                    "{}: BPF programs need root or CAP_BPF, unless this is 0",
-                    unpriv_bpf.as_deref().unwrap_or("?")
-                ),
-            ),
-        ],
+        vec![check(
+            "kernel.yama.ptrace_scope",
+            Status::Info,
+            match ptrace_scope.as_deref() {
+                Some("0") => "0: memlive can read the memory of all your processes".to_string(),
+                Some("1") => "1: memlive can show the mappings of all your processes, but only read the memory of \
+                              programs that it started (as root: of all)"
+                    .to_string(),
+                Some(v) => format!("{v}: memlive needs root to read memory contents"),
+                None => "not set: memlive can read the memory of all your processes".to_string(),
+            },
+        )],
     ));
 
     report.sections.push((
@@ -131,7 +116,7 @@ pub fn run(pid: Option<u32>) -> Report {
                 yes_no(Path::new("/sys/kernel/btf/vmlinux").exists()),
                 "type information for eBPF",
             ),
-            check("uprobes", by_config("UPROBES"), "to trace malloc in a running program"),
+            check("uprobes", uprobes(), "to trace malloc in a running program"),
             check(
                 "PAGEMAP_SCAN ioctl",
                 yes_no(crate::pagemap::scans_quickly()),

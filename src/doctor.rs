@@ -119,13 +119,19 @@ pub(super) fn ebpf_checks() -> (String, Vec<doctor::Check>) {
         },
     ));
     let lockdown = std::fs::read_to_string("/sys/kernel/security/lockdown").unwrap_or_default();
-    if let Some(mode) = lockdown.split_whitespace().find(|w| w.starts_with('[')) {
-        let ok = mode != "[confidentiality]";
-        checks.push(check(
-            "kernel lockdown",
-            if ok { Status::Yes } else { Status::No },
-            format!("{mode}: {}", if ok { "does not block tracing" } else { "blocks reading kernel memory from BPF" }),
-        ));
+    if let Some(mode) = lockdown.split_whitespace().find_map(|w| w.strip_prefix('[')?.strip_suffix(']')) {
+        let (status, what) = match mode {
+            "none" => (Status::Yes, "the kernel does not limit tracing"),
+            // The programs that put a return address back may not write it then
+            // (`exception_raised`).
+            "integrity" => (
+                Status::Info,
+                "tracing works. But if memlive has uprobes on a C++ program that uses jemalloc, tcmalloc or \
+                 mimalloc, the program ends when its operator new throws an exception",
+            ),
+            _ => (Status::No, "the kernel does not allow tracing, so memlive reads /proc instead"),
+        };
+        checks.push(check("kernel lockdown", status, format!("{mode}: {what}")));
     }
     if !built {
         return ("eBPF tracing".into(), checks);
