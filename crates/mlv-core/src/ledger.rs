@@ -588,6 +588,11 @@ pub const UNTRACED: &str = "allocations are not traced";
 /// saw: they came and went between two of its looks at /proc.
 pub const UNSEEN_CHILDREN: &str = "the program started other processes, which ended before memlive saw them";
 
+/// The same where the kernel lists no child processes at all: it was built without
+/// CONFIG_PROC_CHILDREN.
+pub const UNLISTED_CHILDREN: &str =
+    "the program started other processes. memlive cannot say which, because this kernel does not list them";
+
 /// Part of the poller's message that a program ended with another name than
 /// the poller last saw: executing a program gives the process its name.
 pub const UNSEEN_EXEC: &str = "it had probably executed another program";

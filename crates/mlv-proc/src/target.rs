@@ -366,6 +366,12 @@ pub fn read_thread_children(pid: u32, tid: u32) -> Option<Vec<u32>> {
     Some(parse_pids(&text))
 }
 
+/// Whether this kernel lists the child processes of threads (see
+/// [`read_thread_children`]).
+pub fn lists_children() -> bool {
+    std::path::Path::new("/proc/thread-self/children").exists()
+}
+
 fn parse_pids(text: &[u8]) -> Vec<u32> {
     text.split(|b| b.is_ascii_whitespace()).filter_map(|w| std::str::from_utf8(w).ok()?.parse().ok()).collect()
 }

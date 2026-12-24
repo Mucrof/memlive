@@ -23,7 +23,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use mlv_core::leaks::ExitScan;
-use mlv_core::ledger::{UNSEEN_CHILDREN, UNSEEN_EXEC};
+use mlv_core::ledger::{UNLISTED_CHILDREN, UNSEEN_CHILDREN, UNSEEN_EXEC};
 use mlv_core::{
     Body, Collector, Counters, Event, ExitInfo, Layer, Layers, Message, PendingCall, Source, Vma, VmaSnapshot, VmaUsage,
 };
@@ -862,7 +862,8 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
     {
         let mut events = st.unseen_at_the_end(pid, &end.name, ts, cfg);
         if cfg.unseen_children && end.had_children && !st.any_child {
-            events.push(Event::warning(ts, Collector::Poller, UNSEEN_CHILDREN));
+            let text = if target::lists_children() { UNSEEN_CHILDREN } else { UNLISTED_CHILDREN };
+            events.push(Event::warning(ts, Collector::Poller, text));
         }
         events.extend(end_events(end.exit, end.warning));
         return Tick::Exited(events);

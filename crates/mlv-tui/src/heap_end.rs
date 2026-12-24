@@ -17,7 +17,7 @@ use std::sync::Arc;
 use mlv_core::event::signal_name;
 use mlv_core::heap::{Omitted, StackId, Tally};
 use mlv_core::leaks::{ExitScan, Held, Leaks, Lost, LostFrom, Outcome};
-use mlv_core::ledger::{STORED_POINTERS, UNSEEN_CHILDREN, UNSEEN_EXEC};
+use mlv_core::ledger::{STORED_POINTERS, UNLISTED_CHILDREN, UNSEEN_CHILDREN, UNSEEN_EXEC};
 use mlv_core::text::printable;
 use mlv_core::units::{about_size, counted, format_size};
 use mlv_core::{Collector, Gap, Layer, Model};
@@ -333,13 +333,14 @@ impl HeapEnd {
         let children = model.children();
         self.started_others = children.count() > 0;
         if children.count() == 0 {
-            if model.ledger().warned(Collector::Poller, UNSEEN_CHILDREN).is_some() {
-                self.started_others = true;
-                self.lines.push(
-                    "not counted: the heaps of other processes that it started, which ended before memlive saw them"
-                        .into(),
-                );
-            }
+            let said = |text| model.ledger().warned(Collector::Poller, text).is_some();
+            let why = match (said(UNSEEN_CHILDREN), said(UNLISTED_CHILDREN)) {
+                (true, _) => ", which ended before memlive saw them",
+                (_, true) => "",
+                _ => return,
+            };
+            self.started_others = true;
+            self.lines.push(format!("not counted: the heaps of other processes that it started{why}"));
             return;
         }
         // A child seen before it executed its program has the name of this
@@ -865,11 +866,13 @@ peak: 76.2 KiB live at +3.700s; 13 allocations, 0 frees";
             told(many.collect()),
             "not counted: the heaps of 6 processes that it started (cc1, as, ld, and others)"
         );
-        let unseen = Body::Warning { from: Collector::Poller, text: UNSEEN_CHILDREN.into() };
+        let said = |text: &str| Body::Warning { from: Collector::Poller, text: text.into() };
         assert_eq!(
-            told(vec![unseen]),
+            told(vec![said(UNSEEN_CHILDREN)]),
             "not counted: the heaps of other processes that it started, which ended before memlive saw them"
         );
+        let unlisted = told(vec![said(UNLISTED_CHILDREN)]);
+        assert_eq!(unlisted, "not counted: the heaps of other processes that it started");
     }
 
     /// A program that executed another right before its end did not end with
