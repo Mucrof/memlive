@@ -1,7 +1,7 @@
 //! C++ and Rust names made readable, as `c++filt` writes them.
 //!
 //! [`demangle`] reads C++'s names with `cpp_demangle`, as blazesym does, whose
-//! own demangling memlive leaves off. Three things in the answers are mended
+//! own demangling memlive leaves off. Four things in the answers are mended
 //! here:
 //!
 //! - It reads what is no mangled name too, as a type: a C function `f` is a
@@ -17,6 +17,8 @@
 //!   comes before its signature, and is read without it ([`name_alone`]).
 //! - It writes an empty parameter pack as nothing between its commas
 //!   (`std::make_unique<Node, >`), which [`without_empty_packs`] closes up.
+//! - It writes the table of a class's virtual functions as `{vtable(Shape)}`,
+//!   and all others as `vtable for Shape`.
 
 use std::borrow::Cow;
 
@@ -29,7 +31,13 @@ pub fn demangle(raw: &str) -> String {
         return format!("{d:#}");
     }
     let whole = if is_cpp(raw) { Symbol::new(raw).ok().and_then(|s| s.demangle().ok()) } else { None };
-    readable(whole.as_deref().unwrap_or(raw)).into_owned()
+    let name = readable(whole.as_deref().unwrap_or(raw));
+    for (theirs, usual) in [("{vtable(", "vtable for "), ("{vtt(", "VTT for ")] {
+        if let Some(class) = name.strip_prefix(theirs).and_then(|rest| rest.strip_suffix(")}")) {
+            return format!("{usual}{class}");
+        }
+    }
+    name.into_owned()
 }
 
 /// What compilers add to the name of a function that stays the same: for the
@@ -154,6 +162,8 @@ mod tests {
     fn names_are_demangled() {
         assert_eq!(demangle("_Z9make_nodei"), "make_node(int)");
         assert_eq!(demangle("_ZN5Cache4growEv"), "Cache::grow()");
+        assert_eq!(demangle("_ZTVN4shop5ShapeE"), "vtable for shop::Shape");
+        assert_eq!(demangle("_ZTT5Shape"), "VTT for Shape");
         assert_eq!(demangle("malloc"), "malloc");
         assert_eq!(demangle("_ZN4core3fmt5write17h0123456789abcdefE"), "core::fmt::write");
     }
