@@ -168,6 +168,14 @@ fn pieces(app: &App) -> Vec<Piece> {
              live blocks. Magenta is bloat: memory that was freed but is still in RAM. Red is always the cursor.",
         )
         .words("grey pink purple"),
+        text("Three figures say how much memory the program uses. Other programs, such as top, show them too:")
+            .words("header line at the top size"),
+        channel("RSS", "The memory that the program has in RAM now, with all the memory that it shares with others.")
+            .words("resident set size usage used"),
+        channel("PSS", "The same, but of the memory that it shares with other programs only its own share.")
+            .words("proportional set size"),
+        channel("VSZ", "All its mapped memory, in RAM or not. Most programs never use a large part of it.")
+            .words("virtual size vsize"),
         text(
             "The hex view only reads pages that are in RAM, because reading any other page would load it into RAM. \
              memlive never records the contents of memory, unless you press X.",

@@ -41,7 +41,7 @@ styles, 256 colors:
 02| 1 Map │ 2 Mappings │ 3 Sites │ 4 Threads │ 5 Events │ 6 Heap │ 7 Help
   24  7a69×64 abf8×6 7a69×180
   256 7a69×64 abf8×6 7a69×180
-03|┌ help · This session · lines 1–58 of 487 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+03|┌ help · This session · lines 1–58 of 495 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
   24  50a4×250
   256 50a4×250
 04|│This session                                                                                                                                                                                                                                            │
@@ -179,45 +179,45 @@ styles, 256 colors:
 48|│                                                                                                                                                                                                                                                        │
   24  50a4×1 d245×248 50a4×1
   256 50a4×1 d245×248 50a4×1
-49|│  The hex view only reads pages that are in RAM, because reading any other page would load it into RAM. memlive never                                                                                                                                   │
+49|│  Three figures say how much memory the program uses. Other programs, such as top, show them too:                                                                                                                                                       │
   24  50a4×1 4149×2 d245×246 50a4×1
   256 50a4×1 4149×2 d245×246 50a4×1
-50|│  records the contents of memory, unless you press X.                                                                                                                                                                                                   │
+50|│                                                                                                                                                                                                                                                        │
   24  50a4×1 d245×248 50a4×1
   256 50a4×1 d245×248 50a4×1
-51|│                                                                                                                                                                                                                                                        │
-  24  50a4×1 d245×248 50a4×1
-  256 50a4×1 d245×248 50a4×1
+51|│    RSS    The memory that the program has in RAM now, with all the memory that it shares with others.                                                                                                                                                  │
+  24  50a4×1 4149×11 d245×237 50a4×1
+  256 50a4×1 4149×11 d245×237 50a4×1
 52|│                                                                                                                                                                                                                                                        │
   24  50a4×1 d245×248 50a4×1
   256 50a4×1 d245×248 50a4×1
-53|│Map                                                                                                                                                                                                                                                     │
-  24  50a4×1 3e3c×3 d245×245 50a4×1
-  256 50a4×1 3e3c×3 d245×245 50a4×1
+53|│    PSS    The same, but of the memory that it shares with other programs only its own share.                                                                                                                                                           │
+  24  50a4×1 4149×11 d245×237 50a4×1
+  256 50a4×1 4149×11 d245×237 50a4×1
 54|│                                                                                                                                                                                                                                                        │
   24  50a4×1 d245×248 50a4×1
   256 50a4×1 d245×248 50a4×1
-55|│  h j k l / arrows      Move the cursor by one cell or row.                                                                                                                                                                                             │
-  24  50a4×1 4149×24 d245×224 50a4×1
-  256 50a4×1 4149×24 d245×224 50a4×1
+55|│    VSZ    All its mapped memory, in RAM or not. Most programs never use a large part of it.                                                                                                                                                            │
+  24  50a4×1 4149×11 d245×237 50a4×1
+  256 50a4×1 4149×11 d245×237 50a4×1
 56|│                                                                                                                                                                                                                                                        │
   24  50a4×1 d245×248 50a4×1
   256 50a4×1 d245×248 50a4×1
-57|│  Shift+arrows, H J K L Move by 8 cells or rows.                                                                                                                                                                                                        │
-  24  50a4×1 4149×24 d245×224 50a4×1
-  256 50a4×1 4149×24 d245×224 50a4×1
-58|│                                                                                                                                                                                                                                                        │
+57|│  The hex view only reads pages that are in RAM, because reading any other page would load it into RAM. memlive never                                                                                                                                   │
+  24  50a4×1 4149×2 d245×246 50a4×1
+  256 50a4×1 4149×2 d245×246 50a4×1
+58|│  records the contents of memory, unless you press X.                                                                                                                                                                                                   │
   24  50a4×1 d245×248 50a4×1
   256 50a4×1 d245×248 50a4×1
-59|│  PgUp PgDn Home End    Move by a page, or to the first or last row.                                                                                                                                                                                    │
-  24  50a4×1 4149×24 d245×224 50a4×1
-  256 50a4×1 4149×24 d245×224 50a4×1
+59|│                                                                                                                                                                                                                                                        │
+  24  50a4×1 d245×248 50a4×1
+  256 50a4×1 d245×248 50a4×1
 60|│                                                                                                                                                                                                                                                        │
   24  50a4×1 d245×248 50a4×1
   256 50a4×1 d245×248 50a4×1
-61|│  +  Enter              Zoom in ×4 at the cursor. On the way, zooming stops at 2 MiB per cell (a huge page), at 4 KiB                                                                                                                                   │
-  24  50a4×1 4149×24 d245×224 50a4×1
-  256 50a4×1 4149×24 d245×224 50a4×1
+61|│Map                                                                                                                                                                                                                                                     │
+  24  50a4×1 3e3c×3 d245×245 50a4×1
+  256 50a4×1 3e3c×3 d245×245 50a4×1
 62|└────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
   24  50a4×250
   256 50a4×250
