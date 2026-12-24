@@ -63,7 +63,7 @@ impl Offer {
             false => st.frames.iter().map(|pc| format!("{pc:#x}")).collect(),
         };
         if st.cut {
-            rows.push(format!("… (cut at {} frames)", st.frames.len()));
+            rows.push(format!("… (cut at {})", mlv_core::units::counted(st.frames.len() as u64, "frame")));
         }
         Some(Offer::new('s', "call stack", path_text(&rows)))
     }

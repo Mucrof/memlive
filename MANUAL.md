@@ -1280,7 +1280,7 @@ only sees its name, and says that the program has probably executed another one.
 
 | | Without root | As root (sudo) |
 |---|---|---|
-| Mappings and threads | with `run`: the program's own calls, with call stacks, recorded by the agent; everything else is read from `/proc` 10 times a second | every change, exactly, with its call stack (eBPF, about 1 µs per call) |
+| Mappings and threads | with `run`: the program's own calls, with call stacks, recorded by the agent; everything else is read from `/proc` 10 times a second | every change, exactly, with its call stack (eBPF, 2 to 4 µs per call) |
 | Which pages are in RAM, and copy-on-write | yes (pagemap) | yes, and how many mappings share each page |
 | Allocations | with `run`: the agent (0.2 to 0.3 µs per call, with the call stack) | also with `attach`: the agent, loaded into the program, or eBPF uprobes (about 6 µs per call) if the agent doesn't work |
 | Heap walk, pointer scans | programs that memlive started (all your processes if `ptrace_scope` is 0) | any process |
@@ -1389,14 +1389,17 @@ builds. This costs about 0.1 to 0.25 µs per call. With `--unwind fp` (for `run`
 `serve`), memlive only uses frame pointers. That is a little cheaper, but only exact if every
 function on the stack has one.
 
-**With uprobes**, stacks are read from frame pointers. If some functions of the program have
-none, memlive copies a part of the stack at each call and finds the callers of these functions
-in that copy. It leaves out the callers that the copy does not reach.
+**As root**, memlive gets a copy of a part of the stack with each call that it traces in the kernel,
+and finds the callers in it, whether the functions have frame pointers or not. The copy has 8 KiB
+for a call that changes the mappings, and 256 bytes for an allocation that uprobes trace. Beyond
+the copy, memlive only finds the callers of functions that have frame pointers. It leaves out the
+callers that it does not find.
 
 **How deep.** memlive keeps the innermost 16 frames of each stack (8 for the live blocks with
 `--alloc state`). Deeper stacks are cut there and marked: the inspector says "cut at 16", a
 call path in the Sites tab starts with "(cut)", and a pprof export ends with a frame named
-"[cut at 16 frames]". For most C and Rust programs, this only loses callers that all stacks have
+"[cut at 16 frames]". A stack whose next caller memlive did not find is marked in the same way,
+with fewer frames. For most C and Rust programs, this only loses callers that all stacks have
 in common, such as `main`. For interpreters and compilers, which use recursion, it can hide
 differences between stacks. In a Python program, about half of all paths go deeper than 16
 frames. Use `--frames N` to keep up to 64 frames with the agent. Each frame costs about 12 ns

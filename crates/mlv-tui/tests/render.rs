@@ -974,8 +974,9 @@ fn the_inspector_says_where_older_blocks_can_be() {
     assert!(lines.iter().all(|line| screen.contains(line)) && !screen.contains(" 0B free"), "{screen}");
 }
 
-/// A block whose stack went deeper than the frames kept: the inspector ends
-/// its stack with the cut, after the frames it shows.
+/// A block whose stack went deeper than the frames kept, and a mapping of whose
+/// callers only one was found: the inspector ends each stack with the cut, after the
+/// frames it shows.
 #[test]
 fn the_inspector_says_that_a_stack_was_cut() {
     let mut app = sample_app();
@@ -1002,6 +1003,32 @@ fn the_inspector_says_that_a_stack_was_cut() {
     app.handle_key(ratatui::crossterm::event::KeyEvent::from(ratatui::crossterm::event::KeyCode::Char('l')));
     let screen = render(&mut app, 160, 30);
     assert!(screen.contains("(cut) ← eval_frame_2 ← eval_frame_3"), "{screen}");
+
+    app.ingest(Message::Events(vec![
+        agent(Body::Stack { id: 4, frames: vec![0x5555_5556_7000], cut: true }),
+        agent(Body::StackNames { id: 4, names: vec!["mapper".into()] }),
+        agent(Body::Map { vma: Box::new(a_region()), stack: 4 }),
+    ]));
+    app.tab = Tab::Map;
+    app.jump_to(a_region().start);
+    let screen = render(&mut app, 160, 50);
+    assert!(screen.contains("… the stack is cut at 1 frame "), "{screen}");
+    assert_eq!(screen.matches("cut at").count(), 1, "said once: {screen}");
+}
+
+/// 1 MiB of anonymous memory where the sample process has nothing.
+fn a_region() -> Vma {
+    let perms = Perms::parse("rw-p").unwrap();
+    Vma {
+        start: 0x7f00_2000_0000,
+        end: 0x7f00_2010_0000,
+        perms,
+        offset: 0,
+        dev: (0, 0),
+        inode: 0,
+        name: None,
+        kind: classify(perms, 0, None),
+    }
 }
 
 /// The sample process with the cursor on a page that holds one block, whose
@@ -1047,25 +1074,14 @@ fn a_stack_longer_than_the_inspector_says_how_many_callers_follow() {
 
     // The code that made a mapping, shown where the cell holds no block.
     let agent = |body| Event { ts_ns: 2, tid: 4242, src: Source::Agent, body };
-    let perms = Perms::parse("rw-p").unwrap();
-    let region = Vma {
-        start: 0x7f00_2000_0000,
-        end: 0x7f00_2010_0000,
-        perms,
-        offset: 0,
-        dev: (0, 0),
-        inode: 0,
-        name: None,
-        kind: classify(perms, 0, None),
-    };
     let frames: Vec<u64> = (0..16).map(|i| 0x5555_5556_7000 + 0x10 * i).collect();
     let names: Vec<mlv_core::FrameName> = (0..16).map(|i| format!("mapper_{i}").into()).collect();
     app.ingest(Message::Events(vec![
         agent(Body::Stack { id: 4, frames, cut: false }),
         agent(Body::StackNames { id: 4, names }),
-        agent(Body::Map { vma: Box::new(region), stack: 4 }),
+        agent(Body::Map { vma: Box::new(a_region()), stack: 4 }),
     ]));
-    app.jump_to(0x7f00_2000_0000);
+    app.jump_to(a_region().start);
     check(&render(&mut app, 160, 38), 8, &|i| format!("mapper_{i} "));
 }
 

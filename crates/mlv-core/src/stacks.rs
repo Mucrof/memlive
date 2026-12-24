@@ -294,8 +294,8 @@ pub struct Stack {
     /// [`SiteRule`]: the place of its function among the functions of the
     /// frames' sources, innermost first (see [`StackRef::lines`]).
     pub site_line: Option<usize>,
-    /// The stack went deeper than the frames kept: its outer callers are
-    /// missing.
+    /// Its outer callers are missing: the stack went deeper than the frames
+    /// kept, or they were not found.
     pub cut: bool,
 }
 

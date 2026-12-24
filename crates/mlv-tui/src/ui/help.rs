@@ -323,8 +323,8 @@ fn pieces(app: &App) -> Vec<Piece> {
         key(
             "i  I",
             "Go to the next or previous block in the cell under the cursor. The inspector shows the call stack that \
-             allocated it, with the innermost function first. \"cut at N\" means that the stack is deeper than the N \
-             frames that memlive keeps: 16 by default, up to 64 with --frames.",
+             allocated it, with the innermost function first. \"cut at N\" means that there are more callers than \
+             these N. memlive keeps 16 by default, up to 64 with --frames, and fewer where it cannot find the next one.",
         )
         .on(MAP)
         .words("allocation malloc who allocated backtrace trace"),

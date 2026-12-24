@@ -296,7 +296,8 @@ fn profile(
                 loc_ids.push(loc);
             }
             if st.cut {
-                loc_ids.push(ids.said(format!("[cut at {} frames]", st.frames.len())));
+                let frames = mlv_core::units::counted(st.frames.len() as u64, "frame");
+                loc_ids.push(ids.said(format!("[cut at {frames}]")));
             }
         } else {
             loc_ids.push(ids.said(stackless(*id).map_or_else(|| format!("(stack #{id})"), String::from)));

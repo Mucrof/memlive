@@ -639,15 +639,15 @@ fn stack_rows(st: &mlv_core::stacks::StackRef<'_>) -> Vec<String> {
 /// What follows the first `shown` rows of a stack: how many more callers it
 /// has (a row for each function, inlined ones too, once named), and whether
 /// it was cut, its outer callers missing (it went deeper than the frames
-/// kept).
+/// kept, or they were not found).
 fn stack_end(st: &mlv_core::stacks::Stack, rows: usize, shown: usize) -> Option<String> {
     let more = rows.saturating_sub(shown);
     let n = st.frames.len();
     match (more, st.cut) {
         (0, false) => None,
-        (0, true) => Some(format!("  … the stack is cut at {n} frames")),
+        (0, true) => Some(format!("  … the stack is cut at {}", counted(n as u64, "frame"))),
         (more, false) => Some(format!("  … {more} more callers")),
-        (more, true) => Some(format!("  … {more} more callers, cut at {n} frames")),
+        (more, true) => Some(format!("  … {more} more callers, cut at {}", counted(n as u64, "frame"))),
     }
 }
 
@@ -673,9 +673,6 @@ fn origin_lines(app: &App, start: u64, end: u64, most: usize, width: usize, room
         ),
     ];
     let Some(st) = view.heap().stack(o.stack).filter(|st| most > 0 && !st.frames.is_empty()) else { return lines };
-    if st.cut {
-        lines.push(kv("", format!("call stack cut at {} frames", st.frames.len())));
-    }
     // The call site's row: the place of its function among the stack's.
     let site = view.call_site(o.stack).and_then(|site| st.lines().position(|l| l == site));
     let rows = stack_rows(&st);
