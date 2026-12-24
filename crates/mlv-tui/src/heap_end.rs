@@ -244,6 +244,18 @@ impl HeapEnd {
         Some(end)
     }
 
+    /// memlive itself ended the program, with `signal`, because it closed. "Killed by
+    /// SIGTERM" would leave open who did that.
+    pub fn by_memlive(&mut self, signal: i32) {
+        self.ended = "memlive ended when it closed".to_string();
+        let why = signalled(signal);
+        for line in &mut self.lines {
+            if let Some(rest) = line.strip_suffix(why.as_str()) {
+                *line = format!("{rest}memlive ended the program before it could exit by itself");
+            }
+        }
+    }
+
     /// Names the sites that were still growing at the end by `timeline`, the program's.
     /// A leak scan does not count their memory as leaked while something points to it,
     /// such as a list that nobody ever empties.
@@ -537,6 +549,11 @@ pub(crate) fn unknown_from_before(model: &Model) -> Option<String> {
     }
 }
 
+/// Why there is no leak scan of a program that `signal` ended.
+fn signalled(signal: i32) -> String {
+    format!("{} ended it", signal_name(signal))
+}
+
 /// What the leak scan at the program's exit found, or why there is none, as
 /// words that follow "no leak scan: ".
 fn leaks<'a>(model: &Model, scan: Option<&'a ExitScan>) -> Result<&'a Leaks, String> {
@@ -553,7 +570,7 @@ fn leaks<'a>(model: &Model, scan: Option<&'a ExitScan>) -> Result<&'a Leaks, Str
     Err(match model.exited() {
         None => "it was still running".into(),
         Some(e) => match (e.signal, e.code) {
-            (Some(sig), _) => format!("{} ended it", signal_name(sig)),
+            (Some(sig), _) => signalled(sig),
             (None, Some(_)) if model.ledger().warned(Collector::Poller, UNSEEN_EXEC).is_some() => {
                 "it ended with _exit or quick_exit, which skip the exit handlers, or it executed another program".into()
             }

@@ -476,8 +476,11 @@ impl App {
             *speed = (*speed * factor).clamp(0.125, 64.0);
             let text = format!("playback speed ×{speed}");
             self.set_status(text);
-        } else {
+        } else if self.is_live() || self.player.is_none() {
             self.set_status("pause first (space): the speed only applies when you play the past");
+        } else {
+            // Space would say that nothing comes after the end.
+            self.set_status("go back first (<: 1 s, ^: to the start): the speed only applies when you play the past");
         }
     }
 

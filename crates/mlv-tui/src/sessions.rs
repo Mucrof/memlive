@@ -156,6 +156,8 @@ pub struct Processes {
     /// the list, if it started one: it ends with the session (see
     /// [`Processes::end_program`]).
     pub signal_program: Option<Box<dyn Fn(i32)>>,
+    /// The signals that memlive has sent it.
+    signalled: Vec<i32>,
     /// Leads through the session, in rows of its own under it.
     pub tour: Option<Tour>,
     /// The processes share one clock (see the module's documentation).
@@ -224,6 +226,7 @@ impl Processes {
             keep_ended: KEEP_ENDED,
             made_room: Vec::new(),
             signal_program: None,
+            signalled: Vec::new(),
             tour: None,
             shared_clock: true,
             relayed: false,
@@ -504,6 +507,7 @@ impl Processes {
                 return;
             }
             signal(sig);
+            self.signalled.push(sig);
             let until = Instant::now() + time;
             while !self.program_ended() && Instant::now() < until {
                 if !self.ingest(until) {
@@ -528,8 +532,15 @@ impl Processes {
         for p in &mut self.list {
             p.app.finish_saving(&p.rx);
         }
-        let shown = self.list.iter().map(|p| p.app.end());
-        shown.chain(std::mem::take(&mut self.made_room)).collect()
+        let mut ends: Vec<SessionEnd> = self.list.iter().map(|p| p.app.end()).collect();
+        let killed_by = self.list[0].app.live().exited().and_then(|exit| exit.signal);
+        if let Some(signal) = killed_by.filter(|signal| self.signalled.contains(signal))
+            && let Some(heap) = ends[0].heap.as_mut()
+        {
+            heap.by_memlive(signal);
+        }
+        ends.append(&mut self.made_room);
+        ends
     }
 
     /// The interface is done: each session whose recording is kept and goes

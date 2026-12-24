@@ -172,8 +172,8 @@ fn quitting_ends_the_program_and_reports_it() {
             expect_leaks(&printed);
             continue;
         }
-        let end =
-            "which was killed by SIGTERM (15):\n  3.0 KiB in 4 blocks still live; no leak scan: SIGTERM ended it\n";
+        let end = "which memlive ended when it closed:\n  3.0 KiB in 4 blocks still live; no leak scan: memlive ended the \
+                   program before it could exit by itself\n";
         assert!(printed.contains(end), "{printed}");
     }
 }
