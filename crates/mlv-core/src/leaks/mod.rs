@@ -491,7 +491,7 @@ impl Outside {
     fn of(blocks: &Blocks, heap: &KnownHeap) -> Outside {
         let Blocks { image, glibcs, .. } = *blocks;
         let threads = Threads::of(image);
-        let mallocs = || [roots::arenas(image), heap.mallocs.clone()].concat();
+        let mallocs = || [roots::arenas(image, blocks.ranges), heap.mallocs.clone()].concat();
         let arenas = if glibcs { roots::joined(mallocs()) } else { Vec::new() };
         let mut not_its = threads.unused.clone();
         if !glibcs {
@@ -914,6 +914,22 @@ pub(crate) mod tests {
         let known = KnownHeap::walked(&walk);
         let r = reach(&p.image(), Elsewhere::default(), &known, |_| DataNames::default());
         assert_eq!((r.unreachable, r.blocks), (vec![(lost, lost + 0x68)], 2));
+    }
+
+    /// Without a walk, the first block tells it. The chunk before that is malloc's too
+    /// if it is free.
+    #[test]
+    fn the_first_block_tells_where_mallocs_memory_begins() {
+        let mut p = Program::new(true);
+        p.top += 0x500;
+        let before = p.chunk(100);
+        let [kept, lost, freed] = [1, 2, 3].map(|stack| p.malloc(100, stack));
+        p.free(freed);
+        p.write(BRK + 0x40, kept);
+        [kept - 16, kept - 8].iter().for_each(|&at| p.write(at, 0x70));
+        [before, freed].iter().for_each(|&block| p.write(block + 32, lost));
+        assert_eq!(p.leaked(), [(2, 100, 1)]);
+        assert_eq!(p.reach(&[]).unreachable, [(lost, lost + 100)]);
     }
 
     /// A scan that the user asks for goes by the same words. Those in a mapping

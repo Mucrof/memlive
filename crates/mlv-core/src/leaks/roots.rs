@@ -60,15 +60,17 @@ pub(super) fn usable_end(field: u64, start: u64, end: u64) -> Option<u64> {
 /// one by one from the start of the brk heap for as long as they make sense,
 /// since a program can grow that heap for itself too; and the heaps of the
 /// threads' arenas, told by the record each starts with.
-pub(super) fn arenas(image: &MemoryImage) -> Vec<(u64, u64)> {
+///
+/// In a program linked statically, the brk heap starts with the storage of the
+/// main thread. The chunks are then followed from the first of the program's
+/// `blocks` there.
+pub(super) fn arenas(image: &MemoryImage, blocks: &[(u64, u64)]) -> Vec<(u64, u64)> {
     let mut out = Vec::new();
     for a in &image.areas {
         match a.kind {
             AreaKind::Brk => {
-                let end = chunks_end(image, a.start, a.end);
-                if end > a.start {
-                    out.push((a.start, end));
-                }
+                let from = |start| Some((start, chunks_end(image, start, a.end))).filter(|r| r.1 > r.0);
+                out.extend(from(a.start).or_else(|| from(first_chunk(image, blocks, a)?)));
             }
             AreaKind::Anonymous => {
                 let mut at = a.start.next_multiple_of(ARENA_SIZE);
@@ -83,6 +85,16 @@ pub(super) fn arenas(image: &MemoryImage) -> Vec<(u64, u64)> {
         }
     }
     out
+}
+
+/// Where the chunk of the first of `blocks` in the brk heap `a` starts, or the free
+/// one right before it.
+fn first_chunk(image: &MemoryImage, blocks: &[(u64, u64)], a: &Area) -> Option<u64> {
+    let first = blocks.get(blocks.partition_point(|b| b.0 < a.start + CHUNK_HEADER))?.0;
+    let at = Some(first - CHUNK_HEADER).filter(|&at| at < a.end)?;
+    // Only after a free chunk does a chunk start with the size of the one before it.
+    let free = if image.word(at + 8) & 1 == 0 { image.word(at) } else { 0 };
+    at.checked_sub(free).filter(|&start| start >= a.start)
 }
 
 /// Where the chunks of the main arena that start at `start` end, at most at

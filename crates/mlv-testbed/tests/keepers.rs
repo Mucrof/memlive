@@ -64,12 +64,17 @@ impl Program {
     /// What a leak scan finds, by the blocks that a walk of the heap lists.
     fn scan(&self) -> Arc<Keepers> {
         let pid = self.child.id();
-        let (_, walk) = walk_process(pid, WalkBound::Budget, monotonic_ns).expect("walking the heap");
-        let live = walk.chunks.iter().filter(|c| !c.state.is_free() && c.state != ChunkState::Top);
-        let blocks: Vec<(u64, u64)> = live.map(|c| (c.block(), c.block() + c.usable())).collect();
         let scanner = ProcessPointers::new(pid).with_names(Arc::new(ElfSymbols::of_process(pid)));
-        scanner.reachability(&KnownHeap::from(blocks), None).expect("leak scan").keepers
+        scanner.reachability(&every_block_of(pid), None).expect("leak scan").keepers
     }
+}
+
+/// The blocks of the program `pid` as its calls of malloc tell of them: every one, and
+/// not where malloc has its memory.
+fn every_block_of(pid: u32) -> KnownHeap {
+    let (_, walk) = walk_process(pid, WalkBound::Budget, monotonic_ns).expect("walking the heap");
+    let live = walk.chunks.iter().filter(|c| !c.state.is_free() && c.state != ChunkState::Top);
+    KnownHeap::from(live.map(|c| (c.block(), c.block() + c.usable())).collect::<Vec<_>>())
 }
 
 /// A keeper as the program calls it.
@@ -231,9 +236,10 @@ impl Rebuilds {
 
 /// Where nobody sees the program's calls of malloc, what is known of its blocks can be
 /// old: some are freed, and new ones lead to others. So it can where a list of them
-/// comes now and then. The scan walks the heap itself. It names the blocks that the
-/// program lost, and no other. All others hang on the list, and only on that, but for
-/// `by_chance`: a number can look like a block's address.
+/// comes now and then. The scan walks the heap itself. With that walk or with every call
+/// known, it names the blocks that the program lost, and no other. All others hang on
+/// the list, and only on that, but for `by_chance`: a number can look like a block's
+/// address.
 fn names_what_was_lost(path: &str, by_chance: u64) {
     let mut program = Rebuilds::start(path);
     let pid = program.child.id();
@@ -241,14 +247,18 @@ fn names_what_was_lost(path: &str, by_chance: u64) {
     let (ts, walk) = walk_process(pid, WalkBound::Budget, monotonic_ns).expect("walking the heap");
     model.apply(Event::new(ts, Source::Walker, Body::HeapWalk(Arc::new(walk))));
     program.rebuild();
-    for late in [false, true] {
-        let names = Arc::new(ElfSymbols::of_process(pid));
-        let scanner = ProcessPointers::new(pid).with_names(names).with_late_blocks(late);
+    let old = |traced| {
         let mut known = KnownHeap::of(model.heap());
-        known.traced = late;
+        known.traced = traced;
+        known
+    };
+    let cases = [("not traced", old(false)), ("told late", old(true)), ("traced", every_block_of(pid))];
+    for (case, known) in cases {
+        let names = Arc::new(ElfSymbols::of_process(pid));
+        let scanner = ProcessPointers::new(pid).with_names(names).with_late_blocks(case == "told late");
         let r = scanner.reachability(&known, None).expect("leak scan");
         let leaked: BTreeSet<u64> = r.unreachable.iter().map(|b| b.0).collect();
-        assert_eq!(leaked, program.lost, "late: {late}");
+        assert_eq!(leaked, program.lost, "{case}");
         let (all, only) = figures(&r.keepers, "list");
         assert!(all == program.kept && only.blocks + by_chance >= all.blocks, "{:#?}", r.keepers.kept);
     }
