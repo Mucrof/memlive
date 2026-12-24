@@ -556,7 +556,7 @@ pub fn error_summary(e: &HeapError) -> String {
 /// with its file and line where known.
 pub fn stack_line(heap: &Heap, stack: StackId, n: usize) -> String {
     match heap.stack(stack) {
-        None => "(no call stack)".to_string(),
+        None => stackless(stack).unwrap_or("(no call stack)").to_string(),
         Some(st) if !st.is_named() => {
             st.frames.iter().take(n).map(|f| format!("{f:#x}")).collect::<Vec<_>>().join(" ← ")
         }

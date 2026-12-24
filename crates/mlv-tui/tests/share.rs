@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use mlv_core::contents::Capture;
 use mlv_core::leaks::ExitScan;
-use mlv_core::walk::HeapWalk;
+use mlv_core::walk::{Chunk, ChunkState, HeapWalk};
 use mlv_core::{
     Body, Collector, Counters, Event, ExitInfo, FrameName, Layers, Loss, Model, Perms, Source, SourceLine, Vma, VmaKind,
 };
@@ -285,6 +285,32 @@ fn a_report_says_what_the_replay_shows() {
     let growing = &html[html.find("Sites that keep growing").expect("the list")..];
     assert!(growing.contains("<code>grows demo</code>") && growing.contains("<td>not known yet</td>"), "{growing}");
     assert!(growing.contains("To say how fast a site grows, memlive needs a minute of data."), "{growing}");
+}
+
+/// Of a wrong free, a report says who allocated the block that it is in, unless nobody
+/// saw that: glibc allocates the cache of a thread, which a heap walk finds, by itself.
+#[test]
+fn a_report_names_no_allocation_that_nobody_saw() {
+    let dir = Dir::new("walked");
+    let agent = |t, body| Event { tid: 7, ..Event::new(t * S, Source::Agent, body) };
+    let chunk = Chunk { addr: ARENA, size: 0x290, state: ChunkState::TcacheStruct { tid: 7 } };
+    let walk = HeapWalk { regions: vec![(ARENA, ARENA + 0x290)], chunks: vec![chunk], ..HeapWalk::default() };
+    let free = |addr| Body::Free { addr, size: None, stack: 3 };
+    let events = vec![
+        agent(1, Body::HeapTraced { from_start: true }),
+        agent(2, Body::HeapWalk(Arc::new(walk))),
+        agent(3, Body::Alloc { addr: ARENA + 0x1000, size: 64, stack: 1 }),
+        agent(4, free(ARENA + 0x20)),
+        agent(5, free(ARENA + 0x1008)),
+        Event::new(7 * S, Source::ProcPoll, Body::Exit(ExitInfo { code: Some(0), ..Default::default() })),
+    ];
+    let html = report(&written(&dir, "demo", WriterConfig::default(), None, events));
+    let told = |block: &str| {
+        // The report's first sentences name the first of them too.
+        let error = html.split("<div class=\"error\">").skip(1).find(|part| part.contains(block));
+        error.unwrap_or_else(|| panic!("{block} in {html}")).contains("The block was allocated by")
+    };
+    assert_eq!(["inside the block at 0x7f0000000010", "inside the block at 0x7f0000001000"].map(told), [false, true]);
 }
 
 /// A report says how fast a site grew that still grew at the end, in the list of such

@@ -1982,6 +1982,30 @@ fn the_ranges_in_the_list_of_events_end_at_the_last_address() {
     assert!(inverted.len() == 2 && inverted.iter().all(|l| l.contains(" 0B ")), "{screen}");
 }
 
+/// Nobody saw glibc allocate the cache of a thread, which a heap walk finds. Of a wrong
+/// free inside it, the inspector does not say who allocated the block, nor when.
+#[test]
+fn a_wrong_free_in_a_block_that_a_walk_found_names_no_allocation() {
+    use mlv_core::walk::{Chunk, ChunkState, HeapWalk};
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    const S: u64 = 1_000_000_000;
+    let mut app = sample_app();
+    let agent = |ts_ns, body| Event { ts_ns, tid: 4242, src: Source::Agent, body };
+    let heap = 0x5555_5557_0000u64;
+    let chunk = Chunk { addr: heap, size: 0x290, state: ChunkState::TcacheStruct { tid: 4242 } };
+    let walk = HeapWalk { regions: vec![(heap, heap + 0x290)], chunks: vec![chunk], ..HeapWalk::default() };
+    app.ingest(Message::Events(vec![
+        agent(2, Body::HeapTraced { from_start: true }),
+        agent(S, Body::HeapWalk(Arc::new(walk))),
+        agent(2 * S, Body::Free { addr: heap + 0x20, size: None, stack: 0 }),
+        agent(4 * S, Body::Mark { label: "later".into() }),
+    ]));
+    app.handle_key(KeyEvent::from(KeyCode::Char('E')));
+    let screen = render(&mut app, 140, 40);
+    assert!(screen.contains("block   0x555555570010, 648 B "), "{screen}");
+    assert!(screen.contains("(glibc's per-thread caches)") && !screen.contains("from thread"), "{screen}");
+}
+
 /// Draws a frame, and says how long it waits for the next one that `app` asks for,
 /// for its map or for what lies around it, if any: at least and at most, as a slow
 /// machine takes a while to draw one.

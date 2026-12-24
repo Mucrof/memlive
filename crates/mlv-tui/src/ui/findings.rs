@@ -11,7 +11,7 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
 use crate::app::{App, BiographyState, FindingsKind, FindingsState, Found, NOT_IN_THE_CORE_FILE, not_searched};
-use crate::heapview::{short_name, site_name};
+use crate::heapview::{short_name, site_name, untraced};
 use crate::lists::List;
 use crate::ui::events::{Places, event_line, filter_label, rel_secs};
 use crate::ui::inspector::free_chunk_place;
@@ -115,6 +115,8 @@ pub(super) fn draw_findings(f: &mut Frame, area: Rect, app: &App) {
                         None => Span::styled(format!("{:<17}", "with another"), dim()),
                     };
                     let (site, age) = match heap.at(s).filter(|_| app.core.is_none()) {
+                        // Nobody saw when a block was allocated that a heap walk found.
+                        Some((_, al)) if untraced(al.stack) => (site_name(heap, al.stack), String::new()),
                         Some((_, al)) => (
                             short_name(&site_name(heap, al.stack)).to_string(),
                             format!("{:.1}s old", now.saturating_sub(al.born_ns) as f64 / 1e9),

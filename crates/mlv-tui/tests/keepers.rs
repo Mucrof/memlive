@@ -375,6 +375,29 @@ fn enter_goes_to_what_a_row_stands_for() {
     assert!(app.findings.is_none());
 }
 
+/// Nobody knows how old a block is that only a heap walk found.
+#[test]
+fn a_lost_block_has_an_age_if_it_was_seen_allocated() {
+    let mut app = shop_with(Scans { left_out: LeftOut::default(), glibcs: true }, Some(false));
+    let chunk = Chunk { addr: lost(3) - 16, size: 720, state: ChunkState::InUse };
+    let walk = HeapWalk { regions: vec![(chunk.addr, chunk.addr + 720)], chunks: vec![chunk], ..HeapWalk::default() };
+    app.ingest(Message::Events(vec![Event::new(9 * S, Source::Walker, Body::HeapWalk(Arc::new(walk)))]));
+    scanned(&mut app, 120, 40);
+    press(&mut app, "j⏎");
+    let screen = render(&mut app, 120, 40);
+    let row = |at: u64| {
+        let row = screen.lines().find(|row| row.contains(&format!("{at:x} "))).unwrap_or_else(|| panic!("{screen}"));
+        row.trim_matches(['│', ' ']).split_whitespace().skip(1).collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!([lost(2), lost(3)].map(row), ["700B audit 8.0s old", "712B (allocated before tracing)"]);
+    // The copy gives it none either, and the inspector says what is known.
+    press(&mut app, "yb");
+    assert_eq!(app.take_copied().as_deref(), Some("0x55555558a900, 712 bytes"));
+    press(&mut app, "⏎");
+    let screen = render(&mut app, 120, 40);
+    assert!(screen.contains("712B from the heap walk") && screen.contains(" at +8.0s"), "{screen}");
+}
+
 /// The inspector tells what keeps a block, and the blocks on the way there. That
 /// says nothing of another block that has its place since.
 #[test]

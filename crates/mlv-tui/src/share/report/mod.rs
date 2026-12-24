@@ -708,10 +708,11 @@ fn wrong_frees(page: &mut Page, app: &App) {
 
 /// What happened to the block of a wrong free before: its first free, or
 /// the allocation of the block it points into, with the call stack, the
-/// thread and the time.
+/// thread and the time. Nobody saw who allocated a block that a heap walk found.
 fn before(e: &HeapError) -> Option<(StackId, u32, u64)> {
     match &e.kind {
         HeapErrorKind::DoubleFree { first } => first.as_ref().map(|f| (f.stack, f.tid, f.ts_ns)),
+        HeapErrorKind::Inside { stack, .. } if crate::heapview::untraced(*stack) => None,
         HeapErrorKind::Inside { stack, tid, born_ns, .. } => Some((*stack, *tid, *born_ns)),
         HeapErrorKind::NotABlock => None,
     }

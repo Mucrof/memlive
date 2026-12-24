@@ -18,7 +18,7 @@ use ratatui::widgets::{Block, Clear, Paragraph};
 use crate::app::App;
 use crate::heapview::{
     BLOCK_LIST_MAX_CELL, CellBlock, CountBy, Holder, Holders, call_site_name, cell_blocks, error_summary, line_text,
-    settled_errors, short_name, site_name, site_text, stack_line,
+    settled_errors, short_name, site_name, site_text, stack_line, untraced,
 };
 use crate::legend::{self, Legend};
 use crate::paint::{FillOf, Look, Seen};
@@ -858,10 +858,12 @@ fn error_lines(app: &App, start: u64, end: u64, width: usize) -> Vec<Line<'stati
             ));
         }
         HeapErrorKind::Inside { block, size, born_ns, tid, stack } => {
-            lines.push(kv(
-                "block",
-                format!("{block:#x}, {} from thread {tid} at +{:.3}s", format_size(*size), app.timeline.rel(*born_ns)),
-            ));
+            // Nobody saw who allocated a block that a heap walk found, nor when.
+            let from = match untraced(*stack) {
+                true => String::new(),
+                false => format!(" from thread {tid} at +{:.3}s", app.timeline.rel(*born_ns)),
+            };
+            lines.push(kv("block", format!("{block:#x}, {}{from}", format_size(*size))));
             lines.push(kv("", wrap(stack_line(heap, *stack, n))));
         }
         HeapErrorKind::NotABlock => {}
