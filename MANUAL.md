@@ -432,10 +432,11 @@ From top to bottom:
   the offset of the columns, so the address of a cell is the address of its row
   plus the offset of its column. Long stretches with nothing to show are folded
   into one `┄` line (see [Mappings](#mappings)).
-- **The inspector**, beside the map, describes the cell under the cursor: its
-  mapping and file, its pages in RAM, its RSS and PSS, and its heap blocks with
-  the call stacks that allocated them. The legend explains every color on the
-  screen. Press `e` to open the full inspector with whole call stacks.
+- **The inspector**, beside the map, describes the cell under the cursor: the
+  [function or variable](#functions-and-variables) that is there, its mapping and
+  file, its pages in RAM, its RSS and PSS, and its heap blocks with the call
+  stacks that allocated them. The legend explains every color on the screen.
+  Press `e` to open the full inspector with whole call stacks.
 - **The timeline** shows the memory in RAM, the live heap and the events per
   second over the whole session, together with the marks. It stops when the program
   ends (`■`). If the computer sleeps, the timeline has no gap for that time, because
@@ -450,11 +451,12 @@ messages, the header shows how many: `⚠ 2`. Click on it to read them.
 ### Narrow and wide terminals
 
 On a terminal with fewer than 90 columns, there is no inspector beside the map.
-Two lines under the map replace it. They show the address and mapping of the cell
-under the cursor, what the cell looks like and what is in it. In the hex view,
-they describe the byte under the cursor. The bottom border of the map is a short
-legend. It shows the most common colors and the number of the others (`+4`).
-Press `e` to see the whole inspector and the whole legend.
+Two lines under the map replace it. They show the address of the cell under the
+cursor, the function or variable that is there, its mapping, what the cell looks
+like and what is in it. In the hex view, they describe the byte under the cursor.
+The bottom border of the map is a short legend. It shows the most common colors
+and the number of the others (`+4`). Press `e` to see the whole inspector and the
+whole legend.
 
 If a table has more columns than fit, the least useful ones are hidden. The
 border under the table then shows their values for the selected row. If the table
@@ -813,6 +815,42 @@ records the call stack of every change: mmap, munmap, mprotect, mremap, madvise 
 brk, and as root also shmat and shmdt (System V shared memory). The inspector shows
 who made a mapping, and if you color the map by site, mapped memory gets the color
 of the code that mapped it.
+
+### Functions and variables
+
+If the cursor stays in the memory of the program's file or of a library, the inspector says which
+function or variable is there:
+
+```
+cursor  0x5b7ff7830000
+is in   variable image_cache of kinds, 6 MiB
+```
+
+- If a cell has several, the inspector says how many, and names the largest: `3 functions and 6
+  variables of kinds: part of image_cache, settings 3.9 KiB, …`. "part of" means that the variable
+  goes on outside of the cell. What you went to with `g` comes first. Press `e` to see more of
+  them.
+- In the hex view, it is the variable that has the byte under the cursor, with the position of the
+  byte in it: `image_cache+0x1f0`.
+- `data of kinds` is memory for the variables of this file in which memlive knows no name: between
+  two variables, or because the file is stripped. The map colors a part of it as anonymous memory,
+  because the kernel does not say which file it belongs to.
+- A stripped file only names what other files can use of it. There can be more in the cell, so the
+  inspector says `at least 2 variables`.
+- Local variables on a stack and `thread_local` variables have no names here. For a block in the
+  heap, the inspector says which code allocated it.
+
+memlive reads the names from the same files as `g` does (see [Names of
+functions](#names-of-functions)), once for each file, while you go on working.
+
+A wrong name would be worse than none, so memlive only uses the very file that the program runs.
+If you build the program again while it runs, memlive reads the names from the old file, which the
+kernel keeps for the program. After [Ctrl+R](#starting-the-program-again-ctrlr), it reads them from
+the new one. There are no names if memlive cannot open the file, or if somebody wrote into it. If
+you attach to a program, there are none for a library that is newer than the program either,
+because it can be another build than the one that the program loaded. In a recording, there are
+names as long as the files are still there and nobody has changed them since. In `memlive view`,
+there are names if the program runs on the same computer. Press `e` to see why a file has no names.
 
 ### Pages
 

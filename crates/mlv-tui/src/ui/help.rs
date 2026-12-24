@@ -443,10 +443,11 @@ fn pieces(app: &App) -> Vec<Piece> {
         .words("compare difference growth before after since"),
         key(
             "names",
-            "If you see an address instead of a function's name, the names were stripped from that file. \
-             `memlive doctor PID` lists such files, and --debuginfod downloads the names.",
+            "The inspector says which function or variable of the program the cursor is on. If you see an address \
+             instead of a function's name, the names were stripped from that file. `memlive doctor PID` lists such \
+             files, and --debuginfod downloads the names.",
         )
-        .words("symbols debug stripped addresses"),
+        .words("symbols debug stripped addresses called"),
         section("Time (memlive records a rewind buffer as it runs; `memlive replay FILE` opens a recording)")
             .on(NOT_IN_RAM),
         key("space", "Pause, to look at the past. Press it again to play from there.")
