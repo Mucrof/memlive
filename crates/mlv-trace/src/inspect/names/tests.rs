@@ -157,6 +157,8 @@ fn a_program_and_its_libraries_have_the_names_of_their_source() {
                 let search = finder.find(name, &files);
                 let mut found = search.found.iter().filter(|f| f.name == *name).peekable();
                 assert!(found.peek().is_some(), "{name}: {search:?}");
+                // Also in the second copy of the library.
+                assert!(search.found.iter().any(|f| f.name == *name && f.addr == *at), "{name} at {at:#x}: {search:?}");
                 for f in found {
                     assert_eq!(said(&finder, &model, f.addr).map(|(name, by, _)| (name, by)), Some((name.clone(), 0)));
                 }

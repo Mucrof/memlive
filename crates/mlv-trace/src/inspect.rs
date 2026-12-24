@@ -3,8 +3,6 @@
 //! moved to where the program loaded its file.
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::rc::Rc;
@@ -149,11 +147,14 @@ impl SymbolFinder for ElfSymbols {
                     continue;
                 }
             };
-            let file = opened.path();
-            // Files that are not ELF (data the program maps) have no load
-            // segment: nothing to search.
-            let Some(bias) = load_bias(&file, &maps) else { continue };
+            // A file that the program maps without loading it has none of them at an
+            // address.
             let headers = ElfHeaders::read(&opened).unwrap_or_default();
+            let parts: Vec<_> = maps.iter().map(|m| (m.start, m.end, m.offset)).collect();
+            let copies = headers.loaded(&parts);
+            if copies.is_empty() {
+                continue;
+            }
             // The program's own file comes first wherever the libraries are mapped,
             // and memlive's agent last.
             let place = (is_in_agent(path), !headers.is_program(), place);
@@ -162,18 +163,23 @@ impl SymbolFinder for ElfSymbols {
                     return ControlFlow::Continue(());
                 }
                 let demangled = demangle(without_version(&sym.name));
-                let found = FoundSymbol {
-                    name: demangled,
-                    addr: bias.wrapping_add(sym.address),
-                    size: sym.size,
-                    kind: sym.kind,
-                    path: path.to_string(),
+                let matches = if named(&demangled, name) {
+                    &mut exact
+                } else if demangled.contains(name) {
+                    &mut partial
+                } else {
+                    return ControlFlow::Continue(());
                 };
-                if named(&found.name, name) {
-                    exact.push((place, found));
-                } else if found.name.contains(name) {
-                    partial.push((place, found));
-                }
+                matches.extend(copies.iter().map(|copy| {
+                    let found = FoundSymbol {
+                        name: demangled.clone(),
+                        addr: copy.bias.wrapping_add(sym.address),
+                        size: sym.size,
+                        kind: sym.kind,
+                        path: path.to_string(),
+                    };
+                    (place, found)
+                }));
                 ControlFlow::Continue(())
             };
             for table in tables(opened, headers, Path::new(path), &debug_files) {
@@ -228,41 +234,9 @@ fn tables(
     tables
 }
 
-/// What to add to an address of `file` to find it in the program: where
-/// the program mapped the file's first loaded segment, less where the file
-/// says that segment goes. Reads the ELF header and the program headers
-/// (64-bit, little-endian: x86-64).
-fn load_bias(file: &Path, maps: &[&MappedFile]) -> Option<u64> {
-    let mut f = File::open(file).ok()?;
-    let mut h = [0u8; 64];
-    f.read_exact(&mut h).ok()?;
-    if &h[..4] != b"\x7fELF" || h[4] != 2 || h[5] != 1 {
-        return None;
-    }
-    let u16_at = |b: &[u8], at: usize| u16::from_le_bytes([b[at], b[at + 1]]) as usize;
-    let u64_at = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().expect("8 bytes"));
-    let (phoff, size, count) = (u64_at(&h, 32), u16_at(&h, 54), u16_at(&h, 56));
-    if size < 56 || count == 0 || count > 4096 {
-        return None;
-    }
-    let mut ph = vec![0u8; size * count];
-    f.seek(SeekFrom::Start(phoff)).ok()?;
-    f.read_exact(&mut ph).ok()?;
-    const PT_LOAD: u32 = 1;
-    // The loaded segment with the lowest address: (offset, address).
-    let (offset, vaddr) = ph
-        .chunks_exact(size)
-        .filter(|p| u32::from_le_bytes([p[0], p[1], p[2], p[3]]) == PT_LOAD)
-        .map(|p| (u64_at(p, 8), u64_at(p, 16)))
-        .min_by_key(|&(_, vaddr)| vaddr)?;
-    let page = offset & !0xfff;
-    let map = maps.iter().find(|m| m.offset == page)?;
-    // The mapping starts at the page holding the segment's first byte.
-    Some(map.start.wrapping_sub(vaddr - (offset - page)))
-}
-
 #[cfg(test)]
 mod tests {
+    use mlv_core::names::Load;
     use mlv_core::symbols::SymbolKind;
     use mlv_testkit::elf::with_sections;
     use mlv_testkit::programs;
@@ -316,6 +290,22 @@ mod tests {
         MappedFile { path: m.name().into_owned(), start: m.start, end: m.end, offset: m.offset, inode: m.inode }
     }
 
+    /// The mappings of a program that has loaded the file at `path` at `start`.
+    fn loaded_at(path: &Path, start: u64) -> Vec<MappedFile> {
+        let file = std::fs::File::open(path).unwrap();
+        let inode = std::os::unix::fs::MetadataExt::ino(&file.metadata().unwrap());
+        let headers = ElfHeaders::read(&mapped::MappedFile::of(file).unwrap()).unwrap();
+        let page = |at: u64| at & !0xfff;
+        let mapping = |l: &Load| MappedFile {
+            path: path.to_str().unwrap().to_string(),
+            start: start + page(l.address),
+            end: start + page(l.address + l.size + 0xfff),
+            offset: page(l.offset),
+            inode,
+        };
+        headers.loads().iter().map(mapping).collect()
+    }
+
     #[test]
     fn functions_and_variables_are_found_where_the_program_has_them() {
         let finder = ElfSymbols::new(None);
@@ -361,14 +351,8 @@ mod tests {
             std::fs::write(&path, contents).unwrap();
             path
         };
-        // A program that has the first pages of the file mapped at `start`.
         let start = 0x5500_0000_0000;
-        let find = |path: &Path| {
-            let inode = std::os::unix::fs::MetadataExt::ino(&path.metadata().unwrap());
-            let path = path.to_str().unwrap().to_string();
-            ElfSymbols::new(None)
-                .find("split_work", &[MappedFile { path, start, end: start + 0x1000, offset: 0, inode }])
-        };
+        let find = |path: &Path| ElfSymbols::new(None).find("split_work", &loaded_at(path, start));
         for path in [Path::new(stripped), &write("small", &small)] {
             let there = find(path);
             let addresses: Vec<u64> = there.found.iter().map(|f| f.addr).collect();
@@ -436,23 +420,19 @@ mod tests {
         let mapped = |name: &str, start: u64| {
             let path = dir.join(name);
             std::fs::write(&path, if name == "b" { &data } else { &as_library }).unwrap();
-            let inode = std::os::unix::fs::MetadataExt::ino(&path.metadata().unwrap());
-            MappedFile { path: path.to_str().unwrap().to_string(), start, end: start + 0x1000, offset: 0, inode }
+            loaded_at(&path, start)
         };
         let (agent, below, program, above) = (0x1000_0000, 0x2000_0000_0000, 0x5500_0000_0000, 0x7f00_0000_0000);
-        let mut files = vec![
-            mapped("libmlv_agent.so.1", agent),
-            mapped("c.so", below),
-            mapped("b", program),
-            mapped("a.so", above),
-        ];
+        let mut files =
+            [mapped("libmlv_agent.so.1", agent), mapped("c.so", below), mapped("b", program), mapped("a.so", above)]
+                .concat();
         let finder = ElfSymbols::new(None);
         let find = |files: &[MappedFile]| {
             let found = finder.find("split_work", files);
             (found.found.iter().map(|f| f.addr).collect::<Vec<u64>>(), found.exact)
         };
         let everywhere = find(&files);
-        files.truncate(1);
+        files.retain(|f| f.start < below);
         let in_agent_alone = find(&files);
         // The program has a longer name with this one in it. The files that other
         // tests map meanwhile can have this very name.
