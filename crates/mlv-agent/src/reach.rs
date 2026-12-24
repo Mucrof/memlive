@@ -144,14 +144,15 @@ impl Reach {
 /// to change the signal mask, it first copies the new mask from there, and then
 /// looks at what to do with it. Here that is a value it does not know, so the
 /// mask stays as it is. The call fails with EFAULT where nothing can be read, and
-/// with EINVAL otherwise.
+/// with EINVAL otherwise. It succeeds for address 0, which stands for no new mask: no
+/// program has anything there.
 fn readable(page: usize) -> bool {
     const UNKNOWN: c_int = -1;
     let _errno = crate::KeepErrno::new();
     // SAFETY: the kernel checks the address; the call has no effect.
     unsafe {
-        libc::syscall(libc::SYS_rt_sigprocmask, UNKNOWN, page, core::ptr::null::<u8>(), 8usize);
-        *libc::__errno_location() != libc::EFAULT
+        let answer = libc::syscall(libc::SYS_rt_sigprocmask, UNKNOWN, page, core::ptr::null::<u8>(), 8usize);
+        answer == -1 && *libc::__errno_location() == libc::EINVAL
     }
 }
 
@@ -182,6 +183,7 @@ mod tests {
         // SAFETY: this thread's own errno.
         unsafe { *libc::__errno_location() = libc::ENOENT };
         assert_eq!([0, 1, 2].map(|i| readable(at + i * PAGE)), [true, false, false], "read-write, guard, unmapped");
+        assert!(!readable(0));
         assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ENOENT));
     }
 
