@@ -270,19 +270,19 @@ impl Pages {
     }
 
     /// The pages of the runs from number `from` on.
-    fn from_run(&self, from: usize) -> impl Iterator<Item = Page> + '_ {
+    fn since_run(&self, from: usize) -> impl Iterator<Item = Page> + '_ {
         let ends = self.runs[from..].iter().skip(1).map(|r| r.at).chain([self.frames.len()]);
         self.runs[from..].iter().zip(ends).flat_map(|(run, end)| (run.at..end).map(|at| self.page(run, at)))
     }
 
     pub fn iter(&self) -> impl Iterator<Item = Page> + '_ {
-        self.from_run(0)
+        self.since_run(0)
     }
 
     /// The pages whose addresses lie in `[start, end)`.
     pub fn within(&self, start: u64, end: u64) -> impl Iterator<Item = Page> + '_ {
         let from = self.runs.partition_point(|r| r.addr <= start).saturating_sub(1);
-        self.from_run(from).skip_while(move |p| p.addr < start).take_while(move |p| p.addr < end)
+        self.since_run(from).skip_while(move |p| p.addr < start).take_while(move |p| p.addr < end)
     }
 
     /// The pages whose frames are at `indexes` of the picture.

@@ -725,7 +725,7 @@ mod tests {
     #[test]
     fn the_cursor_goes_over_the_addresses_without_ram() {
         let mut view = view();
-        let at = |view: &RamView| (view.cursor().0 * PAGE_SIZE / GIB, view.cursor().0 * PAGE_SIZE % GIB >> 25);
+        let at = |view: &RamView| (view.cursor().0 * PAGE_SIZE / GIB, (view.cursor().0 * PAGE_SIZE % GIB) >> 25);
         view.move_by(5, 2);
         assert_eq!(at(&view), (2, 5));
         view.move_by(0, 1);

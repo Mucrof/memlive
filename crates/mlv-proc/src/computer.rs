@@ -520,7 +520,7 @@ impl<S: Source> Reader<S> {
                 while tour.done < self.blocks {
                     picture.end_look_at(tour.done, &mut self.given_back);
                     tour.done += 1;
-                    if tour.done % 64 == 0 && Instant::now() >= until {
+                    if tour.done.is_multiple_of(64) && Instant::now() >= until {
                         return;
                     }
                 }
