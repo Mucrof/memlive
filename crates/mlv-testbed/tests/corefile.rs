@@ -477,6 +477,7 @@ fn a_core_file_says_what_the_live_program_says() {
     let (a, b) = (of_core.reachability(&heap, None).unwrap(), of_live.reachability(&heap, None).unwrap());
     assert_eq!((&a.unreachable, a.blocks, a.reachable), (&b.unreachable, b.blocks, b.reachable));
     assert_eq!(a.keepers.kept, b.keepers.kept, "what keeps the blocks");
+    assert_eq!(a.texts, b.texts, "the text in those that leaked");
     let way = |keepers: &Keepers, at| (keepers.of(at).map(|by| by.to_vec()), keepers.chain(at));
     in_use.iter().for_each(|&(at, _)| assert_eq!(way(&a.keepers, at), way(&b.keepers, at), "the way to {at:#x}"));
     let pointers = |scanner: &dyn PointerScanner, (start, end): (u64, u64)| {

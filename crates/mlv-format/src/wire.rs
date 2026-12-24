@@ -122,11 +122,12 @@ pub struct Process {
 /// the exit say of the blocks that were lost; version 25, what keeps each block
 /// alive, as a leak scan finds it; version 26, what a place in memory leads to;
 /// version 27, below which size the collector leaves blocks out, as an event and
-/// in the model.
+/// in the model; version 28, the text in the blocks that leaked, as a leak scan
+/// finds it.
 /// New fields go into [`Process`], which comes after the version is
 /// checked, not into [`Hello`], whose fields an older or newer viewer must
 /// still decode to find the version.
-pub const VERSION: u32 = 27;
+pub const VERSION: u32 = 28;
 
 /// From the collector to the viewer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

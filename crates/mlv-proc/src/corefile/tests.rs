@@ -542,6 +542,18 @@ fn a_pointer_scan_reads_only_what_the_file_has() {
     assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
 }
 
+/// The text in a block that leaked is the file's.
+#[test]
+fn a_block_that_leaked_has_its_text() {
+    let mut image = kernel(b"/no/such/prog");
+    let heap = image.loads.iter_mut().find(|l| l.start == HEAP).unwrap();
+    put(&mut heap.bytes, 0x108, b"customer-12\0");
+    let blocks = [(HEAP + 0x40, HEAP + 0x80), (HEAP + 0x100, HEAP + 0x140)];
+    let found = Temp::new(&image.bytes()).open().pointers().reachability(&blocks.to_vec().into(), None).unwrap();
+    let texts: Vec<_> = found.texts.iter().map(|text| text.as_ref().map(|t| (t.at, &*t.text))).collect();
+    assert_eq!((found.unreachable, texts), (blocks.to_vec(), vec![None, Some((8, "customer-12"))]));
+}
+
 /// Which pages can hold anything but zeros is told by the holes in the file,
 /// as a live program's page tables tell it, in whole pages.
 #[test]

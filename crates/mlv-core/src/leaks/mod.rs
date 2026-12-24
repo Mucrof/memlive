@@ -38,7 +38,8 @@
 //!
 //! Most of what leaks hangs on a block that the program lost: `lost` tells
 //! that one from the others. Of the blocks that did not leak, a scan that the
-//! user asks for tells what keeps them alive ([`keepers`]).
+//! user asks for tells what keeps them alive ([`keepers`]), and of those that did,
+//! which text they begin with ([`text`]).
 //!
 //! [`Body::ExitScan`]: crate::Body::ExitScan
 
@@ -67,6 +68,7 @@ pub mod keepers;
 mod lost;
 pub mod moment;
 mod roots;
+pub mod text;
 
 /// What a leak scan at the program's exit came to (see
 /// [`crate::Body::ExitScan`]).
@@ -462,8 +464,10 @@ pub fn reach(
     lost.sort_unstable_by_key(|&(i, with_it)| (Reverse(blocks.size(i) + with_it.bytes), i));
     lost.iter().for_each(|&(i, _)| leaked[i] = false);
     let others = (0..leaked.len()).filter(|&i| leaked[i]);
+    let unreachable: Vec<_> = lost.iter().map(|l| l.0).chain(others).map(|i| heap.blocks[i]).collect();
     Reachability {
-        unreachable: lost.iter().map(|l| l.0).chain(others).map(|i| heap.blocks[i]).collect(),
+        texts: text::texts(image, &unreachable),
+        unreachable,
         with_them: lost.iter().map(|l| l.1).collect(),
         blocks: heap.blocks.len(),
         reachable,
@@ -648,6 +652,7 @@ pub(crate) mod tests {
     use crate::event::Source;
     use crate::heap::WALKED;
     use crate::leaks::image::{Area, ImageThread};
+    use crate::leaks::text::BlockText;
     use crate::pages::PAGE_SIZE;
 
     pub const BRK: u64 = 0x5000_0000;
@@ -844,6 +849,36 @@ pub(crate) mod tests {
         let listed: Vec<u64> = r.unreachable.iter().map(|b| b.0).collect();
         assert_eq!(listed[..3], [table, alone, ring[0]]);
         assert!(listed[3..].is_sorted() && listed.len() == 9 && r.reachable == 1, "{listed:x?}");
+    }
+
+    /// The list of what leaked is not in the order of the addresses. Each block has its
+    /// own text there.
+    #[test]
+    fn what_leaked_is_listed_with_its_text() {
+        let mut p = Program::new(true);
+        let [small, kept, large, inner, table] = [24, 100, 3000, 500, 64].map(|size| p.malloc(size, 1));
+        let mut write = |at: u64, text: &str| {
+            let words = text.as_bytes().chunks(8).map(|part| {
+                let mut word = [0; 8];
+                word[..part.len()].copy_from_slice(part);
+                u64::from_le_bytes(word)
+            });
+            (at..).step_by(8).zip(words).for_each(|(at, word)| p.write(at, word));
+        };
+        write(small, "customer-12");
+        write(kept, "a text of a block in use");
+        write(large, "GET /orders/206 HTTP/1.1\r\n");
+        write(inner + 8, "Zagreb");
+        p.write(DATA, kept);
+        p.write(inner, DATA + 0x40);
+        p.write(large + 64, inner);
+        (0..8).for_each(|i| p.write(table + 8 * i, DATA + 0x40 * i));
+        let r = p.reach(&[]);
+        let listed: Vec<u64> = r.unreachable.iter().map(|b| b.0).collect();
+        assert_eq!(listed, [large, table, small, inner]);
+        let text = |at, text: &str| Some(BlockText { at, text: text.into() });
+        let texts = [text(0, "GET /orders/206 HTTP/1.1"), None, text(0, "customer-12"), text(8, "Zagreb")];
+        assert_eq!(r.texts, texts);
     }
 
     /// Of the blocks that only a heap walk tells of, glibc's caches of threads are not

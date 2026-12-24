@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::leaks::keepers::Keepers;
 use crate::leaks::moment::HeapAsker;
+use crate::leaks::text::BlockText;
 use crate::leaks::{Held, KnownHeap};
 use crate::search::LeftOut;
 
@@ -75,6 +76,10 @@ pub struct Reachability {
     /// What leaked with each block that was lost, the first of `unreachable`:
     /// blocks that only leaked ones lead to (see `leaks::Lost`).
     pub with_them: Vec<Held>,
+    /// The text in each of the first of `unreachable`, as it was when the program was
+    /// stopped. It is contents of the program's memory: it goes to the screen, and to no
+    /// recording and no report.
+    pub texts: Vec<Option<BlockText>>,
     /// Blocks scanned in all, and of those reachable.
     pub blocks: usize,
     pub reachable: usize,
