@@ -298,8 +298,7 @@ impl KnownHeap {
         born.reserve_exact(blocks.len());
         born.extend(programs(heap).map(|(_, al)| al.born_ns));
         let known = (!heap.all_known()).then(|| heap.known_ranges().collect());
-        let complete = heap.all_known() || heap.last_walk.is_some_and(|w| w.skipped == 0 && w.unguarded == 0);
-        KnownHeap { blocks, born, known, free: Vec::new(), complete }
+        KnownHeap { blocks, born, known, free: Vec::new(), complete: heap.every_block_known() }
     }
 
     fn is_glibcs(&self, image: &MemoryImage) -> bool {

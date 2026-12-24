@@ -72,6 +72,7 @@ mod mappings;
 mod minimap;
 pub(crate) mod names;
 pub(crate) mod ramview;
+mod ripples;
 mod session;
 pub mod show;
 mod sites;
@@ -83,7 +84,7 @@ mod threads;
 pub use crate::squares::{GHOST, HIT};
 pub(crate) use hex::hit_style;
 pub(crate) use hints::note_keys;
-pub use map::{flash_rgb, ghost_rgb};
+pub use map::{START, flash_rgb, ghost_rgb};
 pub(crate) use minimap::address_at;
 
 /// Narrowest inspector; it also takes the columns the grid cannot use,

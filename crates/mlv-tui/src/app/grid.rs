@@ -110,6 +110,8 @@ pub enum LandedOn {
     Block,
     /// A block that solo mode keeps.
     Soloed,
+    /// A block that the ripples reached, or where they started.
+    Lit,
 }
 
 impl LandedOn {
@@ -118,6 +120,7 @@ impl LandedOn {
             LandedOn::Mapped => "mapped memory",
             LandedOn::Block => "live block",
             LandedOn::Soloed => "soloed block",
+            LandedOn::Lit => "lit block",
         }
     }
 }
@@ -869,6 +872,7 @@ impl App {
     /// The first data of `[start, end)` and what it is. Data is what a
     /// cell's bar counts:
     ///
+    /// - while ripples spread, where they started and the blocks they reached;
     /// - in solo mode, where the color mode shows it, the blocks the solo
     ///   keeps;
     /// - while allocations are traced, the live blocks, in memory that
@@ -882,6 +886,9 @@ impl App {
     /// where no mapping is. A block reaching into the range counts from
     /// `start`.
     pub fn first_data(&self, start: u64, end: u64) -> Option<(u64, LandedOn)> {
+        if let Some(at) = self.ripple_shown().and_then(|ripple| ripple.first_lit(start, end)) {
+            return Some((at, LandedOn::Lit));
+        }
         let view = self.view();
         let heap = view.heap();
         let solo_shown = self.color_mode.is_heap() && self.color_mode != ColorMode::Diff;
@@ -1017,32 +1024,42 @@ impl App {
         folded
     }
 
-    /// `Z` with a selection: the selection's mapped parts fill the screen.
-    pub(super) fn fit_selection(&mut self) {
-        let Some((start, end)) = self.selected_range() else { return };
+    /// The mapped parts of `[start, end)` fill the screen, from its top on, with the
+    /// cursor at `cursor`. False if nothing can be seen of them, which the status
+    /// line then says.
+    pub(super) fn fit_range(&mut self, start: u64, end: u64, cursor: u64) -> bool {
         let mut parts: Vec<Span> = self
             .view()
             .overlapping(start, end)
             .map(|v| Span { start: v.start.max(start), end: v.end.min(end), ..span_of(v) })
             .collect();
         if self.fit_is_folded(&parts) {
-            return;
+            return false;
         }
         if parts.is_empty() {
             parts.push(Span::drawn(start, end));
         }
         let b = self.fit_granularity(&parts, MIN_BYTES_PER_CELL, self.grid.squares());
         self.set_bytes_per_cell(b, true, Landing::Address);
-        // The selection keeps its ends: the anchor at its start, the
-        // cursor at its last cell.
         let geom = self.geometry();
-        self.selection = Some(start);
-        self.grid.cursor = Some(geom.cell_base(end - 1));
+        self.grid.cursor = Some(geom.cell_base(cursor));
         let layout = self.layout();
         if let Some(line) = layout.line_of_addr(geom.cell_base(start)) {
             self.place_top(&layout, line);
         }
         self.scroll_to_cursor(&layout);
+        true
+    }
+
+    /// `Z` with a selection: the selection's mapped parts fill the screen.
+    pub(super) fn fit_selection(&mut self) {
+        let Some((start, end)) = self.selected_range() else { return };
+        // The selection keeps its ends: the anchor at its start, the
+        // cursor at its last cell.
+        if !self.fit_range(start, end, end - 1) {
+            return;
+        }
+        self.selection = Some(start);
         self.set_status(format!(
             "the selection {start:#x}…{end:#x} ({}) now fits on the screen",
             format_size(end - start)

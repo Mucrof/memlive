@@ -11,13 +11,12 @@ use crate::app::{App, Tab};
 use crate::spots::Spot;
 use crate::tour::presses;
 use crate::ui::fit::drop_to_fit;
-use crate::ui::heap;
-use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, dim};
+use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, dim, heap, ripples};
 
 /// A key and what it does, with its rank: when the line is too narrow,
 /// hints of a higher rank are left out first. They are shown in the order
 /// given.
-type Hint = (u8, &'static str, &'static str);
+pub(super) type Hint = (u8, &'static str, &'static str);
 
 /// The hint always shown, last: the way to Help, or on Help the way back.
 fn pinned(app: &App) -> (&'static str, &'static str) {
@@ -29,7 +28,7 @@ fn pinned(app: &App) -> (&'static str, &'static str) {
 /// order shown.
 fn hints(app: &App, width: u16) -> Vec<Hint> {
     let mut list = hints_of_a_program(app, width);
-    if let Some(core) = &app.core {
+    if let Some(core) = app.core.as_ref().filter(|_| app.ripple_shown().is_none()) {
         // What it answers only with why it cannot.
         list.retain(|&(_, keys, _)| !matches!(keys, "o" | "t" | "space" | "W" | "d" | "B" | "X"));
         if app.tab == Tab::Sites || app.tab == Tab::Events && app.findings.is_none() {
@@ -113,6 +112,9 @@ fn hints_of_a_program(app: &App, width: u16) -> Vec<Hint> {
             v
         }
         Tab::Map => {
+            if let Some(ripple) = app.ripple_shown() {
+                return ripples::hints(ripple, inspector);
+            }
             let mut v = vec![
                 (1, "hjkl", "move"),
                 (2, "+ -", "zoom"),

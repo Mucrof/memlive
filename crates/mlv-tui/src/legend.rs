@@ -27,7 +27,9 @@ use crate::heapview::{Solo, short_name};
 use crate::paint::{FillLevel, Seen, bars_shown, residency_shown};
 use crate::palette::{
     ColorMode, HeatAge, Hue, InRam, PageState, ShadeSet, Sharing, SizeClass, kind_rgb, perms_label, perms_letters,
+    to_color,
 };
+use crate::ripple::{Ripple, can_be_lit};
 use crate::spots::Spot;
 use crate::squares::SquareSize;
 use crate::ui::{GHOST, HIT, clip, dim, hit_style, names, thread_label};
@@ -51,6 +53,7 @@ struct ViewKey {
     size: SquareSize,
     hilbert: bool,
     solo: Option<Solo>,
+    ripple: Option<u64>,
     diff: Option<u64>,
     hex: Option<u64>,
 }
@@ -67,6 +70,7 @@ impl ViewKey {
             size: g.squares(),
             hilbert: g.hilbert,
             solo: app.solo.clone(),
+            ripple: app.ripple_shown().map(|ripple| ripple.start.start),
             diff: app.diff.as_ref().map(|b| b.ts_ns),
             hex: app.hex.as_ref().map(|h| h.top),
         }
@@ -168,6 +172,7 @@ pub fn hue_label(app: &App, hue: &Hue) -> String {
         Hue::UnknownHeap => "heap from before tracing".to_string(),
         Hue::Untraced => "blocks from before tracing (heap walk)".to_string(),
         Hue::NoBlock => "no live block".to_string(),
+        Hue::SoloOther if app.ripple_shown().is_some() => "other blocks".to_string(),
         Hue::SoloOther => "other blocks (solo)".to_string(),
         Hue::Grew => "grew".to_string(),
         Hue::Shrank => "shrank".to_string(),
@@ -184,6 +189,36 @@ pub fn hue_label(app: &App, hue: &Hue) -> String {
 
 /// Width of a swatch.
 const SWATCH: usize = 3;
+
+/// The characters that stand for a hue in the legend, as [`swatch`] draws them, and
+/// while ripples spread, from what the first step reached to what the latest did.
+fn swatch_of(app: &App, hue: &Hue, shading: bool) -> Vec<Span<'static>> {
+    match app.ripple_shown() {
+        Some(_) if can_be_lit(hue) => {
+            Ripple::scale::<SWATCH>(hue.rgb()).map(|rgb| lit_swatch(app, rgb)).into_iter().collect()
+        }
+        _ => swatch(hue, shading, app.truecolor),
+    }
+}
+
+fn lit_swatch(app: &App, rgb: (u8, u8, u8)) -> Span<'static> {
+    Span::styled("█", Style::new().fg(to_color(rgb, app.truecolor)))
+}
+
+/// What the brightness of a cell says while ripples spread: which step reached it.
+/// The latest one glows until all have come. The color is that of the most cells.
+fn steps_note(app: &App, ripple: &Ripple, seen: &Seen, hues: &[&Hue]) -> Line<'static> {
+    let lit = hues.iter().rev().filter(|hue| can_be_lit(hue));
+    let most = lit.max_by_key(|hue| seen.hues.get(*hue));
+    let rgb = most.map_or(kind_rgb(VmaKind::Heap), |hue| hue.rgb());
+    let mut spans = vec![Span::styled("first step ", dim())];
+    spans.extend(Ripple::scale::<8>(rgb).map(|rgb| lit_swatch(app, rgb)));
+    if ripple.moves() {
+        spans.push(lit_swatch(app, Ripple::glowing(rgb)));
+    }
+    spans.push(Span::styled(" newest step", dim()));
+    Line::from(spans)
+}
 
 /// The characters that stand for a hue in the legend, drawn as the map
 /// draws it. Where shades show residency, its three shades side by side:
@@ -274,7 +309,7 @@ fn short_hits(app: &App, seen: &Seen) -> Vec<Span<'static>> {
 /// Which colors it names holds still as well. From one frame to the next, a
 /// busy program's colors swap places by the cells they cover, so each counts
 /// with the most it covered since the view moved, and those named already
-/// count double.
+/// count double. While ripples spread, the colors of what they reached come first.
 pub fn line(app: &App, seen: &Seen, width: usize, now: Instant) -> Line<'static> {
     let shading = !seen.hex && residency_shown(app);
     let mut memory = app.legend.borrow_mut();
@@ -289,9 +324,14 @@ pub fn line(app: &App, seen: &Seen, width: usize, now: Instant) -> Line<'static>
     let labels: Vec<String> = hues.iter().map(|hue| format!(" {}  ", short_label(app, hue))).collect();
     // Part of a core file's map stays `??`, while a live program's pages are
     // scanned within moments.
-    let lacking = if app.core.is_some() && seen.unscanned && !seen.hex { "?? not known  " } else { "" };
+    let lacking = app.core.is_some() && seen.unscanned && !seen.hex;
+    let note = match app.ripple_shown() {
+        Some(_) => "darker: earlier step  ",
+        None if lacking => "?? not known  ",
+        None => "",
+    };
     let hits = short_hits(app, seen);
-    let always = title.chars().count() + lacking.len() + hits.iter().map(Span::width).sum::<usize>();
+    let always = title.chars().count() + note.len() + hits.iter().map(Span::width).sum::<usize>();
     let others = |hidden: usize| if hidden > 0 { format!("+{hidden} (e) ") } else { String::new() };
     let fits = |named: &[usize]| {
         let entries: usize = named.iter().map(|&i| SWATCH + Span::raw(&labels[i]).width()).sum();
@@ -299,12 +339,13 @@ pub fn line(app: &App, seen: &Seen, width: usize, now: Instant) -> Line<'static>
     };
     let weight = |hue: &Hue| {
         let most = memory.most.get(hue).copied().unwrap_or(0);
-        if memory.named.contains(hue) { most.saturating_mul(2) } else { most }
+        let lit = app.ripple_shown().is_some() && can_be_lit(hue);
+        (lit, if memory.named.contains(hue) { most.saturating_mul(2) } else { most })
     };
     let mut named: Vec<usize> = (0..hues.len()).collect();
     if !fits(&named) {
         let by_weight = std::mem::take(&mut named);
-        let mut by_weight: Vec<(u64, usize)> = by_weight.into_iter().map(|i| (weight(&hues[i]), i)).collect();
+        let mut by_weight: Vec<_> = by_weight.into_iter().map(|i| (weight(&hues[i]), i)).collect();
         by_weight.sort_by_key(|&(weight, i)| (std::cmp::Reverse(weight), i));
         for (_, i) in by_weight {
             named.push(i);
@@ -318,13 +359,13 @@ pub fn line(app: &App, seen: &Seen, width: usize, now: Instant) -> Line<'static>
     let mut line = Line::styled(title, Style::new().fg(Color::White).bold());
     for &i in &named {
         let here = cursor == Some(&hues[i]);
-        line.extend(swatch(&hues[i], shading, app.truecolor));
+        line.extend(swatch_of(app, &hues[i], shading));
         let style = if here { Style::new().fg(Color::White).bold() } else { dim() };
         line.push_span(Span::styled(labels[i].clone(), style));
     }
     line.extend(hits);
     let hidden = hues.len() - named.len();
-    line.push_span(Span::styled(format!("{lacking}{}", others(hidden)), dim()));
+    line.push_span(Span::styled(format!("{note}{}", others(hidden)), dim()));
     memory.named = if hidden > 0 { named.iter().map(|&i| hues[i].clone()).collect() } else { HashSet::new() };
     line
 }
@@ -346,7 +387,6 @@ fn solo_of(hue: &Hue) -> Option<Solo> {
 
 /// The legend: at most `budget` lines of `width` characters.
 pub(crate) fn lines(app: &App, seen: &Seen, width: usize, budget: usize, now: Instant) -> Legend {
-    let truecolor = app.truecolor;
     let shading = !seen.hex && residency_shown(app);
     let size = if seen.hex { SquareSize::Normal } else { app.grid.squares() };
     let title = format!("color: {}", title(app));
@@ -359,7 +399,7 @@ pub(crate) fn lines(app: &App, seen: &Seen, width: usize, budget: usize, now: In
     // The entry of the cursor's cell stands out.
     let cursor = seen.cursor.as_ref().map(|look| &look.hue);
     let entry = |hue: &Hue, room: usize| {
-        let mut spans = swatch(hue, shading, truecolor);
+        let mut spans = swatch_of(app, hue, shading);
         let style = if cursor == Some(hue) { Style::new().fg(Color::White).bold() } else { dim() };
         let label = names::short(&hue_label(app, hue), room.saturating_sub(SWATCH + 1));
         spans.push(Span::styled(format!(" {label}"), style));
@@ -470,7 +510,15 @@ fn footer(app: &App, seen: &Seen, hues: &[&Hue], width: usize, shading: bool, si
     // that has shades.
     let sample = hues.iter().find(|h| h.shows_residency()).map_or(kind_rgb(VmaKind::Anon), |h| h.rgb());
     let shades = ShadeSet::new(sample, truecolor);
-    if app.color_mode != ColorMode::Pages {
+    if let Some(ripple) = app.ripple_shown() {
+        footer.push(steps_note(app, ripple, seen, hues));
+        if seen.started {
+            footer.push(note(match size.is_large() {
+                false => "() where the ripples started (O: end)",
+                true => "white frame: where ripples started",
+            }));
+        }
+    } else if app.color_mode != ColorMode::Pages {
         if shading {
             let mut spans = vec![Span::styled("in RAM", dim())];
             for step in InRam::STEPS {
@@ -507,6 +555,9 @@ fn footer(app: &App, seen: &Seen, hues: &[&Hue], width: usize, shading: bool, si
         if let Some(solo) = app.solo.as_ref().filter(|_| seen.solo_glyphs) {
             footer.push(note(&format!("  solo: share in {}", solo_blocks(solo))));
         }
+        if seen.lit {
+            footer.push(note("  lit cells are always full"));
+        }
     } else {
         footer.push(note("mapped: hidden (f: show)"));
     }
@@ -542,7 +593,7 @@ fn footer(app: &App, seen: &Seen, hues: &[&Hue], width: usize, shading: bool, si
             "<> the watched cell (w)"
         }));
     }
-    if app.grid.flashes {
+    if app.flashes_shown() {
         if dense {
             footer.push(note("brighter: changed in last second (F)"));
         } else {

@@ -2115,6 +2115,12 @@ impl Heap {
         self.all_known
     }
 
+    /// Whether every block is known: tracing started with the program, or the latest
+    /// walk found all that were there before.
+    pub fn every_block_known(&self) -> bool {
+        self.all_known || self.last_walk.is_some_and(|walk| walk.skipped == 0 && walk.unguarded == 0)
+    }
+
     pub fn len(&self) -> usize {
         self.count
     }

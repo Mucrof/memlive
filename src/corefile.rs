@@ -78,6 +78,7 @@ fn session(core: Arc<CoreFile>, path: &Path) -> (App, Receiver<Message>) {
     let mut app = App::new(target)
         .with_memory(Box::new(core.memory()))
         .with_contents(Arc::new(core.contents()))
+        .with_ripples(Arc::new(core.contents()))
         .with_pointer_scanner(Arc::new(core.pointers().with_names(symbols.clone())))
         .with_symbols(symbols);
     app.ingest(Message::Events(events(&core)));

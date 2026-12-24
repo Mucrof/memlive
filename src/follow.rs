@@ -148,6 +148,7 @@ impl Follower {
             app = app
                 .with_memory(Box::new(ProcessMemory::new(child)))
                 .with_contents(c.searcher(child))
+                .with_ripples(c.searcher(child))
                 .with_symbols(Arc::new(mlv_trace::inspect::ElfSymbols::of_process(child)));
         }
         if let Some(log) = &self.log {

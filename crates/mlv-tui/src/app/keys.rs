@@ -65,7 +65,7 @@ impl App {
         if self.tab == Tab::Map && self.hex.is_some() && self.handle_hex_key(key) {
             return;
         }
-        if self.handle_core_key(key) {
+        if self.handle_ripple_key(key) || self.handle_core_key(key) {
             return;
         }
         match key.code {

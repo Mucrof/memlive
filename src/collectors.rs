@@ -1315,6 +1315,7 @@ pub(super) fn watch_with(
         .with_focus(c.focus.clone())
         .with_memory(Box::new(ProcessMemory::new(pid)))
         .with_contents(c.searcher(pid))
+        .with_ripples(c.searcher(pid))
         .with_symbols(Arc::new(mlv_trace::inspect::ElfSymbols::of_process(pid)));
     if let Some(log) = &log {
         app = app.with_log(log.clone());

@@ -1,9 +1,9 @@
 //! What stands in for the inspector on a terminal too narrow for one beside
 //! the map: two lines under the map. The first says where the cursor is, the
 //! second what its cell looks like, which the cursor hides, and what it
-//! holds. Over the hex view, they describe the byte under its cursor. Each
-//! line leaves out whole parts where it has no room, and `e` shows the whole
-//! inspector.
+//! holds. Over the hex view, they describe the byte under its cursor, and while
+//! ripples spread, the second counts what they reached. Each line leaves out
+//! whole parts where it has no room, and `e` shows the whole inspector.
 
 use mlv_core::heap::WALKED;
 use mlv_core::pages::PAGE_SIZE;
@@ -22,7 +22,7 @@ use crate::palette::to_color;
 use crate::ui::corefile::frames_in_short;
 use crate::ui::fit::{Part, joined};
 use crate::ui::inspector::{ERROR, little_endian, look_reasons, look_swatch, mostly, page_state, selection_totals};
-use crate::ui::{CURSOR_RGB, clip, dim, mapping_name, names};
+use crate::ui::{CURSOR_RGB, clip, dim, mapping_name, names, ripples};
 
 /// The rows the map keeps before the strip takes any: its borders, the ruler
 /// and four rows of cells.
@@ -40,7 +40,16 @@ pub(super) fn draw_strip(f: &mut Frame, area: Rect, app: &App, seen: &Seen) {
     let width = area.width as usize;
     let parts = match (&app.hex, app.grid.cursor) {
         (Some(hex), _) => [byte_place(app, hex.cursor), byte_values(app, hex.cursor, seen)],
-        (None, Some(cursor)) => [cell_place(app, cursor), cell_contents(app, cursor, seen, width)],
+        (None, Some(cursor)) => {
+            let (mut place, mut contents) = (cell_place(app, cursor), cell_contents(app, cursor, seen, width));
+            // The cell takes one line then, by its address and what it holds.
+            if let Some(ripple) = app.ripple_shown().filter(|_| app.selection.is_none()) {
+                place.truncate(1);
+                place.append(&mut contents);
+                contents = ripples::parts(app, ripple);
+            }
+            [place, contents]
+        }
         (None, None) => return,
     };
     let lines = parts.into_iter().filter_map(|parts| joined(" ", parts, width));
@@ -48,7 +57,7 @@ pub(super) fn draw_strip(f: &mut Frame, area: Rect, app: &App, seen: &Seen) {
 }
 
 /// A part that says `what` in plain words, after the `name` of what it is.
-fn part(rank: u8, name: &str, what: impl Into<String>) -> Part {
+pub(super) fn part(rank: u8, name: &str, what: impl Into<String>) -> Part {
     let name = Span::styled(if name.is_empty() { String::new() } else { format!("{name} ") }, dim());
     (rank, vec![name, Span::raw(what.into())])
 }

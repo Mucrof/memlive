@@ -25,7 +25,7 @@ use crate::palette::{ColorMode, to_color};
 use crate::ui::corefile;
 use crate::ui::fit::{drop_to_fit, wrapped};
 use crate::ui::minimap::{MINIMAP_ROWS, draw_minimap_braille, draw_minimap_image};
-use crate::ui::{CURSOR_RGB, clip, dim, faint, keepers, names, thread_label};
+use crate::ui::{CURSOR_RGB, clip, dim, faint, keepers, names, ripples, thread_label};
 
 /// Lines of the inspector kept for the description of the cursor's cell
 /// when the legend is long.
@@ -183,6 +183,10 @@ fn description(app: &App, seen: &Seen, width: usize, height: usize, limits: Limi
     // of it as fits there (see `call_stack_lines`).
     let left = |lines: &[Line<'static>]| height.saturating_sub(rows(lines, width));
     let geom = app.geometry();
+    if let Some(ripple) = app.ripple_shown() {
+        lines.extend(ripples::lines(app, ripple));
+        lines.push(Line::raw(""));
+    }
     // With the hex view open, describe the byte under the hex cursor.
     let (cursor, cell_bytes) = match &app.hex {
         Some(h) => (Some(h.cursor), 1),
@@ -398,7 +402,7 @@ pub(super) fn look_swatch(app: &App, look: &Look) -> Span<'static> {
     Span::styled(glyph.repeat(2), Style::new().fg(face.color().unwrap_or(look.color)))
 }
 
-/// What a cell's hatching, its shade and its bar say, in words.
+/// What the hatching, the shade and the bar of the cursor's cell say, in words.
 pub(super) fn look_reasons(app: &App, look: &Look) -> [Option<String>; 3] {
     let fill = look.fill.filter(|_| !look.unknown && !look.unscanned()).map(|fill| {
         let of = match (fill.of, &app.solo) {
@@ -414,7 +418,9 @@ pub(super) fn look_reasons(app: &App, look: &Look) -> [Option<String>; 3] {
         (false, true) => Some("contents unknown".to_string()),
         (false, false) => None,
     };
-    [contents, look.in_ram.map(|step| step.phrase().to_string()), fill]
+    let light = app.ripple_shown().zip(app.cursor_cell());
+    let light = light.map(|(ripple, (start, end))| ripples::reached(ripple, start, end));
+    [contents, light.or_else(|| look.in_ram.map(|step| step.phrase().to_string())), fill]
 }
 
 /// How the cursor's cell looks on the map, which the cursor hides, and

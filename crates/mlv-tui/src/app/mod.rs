@@ -14,6 +14,7 @@
 //! - `copy`: what `y` hands to other programs.
 //! - `mouse`: the mouse.
 //! - `ramview`: the RAM of the computer.
+//! - `ripples`: what a block points to, which `O` lights up step by step.
 //! - `tabs`: what the tables of the tabs list.
 
 use std::sync::Arc;
@@ -26,6 +27,7 @@ use mlv_core::focus::Focus;
 use mlv_core::leaks::moment::HeapAsks;
 use mlv_core::memory::MemoryReader;
 use mlv_core::pointers::PointerScanner;
+use mlv_core::ripples::RippleReader;
 use mlv_core::search::{ContentSearcher, Pattern};
 use mlv_core::symbols::SymbolFinder;
 use mlv_core::units::parse_size;
@@ -43,6 +45,7 @@ use crate::legend::LegendMemory;
 use crate::lists::{Chosen, Lists};
 use crate::palette::{ColorMode, KeyedHues, detect_truecolor};
 use crate::ramview::RamView;
+use crate::ripple::Ripple;
 use crate::spots::{Spot, Spots};
 use crate::timeview::TimeView;
 
@@ -60,6 +63,7 @@ pub(crate) mod mouse;
 mod place;
 mod playback;
 mod ramview;
+mod ripples;
 mod save;
 mod screen;
 mod tabs;
@@ -67,7 +71,7 @@ mod tabs;
 mod tests;
 
 pub use contents::ContentSearch;
-pub(crate) use contents::{NOT_IN_THE_CORE_FILE, not_searched};
+pub(crate) use contents::{NOT_IN_THE_CORE_FILE, not_searched, parts_shown};
 pub use copy::Offer;
 pub(crate) use grid::FIT_MIN_BYTES_PER_CELL;
 pub use grid::{
@@ -506,6 +510,11 @@ pub struct App {
     pub picked: Option<(u64, usize)>,
     /// Solo mode: only this site's or thread's blocks are colored.
     pub solo: Option<Solo>,
+    /// Follows the program's pointers, or those in its core file, when this session
+    /// can read its memory.
+    ripple_reader: Option<Arc<dyn RippleReader>>,
+    /// What `O` lights up on the map (see [`App::ripple_shown`]).
+    ripple: Option<Ripple>,
     /// The baseline of the diff mode.
     pub diff: Option<Baseline>,
     /// Allocation calls per second (allocations plus frees), measured over
@@ -644,6 +653,8 @@ impl App {
             inspector: InspectorView::default(),
             picked: None,
             solo: None,
+            ripple_reader: None,
+            ripple: None,
             diff: None,
             heap_rate: 0.0,
             rate_sample: None,
@@ -1011,7 +1022,7 @@ impl App {
         self.heap_asks.settle(self.live.heap());
         let read =
             self.poll_biography() | self.poll_findings() | self.poll_samples() | self.poll_save() | self.poll_judged();
-        let read = read | self.poll_contents();
+        let read = read | self.poll_contents() | self.tick_ripple(elapsed);
         // A wrong free settles with time even when no event follows it, as
         // when glibc ends the program on a double free.
         self.announce_errors();
@@ -1243,6 +1254,7 @@ impl App {
             || self.samples.is_some()
             || self.judging.is_some()
             || self.is_searching()
+            || self.ripple_moves()
             || self.saving();
         if playing || reading || !self.outbox.is_empty() {
             return Some(now + BUSY_POLL);

@@ -337,6 +337,22 @@ impl<'h> Holders<'h> {
                 }
             }),
         }
+        self.counted(tallied.map(|_| (start, end)))
+    }
+
+    /// Counts `blocks`, each by the bytes given with it, whatever the heap holds by
+    /// now. They come in the order of their addresses.
+    pub fn count_of(&mut self, blocks: impl Iterator<Item = (Allocation, u64)>) -> Held {
+        for (al, bytes) in blocks {
+            let i = self.holder_of(&al);
+            self.add(i, bytes);
+        }
+        self.counted(None)
+    }
+
+    /// What was counted; the next count starts anew. `tallied` is the range whose
+    /// tallies were counted, if it was not its blocks in their order.
+    fn counted(&mut self, tallied: Option<(u64, u64)>) -> Held {
         let mut held = Held::default();
         if let Some(most) = self.met.iter().map(|&i| self.bytes[i as usize]).max() {
             held.bytes = self.met.iter().map(|&i| self.bytes[i as usize]).sum();
@@ -345,9 +361,9 @@ impl<'h> Holders<'h> {
             // Of equals, the one whose first block comes first: met first
             // when the blocks were visited in address order, else found by
             // looking at the blocks until one of theirs.
-            let top = match (self.tied.as_slice(), tallied) {
-                ([one], _) | ([one, ..], None) => *one,
-                _ => self.first_of_tied(start, end),
+            let top = match tallied {
+                Some((start, end)) if self.tied.len() > 1 => self.first_of_tied(start, end),
+                _ => self.tied[0],
             };
             held.top = Some((self.holder(top), most));
         }

@@ -16,6 +16,7 @@ use ratatui::widgets::Block;
 use crate::app::App;
 use crate::history::{Extremes, Timeline};
 use crate::palette::to_color;
+use crate::ripple::Ripple;
 use crate::spots::Spot;
 use crate::ui::fit::{Part, first_parts, fitted};
 use crate::ui::{CURSOR_RGB, clip, clock, dim, faint, format_count, how_it_ended, note_keys, put, time_state};
@@ -353,8 +354,11 @@ pub fn draw_panel(f: &mut Frame, area: Rect, app: &App) {
     // Inside the corners.
     let room = (area.width as usize).saturating_sub(2);
     let mut title = format!("{} ", fitted(parts, room.saturating_sub(1)));
-    // The keys that move in time, named, as many as fit on the border.
-    for (keys, what) in TIME_KEYS {
+    // The keys that move in time, named, as many as fit on the border. Ripples on
+    // the map use two of them for their steps.
+    let by_ripples = app.ripple_shown().is_some_and(Ripple::has_steps);
+    let taken = |keys: &str| by_ripples && matches!(keys, "space" | ", .");
+    for (keys, what) in TIME_KEYS.into_iter().filter(|(keys, _)| !taken(keys)) {
         let what = if what == LIVE_END && !app.is_live() { "start, end" } else { what };
         let more = format!("· {keys} {what} ");
         if title.chars().count() + more.chars().count() > room {

@@ -76,6 +76,10 @@ struct RowCache {
     cells: Vec<CellSummary>,
 }
 
+/// The two sides of the cell where the ripples started (`O`), on its own color.
+/// Large ones get a white frame.
+pub const START: (&str, &str) = ("(", ")");
+
 const WHITE: (u8, u8, u8) = (255, 255, 255);
 
 /// The ghost's color where nothing is mapped any more.
@@ -101,7 +105,7 @@ pub fn ghost_rgb(rgb: (u8, u8, u8), strength: f64) -> (u8, u8, u8) {
 
 /// The latest change of each cell of one screen line, while flashes are on.
 fn line_flashes(app: &App, cache: &mut FlashCache, geom: Geometry, base: u64, sub: u64) -> Vec<Option<Recent>> {
-    if !app.grid.flashes {
+    if !app.flashes_shown() {
         return Vec::new();
     }
     if cache.base != Some(base) {
@@ -290,6 +294,7 @@ pub(super) fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
     let sp_cells: std::collections::HashSet<u64> =
         app.view().threads().values().filter_map(|t| t.sp).map(|sp| geom.cell_base(sp)).collect();
     let found = app.marked_contents();
+    let started = app.ripple_shown().map(|ripple| geom.cell_base(ripple.start.start));
     let borders = app.grid.borders;
     let truecolor = app.truecolor;
     let top = app.grid.top_line;
@@ -362,6 +367,10 @@ pub(super) fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
                         Color::Yellow
                     };
                     (framed(SquareFrame { color, sides: ("<", ">"), ink: Color::Black }), false)
+                } else if let Some(look) = look.as_ref().filter(|_| started == Some(*addr)) {
+                    painter.seen.started = true;
+                    let color = if size.is_large() { Color::White } else { look.color };
+                    (framed(SquareFrame { color, sides: START, ink: Color::White }), false)
                 } else {
                     fading |= recent.is_some();
                     let ghost = |rgb, r: Recent| Face::Ghost(to_color(ghost_rgb(rgb, r.strength(now)), truecolor));

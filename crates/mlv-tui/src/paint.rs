@@ -8,7 +8,7 @@ use std::sync::Arc;
 use mlv_core::arena::{ArenaId, Arenas};
 use mlv_core::cells::CellSummary;
 use mlv_core::chunks::fills;
-use mlv_core::heap::StackId;
+use mlv_core::heap::{Allocation, StackId};
 use mlv_core::pages::{PAGE_SIZE, PageCounts};
 use mlv_core::{Model, Vma, VmaKind};
 use ratatui::style::Color;
@@ -19,7 +19,10 @@ use crate::palette::{
     ColorMode, Family, HeatAge, Hue, InRam, PageState, Shades, Sharing, SizeClass, core_perms_key, kind_from_key,
     object_key, to_color,
 };
+use crate::ripple::Ripple;
 use crate::squares::Face;
+
+mod ripples;
 
 /// How much of a cell its bar fills: the cell's mapped share, or in the
 /// allocator's memory its share in live blocks ([`FillOf`]).
@@ -193,6 +196,10 @@ pub struct Seen {
     /// Bars drawn in solo mode, which show the share of a cell in the
     /// chosen site's or thread's blocks.
     pub solo_glyphs: bool,
+    /// Cells that ripples reached, which are full squares also where bars are shown.
+    pub lit: bool,
+    /// [`crate::ui::START`]: where the ripples started.
+    pub started: bool,
     /// `▸◂`: a thread's stack pointer.
     pub stack_pointers: bool,
     /// `<>`: the watched cell.
@@ -218,6 +225,8 @@ pub struct Painter<'a> {
     /// Whether glibc's malloc allocated the blocks, so that what it takes for
     /// them is known.
     chunks: bool,
+    /// What `O` lights up, while the map shows it.
+    ripple: Option<&'a Ripple>,
     bytes_per_cell: u64,
     shades: Shades,
     /// Names of the objects seen by [`Painter::class_of`], by class key.
@@ -265,6 +274,7 @@ impl<'a> Painter<'a> {
             shading: residency_shown(app),
             bars: app.grid.bars && !app.grid.size.is_dense(),
             chunks: view.heap().in_glibc_chunks(),
+            ripple: app.ripple_shown(),
             bytes_per_cell,
             shades: Shades::new(app.truecolor),
             objects: RefCell::new(HashMap::new()),
@@ -328,8 +338,46 @@ impl<'a> Painter<'a> {
     /// of the cursor's cell for the inspector.
     pub fn look(&mut self, addr: u64, cell: &CellSummary) -> Option<Look> {
         let class = cell.dominant?;
-        let mapped_pages = cell.mapped_pages();
-        let mut kept = None;
+        let lit = self.ripple.and_then(|ripple| ripple.lit(addr, addr.saturating_add(self.bytes_per_cell)));
+        let (hue, kept) = match (self.ripple, lit) {
+            (None, _) => self.hue_of(addr, cell, class),
+            (Some(ripple), Some(_)) => (self.lit_hue(ripple, addr, cell, class), None),
+            (Some(_), None) => (ripples::unlit_hue(cell), None),
+        };
+        let base = hue.rgb();
+        let in_ram = (self.shading && hue.shows_residency()).then(|| InRam::of(&cell.pages, cell.mapped_pages()));
+        if let Some(step) = in_ram {
+            self.seen.steps.insert(step);
+        }
+        let (rgb, color) = match (self.ripple, lit) {
+            (Some(ripple), Some(step)) => {
+                self.seen.lit = true;
+                let rgb = ripple.light(base, step);
+                (rgb, to_color(rgb, self.app.truecolor))
+            }
+            _ => {
+                let (shades, step) = (self.shades.of(base), in_ram.unwrap_or(InRam::All));
+                (shades.rgb(step), shades.color(step))
+            }
+        };
+        // A cell that was reached lights up as a whole: one block is a thin line in it
+        // otherwise. Nothing else is said of it, neither how full it is nor what is not
+        // known of it.
+        let whole = lit.is_some();
+        let fill = (self.bars && !whole).then(|| self.fill(cell, &hue, kept));
+        let lacking = self.app.core.as_ref().is_some_and(|c| c.lacks(addr, addr.saturating_add(self.bytes_per_cell)));
+        let (unknown, lacking) = (cell.unknown && !whole, lacking && !whole);
+        let look = Look { base, rgb, color, in_ram, fill, unknown, lacking, hue };
+        *self.seen.hues.entry(look.hue.clone()).or_default() += 1;
+        if self.app.grid.cursor == Some(addr) && self.app.hex.is_none() {
+            self.seen.cursor = Some(look.clone());
+        }
+        Some(look)
+    }
+
+    /// The hue that the color mode gives the cell at `addr`, whose mappings are
+    /// mostly of `class`. In solo mode, also the bytes of the chosen blocks in it.
+    fn hue_of(&mut self, addr: u64, cell: &CellSummary, class: u64) -> (Hue, Option<u64>) {
         let hue = match self.app.color_mode {
             ColorMode::Kind => Hue::Kind(self.kind_shown(kind_from_key(class), cell)),
             ColorMode::Perms => Hue::Perms(class),
@@ -357,28 +405,9 @@ impl<'a> Painter<'a> {
             | ColorMode::Arena
             | ColorMode::Age
             | ColorMode::Size
-            | ColorMode::Diff => {
-                let hue;
-                (hue, kept) = self.heap_hue(addr, cell);
-                hue
-            }
+            | ColorMode::Diff => return self.heap_hue(addr, cell),
         };
-        let base = hue.rgb();
-        let in_ram = (self.shading && hue.shows_residency()).then(|| InRam::of(&cell.pages, mapped_pages));
-        let shades = self.shades.of(base);
-        let step = in_ram.unwrap_or(InRam::All);
-        if let Some(step) = in_ram {
-            self.seen.steps.insert(step);
-        }
-        let fill = self.bars.then(|| self.fill(cell, &hue, kept));
-        let lacking = self.app.core.as_ref().is_some_and(|c| c.lacks(addr, addr.saturating_add(self.bytes_per_cell)));
-        let (rgb, color) = (shades.rgb(step), shades.color(step));
-        let look = Look { base, rgb, color, in_ram, fill, unknown: cell.unknown, lacking, hue };
-        *self.seen.hues.entry(look.hue.clone()).or_default() += 1;
-        if self.app.grid.cursor == Some(addr) && self.app.hex.is_none() {
-            self.seen.cursor = Some(look.clone());
-        }
-        Some(look)
+        (hue, None)
     }
 
     /// The bar of a cell: its share in live blocks inside the allocator's
@@ -471,39 +500,49 @@ impl<'a> Painter<'a> {
                     Some(_) => self.holders.largest(addr, end),
                     None => self.view.heap().largest_block(addr, end),
                 };
-                match largest {
-                    // Found by a heap walk: no time of birth to color by
-                    // (its size is known).
-                    Some((_, al)) if app.color_mode == ColorMode::Age && untraced(al.stack) => Hue::Untraced,
-                    Some((_, al)) if app.color_mode == ColorMode::Age => {
-                        self.note_step(Some(al.born_ns), HeatAge::AGE_RECENT_NS);
-                        Hue::Born(HeatAge::since(al.born_ns, self.now))
-                    }
-                    Some((_, al)) => Hue::Sized(SizeClass::of(al.size)),
-                    None => Hue::NoBlock,
-                }
+                largest.map_or(Hue::NoBlock, |(_, al)| self.block_hue(&al))
             }
-            ColorMode::Arena => {
-                // The brk heap has a color of its own and takes no slot.
-                let slot = match self.arena(cell.owner) {
-                    ArenaId::Main => 0,
-                    ArenaId::At(base) => self.slot(Family::Arena, base),
-                    ArenaId::OnTheirOwn => self.slot(Family::Arena, 1),
-                };
-                Hue::Arena { id: self.arena(cell.owner), slot }
-            }
-            _ => match counted.and_then(|held| held.top) {
-                Some((Holder::Thread(tid), _)) => Hue::Thread { tid, slot: self.slot(Family::Thread, tid as u64) },
-                Some((Holder::Site(i), _)) if !self.holders.is_untraced(i) => {
-                    let name = self.holders.name(i).clone();
-                    Hue::Site { slot: self.slot(Family::Site, object_key(&name)), name }
-                }
-                // Found by a heap walk: no site, no thread.
-                Some(_) => Hue::Untraced,
-                None => Hue::NoBlock,
-            },
+            ColorMode::Arena => self.arena_hue(cell),
+            _ => counted.and_then(|held| held.top).map_or(Hue::NoBlock, |top| self.holder_hue(top)),
         };
         (hue, kept)
+    }
+
+    /// The hue of `al`, the block that a cell is drawn by, by its age or its size.
+    fn block_hue(&self, al: &Allocation) -> Hue {
+        match self.app.color_mode {
+            // Found by a heap walk: no time of birth to color by (its size is
+            // known).
+            ColorMode::Age if untraced(al.stack) => Hue::Untraced,
+            ColorMode::Age => {
+                self.note_step(Some(al.born_ns), HeatAge::AGE_RECENT_NS);
+                Hue::Born(HeatAge::since(al.born_ns, self.now))
+            }
+            _ => Hue::Sized(SizeClass::of(al.size)),
+        }
+    }
+
+    fn arena_hue(&mut self, cell: &CellSummary) -> Hue {
+        // The brk heap has a color of its own and takes no slot.
+        let slot = match self.arena(cell.owner) {
+            ArenaId::Main => 0,
+            ArenaId::At(base) => self.slot(Family::Arena, base),
+            ArenaId::OnTheirOwn => self.slot(Family::Arena, 1),
+        };
+        Hue::Arena { id: self.arena(cell.owner), slot }
+    }
+
+    /// The hue of a cell most of whose bytes are `holder`'s.
+    fn holder_hue(&self, (holder, _): (Holder, u64)) -> Hue {
+        match holder {
+            Holder::Thread(tid) => Hue::Thread { tid, slot: self.slot(Family::Thread, tid as u64) },
+            Holder::Site(i) if !self.holders.is_untraced(i) => {
+                let name = self.holders.name(i).clone();
+                Hue::Site { slot: self.slot(Family::Site, object_key(&name)), name }
+            }
+            // Found by a heap walk: no site, no thread.
+            _ => Hue::Untraced,
+        }
     }
 
     /// A cell of the heap modes without a live block: what it is instead.
@@ -614,9 +653,13 @@ impl<'a> Painter<'a> {
     }
 }
 
-/// Whether shades show residency in the current view.
+/// Whether shades show residency in the current view. Not while ripples spread,
+/// whose steps the brightness tells.
 pub fn residency_shown(app: &App) -> bool {
-    app.grid.shading && app.color_mode != ColorMode::Pages && !app.view().residency().is_empty()
+    app.grid.shading
+        && app.color_mode != ColorMode::Pages
+        && !app.view().residency().is_empty()
+        && app.ripple_shown().is_none()
 }
 
 /// Whether bars show the fill of cells in the current view.

@@ -258,6 +258,7 @@ impl ViewContext {
         if p.memory {
             app = app.with_memory(Box::new(RemoteMemory::new(self.client.clone(), pid)));
             app = app.with_contents(Arc::new(RemoteContents(self.client.clone(), pid)));
+            app = app.with_ripples(Arc::new(RemoteContents(self.client.clone(), pid)));
         }
         // Marks go into the collector's stream, and come back in it.
         let (marks_tx, marks_rx) = mlv_core::pipeline();

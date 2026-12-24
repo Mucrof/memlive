@@ -458,7 +458,7 @@ fn in_a_thread(search: impl FnOnce() + Send + 'static) -> Result<(), String> {
 
 /// What to search of each capture, with its time, the latest first: the ranges
 /// no later one covers, as the hex view shows the latest.
-fn parts_shown(captures: &[(u64, Arc<Capture>)]) -> Vec<(u64, Arc<Capture>, RangeSet)> {
+pub(crate) fn parts_shown(captures: &[(u64, Arc<Capture>)]) -> Vec<(u64, Arc<Capture>, RangeSet)> {
     let mut later = RangeSet::default();
     let shown = captures.iter().rev().map(|(ts, c)| {
         let mut parts = RangeSet::default();
