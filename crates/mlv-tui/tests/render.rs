@@ -541,6 +541,29 @@ fn narrow_terminals_drop_the_inspector() {
     assert!(screen.contains("┌ inspect ") && !screen.contains(" e inspector "), "{screen}");
 }
 
+/// Home in the Events tab shows a whole page of the first events, and the next key goes
+/// on from there.
+#[test]
+fn the_first_events_fill_the_events_tab() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    let mut app = sample_app();
+    let start = |i: u32| Body::ThreadStart { tid: 5000 + i, name: format!("worker-{i:02}").into() };
+    let events = (0..60).map(|i| Event { ts_ns: 2, tid: 4242, src: Source::Ebpf, body: start(i) });
+    app.ingest(Message::Events(events.collect()));
+    app.tab = Tab::Events;
+    let all = app.view().event_log().len();
+    let mut shown = |key| {
+        app.handle_key(KeyEvent::from(key));
+        let screen = render(&mut app, 100, 30);
+        (screen.matches(" 0.000s ").count(), screen.contains("[heap]"), screen.contains("following"))
+    };
+    let (page, beginning, following) = shown(KeyCode::End);
+    assert!(page > 10 && !beginning && following, "{page}");
+    assert_eq!(shown(KeyCode::Home), (page, true, false));
+    // Down shows what follows at once.
+    assert_eq!((1..=all).find(|_| shown(KeyCode::Down).2), Some(all - page));
+}
+
 /// With allocations traced: the Sites and Heap tabs, the blocks in the
 /// inspector, and the hatching of heap that predates tracing.
 #[test]

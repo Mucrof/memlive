@@ -200,10 +200,12 @@ pub(super) fn draw_events(f: &mut Frame, area: Rect, app: &mut App) {
     let (own, all) = address_digits(app.view());
     let narrow = area.width < MIN_WIDTH_FOR_INSPECTOR;
     let places = Places { digits: if narrow { own } else { all }, narrow };
-    let end = shown.len().saturating_sub(app.events.scroll);
+    // The first page is a full one.
+    let scroll = app.events.scroll.min(shown.len().saturating_sub(height));
+    let end = shown.len() - scroll;
     let start = end.saturating_sub(height);
     let mut lines: Vec<Line> = shown[start..end].iter().map(|e| event_line(app, e, places)).collect();
-    let follow = if app.events.scroll == 0 { "following" } else { "scrolled (End: follow again)" };
+    let follow = if scroll == 0 { "following" } else { "scrolled (End: follow again)" };
     let source = if app.view().is_traced() {
         "traced with eBPF: shows every change, and which thread and code made it"
     } else if app.view().calls_traced() {
@@ -233,6 +235,8 @@ pub(super) fn draw_events(f: &mut Frame, area: Rect, app: &mut App) {
         ));
     }
     draw_lines(f, area, title, lines);
+    // So that the next key goes on from what is shown.
+    app.events.scroll = scroll;
 }
 
 /// The Events tab's filter in words, with the range it stands for.
