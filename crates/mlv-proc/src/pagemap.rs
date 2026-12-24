@@ -31,6 +31,8 @@ use std::os::unix::fs::FileExt;
 use anyhow::{Context, Result};
 use mlv_core::pages::{PAGE_SIZE, PageFlags, PageRun};
 
+use crate::mapped::read_at;
+
 /// The entry that pagemap has for a page of memlive's own memory, a private
 /// anonymous one just mapped, after `prepare` did something to it. `None` if there
 /// is no page or no entry.
@@ -80,6 +82,11 @@ fn entries_tell_guards() -> bool {
 /// Bits of an entry of pagemap (Documentation/admin-guide/mm/pagemap.rst).
 const ENTRY_SOFT_DIRTY: u64 = 1 << 55;
 const ENTRY_GUARD: u64 = 1 << 58;
+pub(crate) const PM_PRESENT: u64 = 1 << 63;
+/// This process alone maps the page's frame.
+pub(crate) const PM_EXCLUSIVE: u64 = 1 << 56;
+/// The number of the frame that holds the page, which only CAP_SYS_ADMIN sees.
+pub(crate) const PM_PFN: u64 = (1 << 55) - 1;
 
 // Values from include/uapi/linux/fs.h.
 const PAGE_IS_FILE: u64 = 1 << 2;
@@ -198,6 +205,18 @@ pub(crate) fn read_entries(pagemap: &File, first: u64, out: &mut [u8]) -> io::Re
         Ok(0) if !out.is_empty() => Err(io::Error::from_raw_os_error(libc::ESRCH)),
         read => read,
     }
+}
+
+/// Reads words from `offset` of `file` on, one of the kernel's files with a word
+/// for each page or page frame. `buf` is reused from call to call. Returns how
+/// many words there were.
+pub(crate) fn read_words(file: &File, buf: &mut Vec<u8>, offset: u64, out: &mut [u64]) -> io::Result<usize> {
+    buf.resize(out.len() * 8, 0);
+    let words = read_at(file, offset, buf)? / 8;
+    for (o, raw) in out.iter_mut().zip(buf[..words * 8].as_chunks::<8>().0) {
+        *o = u64::from_le_bytes(*raw);
+    }
+    Ok(words)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

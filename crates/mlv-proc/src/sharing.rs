@@ -23,14 +23,10 @@ use mlv_core::pages::{PAGE_SIZE, Sharers, page_ceil};
 use mlv_core::{Body, Event, Message, Source};
 
 use crate::clock::monotonic_ns;
-use crate::pagemap::read_entries;
+use crate::pagemap::{PM_EXCLUSIVE, PM_PFN, PM_PRESENT, read_entries};
 use crate::residency::SharedMaps;
 use crate::target::Pin;
 
-// Bits of a pagemap entry (Documentation/admin-guide/mm/pagemap.rst).
-const PM_PRESENT: u64 = 1 << 63;
-const PM_EXCLUSIVE: u64 = 1 << 56;
-const PM_PFN: u64 = (1 << 55) - 1;
 /// Pagemap entries read at a time (512 KiB).
 const ENTRIES_PER_READ: usize = 65536;
 /// Frames whose numbers are this close are read from kpagecount at once.

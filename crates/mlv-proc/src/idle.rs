@@ -58,16 +58,13 @@ use mlv_core::pages::{PAGE_SIZE, page_ceil};
 use mlv_core::{Body, Event, Message, Source};
 
 use crate::clock::monotonic_ns;
+use crate::pagemap::{PM_EXCLUSIVE, PM_PFN, PM_PRESENT, read_words};
 use crate::residency::SharedMaps;
 use crate::target::Pin;
 
 const BITMAP: &str = "/sys/kernel/mm/page_idle/bitmap";
 const KPAGEFLAGS: &str = "/proc/kpageflags";
 
-// Bits of a pagemap entry (Documentation/admin-guide/mm/pagemap.rst).
-const PM_PRESENT: u64 = 1 << 63;
-const PM_EXCLUSIVE: u64 = 1 << 56;
-const PM_PFN: u64 = (1 << 55) - 1;
 // Bits of /proc/kpageflags (include/uapi/linux/kernel-page-flags.h).
 const KPF_LRU: u64 = 1 << 5;
 const KPF_COMPOUND_HEAD: u64 = 1 << 15;
@@ -136,29 +133,9 @@ struct Files {
     buf: Vec<u8>,
 }
 
-impl Files {
-    fn read_words(file: &File, buf: &mut Vec<u8>, offset: u64, out: &mut [u64]) -> io::Result<usize> {
-        buf.resize(out.len() * 8, 0);
-        let mut got = 0;
-        while got < buf.len() {
-            match file.read_at(&mut buf[got..], offset + got as u64) {
-                Ok(0) => break,
-                Ok(n) => got += n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
-            }
-        }
-        let words = got / 8;
-        for (o, raw) in out.iter_mut().zip(buf[..words * 8].as_chunks::<8>().0) {
-            *o = u64::from_le_bytes(*raw);
-        }
-        Ok(words)
-    }
-}
-
 impl Frames for Files {
     fn entries(&mut self, first_page: u64, out: &mut [u64]) -> io::Result<usize> {
-        match Files::read_words(&self.pagemap, &mut self.buf, first_page * 8, out)? {
+        match read_words(&self.pagemap, &mut self.buf, first_page * 8, out)? {
             // Nothing uses the memory any more (see `pagemap`).
             0 if !out.is_empty() => Err(io::Error::from_raw_os_error(libc::ESRCH)),
             words => Ok(words),
@@ -166,7 +143,7 @@ impl Frames for Files {
     }
 
     fn read_bits(&mut self, word: u64, out: &mut [u64]) -> io::Result<usize> {
-        Files::read_words(&self.bitmap, &mut self.buf, word * 8, out)
+        read_words(&self.bitmap, &mut self.buf, word * 8, out)
     }
 
     fn write_bits(&mut self, word: u64, bits: &[u64]) -> io::Result<usize> {
@@ -184,7 +161,7 @@ impl Frames for Files {
     }
 
     fn page_flags(&mut self, pfn: u64, out: &mut [u64]) -> io::Result<usize> {
-        Files::read_words(&self.kpageflags, &mut self.buf, pfn * 8, out)
+        read_words(&self.kpageflags, &mut self.buf, pfn * 8, out)
     }
 }
 
