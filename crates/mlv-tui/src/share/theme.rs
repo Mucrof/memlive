@@ -7,6 +7,8 @@
 
 use ratatui::style::Color;
 
+use crate::palette::rgb_to_oklab;
+
 /// A color as red, green and blue.
 pub type Rgb = (u8, u8, u8);
 
@@ -65,6 +67,39 @@ pub fn number(color: Color) -> Option<u8> {
     NAMED.iter().position(|(named, _)| *named == color).map(|n| n as u8)
 }
 
+/// The hues that the sixteen have, as angles in OKLab: where each ends, its number, and
+/// the lightness from which on its bright form is meant. Yellow is lighter than the
+/// others from the start.
+const HUES: [(f64, u8, f64); 7] = [
+    (10.0, 5, 0.64),
+    (62.0, 1, 0.64),
+    (122.0, 3, 0.75),
+    (160.0, 2, 0.64),
+    (220.0, 6, 0.64),
+    (290.0, 4, 0.64),
+    (360.0, 5, 0.64),
+];
+
+/// The number of the one of the sixteen that stands for `color` in a program that knows
+/// no others. It has the same hue, by which the interface tells things apart, rather
+/// than the nearest shade, which is a gray for most dark colors. `None` for the
+/// terminal's default.
+pub fn basic(color: Color) -> Option<u8> {
+    let [lightness, a, b] = rgb_to_oklab(rgb(color)?);
+    if a.hypot(b) < 0.04 {
+        return Some(if lightness > 0.85 {
+            15
+        } else if lightness > 0.65 {
+            7
+        } else {
+            8
+        });
+    }
+    let angle = b.atan2(a).to_degrees().rem_euclid(360.0);
+    let (_, hue, bright) = HUES.into_iter().find(|(end, ..)| angle <= *end)?;
+    Some(if lightness > bright { hue + 8 } else { hue })
+}
+
 /// `a` with `share` (0 to 1) of `b` mixed in.
 pub fn mix(a: Rgb, b: Rgb, share: f64) -> Rgb {
     let part = |a: u8, b: u8| (a as f64 + (b as f64 - a as f64) * share).round() as u8;
@@ -78,7 +113,35 @@ pub fn hex((r, g, b): Rgb) -> String {
 
 #[cfg(test)]
 mod tests {
+    use mlv_core::VmaKind;
+
     use super::*;
+    use crate::palette::{InRam, ShadeSet, kind_rgb};
+
+    /// A kind of memory has one hue in all of its shades, bright where all is in RAM. A
+    /// few kinds share theirs with a larger one, but are small in most programs.
+    #[test]
+    fn the_sixteen_tell_most_kinds_of_memory_apart() {
+        for truecolor in [true, false] {
+            for kind in VmaKind::ALL {
+                let expected = match kind {
+                    VmaKind::Heap => [9, 1, 1],
+                    VmaKind::Anon => [10, 2, 2],
+                    VmaKind::Malloc | VmaKind::Data => [11, 3, 3],
+                    VmaKind::Code => [12, 4, 4],
+                    VmaKind::Shared | VmaKind::Stack => [13, 5, 5],
+                    VmaKind::ReadOnly => [14, 6, 6],
+                    VmaKind::Jit => [15, 7, 8],
+                    VmaKind::Kernel => [3, 3, 3],
+                    VmaKind::Guard => [8, 8, 8],
+                };
+                let shades = ShadeSet::new(kind_rgb(kind), truecolor);
+                let found = InRam::STEPS.map(|step| basic(shades.color(step)).unwrap());
+                assert_eq!(found, expected, "{kind:?}, 24-bit color: {truecolor}");
+            }
+        }
+        assert_eq!(basic(Color::Reset), None);
+    }
 
     #[test]
     fn the_numbered_colors_are_the_terminals() {

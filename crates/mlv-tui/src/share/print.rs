@@ -13,26 +13,27 @@ use mlv_core::text::is_unsafe;
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::style::{Color, Modifier};
 
+pub use crate::share::pen::Colors;
 use crate::share::pen::Pen;
 use crate::share::screen::columns;
 
 /// The rows of `cells` as lines, each up to its last cell that shows
-/// something, in color or as characters alone.
+/// something, in `colors` or as characters alone.
 ///
 /// Each line ends as it began, in the terminal's own colors: a reader may
 /// drop the lines after it, or put its own between two.
-pub fn lines(cells: &Buffer, color: bool) -> String {
+pub fn lines(cells: &Buffer, colors: Option<Colors>) -> String {
     let area = cells.area;
     let mut out = String::new();
     let mut pen = Pen::default();
     for y in area.top()..area.bottom() {
-        let last = (area.left()..area.right()).rev().find(|&x| shows(&cells[(x, y)], color));
+        let last = (area.left()..area.right()).rev().find(|&x| shows(&cells[(x, y)], colors.is_some()));
         let end = last.map_or(area.left(), |x| x + 1);
         let mut x = area.left();
         while x < end {
             let cell = &cells[(x, y)];
-            if color {
-                pen.write(cell, &mut out);
+            if let Some(colors) = colors {
+                pen.write(cell, colors, &mut out);
             } else {
                 let at = out.len();
                 out.extend(cell.symbol().chars().filter(|&c| !is_unsafe(c)));
@@ -81,8 +82,20 @@ mod tests {
     fn each_line_ends_in_the_terminal_s_own_colors() {
         let plain = Style::new();
         let drawn = cells(8, &[&[("ab", RED), (" c", RED), ("d", plain)], &[("e", RED)], &[], &[("f", plain)]]);
-        assert_eq!(lines(&drawn, true), "\x1b[38;2;200;0;1mab c\x1b[39md\n\x1b[38;2;200;0;1me\x1b[0m\n\nf\n");
-        assert_eq!(lines(&drawn, false), "ab cd\ne\n\nf\n");
+        let own = "\x1b[38;2;200;0;1mab c\x1b[39md\n\x1b[38;2;200;0;1me\x1b[0m\n\nf\n";
+        assert_eq!(lines(&drawn, Some(Colors::Own)), own);
+        assert_eq!(lines(&drawn, None), "ab cd\ne\n\nf\n");
+    }
+
+    /// For what knows no other, one of the sixteen comes first, and the color itself
+    /// has the last word.
+    #[test]
+    fn a_basic_color_comes_before_the_color_itself() {
+        let behind = Style::new().fg(Color::Indexed(75)).bg(Color::Rgb(0, 90, 160));
+        let named = Style::new().fg(Color::LightGreen);
+        let drawn = cells(3, &[&[("a", RED), ("b", behind), ("c", named)]]);
+        let after_basic = "\x1b[31;38;2;200;0;1ma\x1b[94;38;5;75;44;48;2;0;90;160mb\x1b[92;49mc\x1b[0m\n";
+        assert_eq!(lines(&drawn, Some(Colors::AfterBasic)), after_basic);
     }
 
     /// What is behind a space is seen in color, and only there. A character two
@@ -91,8 +104,8 @@ mod tests {
     fn a_line_ends_with_the_last_cell_that_shows_something() {
         let behind = Style::new().bg(Color::Rgb(1, 2, 3));
         let drawn = cells(6, &[&[("x ", Style::new()), (" ", behind)], &[("名a名", Style::new())]]);
-        assert_eq!(lines(&drawn, true), "x \x1b[48;2;1;2;3m \x1b[0m\n名a名\n");
-        assert_eq!(lines(&drawn, false), "x\n名a名\n");
+        assert_eq!(lines(&drawn, Some(Colors::Own)), "x \x1b[48;2;1;2;3m \x1b[0m\n名a名\n");
+        assert_eq!(lines(&drawn, None), "x\n名a名\n");
     }
 
     /// Whatever a cell holds, a terminal finds nothing to act on but the colors.
@@ -102,7 +115,7 @@ mod tests {
         for (x, hostile) in ["\u{1b}", "\u{202e}", "\n"].into_iter().enumerate() {
             drawn[(x as u16, 0)].set_symbol(hostile);
         }
-        assert_eq!(lines(&drawn, true), "\x1b[38;2;200;0;1m   d\x1b[0m\n");
-        assert_eq!(lines(&drawn, false), "   d\n");
+        assert_eq!(lines(&drawn, Some(Colors::Own)), "\x1b[38;2;200;0;1m   d\x1b[0m\n");
+        assert_eq!(lines(&drawn, None), "   d\n");
     }
 }

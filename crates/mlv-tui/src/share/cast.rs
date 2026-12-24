@@ -32,7 +32,7 @@ use ratatui::text::Span;
 
 use crate::app::{App, Tab};
 use crate::history::{Mode, Moment};
-use crate::share::pen::Pen;
+use crate::share::pen::{Colors, Pen};
 use crate::share::screen::off_screen;
 use crate::share::theme::{self, BACKGROUND, FOREGROUND, hex};
 use crate::ui;
@@ -200,7 +200,7 @@ impl Encoder {
         let shown = std::mem::take(&mut self.shown);
         for (x, y, cell) in shown.diff_iter(&next) {
             self.go_to(x, y, out);
-            self.pen.write(cell, out);
+            self.pen.write(cell, Colors::Own, out);
             let symbol = cell.symbol();
             let after = x + if symbol.is_ascii() { 1 } else { Span::raw(symbol).width().clamp(1, 2) as u16 };
             // At the end of the row a terminal waits with its cursor, each

@@ -12,6 +12,17 @@ use ratatui::style::{Color, Modifier};
 
 use crate::share::theme;
 
+/// Which colors a terminal is told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Colors {
+    /// The interface's own.
+    Own,
+    /// Each of them after the one of a terminal's sixteen that stands for it. Whatever
+    /// reads both writes in the last that it knows: a terminal in the interface's own
+    /// color, and `watch`, which knows only the sixteen, in one of these.
+    AfterBasic,
+}
+
 /// What of a cell's modifier a terminal is told.
 const TOLD: [(Modifier, &str); 7] = [
     (Modifier::BOLD, "1"),
@@ -35,8 +46,8 @@ pub(super) struct Pen {
 impl Pen {
     /// Writes `cell` to `out`, after what has the terminal write as the cell is
     /// drawn.
-    pub(super) fn write(&mut self, cell: &Cell, out: &mut String) {
-        self.style(cell, out);
+    pub(super) fn write(&mut self, cell: &Cell, colors: Colors, out: &mut String) {
+        self.style(cell, colors, out);
         // Cleaned as the frame was, which drew it: nothing else keeps a
         // control character out of the terminal.
         let at = out.len();
@@ -46,7 +57,7 @@ impl Pen {
         }
     }
 
-    fn style(&mut self, cell: &Cell, out: &mut String) {
+    fn style(&mut self, cell: &Cell, colors: Colors, out: &mut String) {
         let told = TOLD.iter().fold(Modifier::empty(), |all, (m, _)| all | *m);
         let modifier = cell.modifier & told;
         let mut codes: Vec<String> = Vec::new();
@@ -66,11 +77,11 @@ impl Pen {
         let inked = cell.symbol() != " " || !modifier.is_empty();
         if inked && cell.fg != self.ink {
             self.ink = cell.fg;
-            codes.push(color_code(cell.fg, false));
+            codes.push(color_code(cell.fg, colors, false));
         }
         if cell.bg != self.behind {
             self.behind = cell.bg;
-            codes.push(color_code(cell.bg, true));
+            codes.push(color_code(cell.bg, colors, true));
         }
         if !codes.is_empty() {
             let _ = write!(out, "\x1b[{}m", codes.join(";"));
@@ -87,14 +98,18 @@ impl Pen {
 }
 
 /// The code that has a terminal write in `color`, or on it (`behind`).
-fn color_code(color: Color, behind: bool) -> String {
+fn color_code(color: Color, colors: Colors, behind: bool) -> String {
     let base = if behind { 40 } else { 30 };
-    match (color, theme::number(color)) {
-        (_, Some(n @ 0..=7)) => (base + n as u32).to_string(),
-        // The bright eight.
-        (_, Some(n)) => (base + 60 + n as u32 - 8).to_string(),
+    // The bright eight have numbers of their own.
+    let of_sixteen = |n: u8| u32::from(n) + if n < 8 { base } else { base + 60 - 8 };
+    let own = match (color, theme::number(color)) {
+        (_, Some(n)) => return of_sixteen(n).to_string(),
         (Color::Indexed(n), _) => format!("{};5;{n}", base + 8),
         (Color::Rgb(r, g, b), _) => format!("{};2;{r};{g};{b}", base + 8),
-        _ => (base + 9).to_string(),
+        _ => return (base + 9).to_string(),
+    };
+    match theme::basic(color).filter(|_| colors == Colors::AfterBasic) {
+        Some(n) => format!("{};{own}", of_sixteen(n)),
+        None => own,
     }
 }

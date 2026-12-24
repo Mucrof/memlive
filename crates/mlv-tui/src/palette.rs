@@ -855,7 +855,7 @@ pub fn slot_rgb(slot: u32) -> (u8, u8, u8) {
 /// OKLab of an sRGB color: lightness from 0 to 1 and two axes of color
 /// (green to red, blue to yellow), in which distances match how different
 /// two colors look.
-fn rgb_to_oklab((r, g, b): (u8, u8, u8)) -> [f64; 3] {
+pub(crate) fn rgb_to_oklab((r, g, b): (u8, u8, u8)) -> [f64; 3] {
     let linear = |c: u8| {
         let c = c as f64 / 255.0;
         if c <= 0.040_45 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
