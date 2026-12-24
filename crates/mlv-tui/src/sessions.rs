@@ -41,6 +41,10 @@ use crate::ui::{self, dim};
 /// A session: its interface and the stream it shows.
 pub type Session = (App, Receiver<Message>);
 
+/// Tells the name that a child of a process has now, given the pids of both, or `None` if
+/// it is not its child any more.
+pub type NameOfChild = Box<dyn Fn(u32, u32) -> Option<String>>;
+
 /// Starts and stops sessions for child processes. The binary implements
 /// it: it owns the collectors.
 pub trait Follow {
@@ -89,6 +93,10 @@ pub const KEEP_ENDED: Duration = Duration::from_secs(5);
 const TIME_TO_END: Duration = Duration::from_secs(1);
 const TIME_TO_DIE: Duration = Duration::from_millis(250);
 
+/// How long after a fork the new child is told of: by then it has executed its program,
+/// if it is going to, and has that program's name.
+const TIME_TO_EXEC: Duration = Duration::from_millis(300);
+
 /// A child being followed whose session has not started yet.
 struct Pending {
     child: u32,
@@ -134,6 +142,10 @@ pub struct Processes {
     /// and the user was told: once is enough.
     told_limit: bool,
     told_follow: bool,
+    /// The child that is told about where `-f` was not given, and when.
+    untold: Option<(Pending, Instant)>,
+    /// Set where the processes are of this machine.
+    pub name_of_child: Option<NameOfChild>,
     /// How long an ended process's session is kept before it can make room
     /// ([`KEEP_ENDED`]).
     pub keep_ended: Duration,
@@ -207,6 +219,8 @@ impl Processes {
             pending: Vec::new(),
             told_limit: false,
             told_follow: false,
+            untold: None,
+            name_of_child: None,
             keep_ended: KEEP_ENDED,
             made_room: Vec::new(),
             signal_program: None,
@@ -338,11 +352,7 @@ impl Processes {
             let Some(follow) = follow.as_deref_mut() else {
                 if !self.told_follow {
                     self.told_follow = true;
-                    let text = format!(
-                        "process {} started child process {} ({}). To watch child processes too, start memlive with -f",
-                        p.parent, p.child, p.name
-                    );
-                    self.list[self.active].app.set_status(text);
+                    self.untold = Some((p, Instant::now() + TIME_TO_EXEC));
                 }
                 continue;
             };
@@ -373,6 +383,26 @@ impl Processes {
             follow.follow(p.child, p.parent, &p.name, inherited);
             self.pending.push(p);
         }
+        if let Some((p, _)) = self.untold.take_if(|(_, at)| *at <= Instant::now()) {
+            let text = format!(
+                "process {} started child process {}{}. To watch child processes too, start memlive with -f",
+                p.parent,
+                p.child,
+                self.name_now(&p).map_or(String::new(), |name| format!(" ({name})"))
+            );
+            self.list[self.active].app.set_status(text);
+        }
+    }
+
+    /// The name of the child `p`, as far as it is known to be its own. At the fork it has
+    /// its parent's, and it keeps that one unless it executes another program.
+    fn name_now(&self, p: &Pending) -> Option<String> {
+        if let Some(name) = self.name_of_child.as_ref().and_then(|name| name(p.parent, p.child)) {
+            return Some(name);
+        }
+        let parent = self.list.iter().find(|q| q.app.target.pid == p.parent)?;
+        // The kernel cuts names at 15 bytes.
+        (!parent.app.target.name.starts_with(&p.name)).then(|| p.name.clone())
     }
 
     /// A child's session started, or could not be.
@@ -595,13 +625,15 @@ impl Processes {
 
     /// When the loop must come back though nothing may wake it: for a
     /// session's tick (see [`App::tick_at`]), for children whose sessions
-    /// are starting, for the tour, and to measure memlive's footprint.
+    /// are starting, to tell of a child, for the tour, and to measure memlive's
+    /// footprint.
     pub fn tick_at(&self, now: Instant) -> Option<Instant> {
         let sessions = self.list.iter().filter_map(|p| p.app.tick_at(now));
         let pending = (!self.pending.is_empty()).then_some(now + crate::app::BUSY_POLL);
         let footprint = self.relayed.then(|| self.footprint.due());
         let tour = self.tour.as_ref().and_then(|tour| tour.look_at(now));
-        sessions.chain(pending).chain(footprint).chain(tour).min()
+        let child = self.untold.as_ref().map(|(_, at)| *at);
+        sessions.chain(pending).chain(footprint).chain(tour).chain(child).min()
     }
 
     /// Gives every process the span of time they share, and brings those

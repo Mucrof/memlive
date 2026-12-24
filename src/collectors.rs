@@ -1366,6 +1366,10 @@ pub(super) fn watch_with(
     let leave = || mlv_tui::LEAVE.load(std::sync::atomic::Ordering::Relaxed);
     let mut procs = mlv_tui::Processes::new(vec![(app, rx)]);
     procs.tour = tour;
+    procs.name_of_child = Some(Box::new(|parent, child| {
+        let status = mlv_proc::target::read_status(child).ok()?;
+        (status.ppid == parent && !status.name.is_empty()).then_some(status.name)
+    }));
     // What the program had started when memlive ended it.
     let ended_with = Arc::new(OnceLock::new());
     let program = c.pin.clone().filter(|_| launched);

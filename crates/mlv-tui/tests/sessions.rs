@@ -154,18 +154,38 @@ fn a_reported_child_gets_a_session_and_p_switches_to_it() {
     assert_ne!(procs.shown().grid.bytes_per_cell, zoom);
 }
 
+/// Without `-f`, a child is announced, by the name of the program that it executes. At
+/// the fork it still has its parent's name, so memlive waits a moment.
 #[test]
 fn without_follow_a_child_is_only_announced() {
-    let (tx, rx) = mpsc::sync_channel(4);
-    let mut procs = Processes::new(vec![(App::new(target(42, "server", None)), rx)]);
-    tx.send(Message::Events(vec![Event::new(3, Source::Ebpf, Body::Fork { child: 77, name: "server".into() })]))
-        .unwrap();
-    procs.ingest(Instant::now() + Duration::from_secs(1));
-    procs.follow_children(None);
-    assert_eq!(procs.list.len(), 1);
-    let s = screen(&mut procs, 140, 30);
-    assert!(s.contains("To watch child processes too, start memlive with -f"), "{s}");
-    assert!(!s.lines().next().unwrap().contains("processes"), "no process bar for one process");
+    type NameOf = Box<dyn Fn(u32, u32) -> Option<String>>;
+    let announced = |forked_as: &str, name_of_child: Option<NameOf>| {
+        let (tx, rx) = mpsc::sync_channel(4);
+        let mut procs = Processes::new(vec![(App::new(target(42, "server", None)), rx)]);
+        procs.name_of_child = name_of_child;
+        let fork = Body::Fork { child: 77, name: forked_as.into() };
+        tx.send(Message::Events(vec![Event::new(3, Source::Ebpf, fork)])).unwrap();
+        procs.ingest(Instant::now() + Duration::from_secs(1));
+        procs.follow_children(None);
+        assert_eq!(procs.list.len(), 1);
+        assert!(!screen(&mut procs, 140, 30).contains("started child process"), "its name is not known yet");
+        let at = procs.tick_at(Instant::now()).expect("the loop comes back to tell of it");
+        std::thread::sleep(at.saturating_duration_since(Instant::now()));
+        procs.follow_children(None);
+        let s = screen(&mut procs, 140, 30);
+        assert!(!s.lines().next().unwrap().contains("processes"), "no process bar for one process");
+        s
+    };
+    let notes: NameOf = Box::new(|parent, child| (parent == 42 && child == 77).then(|| "notes".into()));
+    let s = announced("server", Some(notes));
+    let how = "To watch child processes too, start memlive with -f";
+    assert!(s.contains(&format!("process 42 started child process 77 (notes). {how}")), "{s}");
+    // Of a child that has ended, or on another machine, there is only the name at the
+    // fork. Its parent's name says nothing about it.
+    let s = announced("server", Some(Box::new(|_, _| None)));
+    assert!(s.contains(&format!("process 42 started child process 77. {how}")), "{s}");
+    let s = announced("ls", None);
+    assert!(s.contains(&format!("process 42 started child process 77 (ls). {how}")), "{s}");
 }
 
 /// A viewer of `memlive serve` whose collector went away: nothing more
