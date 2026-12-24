@@ -10,7 +10,10 @@
 //! types another filter.
 
 use std::collections::{HashMap, VecDeque};
+use std::fs::File;
+use std::io::Read as _;
 use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -114,32 +117,69 @@ pub fn processes(uid: u32) -> Vec<Proc> {
 }
 
 /// The processes `uid` may watch (every one for root), except `own`.
+///
+/// The kernel writes the files in `/proc` as they are read, and that takes nearly all of the
+/// time. So several threads read them.
 fn read_processes(uid: u32, own: u32) -> Vec<Proc> {
+    const THREADS: usize = 4;
     let Ok(dir) = std::fs::read_dir("/proc") else { return Vec::new() };
-    let mut out = Vec::new();
-    for entry in dir.flatten() {
-        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
-        if pid == own {
-            continue;
+    let pids = dir.flatten().filter_map(|entry| entry.file_name().to_str()?.parse().ok());
+    let pids: Vec<u32> = pids.filter(|&pid| pid != own).collect();
+    let read = |pids: &[u32]| -> Vec<Proc> {
+        let mut buffer = vec![0; 1 << 16];
+        pids.iter().filter_map(|&pid| read_process(pid, uid, &mut buffer)).collect()
+    };
+    let (first, others) = pids.split_at(pids.len().div_ceil(THREADS));
+    std::thread::scope(|scope| {
+        let start = |pids| (pids, std::thread::Builder::new().spawn_scoped(scope, move || read(pids)));
+        let others: Vec<_> = others.chunks(first.len().max(1)).map(start).collect();
+        let mut procs = read(first);
+        for (pids, reader) in others {
+            procs.extend(match reader {
+                Ok(reader) => reader.join().expect("the thread that reads processes"),
+                // The system allows no more threads.
+                Err(_) => read(pids),
+            });
         }
-        let base = entry.path();
-        // The kernel cuts a long name, also in the middle of a character.
-        let status = std::fs::read(base.join("status")).unwrap_or_default();
-        let Some((owner, rss, threads, name)) = parse_status(&String::from_utf8_lossy(&status)) else { continue };
-        if uid != 0 && owner != uid {
-            continue;
-        }
-        let stat = std::fs::read(base.join("stat")).unwrap_or_default();
-        let Some(start) = parse_start(&String::from_utf8_lossy(&stat)) else { continue };
-        let args = arguments(&std::fs::read(base.join("cmdline")).unwrap_or_default());
-        let command = command_line(&args, &name);
-        let file = std::fs::read_link(base.join("exe")).unwrap_or_default();
-        let file = file.file_name().unwrap_or_default().to_string_lossy();
-        // What the kernel adds once the file is gone, as after an update.
-        let file = file.strip_suffix(" (deleted)").unwrap_or(&file).to_string();
-        out.push(Proc { pid, start, uid: owner, rss, threads, name, file, command, args });
+        procs
+    })
+}
+
+/// The process `pid`, if it is there and `uid` may watch it. Its files are read into `buffer`.
+fn read_process(pid: u32, uid: u32, buffer: &mut Vec<u8>) -> Option<Proc> {
+    let base = PathBuf::from(format!("/proc/{pid}"));
+    // The kernel cuts a long name, also in the middle of a character.
+    let status = String::from_utf8_lossy(read_whole(&base.join("status"), buffer));
+    let (owner, rss, threads, name) = parse_status(&status)?;
+    if uid != 0 && owner != uid {
+        return None;
     }
-    out
+    let start = parse_start(&String::from_utf8_lossy(read_whole(&base.join("stat"), buffer)))?;
+    let args = arguments(read_whole(&base.join("cmdline"), buffer));
+    let command = command_line(&args, &name);
+    let file = std::fs::read_link(base.join("exe")).unwrap_or_default();
+    let file = file.file_name().unwrap_or_default().to_string_lossy();
+    // What the kernel adds once the file is gone, as after an update.
+    let file = file.strip_suffix(" (deleted)").unwrap_or(&file).to_string();
+    Some(Proc { pid, start, uid: owner, rss, threads, name, file, command, args })
+}
+
+/// What the file at `path` holds, or nothing if it cannot be read. It is read into `buffer`,
+/// which grows as it has to.
+///
+/// No file in `/proc` says how long it is. So `fs::read` begins with a few bytes for each, and
+/// reads it in six or seven pieces.
+fn read_whole<'a>(path: &Path, buffer: &'a mut Vec<u8>) -> &'a [u8] {
+    let mut len = 0;
+    if let Ok(mut file) = File::open(path) {
+        while let Ok(more @ 1..) = file.read(&mut buffer[len..]) {
+            len += more;
+            if len == buffer.len() {
+                buffer.resize(2 * len, 0);
+            }
+        }
+    }
+    &buffer[..len]
 }
 
 /// RSS samples per process, to tell growth.
@@ -612,6 +652,26 @@ mod tests {
         assert_eq!(parse_status(kernel), None, "a kernel thread has no RSS");
         let odd = format!("Name:\t{}\nUid:\t1\nVmRSS:\t1 kB\n", r" a\\nb\nc  ");
         assert_eq!(parse_status(&odd).map(|p| p.3).as_deref(), Some(" a\\nb\nc  "));
+    }
+
+    /// Several threads read them, each its part of the list.
+    #[test]
+    fn every_process_that_one_may_watch_is_listed_once() {
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        // One after the other. Those that are there before and after must be in the list.
+        let there = || -> Vec<u32> {
+            let pids = std::fs::read_dir("/proc").unwrap().flatten();
+            let pids = pids.filter_map(|entry| entry.file_name().to_str()?.parse().ok());
+            pids.filter(|&pid| read_process(pid, uid, &mut vec![0; 4096]).is_some()).collect()
+        };
+        let before = there();
+        let listed: Vec<u32> = read_processes(uid, 0).iter().map(|p| p.pid).collect();
+        let after = there();
+        assert!(before.contains(&std::process::id()), "{before:?}");
+        for pid in before.iter().filter(|pid| after.contains(pid)) {
+            assert_eq!(listed.iter().filter(|p| *p == pid).count(), 1, "{pid} in {listed:?}");
+        }
     }
 
     /// The kernel keeps 15 bytes of a name, which can end inside a letter. A command line can be
