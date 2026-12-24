@@ -53,6 +53,8 @@ pub struct HeapEnd {
     /// How the program ended, as words that follow its name: "exited with
     /// code 0".
     pub ended: String,
+    /// The signal that ended it, if one did.
+    pub(crate) signal: Option<i32>,
     /// The lines of the report.
     pub lines: Vec<String>,
     /// What leaked and what was still live, if the leak scan was made.
@@ -92,7 +94,8 @@ impl HeapEnd {
             (None, Some(Outcome::Copied | Outcome::Found(_))) => "was exiting when the recording stopped".into(),
             (None, _) => "was still running when the recording stopped".into(),
         };
-        let mut end = HeapEnd { ended, ..HeapEnd::default() };
+        let signal = model.exited().and_then(|exit| exit.signal);
+        let mut end = HeapEnd { ended, signal, ..HeapEnd::default() };
         // The program the process ran last, if the agent is not in it: the
         // program before it is the one the figures are of.
         let untraced = model
@@ -244,9 +247,10 @@ impl HeapEnd {
         Some(end)
     }
 
-    /// memlive itself ended the program, with `signal`, because it closed. "Killed by
-    /// SIGTERM" would leave open who did that.
-    pub fn by_memlive(&mut self, signal: i32) {
+    /// memlive has `sent` these signals to the program as it closed. If one of them ended
+    /// it, the report says so: "killed by SIGTERM" would leave open who sent it.
+    pub fn by_memlive(&mut self, sent: &[i32]) {
+        let Some(signal) = self.signal.filter(|signal| sent.contains(signal)) else { return };
         self.ended = "memlive ended when it closed".to_string();
         let why = signalled(signal);
         for line in &mut self.lines {

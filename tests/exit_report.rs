@@ -163,8 +163,10 @@ fn the_interface_reports_what_leaked_once_the_user_quits() {
 fn quitting_ends_the_program_and_reports_it() {
     let dir = Dir::new("quit");
     let Some(program) = dir.program() else { return };
-    for how in ["handles", "dies"] {
-        let mut session = start(&["run", "--", program.to_str().unwrap(), how]);
+    let recording = dir.0.join("r.mlvr");
+    let recorded = ["--record", recording.to_str().unwrap()];
+    for (how, options) in [("handles", &[][..]), ("dies", &[]), ("dies", &recorded)] {
+        let mut session = start(&[&["run"], options, &["--", program.to_str().unwrap(), how]].concat());
         session.write(b"3");
         session.until_text("keeps");
         let printed = quit(session);

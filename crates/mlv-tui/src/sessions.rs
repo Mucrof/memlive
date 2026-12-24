@@ -533,11 +533,8 @@ impl Processes {
             p.app.finish_saving(&p.rx);
         }
         let mut ends: Vec<SessionEnd> = self.list.iter().map(|p| p.app.end()).collect();
-        let killed_by = self.list[0].app.live().exited().and_then(|exit| exit.signal);
-        if let Some(signal) = killed_by.filter(|signal| self.signalled.contains(signal))
-            && let Some(heap) = ends[0].heap.as_mut()
-        {
-            heap.by_memlive(signal);
+        if let Some(heap) = ends[0].heap.as_mut() {
+            heap.by_memlive(&self.signalled);
         }
         ends.append(&mut self.made_room);
         ends

@@ -253,7 +253,7 @@ mod tests {
                 lines: vec![format!("{leaked} B leaked")],
                 leaks: Some((held(leaked), held(100))),
                 all_known: true,
-                started_others: false,
+                ..HeapEnd::default()
             };
             let ledger = Ledger::default();
             SessionEnd { pid, name: "demo".into(), ledger, start_ns: 0, saved: Vec::new(), heap: Some(heap) }
