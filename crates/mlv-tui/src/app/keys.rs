@@ -164,7 +164,7 @@ impl App {
     /// 12)"), and what a mode that costs something does.
     fn step_color_mode(&mut self, forward: bool) {
         let known = Known {
-            heap: self.view().heap().since_ns.is_some(),
+            heap: self.knows_blocks(),
             calls: self.view().origins_in(0, u64::MAX).next().is_some(),
             writes: self.write_heat,
             accesses: self.access_heat,

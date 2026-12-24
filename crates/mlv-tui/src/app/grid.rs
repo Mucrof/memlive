@@ -1040,11 +1040,11 @@ impl App {
                 return Some((a.max(start), LandedOn::Soloed));
             }
         }
-        let traced = heap.since_ns.is_some();
+        let knows_blocks = self.knows_blocks();
         let arenas = view.arenas();
         for v in view.overlapping(start, end) {
             let (s, e) = (v.start.max(start), v.end.min(end));
-            if traced {
+            if knows_blocks {
                 if let Some((a, _)) = heap.overlapping(s, e).next() {
                     return Some((a.max(s), LandedOn::Block));
                 }

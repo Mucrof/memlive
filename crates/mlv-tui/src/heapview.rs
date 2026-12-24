@@ -946,8 +946,9 @@ pub fn sites_lines_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mlv_core::ledger::UNTRACED;
     use mlv_core::pages::PAGE_SIZE;
-    use mlv_core::{Body, Event, Source, Vma};
+    use mlv_core::{Body, Collector, Event, Source, Vma};
 
     fn traced(events: Vec<(u32, Body)>) -> Model {
         let mut m = Model::default();
@@ -1047,8 +1048,18 @@ mod tests {
         assert_eq!(then(vec![(5, exec("static")), (6, gone())]), Some((5, "static".into())));
         assert_eq!(then(vec![(5, exec("dynamic")), (6, gone()), (7, rings()), (8, from_start())]), None);
         assert_eq!(then(vec![(5, gone()), (6, rings()), (7, from_start()), (8, exec("dynamic"))]), None, "seen late");
-        let ebpf = vec![(2, from_start()), (5, exec("server")), (5, from_start()), (9, exec("main-loop"))];
-        assert_eq!(events(ebpf), None);
+        let ebpf = |more: Vec<(u64, Body)>| {
+            let start = vec![(2, from_start()), (5, exec("server")), (5, from_start())];
+            events(start.into_iter().chain(more).collect())
+        };
+        assert_eq!(ebpf(vec![(9, exec("main-loop"))]), None);
+        // If the tracer cannot trace the new program, it says so.
+        let said = || Body::Warning { from: Collector::Ebpf, text: format!("{UNTRACED}: a 32-bit program").into() };
+        assert_eq!(ebpf(vec![(6, said()), (9, exec("main-loop"))]), Some((5, "server".into())));
+        let alloc = Body::Alloc { addr: 0x1000, size: 8, stack: mlv_core::heap::NO_STACK };
+        assert_eq!(ebpf(vec![(6, said()), (7, alloc)]), None);
+        let before = vec![(2, from_start()), (3, said()), (5, exec("server")), (5, from_start())];
+        assert_eq!(events(before), None, "of the program before");
     }
 
     /// A path cut at the frames kept ends in "…": it stays apart from a path

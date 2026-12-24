@@ -231,6 +231,9 @@ pub struct Painter<'a> {
     shades: Shades,
     /// Names of the objects seen by [`Painter::class_of`], by class key.
     objects: RefCell<HashMap<u64, Arc<str>>>,
+    /// Whether memlive knows any blocks of the program. Of one that it does not
+    /// trace, it knows none, and the allocator's memory is drawn as any other.
+    knows_blocks: bool,
     /// Whether each mapping drawn is allocator memory, by its start
     /// ([`Painter::is_allocator`]).
     allocator: RefCell<HashMap<u64, bool>>,
@@ -278,6 +281,7 @@ impl<'a> Painter<'a> {
             bytes_per_cell,
             shades: Shades::new(app.truecolor),
             objects: RefCell::new(HashMap::new()),
+            knows_blocks: app.knows_blocks(),
             allocator: RefCell::new(HashMap::new()),
             holders: Holders::new(view.heap(), by, app.solo.as_ref()),
             call_sites: HashMap::new(),
@@ -326,11 +330,12 @@ impl<'a> Painter<'a> {
         key
     }
 
-    /// Whether `vma` is allocator memory, for `mlv_core::cells::summarize_row`:
-    /// asked once per mapping in a frame, since finding out can mean looking
-    /// for a live block in all of a large mapping.
+    /// Whether `vma` is allocator memory whose blocks memlive knows, for
+    /// `mlv_core::cells::summarize_row`: asked once per mapping in a frame, since
+    /// finding out can mean looking for a live block in all of a large mapping.
     pub fn is_allocator(&self, vma: &Vma) -> bool {
-        *self.allocator.borrow_mut().entry(vma.start).or_insert_with(|| self.finder.of(vma).is_some())
+        self.knows_blocks
+            && *self.allocator.borrow_mut().entry(vma.start).or_insert_with(|| self.finder.of(vma).is_some())
     }
 
     /// The look of the cell at `addr`, or `None` if nothing is mapped there.

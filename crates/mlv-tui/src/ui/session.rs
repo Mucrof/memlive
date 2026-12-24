@@ -155,9 +155,9 @@ pub(super) fn walk(app: &App) -> String {
             return "none. The recording leaves blocks out, so it has no heap walks".into();
         }
         return match (heap.traced_from_start(), is_traced(app.view())) {
-            (true, _) => "none. None is needed, because memlive traced the program from its start".into(),
+            (true, true) => "none. None is needed, because memlive traced the program from its start".into(),
             (false, true) => "none yet, so memlive does not know the blocks from before tracing started".into(),
-            (false, false) => "none yet".into(),
+            (_, false) => "none yet".into(),
         };
     };
     if app.core.is_some() {

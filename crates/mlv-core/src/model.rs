@@ -1472,11 +1472,15 @@ impl Model {
     /// The program that the process runs, and since when, if memlive does not
     /// trace its allocations: one that it executed, and that the agent is not in.
     /// The figures of the heap are then those of the program before. With eBPF,
-    /// tracing starts anew at the very time of an exec.
+    /// tracing starts anew at the very time of an exec, and a message tells soon after
+    /// if the program is one that memlive cannot trace, such as a 32-bit one.
     pub fn untraced_program(&self) -> Option<&(u64, Arc<str>)> {
         let since = self.heap.since_ns?;
-        let by_ebpf = self.execs.iter().any(|(at, _)| *at == since);
-        self.execs.last().filter(|(at, _)| *at > since && !by_ebpf && !self.vmas().any(Vma::is_the_agents))
+        if let Some(traced_anew) = self.execs.iter().find(|(at, _)| *at == since) {
+            let said = self.ledger.said_untraced().is_some_and(|(at, _)| at >= since);
+            return (said && self.heap.total().allocs == 0).then_some(traced_anew);
+        }
+        self.execs.last().filter(|(at, _)| *at > since && !self.vmas().any(Vma::is_the_agents))
     }
 
     /// Whether memlive has seen the calls of malloc of the program that the process

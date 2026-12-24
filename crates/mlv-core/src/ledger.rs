@@ -931,6 +931,11 @@ impl Ledger {
     /// Why the allocations of the program are not traced, as the latest message
     /// about that says (see [`UNTRACED`]).
     pub fn why_untraced(&self) -> Option<&str> {
+        self.said_untraced().map(|(_, why)| why)
+    }
+
+    /// When a message last said that they are not, and why.
+    pub fn said_untraced(&self) -> Option<(u64, &str)> {
         fn why(text: &str) -> Option<&str> {
             match text.strip_prefix(UNTRACED) {
                 Some(rest) => rest.strip_prefix(": "),
@@ -938,7 +943,7 @@ impl Ledger {
             }
         }
         let said = self.notes.iter().filter_map(|n| Some((n.last_ns, why(&n.text)?)));
-        said.max_by_key(|(at, _)| *at).map(|(_, why)| why)
+        said.max_by_key(|(at, _)| *at)
     }
 
     /// The collectors that failed, in the order they failed.

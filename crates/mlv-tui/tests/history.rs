@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use mlv_core::vma::classify;
 use mlv_core::{Body, Counters, Event, Message, Perms, Source, Vma};
 use mlv_format::{ChunkKind, Header, Player, Reader, SummarizerFactory, Writer, WriterConfig};
-use mlv_tui::app::Tab;
+use mlv_tui::app::{LandedOn, Tab};
 use mlv_tui::history::{BufferLimit, LimitBy, Mode, RecordingInfo};
+use mlv_tui::palette::ColorMode;
 use mlv_tui::{App, TargetSummary};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -991,6 +992,64 @@ fn a_cells_biography_tells_who_allocated_freed_and_reused_it() {
     assert!(app.status().is_some_and(|s| s.contains(&format!("just after: {what}"))), "{:?}", app.status());
     assert!(matches!(app.mode, Mode::History { .. }));
     assert_eq!(app.view().heap().len(), 1, "only the block elsewhere is live then");
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// The agent is not in the static program that the process executes, so memlive knows
+/// none of its blocks. Its heap is drawn as mapped, not as empty, and before the exec
+/// each heap shows its blocks: while following, back in time and in a replay.
+#[test]
+fn the_heap_of_an_untraced_program_is_not_drawn_as_empty() {
+    const TRACED: u64 = 0x20000;
+    const UNTRACED: u64 = 0x40000;
+    let heap = |start| {
+        let v = vma(start, start + 0x8000);
+        Body::map(Vma { kind: classify(v.perms, 0, Some("[heap]")), name: Some("[heap]".into()), ..v })
+    };
+    let proc = |ts, body| Event::new(ts * SEC, Source::ProcPoll, body);
+    let agent = |ts, body| Event { ts_ns: ts * SEC, tid: 7, src: Source::Agent, body };
+    let (mut live, mut writer, path) = live_app_named("untraced-program");
+    for e in [
+        proc(1, heap(TRACED)),
+        agent(1, Body::HeapTraced { from_start: true }),
+        agent(2, Body::Alloc { addr: TRACED, size: 0x4000, stack: 1 }),
+        proc(5, Body::Exec { name: "static".into() }),
+        proc(5, Body::unmap(TRACED, 0x8000)),
+        proc(5, heap(UNTRACED)),
+        proc(8, Body::Mark { label: "end".into() }),
+    ] {
+        feed(&mut live, &mut writer, e);
+    }
+    // What the map draws for the heap's eight pages, and what is said of the last.
+    let drawn = |app: &mut App, heap: u64| {
+        (app.grid.fit, app.grid.borders) = (false, false);
+        app.grid.bytes_per_cell = 0x1000;
+        app.jump_to(heap + 0x7000);
+        app.clear_status();
+        let screen = screen(app);
+        let row = screen.lines().find(|l| l.contains(&format!("{heap:012x}"))).unwrap_or_else(|| panic!("{screen}"));
+        let cells = row.split_whitespace().nth(1).unwrap().chars().take(16).collect::<String>();
+        let said = ["all mapped", "none in live blocks"].into_iter().filter(|said| screen.contains(said));
+        (cells, said.collect::<Vec<_>>())
+    };
+    let traced = ("█".repeat(8) + "······[]", vec!["none in live blocks"]);
+    let untraced = ("█".repeat(14) + "[]", vec!["all mapped"]);
+    let both = |app: &mut App| {
+        assert_eq!(drawn(app, UNTRACED), untraced);
+        assert_eq!(app.first_data(UNTRACED, UNTRACED + 0x8000), Some((UNTRACED, LandedOn::Mapped)));
+        // A mode for blocks can have been chosen while the program before ran.
+        app.color_mode = ColorMode::Site;
+        assert!(screen(app).contains("blocks not known") && !screen(app).contains("no live block"));
+        app.color_mode = ColorMode::Kind;
+        app.tab = Tab::Help;
+        assert!(!screen(app).contains("memlive traced the program from its start"));
+        app.tab = Tab::Map;
+        "<<<<".chars().for_each(|c| app.handle_key(key(c)));
+        assert_eq!(drawn(app, TRACED), traced);
+    };
+    both(&mut live);
+    drop(writer);
+    both(&mut App::new(TargetSummary::default()).replaying(Player::new(Reader::open(&path).unwrap())));
     std::fs::remove_file(&path).unwrap();
 }
 

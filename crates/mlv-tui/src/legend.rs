@@ -174,6 +174,8 @@ pub fn hue_label(app: &App, hue: &Hue) -> String {
         Hue::UnknownHeap if app.view().heap().omitted().is_some() => "heap that may be in use".to_string(),
         Hue::UnknownHeap => "heap from before tracing".to_string(),
         Hue::Untraced => "blocks from before tracing (heap walk)".to_string(),
+        // The mode was chosen while memlive traced the program before.
+        Hue::NoBlock if !app.knows_blocks() => "blocks not known".to_string(),
         Hue::NoBlock => "no live block".to_string(),
         Hue::SoloOther if app.ripple_shown().is_some() => "other blocks".to_string(),
         Hue::SoloOther => "other blocks (solo)".to_string(),
@@ -578,7 +580,7 @@ fn footer(app: &App, seen: &Seen, hues: &[&Hue], width: usize, shading: bool, si
             footer.push(note("?? pages not scanned yet"));
         }
         if app.grid.borders {
-            let blocks = app.grid.bytes_per_cell <= BLOCK_EDGE_MAX_BYTES && app.view().heap().since_ns.is_some();
+            let blocks = app.grid.bytes_per_cell <= BLOCK_EDGE_MAX_BYTES && app.knows_blocks();
             footer.push(note(match (size.is_large(), blocks) {
                 (false, true) => "thin dark line: mapping/block edge (b)",
                 (false, false) => "thin dark line: mapping boundary (b)",
