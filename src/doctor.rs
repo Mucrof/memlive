@@ -7,6 +7,7 @@ use mlv_proc::doctor::{self, Check, Status};
 use mlv_trace::codefile::Origin;
 use mlv_trace::frameless::Functions;
 
+use crate::as_root::as_root;
 use crate::collectors::{AttachPath, attach_path};
 use crate::debuginfod::known_servers;
 
@@ -135,7 +136,7 @@ pub(super) fn ebpf_checks() -> (String, Vec<doctor::Check>) {
     }
     // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } != 0 {
-        checks.push(check("programs load", Status::Unknown, "to test this, run `sudo memlive doctor`".into()));
+        checks.push(check("programs load", Status::Unknown, format!("to test this, run: {}", as_root("doctor"))));
         return ("eBPF tracing".into(), checks);
     }
     match mlv_trace::probe() {

@@ -8,6 +8,7 @@ use mlv_core::text::printable;
 use mlv_core::units::format_size_short;
 use mlv_tui::picker::{self, ByName, Has, Proc};
 
+use crate::as_root::as_root;
 use crate::full_command::quoted;
 use crate::{RECORD, needs_terminal};
 
@@ -85,7 +86,8 @@ fn nothing(command: &str, name: &str, uid: u32) -> String {
         0 => format!("no process has the name {name}, and no command line contains it"),
         _ => format!(
             "none of your processes has the name {name}, and none of their command lines contains it. To look for it \
-             among the processes of all users, run: sudo memlive {command} {word}"
+             among the processes of all users, run: {}",
+            as_root(&format!("{command} {word}"))
         ),
     }
 }
@@ -141,7 +143,8 @@ mod tests {
     /// take as it is. Root has seen them all.
     #[test]
     fn without_a_match_the_command_as_root_is_named() {
-        assert!(nothing("show", "my server", 1000).ends_with(" run: sudo memlive show 'my server'"));
+        let said = nothing("show", "my server", 1000);
+        assert!(said.contains(" run: sudo ") && said.ends_with(" show 'my server'"), "{said}");
         assert!(!nothing("show", "my server", 0).contains("sudo"));
     }
 

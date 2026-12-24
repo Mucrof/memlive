@@ -14,12 +14,15 @@ fn without_root_it_says_what_to_type() {
     if is_root() {
         return skip(Need::User, "it checks what memlive does without root");
     }
-    let mut memlive = Command::new(env!("CARGO_BIN_EXE_memlive"));
-    let out = memlive.arg("ram").stdin(Stdio::null()).output().expect("running memlive");
+    let memlive = env!("CARGO_BIN_EXE_memlive");
+    let out = Command::new(memlive).arg("ram").stdin(Stdio::null()).output().expect("running memlive");
+    // sudo does not look for programs where this one is, so the command has its path.
     assert_eq!(
         String::from_utf8_lossy(&out.stderr),
-        "Error: to show what is in the RAM of this computer, memlive needs root: the kernel tells nobody else. Run: \
-         sudo memlive ram\n"
+        format!(
+            "Error: to show what is in the RAM of this computer, memlive needs root: the kernel tells nobody else. \
+             Run: sudo {memlive} ram\n"
+        )
     );
     assert_eq!((out.status.code(), out.stdout), (Some(1), Vec::new()));
 }

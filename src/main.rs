@@ -42,6 +42,7 @@ macro_rules! say {
     }};
 }
 
+mod as_root;
 #[cfg(feature = "collect")]
 mod attach;
 mod cli;

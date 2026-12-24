@@ -1925,11 +1925,13 @@ You don't have to link anything:
 Help tab (`?`, then Home) lists what was lost and why. Some common problems:
 
 - **`sudo: memlive: command not found`.** Install memlive where sudo looks for programs (see [Building
-  and installing](#building-and-installing)), or use its path.
+  and installing](#building-and-installing)), or use its path. The commands with `sudo` that memlive
+  names in its messages have the path already, if they need it.
 - **A program that needs root doesn't work with `sudo memlive run`.** memlive runs it as you, not as
   root. Add `--as-root` before the `--` if you trust the program.
-- **You don't see any allocations without root.** `attach` can only trace allocations as root. Use
-  `memlive run` to start the program instead. If `run` cannot trace them either, memlive tells you why:
+- **You don't see any allocations without root.** `attach` can only trace allocations as root. The
+  first message on the screen names the command. Or use `memlive run` to start the program instead.
+  If `run` cannot trace them either, memlive tells you why:
   - a statically linked program cannot load the agent;
   - the loader of setuid and setgid programs ignores `LD_PRELOAD`;
   - a malloc in the executable replaces the agent.

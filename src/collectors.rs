@@ -1327,6 +1327,13 @@ pub(super) fn watch_with(
         app = app.with_log(log.clone());
     }
     app = with_heat_of_this_kernel(app);
+    // Said at once: the map alone looks as if nothing was missing.
+    // SAFETY: geteuid has no preconditions.
+    if !launched && poll.alloc != Alloc::Off && unsafe { libc::geteuid() } != 0 {
+        app.set_status(format!(
+            "without root, memlive does not see the blocks of the heap. To see them, run: {}",
+            crate::as_root::as_root(&format!("attach {pid}"))
+        ));
     }
     if let Some(f) = family.clone() {
         app = app.with_fork_snapshots(move |child| f.copies(child));

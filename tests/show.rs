@@ -295,7 +295,7 @@ fn a_name_that_means_no_single_process_is_no_answer() {
     let nobody = unique("nobody");
     let said = refused(&mut show(&[&nobody]));
     assert!(said.contains(&format!("has the name {nobody}, and no")), "{said}");
-    assert!(is_root() || said.ends_with(&format!("run: sudo memlive show {nobody}\n")), "{said}");
+    assert!(is_root() || said.ends_with(&format!("run: sudo {MEMLIVE} show {nobody}\n")), "{said}");
 }
 
 /// What has no memory to show is told in a sentence each, and not taken for something else.
@@ -330,7 +330,8 @@ fn a_process_of_another_user_needs_sudo() {
         return skip(Need::User, "root may look at every process");
     }
     let said = refused(&mut show(&["1"]));
-    assert!(said.starts_with("Error: process 1 (") && said.ends_with("run: sudo memlive show 1\n"), "{said}");
+    let command = format!("run: sudo {MEMLIVE} show 1\n");
+    assert!(said.starts_with("Error: process 1 (") && said.ends_with(&command), "{said}");
 }
 
 /// The process does not notice: nothing wakes it or holds it, and its memory stays as it

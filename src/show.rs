@@ -13,6 +13,7 @@ use mlv_tui::share::cast::SIZES;
 use mlv_tui::share::print::Colors;
 use mlv_tui::ui::show::{self, Facts};
 
+use crate::as_root::as_root;
 use crate::attach::{self, Given};
 use crate::cli::InColor;
 use crate::collectors::summary;
@@ -83,7 +84,8 @@ fn why(pid: u32, refused: Refused) -> anyhow::Error {
                 true => "belongs to another user, so you may not look at its memory",
                 false => "keeps its memory from your other programs",
             };
-            anyhow!("{} {reason}. To look at it as root, run: sudo memlive show {pid}", process(&name))
+            let command = as_root(&format!("show {pid}"));
+            anyhow!("{} {reason}. To look at it as root, run: {command}", process(&name))
         }
         Refused::Ended(name) => anyhow!("{} has ended, so it has no memory to show", process(&name)),
         Refused::Failed(e) => e,

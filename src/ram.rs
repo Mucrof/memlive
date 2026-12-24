@@ -10,6 +10,8 @@ use mlv_core::text::printable;
 use mlv_proc::computer::{ComputerReader, Whose, most_of};
 use mlv_proc::target;
 
+use crate::as_root::as_root;
+
 /// How long memlive looks for the process of a program that has the most of a square.
 const LOOK: Duration = Duration::from_secs(1);
 
@@ -18,8 +20,8 @@ pub(super) fn process() -> Result<Option<u32>> {
     // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } != 0 {
         bail!(
-            "to show what is in the RAM of this computer, memlive needs root: the kernel tells nobody else. Run: \
-             sudo memlive ram"
+            "to show what is in the RAM of this computer, memlive needs root: the kernel tells nobody else. Run: {}",
+            as_root("ram")
         );
     }
     mlv_tui::check_terminal()?;

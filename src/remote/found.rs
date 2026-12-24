@@ -30,6 +30,7 @@ use std::{fs, io};
 
 use anyhow::{Context, Result, bail};
 
+use crate::as_root::as_root;
 use crate::remote::described;
 use crate::rewind::{invoking_user, rewind_dir};
 
@@ -64,11 +65,14 @@ fn only_one(mut sessions: Vec<Session>) -> Result<Session> {
             list.collect::<String>()
         );
     }
-    sessions.pop().context(
-        "no `memlive serve` of yours is running on this machine. Start one in another terminal, for example:\n  sudo \
-         memlive serve PID     watch a process that is running\n  memlive serve CMD ARGS     start a program and \
-         watch it\nIf you started one with --socket PATH, run: memlive view PATH",
-    )
+    sessions.pop().with_context(|| {
+        format!(
+            "no `memlive serve` of yours is running on this machine. Start one in another terminal, for example:\n  {}     \
+             watch a process that is running\n  memlive serve CMD ARGS     start a program and watch it\nIf you \
+             started one with --socket PATH, run: memlive view PATH",
+            as_root("serve PID")
+        )
+    })
 }
 
 impl Session {
@@ -244,7 +248,9 @@ mod tests {
         assert_eq!(lines[3], format!("  memlive view /run/user/1000/memlive-{own}.sock"));
         assert!(lines[4].starts_with(&format!("    process {own} (")) && lines.len() == 5, "{several}");
         let none = only_one(Vec::new()).unwrap_err().to_string();
-        assert!(none.contains("sudo memlive serve PID"), "{none}");
-        assert!(several.lines().chain(none.lines()).all(|l| l.chars().count() <= 100), "{several}\n{none}");
+        assert!(none.contains("\n  sudo ") && none.contains(" serve PID     watch"), "{none}");
+        // The path of memlive can be of any length.
+        let mut lines = several.lines().chain(none.lines()).filter(|line| !line.contains("sudo "));
+        assert!(lines.all(|line| line.chars().count() <= 100), "{several}\n{none}");
     }
 }
