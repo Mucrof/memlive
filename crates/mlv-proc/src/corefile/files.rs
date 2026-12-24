@@ -17,6 +17,7 @@
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -163,7 +164,8 @@ impl Search<'_> {
         }
         match found {
             Some((file, place)) => self.opened(file, Some(place)),
-            None => (None, on_disk, other),
+            // The path can lead into one of the directories.
+            None => (None, on_disk, other.filter(|other| !are_one_file(other, path))),
         }
     }
 
@@ -211,6 +213,12 @@ fn in_directory(
         }
         Err(_) => None,
     })
+}
+
+/// Whether both paths lead to the same file.
+fn are_one_file(a: &Path, b: &Path) -> bool {
+    let file = |path: &Path| path.metadata().ok().map(|m| (m.dev(), m.ino()));
+    file(a).is_some_and(|a| file(b) == Some(a))
 }
 
 /// The names that a file goes by: its own, and for a library the shorter ones

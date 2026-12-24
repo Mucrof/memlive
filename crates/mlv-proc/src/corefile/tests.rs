@@ -209,6 +209,15 @@ fn a_mapped_file_is_looked_for_in_other_directories() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// A core file often lies beside its program, which may have been built again since.
+/// The path and the directory lead to the same file then, which is told once.
+#[test]
+fn a_rebuilt_program_beside_the_core_file_is_told_once() {
+    let rebuilt = Temp::new(&program(2, 0xcc));
+    let core = Temp::new(&kernel(rebuilt.0.to_str().unwrap().as_bytes()).bytes()).open();
+    assert_eq!(core.files[0].why_not().as_deref(), Some("the file at its path is a different one"));
+}
+
 /// A file of debug information split off a program is not taken for it, though
 /// some tools leave the program headers in it as they were: its code is not
 /// there.
