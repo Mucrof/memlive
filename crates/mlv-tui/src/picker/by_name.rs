@@ -10,9 +10,9 @@
 //! started one: these have memlive's arguments in their command lines, the name among
 //! them.
 
-use std::cmp::Reverse;
+use mlv_core::text::is_unsafe;
 
-use super::{Proc, counted, read_processes};
+use super::{Proc, counted, processes};
 
 /// How many bytes of a program's name the kernel keeps.
 const KEPT: usize = 15;
@@ -44,12 +44,39 @@ pub struct ByName {
 /// Those that `name` means among the processes that `uid` may watch (every one for
 /// root), the largest first.
 pub fn find(name: &str, uid: u32) -> (ByName, Vec<Proc>) {
-    let procs = read_processes(uid, std::process::id());
+    let procs = processes(uid);
     let own: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
     let by = ByName::first(name, with_arguments(&own.join(" ")), &procs);
-    let mut found: Vec<Proc> = by.among(&procs).into_iter().cloned().collect();
-    found.sort_by_key(|p| (Reverse(p.rss), p.pid));
+    let found = by.among(&procs).into_iter().cloned().collect();
     (by, found)
+}
+
+/// A name of a program that runs, with the processes that [`find`] finds by it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Named<'a> {
+    pub name: &'a str,
+    pub processes: Vec<&'a Proc>,
+}
+
+/// The names of the programs of `procs`, in the order of `procs`, for a user who has typed
+/// the start of one.
+///
+/// A program can have another name than its file, as `python3` for `python3.14`. Of these,
+/// it is the one that begins with `typed`, or the first if none does. A name is left out
+/// if nobody can type it, or if it would mean something else, such as `-v` or `1234`.
+pub fn names<'a>(procs: &'a [Proc], typed: &str) -> Vec<Named<'a>> {
+    let programs = no_memlive(procs, "");
+    let mut names: Vec<&str> = Vec::new();
+    for p in &programs {
+        let of_p = || [whole_name(p), &p.name, &p.file].into_iter().filter(|name| can_be_given(name));
+        if let Some(name) = of_p().find(|name| name.starts_with(typed)).or_else(|| of_p().next())
+            && !names.contains(&name)
+        {
+            names.push(name);
+        }
+    }
+    let with = |name| programs.iter().copied().filter(|p| is_named(p, name)).collect();
+    names.into_iter().map(|name| Named { name, processes: with(name) }).collect()
 }
 
 impl ByName {
@@ -67,18 +94,12 @@ impl ByName {
 
     /// Those of `procs` that are meant.
     pub(super) fn among<'a>(&self, procs: &'a [Proc]) -> Vec<&'a Proc> {
-        let (memlives, others): (Vec<&Proc>, Vec<&Proc>) = procs.iter().partition(|p| is_memlive(p));
-        let memlives: Vec<String> = memlives.iter().map(|p| with_arguments(&p.command)).collect();
-        let starts_memlive = |p: &Proc| {
-            let mut started = memlives.iter().chain([&self.own]).filter(|m| m.contains(' '));
-            started.any(|memlive| p.command.contains(memlive.as_str()))
-        };
-        let has_the_name = |p: &Proc| match self.has {
+        let has_the_name = |p: &&Proc| match self.has {
             Has::Program => is_named(p, &self.name),
             Has::Argument => p.args.iter().any(|arg| is_or_leads_to(arg, &self.name)),
             Has::Part => p.command.contains(&self.name),
         };
-        others.into_iter().filter(|p| has_the_name(p) && !starts_memlive(p)).collect()
+        no_memlive(procs, &self.own).into_iter().filter(has_the_name).collect()
     }
 
     /// What the list says once it is empty.
@@ -99,6 +120,16 @@ impl ByName {
     }
 }
 
+/// Those of `procs` that a name can mean: no memlive, and nothing that started one. `own`
+/// is a memlive that need not be among them.
+fn no_memlive<'a>(procs: &'a [Proc], own: &str) -> Vec<&'a Proc> {
+    let (memlives, others): (Vec<&Proc>, Vec<&Proc>) = procs.iter().partition(|p| is_memlive(p));
+    let memlives = memlives.iter().map(|p| with_arguments(&p.command)).chain([own.into()]);
+    let started: Vec<String> = memlives.filter(|memlive| memlive.contains(' ')).collect();
+    let starts_memlive = |p: &Proc| started.iter().any(|memlive| p.command.contains(memlive.as_str()));
+    others.into_iter().filter(|p| !starts_memlive(p)).collect()
+}
+
 /// Whether the program of `p` has the name, or its file. The kernel cuts long names: a
 /// script's file is its interpreter's, and only the command line then has all of it.
 fn is_named(p: &Proc, name: &str) -> bool {
@@ -114,6 +145,23 @@ fn kept_of_name(p: &Proc) -> Option<&str> {
         Some(kept) if (KEPT - 3..KEPT).contains(&kept.len()) => Some(kept),
         _ => (p.name.len() == KEPT).then_some(&p.name),
     }
+}
+
+/// The name of the program of `p`, with what the kernel cut off, if its file or its
+/// command line has that.
+fn whole_name(p: &Proc) -> &str {
+    let Some(kept) = kept_of_name(p) else { return &p.name };
+    let of_arguments = p.args.iter().filter_map(|arg| arg.rsplit('/').next());
+    let mut longer = std::iter::once(p.file.as_str()).chain(of_arguments).filter(|name| name.starts_with(kept));
+    longer.next().unwrap_or(&p.name)
+}
+
+/// Whether a user can type `name`, and `memlive attach` takes it for a name.
+fn can_be_given(name: &str) -> bool {
+    let is_number = name.bytes().all(|b| b.is_ascii_digit());
+    // The last is a character that the kernel cut in two.
+    let cannot_be_typed = |c: char| is_unsafe(c) || c == char::REPLACEMENT_CHARACTER;
+    !is_number && !name.trim().is_empty() && !name.starts_with('-') && !name.contains(cannot_be_typed)
 }
 
 /// Whether `arg` is `name`, or a path that ends with it.
@@ -192,6 +240,57 @@ mod tests {
         assert_eq!(meant("collect-metrics", &procs), (vec![20, 21], Has::Program));
     }
 
+    /// The names offered to a user who has typed `typed`, each with the pids it stands for.
+    fn offered<'a>(procs: &'a [Proc], typed: &str) -> Vec<(&'a str, Vec<u32>)> {
+        let names = names(procs, typed);
+        // Each is a name by which these processes are found.
+        for named in &names {
+            let pids = named.processes.iter().map(|p| p.pid).collect();
+            assert_eq!(meant(named.name, procs), (pids, Has::Program));
+        }
+        names.into_iter().map(|named| (named.name, named.processes.iter().map(|p| p.pid).collect())).collect()
+    }
+
+    /// A program has one name in the list, the one that is typed, and each name is there
+    /// once.
+    #[test]
+    fn each_program_is_offered_by_the_name_that_is_typed() {
+        let procs = [
+            process(10, "firefox", "firefox-bin", &["/usr/lib/firefox/firefox-bin"]),
+            process(11, "Web Content", "firefox-bin", &["/usr/lib/firefox/firefox-bin", "-contentproc"]),
+            process(12, "Web Content", "firefox-bin", &["/usr/lib/firefox/firefox-bin", "-contentproc"]),
+            process(13, "collect-metrics", "bash", &["/bin/bash", "./collect-metrics-daily.sh"]),
+            process(14, "systemd-journal", "systemd-journald", &["/usr/lib/systemd/systemd-journald"]),
+            process(15, "a-15-bytes-name", "", &["renamed"]),
+            process(16, "przeglądarka-\u{fffd}", "bash", &["/bin/bash", "./przeglądarka-żółta"]),
+        ];
+        let rest = [
+            ("collect-metrics-daily.sh", vec![13]),
+            ("systemd-journald", vec![14]),
+            ("a-15-bytes-name", vec![15]),
+            ("przeglądarka-żółta", vec![16]),
+        ];
+        let by = |first: &[(&'static str, Vec<u32>)]| [first, &rest].concat();
+        assert_eq!(offered(&procs, ""), by(&[("firefox", vec![10]), ("Web Content", vec![11, 12])]));
+        assert_eq!(offered(&procs, "firefox-"), by(&[("firefox-bin", vec![10, 11, 12])]));
+        assert_eq!(offered(&procs, "ba")[2], ("bash", vec![13, 16]));
+    }
+
+    /// A name can hold anything but a zero byte. One that no terminal shows as it is, or
+    /// that `memlive attach` takes for an option or a process ID, is left out.
+    #[test]
+    fn a_name_that_cannot_be_typed_is_not_offered() {
+        let of = |name: &str| offered(&[process(10, name, "", &["x"])], "").len();
+        for name in ["$(touch x)", "a b", "'", "\"", "\\", "!", "zażółć", "7zip", "a-v", "~"] {
+            assert_eq!(of(name), 1, "{name}");
+        }
+        for name in ["", " ", "a\nb", "a\tb", "\u{1b}[31mred", "a\u{202e}b", "cut\u{fffd}", "-v", "1234"] {
+            assert_eq!(of(name), 0, "{name:?}");
+        }
+        // The name of its file is.
+        assert_eq!(offered(&[process(10, "a\nb", "server", &["x"])], ""), [("server", vec![10])]);
+    }
+
     /// No memlive is meant, nor what started one: the name is among memlive's arguments.
     #[test]
     fn memlive_and_what_starts_it_are_not_meant() {
@@ -206,6 +305,7 @@ mod tests {
         for (name, procs) in [("server.py", &procs[..4]), ("memlive", &procs[2..]), ("sudo", &procs[2..])] {
             assert!(meant(name, procs).0.is_empty(), "{name}");
         }
+        assert_eq!(offered(&procs[2..], ""), [("python3", vec![34])]);
         let helper =
             [process(35, "sh", "dash", &["memlive", "-c", "read -r _ # keeps the files of memlive's agent open"])];
         assert!(meant("sh", &helper).0.is_empty() && meant("read", &helper).0.is_empty());

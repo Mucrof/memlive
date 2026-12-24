@@ -31,7 +31,7 @@ use crate::typing::{Typed, alone, ctrl, edit};
 
 mod by_name;
 
-pub use by_name::{ByName, Has, find};
+pub use by_name::{ByName, Has, Named, find, names};
 
 /// How far back growth is measured.
 const GROWTH_OVER: Duration = Duration::from_secs(10);
@@ -103,6 +103,14 @@ fn arguments(raw: &[u8]) -> Vec<String> {
 /// `args` as a command line, or the name in brackets when there are none.
 fn command_line(args: &[String], name: &str) -> String {
     if args.is_empty() { format!("[{name}]") } else { args.join(" ") }
+}
+
+/// The processes that `uid` may watch (every one for root), but not the one that asks. The
+/// largest comes first.
+pub fn processes(uid: u32) -> Vec<Proc> {
+    let mut procs = read_processes(uid, std::process::id());
+    procs.sort_by_key(|p| (std::cmp::Reverse(p.rss), p.pid));
+    procs
 }
 
 /// The processes `uid` may watch (every one for root), except `own`.
