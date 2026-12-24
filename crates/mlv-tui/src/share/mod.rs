@@ -1,13 +1,14 @@
-//! Files that show what memlive shows to people who have no memlive at
-//! hand: the screen as a picture ([`screen`]), a replay as a cast that
-//! plays in a terminal ([`cast`]), and a report of a recording as a page
-//! ([`report`]).
+//! What memlive shows, outside of its interface. Files show it to people who
+//! have no memlive at hand: the screen as a picture ([`screen`]), a replay as
+//! a cast that plays in a terminal ([`cast`]), and a report of a recording as
+//! a page ([`report`]). And `memlive show` prints it as lines in the shell
+//! ([`print`]).
 //!
 //! # Text from the program
 //!
-//! These files leave the machine, and they hold text the program chose: its
-//! name and command line, paths, the names of its threads and functions,
-//! the labels of its marks. Any of it can be hostile.
+//! The files leave the machine, and both they and the lines hold text the
+//! program chose: its name and command line, paths, the names of its threads
+//! and functions, the labels of its marks. Any of it can be hostile.
 //!
 //! - In SVG and HTML every such string goes through [`escaped`], and is put
 //!   in two places only: the content of an element, or an attribute in
@@ -16,7 +17,8 @@
 //!   which then refuses to run one.
 //! - A cast is played into terminals. It holds the characters of the cells
 //!   the interface drew, colors and positions of the cursor, and nothing
-//!   else that a terminal acts on.
+//!   else that a terminal acts on. Lines hold the characters and the colors
+//!   alone.
 //!
 //! # Memory contents
 //!
@@ -29,6 +31,8 @@ use std::fmt::Write as _;
 use mlv_core::text::is_unsafe;
 
 pub mod cast;
+mod pen;
+pub mod print;
 pub mod report;
 pub mod screen;
 pub mod theme;

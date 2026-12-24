@@ -26,13 +26,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use mlv_core::text::is_unsafe;
-use ratatui::buffer::{Buffer, Cell};
+use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier};
 use ratatui::text::Span;
 
 use crate::app::{App, Tab};
 use crate::history::{Mode, Moment};
+use crate::share::pen::Pen;
 use crate::share::screen::off_screen;
 use crate::share::theme::{self, BACKGROUND, FOREGROUND, hex};
 use crate::ui;
@@ -179,17 +179,6 @@ fn json(text: &str) -> String {
     out
 }
 
-/// What of a cell's modifier a terminal is told.
-const TOLD: [(Modifier, &str); 7] = [
-    (Modifier::BOLD, "1"),
-    (Modifier::DIM, "2"),
-    (Modifier::ITALIC, "3"),
-    (Modifier::UNDERLINED, "4"),
-    (Modifier::REVERSED, "7"),
-    (Modifier::HIDDEN, "8"),
-    (Modifier::CROSSED_OUT, "9"),
-];
-
 /// Writes what one frame changes of the one before as what a terminal
 /// takes. It keeps what the terminal shows, where its cursor is, and how it
 /// writes.
@@ -197,21 +186,13 @@ struct Encoder {
     shown: Buffer,
     /// The cursor, where it is certain.
     cursor: Option<(u16, u16)>,
-    ink: Color,
-    behind: Color,
-    modifier: Modifier,
+    pen: Pen,
 }
 
 impl Encoder {
     /// For a terminal just cleared.
     fn new(width: u16, height: u16) -> Encoder {
-        Encoder {
-            shown: Buffer::empty(Rect::new(0, 0, width, height)),
-            cursor: None,
-            ink: Color::Reset,
-            behind: Color::Reset,
-            modifier: Modifier::empty(),
-        }
+        Encoder { shown: Buffer::empty(Rect::new(0, 0, width, height)), cursor: None, pen: Pen::default() }
     }
 
     /// Writes to `out` what makes the terminal show `next`.
@@ -219,15 +200,8 @@ impl Encoder {
         let shown = std::mem::take(&mut self.shown);
         for (x, y, cell) in shown.diff_iter(&next) {
             self.go_to(x, y, out);
-            self.style(cell, out);
-            // Cleaned as the frame was, which drew it: nothing else keeps a
-            // control character out of the terminal.
+            self.pen.write(cell, out);
             let symbol = cell.symbol();
-            let at = out.len();
-            out.extend(symbol.chars().filter(|&c| !is_unsafe(c)));
-            if out.len() == at {
-                out.push(' ');
-            }
             let after = x + if symbol.is_ascii() { 1 } else { Span::raw(symbol).width().clamp(1, 2) as u16 };
             // At the end of the row a terminal waits with its cursor, each
             // in its own way.
@@ -245,51 +219,6 @@ impl Encoder {
             _ => write!(out, "\x1b[{};{}H", y + 1, x + 1),
         };
     }
-
-    /// Has the terminal write as `cell` is drawn.
-    fn style(&mut self, cell: &Cell, out: &mut String) {
-        let told = TOLD.iter().fold(Modifier::empty(), |all, (m, _)| all | *m);
-        let modifier = cell.modifier & told;
-        let mut codes: Vec<String> = Vec::new();
-        if !modifier.contains(self.modifier) {
-            // One code ends several of them, so all start again.
-            codes.push("0".into());
-            (self.ink, self.behind, self.modifier) = (Color::Reset, Color::Reset, Modifier::empty());
-        }
-        for (m, code) in TOLD {
-            if modifier.contains(m) && !self.modifier.contains(m) {
-                codes.push(code.into());
-            }
-        }
-        self.modifier = modifier;
-        // A space shows no ink unless a line runs through it or its colors are
-        // exchanged.
-        let inked = cell.symbol() != " " || !modifier.is_empty();
-        if inked && cell.fg != self.ink {
-            self.ink = cell.fg;
-            codes.push(color_code(cell.fg, false));
-        }
-        if cell.bg != self.behind {
-            self.behind = cell.bg;
-            codes.push(color_code(cell.bg, true));
-        }
-        if !codes.is_empty() {
-            let _ = write!(out, "\x1b[{}m", codes.join(";"));
-        }
-    }
-}
-
-/// The code that has a terminal write in `color`, or on it (`behind`).
-fn color_code(color: Color, behind: bool) -> String {
-    let base = if behind { 40 } else { 30 };
-    match (color, theme::number(color)) {
-        (_, Some(n @ 0..=7)) => (base + n as u32).to_string(),
-        // The bright eight.
-        (_, Some(n)) => (base + 60 + n as u32 - 8).to_string(),
-        (Color::Indexed(n), _) => format!("{};5;{n}", base + 8),
-        (Color::Rgb(r, g, b), _) => format!("{};2;{r};{g};{b}", base + 8),
-        _ => (base + 9).to_string(),
-    }
 }
 
 /// Whether every terminal moves its cursor by one column for `symbol`:
@@ -304,7 +233,7 @@ fn certain(symbol: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use ratatui::style::Style;
+    use ratatui::style::{Color, Style};
 
     use super::*;
 

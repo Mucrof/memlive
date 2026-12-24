@@ -132,7 +132,7 @@ pub fn off_screen(size: (u16, u16), draw: impl FnOnce(&mut Frame)) -> Buffer {
 }
 
 /// How many columns the terminal gives a cell's symbol.
-fn columns(cell: &Cell) -> u16 {
+pub(super) fn columns(cell: &Cell) -> u16 {
     let symbol = cell.symbol();
     if symbol.len() == 1 { 1 } else { Span::raw(symbol).width().clamp(1, 2) as u16 }
 }
