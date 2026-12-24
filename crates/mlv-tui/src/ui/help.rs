@@ -670,6 +670,13 @@ fn pieces(app: &App) -> Vec<Piece> {
             "In most terminals, hold Shift to select text. MEMLIVE_NO_MOUSE=1 turns the mouse off in memlive. In \
              tmux, the mouse only works with `mouse on`.",
         ),
+        section("Commands (type them in a shell)"),
+        key(
+            "memlive show PID|NAME",
+            "Print the map of a running program once, without opening the screen. You can also save it in a file: \
+             memlive show PID > map.txt",
+        )
+        .words("text export output"),
         section("Everywhere"),
         key("1-7, Tab, Shift+Tab", tabs).says("press the number of the tab that you want to see").words("page view"),
         key("?", "Show this help, at the part for the view you are in. Press ? or Esc to go back.")
