@@ -31,6 +31,9 @@ part of memlive.*
 - **See what holds the rest.** Memory often grows although nothing leaked: the
   program still holds it. The list that `R` opens names the variables that keep
   the memory alive, such as a cache that nobody empties, and how much each keeps.
+- **Follow a data structure.** Press `O` on a heap block. The blocks that it
+  points to light up, then the blocks that those point to, and so on. This shows
+  how a list or a tree lies in memory.
 - **Measure wasted heap memory.** For each arena of glibc's malloc, memlive
   shows how much free memory is still in RAM, how fragmented it is, and how much
   `malloc_trim(0)` would give back.
@@ -182,6 +185,7 @@ are: unmapped memory, reserved memory, or memory that memlive uses itself.
 | `$`, `m` `'` | back to live; set a mark, go to the next mark |
 | `i` `I` | next or previous heap block in the cell, with the call stack that allocated it |
 | `W`, `R`, `p` | walk the heap; see what keeps the memory alive and what leaked; find what points here |
+| `O` | ripples: what this block points to lights up, step by step |
 | `B` | history: every recorded event that changed this memory |
 | `e`, `x` | full inspector with whole call stacks; hex view, where you can follow pointers |
 | `/`, `n` `N` | search for contents (`"text"`, `x:de ad`, `=42`) or for blocks by size or site; next, previous |

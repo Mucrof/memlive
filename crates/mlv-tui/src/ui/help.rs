@@ -293,6 +293,17 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
              the Events tab. Press Enter there to go to the moment of an event.",
         ),
         key(
+            "O",
+            "Ripples: the block under the cursor lights up, then the blocks that it points to, then the blocks that \
+             those point to, and so on. This shows how a list or a tree lies in memory. Space holds them, . and , go \
+             one step on or back, Z fits everything on the screen, and O or Esc ends them.",
+        ),
+        also(
+            "The ripples can also start from a selection, from a variable that you went to with g, or from a stack. \
+             The program keeps running. If it stores pointers in another form, such as packed pointers or handles, \
+             memlive does not see them.",
+        ),
+        key(
             "p",
             "Find out what points here: search the program's memory and registers for pointers to the block under the \
              cursor.",

@@ -494,7 +494,7 @@ and the cells larger together with Ctrl and `+`.
 | PgUp, PgDn, Home, End | move by a page, or to the first or last row |
 | `+` or Enter, `-` | zoom in or out ×4 at the cursor. Both stop at 2 MiB per cell (a huge page), 4 KiB (a page) and 16 B (malloc places blocks at multiples of 16 bytes). `+` does not go below 16 B |
 | Backspace | go back to the previous zoom level |
-| `z` | choose where the cursor goes when you zoom in: to the first data in the cell (a live block in the heap, a block of the site in solo mode, mapped memory elsewhere), to the first mapped byte, or nowhere. The header shows the last two. After you go to an address with `g`, zooming in always goes to that address |
+| `z` | choose where the cursor goes when you zoom in: to the first data in the cell (a live block in the heap, a block of the site in solo mode, a lit block after `O`, mapped memory elsewhere), to the first mapped byte, or nowhere. The header shows the last two. After you go to an address with `g`, zooming in always goes to that address |
 | `0`, `Z` | show the whole address space (with at least 4 KiB per cell), or fit the mapping under the cursor |
 | `=` | set the size of a cell: a power of two from 1 byte to 64G |
 | `*` `_` | make the cells larger or smaller on the screen, without changing how much memory each stands for: for eyes that need it (see [Larger cells](#larger-cells)) |
@@ -531,6 +531,7 @@ and the cells larger together with Ctrl and `+`.
 | `W` | walk the heap. This stops the program for at most a second |
 | `A` | walk the whole heap, no matter how long the program is stopped |
 | `B` | history: every recorded event that changed the cell under the cursor, or the selection |
+| `O` | ripples: the blocks that this block points to light up, then the blocks that those point to, and so on (see [Where a block leads](#where-a-block-leads)) |
 | `p` | find what points here, in memory and in registers (see [Pointers and leaks](#pointers-and-leaks)). This stops the program for at most a second |
 | `R` | see which variables keep the memory alive, and which blocks leaked (see [What keeps the memory](#what-keeps-the-memory)). This stops the program for at most a second |
 | `E` | go to the latest bad free, with the call stacks of both frees |
@@ -1014,6 +1015,44 @@ keeps alive only it  blocks   held by
   under "keeps alive" and a little too little under "only it".
 - **Python** keeps its small objects in memory of its own, outside malloc's heap. What only they
   point to is all in one row, `other memory of the program`.
+
+### Where a block leads
+
+Put the cursor on a block and press `O`. The block lights up, then the blocks that it points to,
+then the blocks that those point to, and so on, like ripples in water. This shows how a list or
+a tree lies in memory. If the nodes of a list were allocated one after the other, the light runs
+along the heap. If they were not, it jumps around. A tree lights up level by level.
+
+- **The brightness shows the order.** The newest step glows, and the earlier a step was, the
+  darker its cells are. Their colors still mean what the legend says, and everything that was not
+  reached is gray. A lit cell is always full, even if only a small block in it was reached. `()`,
+  or a white frame in larger cells, marks where the ripples started.
+- **The inspector counts along.** `step 3 of 8: 480 blocks, 1.2M` is what this step reached, and
+  `in all` is everything up to this step. If the terminal is narrow, look at the line under the
+  map. After the last step you see everything that the block leads to.
+- **Space** holds the ripples and lets them go on. `.` and `,` go one step on or back, and `O`
+  or Esc ends them. A long list has a step for each node, so the steps get faster after two
+  seconds.
+- **If there are blocks outside the screen**, the inspector says how many. `Z` fits everything
+  on the screen. `+`, `-` and `0` zoom as usual.
+- **You can also start from** all blocks in a selection (`v`), a variable that you went to with
+  `g`, or a stack.
+- **The program keeps running.** memlive reads the blocks once, before the first step, and the
+  inspector says how long ago that was. What the program changes after that does not change the
+  picture. To read the blocks again, press `O` twice.
+- **What counts as a pointer** is the same as for `R`: the address of any byte in a block,
+  stored at a multiple of 8 bytes. memlive does not see pointers that a program stores in
+  another form, such as packed pointers, handles or indexes. What only they lead to stays gray.
+- **The ripples go from one malloc block to another.** Python keeps its small objects in memory of
+  its own, so the ripples do not go through them. If a program divides one large block among its
+  objects, the whole block counts as one.
+- **memlive only reads memory that is in RAM.** If some of it is swapped out, the inspector says
+  how much. memlive also stops after 1,048,576 blocks and tells you so.
+- **memlive may not know every block of the heap**, for example right after it attached to a
+  program with a large heap. The inspector then says so, and names the key that finds the rest:
+  `W` or `A`. Press `O` twice after that.
+- **In a core file**, `O` works as in a running program. A recording only has the contents that
+  you saved with `X`, so `O` can only follow the pointers in them.
 
 ### Pointers and leaks
 
