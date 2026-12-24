@@ -1203,7 +1203,7 @@ fn a_key_acts_on_the_selected_row() {
     assert_eq!(watched("w"), Ok((0x10000, 0x11000)), "the cell under the cursor");
     assert_eq!(watched("2jw"), Ok(heap), "the mapping selected");
     assert_eq!(watched("4w"), Ok(stack), "the stack of the thread selected");
-    let several = "several has 2 blocks. Press Enter to go to the first one on the map, then w";
+    let several = "several has 2 blocks. Press Enter to go to the largest one on the map, then w";
     assert_eq!(watched("3w"), Err(several.into()));
     assert_eq!(watched("3jw"), Ok((0x400010, 0x400050)), "the only block of the site selected");
     assert_eq!(watched("6w"), Ok(heap), "the arena selected");
@@ -1211,6 +1211,32 @@ fn a_key_acts_on_the_selected_row() {
     assert_eq!(watched("1xg400014\nw"), Ok((0x400010, 0x400050)), "the block under the hex cursor");
     assert_eq!(watched("g10014\nw"), Ok((0x10010, 0x10020)), "the line, where no block is");
     assert_eq!(watched("2kw"), Ok((0x10000, 0x12000)), "the mapping selected, not the byte in the hex view");
+}
+
+/// Enter in the list of sites leads to the block that matters most there: the largest one of
+/// the site, or of the call path selected. Of blocks of one size, it is the first.
+#[test]
+fn enter_on_a_site_goes_to_its_largest_block() {
+    let mut app = app_with(&[(0x400000, 0x480000, "[heap]")]);
+    fixed_grid(&mut app);
+    let agent = |body| Event::new(1, Source::Agent, body);
+    app.apply_live(agent(Body::HeapTraced { from_start: true }));
+    for (id, caller) in [(1, "first()"), (2, "second()")] {
+        app.apply_live(agent(Body::StackNames { id, names: vec!["make()".into(), caller.into()] }));
+    }
+    let blocks = [(0x410010, 64, 1), (0x420010, 9000, 2), (0x430010, 9000, 2), (0x440010, 500, 1)];
+    for (addr, size, stack) in blocks {
+        app.apply_live(agent(Body::Alloc { addr, size, stack }));
+    }
+    let mut goes_to = |keys: &str| {
+        for c in keys.chars() {
+            app.handle_key(key(if c == '\n' { KeyCode::Enter } else { KeyCode::Char(c) }));
+        }
+        (app.grid.cursor.unwrap() & !0xfff, app.status().unwrap().split(" (").next().unwrap().to_string())
+    };
+    assert_eq!(goes_to("3\n"), (0x420000, "solo: make, at its largest block of 8.8 KiB".to_string()));
+    // The site's paths: the larger one first.
+    assert_eq!(goes_to("3ljj\n"), (0x440000, "solo: make, at its largest block of 500 B".to_string()));
 }
 
 #[test]

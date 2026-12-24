@@ -3,6 +3,7 @@
 //! the RAM in `ramview`.
 
 use mlv_core::site::SiteRule;
+use mlv_core::units::format_size;
 use mlv_core::walk::WalkBound;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
@@ -406,25 +407,26 @@ impl App {
                     SitesLine::Site(row) => (row.name, None),
                     SitesLine::Path { site, path, .. } => (site, Some(path.stacks)),
                 };
-                // Show the site on the map: solo it and go to its first block
+                // Show the site on the map: solo it and go to its largest block
                 // (of the path, on a path's line).
-                let heap = self.view().heap();
-                let first = heap
-                    .allocations()
-                    .find(|(_, al)| match &stacks {
-                        Some(stacks) => stacks.binary_search(&al.stack).is_ok(),
-                        None => heapview::site_name(heap, al.stack) == name,
-                    })
-                    .map(|(a, _)| a);
+                let stacks = stacks.unwrap_or_else(|| self.stacks_of_site(&name));
+                let largest = self.largest_block_of(&stacks);
                 self.solo = Some(Solo::Site(name.clone()));
                 if !self.color_mode.is_heap() {
                     self.color_mode = ColorMode::Site;
                 }
-                match first {
-                    Some(a) => self.jump_to(a),
-                    None => self.show_map(),
-                }
-                self.say_with_way_back(format!("solo: {}", heapview::short_name(&name)), "s: end");
+                let name = heapview::short_name(&name);
+                let said = match largest {
+                    Some((at, size)) => {
+                        self.jump_to(at);
+                        format!("solo: {name}, at its largest block of {}", format_size(size))
+                    }
+                    None => {
+                        self.show_map();
+                        format!("solo: {name}")
+                    }
+                };
+                self.say_with_way_back(said, "s: end");
             }
             _ if !is_scroll_key(key) => self.unbound(key),
             _ => {

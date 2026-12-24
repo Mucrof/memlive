@@ -2,6 +2,7 @@
 //! or of the hex view, and in a list the memory that the selected row stands
 //! for, never a cell of the map that is out of sight.
 
+use mlv_core::heap::StackId;
 use mlv_core::units::counted;
 
 use crate::app::{App, BiographyView, HEX_ROW_BYTES, Tab};
@@ -88,23 +89,36 @@ impl App {
             SitesLine::Site(row) if row.stacks == 0 => {
                 return Err("memlive counts all blocks of a pool together, so it does not know where they are".into());
             }
-            SitesLine::Site(row) => (&row.name, None),
-            SitesLine::Path { site, path, .. } => (site, Some(&path.stacks)),
+            SitesLine::Site(row) => (&row.name, self.stacks_of_site(&row.name)),
+            SitesLine::Path { site, path, .. } => (site, path.stacks.clone()),
         };
-        let mut blocks = heap.allocations().filter(|(_, al)| match stacks {
-            Some(stacks) => stacks.binary_search(&al.stack).is_ok(),
-            None => heapview::site_name(heap, al.stack) == *name,
-        });
+        let mut blocks = heap.allocations().filter(|(_, al)| stacks.binary_search(&al.stack).is_ok());
         let first = blocks.next().map(|(start, al)| (start, start + al.size.max(1)));
         match (first, blocks.count() as u64) {
             (Some(block), 0) => Ok(block),
             (Some(_), more) => Err(format!(
-                "{} has {}. Press Enter to go to the first one on the map, then {key}",
+                "{} has {}. Press Enter to go to the largest one on the map, then {key}",
                 short_name(name),
                 counted(more + 1, "block")
             )),
             (None, _) => Err(format!("{} has no live blocks", short_name(name))),
         }
+    }
+
+    /// The call stacks that are one site in the list, in order.
+    pub(super) fn stacks_of_site(&self, name: &str) -> Vec<StackId> {
+        let heap = self.view().heap();
+        let mut stacks: Vec<StackId> = heap.sites().keys().copied().collect();
+        stacks.retain(|&stack| heapview::site_name(heap, stack) == name);
+        stacks.sort_unstable();
+        stacks
+    }
+
+    /// The largest live block with one of these call stacks, which are in order: its
+    /// address and its size. Of equals, the first.
+    pub(super) fn largest_block_of(&self, stacks: &[StackId]) -> Option<(u64, u64)> {
+        let blocks = self.view().heap().allocations().filter(|(_, al)| stacks.binary_search(&al.stack).is_ok());
+        blocks.map(|(at, al)| (at, al.size)).reduce(|largest, b| if b.1 > largest.1 { b } else { largest })
     }
 
     /// The mapping of the selected thread's stack.
