@@ -162,6 +162,18 @@ fn clicks_answer_the_question_and_start_it() {
     assert!(session.procs.quit());
 }
 
+/// Enter on its line in the help does what the key does.
+#[test]
+fn the_help_starts_it() {
+    let mut session = Session::new();
+    session.press(KeyCode::Char('?'));
+    session.press(KeyCode::Char('/'));
+    "restart".chars().for_each(|c| session.press(KeyCode::Char(c)));
+    session.press(KeyCode::Enter);
+    session.press(KeyCode::Enter);
+    assert!(session.last_line().starts_with(QUESTION.trim_end()));
+}
+
 #[test]
 fn a_program_that_memlive_did_not_start_is_left_alone() {
     let mut session = Session::attached();

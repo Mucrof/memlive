@@ -195,6 +195,7 @@ are: unmapped memory, reserved memory, or memory that memlive uses itself.
 | `d` | set a baseline: what has grown since then is green, what has shrunk is orange |
 | `S` | save the screen as a picture |
 | Esc | close what is open, or go back to where you were |
+| Ctrl+R | start the program again, for example once you have compiled it anew |
 | `1`–`7`, `?`, `q` | switch tabs, help, quit |
 
 The help (`?`) lists every key. Press `/` there to search it, for example for

@@ -154,7 +154,7 @@ fn every_key_stands_in_the_help() {
                 }
                 let with_ctrl = told.iter().filter(|key| key.modifiers == KeyModifiers::CONTROL);
                 let with_ctrl: BTreeSet<char> = with_ctrl.filter_map(|key| key.code.as_char()).collect();
-                assert_eq!(with_ctrl, BTreeSet::from(['c', 'l', 's']), "{view}");
+                assert_eq!(with_ctrl, BTreeSet::from(['c', 'l', 'r', 's']), "{view}");
             });
         }
     });
@@ -300,6 +300,7 @@ fn a_search_finds_a_line_by_other_words_too() {
         ("undo", &["Backspace"]),
         ("exit", &["q, Ctrl+C"]),
         ("Ctrl+S", &["Ctrl+S"]),
+        ("restart", &["Ctrl+R"]),
         ("B", &["B"]),
         ("stack allocated", &["i  I"]),
     ] {

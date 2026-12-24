@@ -723,6 +723,14 @@ fn pieces(app: &App) -> Vec<Piece> {
              setting that allows this. tmux needs `set -s set-clipboard on` if it is older than 3.2 or if memlive runs \
              over ssh.",
         ),
+        key(
+            "Ctrl+R",
+            "Start the program again, for example once you have changed and compiled it. The view stays the same. If \
+             the program is still running, memlive asks you before it ends it. This only works with a program that \
+             you started with `memlive run`.",
+        )
+        .on(EVERYWHERE)
+        .words("restart rerun relaunch reload rebuild recompile"),
         key("Ctrl+L", "Draw the whole screen again, for example after another program wrote on it.")
             .words("refresh repaint"),
         key("Ctrl+U, Ctrl+W", "In a prompt: delete everything, or the last word.")

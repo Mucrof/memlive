@@ -141,7 +141,7 @@ only this build works.
 | `top` | Lists your processes (or all processes, as root) with their memory and how much it grew in the last ten seconds. `s` sorts by memory or by growth, `/` filters the list, Enter watches the selected process. |
 | `show PID`, `show NAME` | Prints the map of a process once, with its main figures, and ends (see [The map in the shell](#the-map-in-the-shell-show)). |
 | `ram` | Shows the RAM of the whole computer, with a color for each of the programs that use the most of it. Enter watches the program that has the most of the cell under the cursor. This needs root (see [The RAM of the computer](#the-ram-of-the-computer)). |
-| `run -- CMD ARGS` | Starts a program and watches it from the beginning. The program gets no input, and what it prints is thrown away unless you use `--program-output FILE`. When you quit memlive, the program ends, but not the processes that it started. |
+| `run -- CMD ARGS` | Starts a program and watches it from the beginning. The program gets no input, and what it prints is thrown away unless you use `--program-output FILE`. When you quit memlive, the program ends, but not the processes that it started. To start it again, press Ctrl+R (see [Starting the program again](#starting-the-program-again-ctrlr)). |
 | `record` | Records without the interface (see [Recording](#recording-replay-and-export)). |
 | `serve PID`, `serve CMD ARGS` | Collects data for a viewer in another terminal (see [serve and view](#serve-and-view)). |
 | `view` | Shows what `serve` collects. If several `serve` are running, use `view SOCKET`. |
@@ -629,6 +629,7 @@ mapping.
 | `P` | switch to the next process, with `-f` |
 | `S` | save the screen as a picture |
 | `y` | copy an address, a block, a call stack or a gdb command (see [Copying](#copying-y)) |
+| Ctrl+R | start the program again, if you started it with `memlive run` (see [Starting the program again](#starting-the-program-again-ctrlr)) |
 | Ctrl+L | draw the whole screen again, for example after another program wrote on it |
 | Ctrl+U, Ctrl+W | in a prompt: delete everything, or the last word |
 | Esc | close what is open, or go back to where you were (see [Going back](#going-back-esc)) |
@@ -662,6 +663,32 @@ steps, each press goes back one step, up to 16.
   start afresh there, and Esc does not go back. Only the Help tab keeps the way back.
 - The last line shows where Esc goes next, for example `Esc back to the map`. If there is
   nothing to go back to, Esc does nothing. To quit memlive, press `q`.
+
+### Starting the program again (Ctrl+R)
+
+If you change a program and want to see whether that helped, you don't have to quit memlive.
+Leave it open, compile the program in another terminal, and press Ctrl+R in memlive. It ends
+the old program and starts the new one, with the same command, arguments and options. You
+still see the same tab, with the same zoom, color, sort order and filter.
+
+- memlive never starts a program again by itself. If the program is still running, memlive
+  asks you first: `y` ends it and starts it again, any other key lets it run.
+- The old program has ended before the new one starts, so both can use the same port or file.
+  It ends as with `q`: memlive sends it SIGTERM, and kills it if it has not exited after a
+  second. The processes that it started keep running, and memlive tells you which these are.
+- If the program cannot be started, for example because the compiler has not finished yet,
+  memlive tells you why and does not touch the old one. If the start fails later, memlive also
+  tells you why, and Ctrl+R tries again.
+- Addresses change from one run to the next. The cursor goes to the same place in the memory
+  with the same name, for example in `[heap]` or in a library, as soon as the new program has
+  it. In the list of sites, the same site is selected. The baseline, the solo mode, a watched
+  cell and the results of a scan belong to the old program, so they are gone.
+- The rewind buffer of the old program is deleted, as when you quit. To keep it, press Ctrl+S
+  first, or use `--record FILE`: then every run gets a recording of its own, such as
+  `prog.mlvr`, `prog-2.mlvr` and `prog-3.mlvr`. At the end, memlive lists all of them. What
+  `--log` and `--program-output` write is added to the same file.
+
+Ctrl+R only works with a program that you started with `memlive run`.
 
 ### The help (`?`)
 
