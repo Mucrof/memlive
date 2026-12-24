@@ -1,21 +1,23 @@
 //! What `malloc_trim(0)` would give back of the chunks a walk read.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::time::Instant;
 
 use mlv_core::pages::PageFlags;
 use mlv_core::walk::TrimRange;
 
+use crate::heapwalk::arenas::Heaps;
 use crate::heapwalk::chunks::Raw;
 use crate::heapwalk::{CHUNK_HDR, HEAP_MAX, MINSIZE, PAGE, Unfinished};
 
-/// Reads which pages of the ranges `malloc_trim(0)` would give back are in
-/// RAM, while the threads are still stopped, so that the figure is of the same
-/// moment as the records. Pages of the kernel's shared zero page cost no RAM
-/// and are not counted. Past the walk's `deadline`, what is left stays unknown.
-pub(super) fn measure_trim(pid: u32, unfinished: &mut Unfinished, deadline: Instant) {
-    let Ok(mut scanner) = crate::pagemap::PageScanner::open(pid) else { return };
-    let mut runs = Vec::new();
+/// Finds out how much of the ranges that `malloc_trim(0)` would give back is in
+/// RAM: `in_ram` says it of one, `None` where it cannot tell. Past the walk's
+/// `deadline`, what is left stays unknown.
+pub(super) fn measure_trim(
+    unfinished: &mut Unfinished,
+    deadline: Instant,
+    mut in_ram: impl FnMut(u64, u64) -> Option<u64>,
+) {
     let Unfinished { walk, damaged, .. } = unfinished;
     for (i, arena) in walk.arenas.iter_mut().enumerate() {
         // Past the deadline nothing more is read, and an arena whose heaps
@@ -29,20 +31,27 @@ pub(super) fn measure_trim(pid: u32, unfinished: &mut Unfinished, deadline: Inst
                 known = false;
                 break;
             }
-            runs.clear();
-            match scanner.scan(r.start, r.end, 0, &mut runs) {
-                Ok(_) => {
-                    r.resident = runs
-                        .iter()
-                        .filter(|p| p.flags.has(PageFlags::PRESENT) && !p.flags.has(PageFlags::ZERO))
-                        .map(|p| p.end.min(r.end).saturating_sub(p.start.max(r.start)))
-                        .sum();
-                }
-                Err(_) => known = false,
+            match in_ram(r.start, r.end) {
+                Some(bytes) => r.resident = bytes,
+                None => known = false,
             }
         }
         arena.trim_known = known;
     }
+}
+
+/// [`measure_trim`] by the page map of process `pid`, while its threads are still
+/// stopped, so that the figure is of the same moment as the records. Pages of the
+/// kernel's shared zero page cost no RAM and are not counted.
+pub(super) fn measure_trim_of(pid: u32, unfinished: &mut Unfinished, deadline: Instant) {
+    let Ok(mut scanner) = crate::pagemap::PageScanner::open(pid) else { return };
+    let mut runs = Vec::new();
+    measure_trim(unfinished, deadline, |start, end| {
+        runs.clear();
+        scanner.scan(start, end, 0, &mut runs).ok()?;
+        let in_ram = runs.iter().filter(|p| p.flags.has(PageFlags::PRESENT) && !p.flags.has(PageFlags::ZERO));
+        Some(in_ram.map(|p| p.end.min(end).saturating_sub(p.start.max(start))).sum())
+    });
 }
 
 /// glibc's default trim threshold, used when `mp_` was not found.
@@ -59,8 +68,7 @@ pub(super) struct Trim<'a> {
     pub(super) heap_info: u64,
     /// Where the brk heap ends (the program break, rounded up to a page).
     pub(super) brk_end: Option<u64>,
-    /// The heaps of thread arenas: start -> (arena, previous heap, size).
-    pub(super) heaps: &'a BTreeMap<u64, (u64, u64, u64)>,
+    pub(super) heaps: &'a Heaps,
 }
 
 impl Trim<'_> {

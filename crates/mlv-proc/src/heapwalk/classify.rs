@@ -15,10 +15,12 @@ use crate::heapwalk::chunks::{
     walk_chunks, walk_segment,
 };
 use crate::heapwalk::layout::GLIBC_2_30;
-use crate::heapwalk::mapped::{MAPPED_RESYNC_PAGES, MAPPED_SCAN_PAGES, mapped_block, search_every_page};
+use crate::heapwalk::mapped::{along, mapped_block, search_every_page};
 use crate::heapwalk::memory::{Window, read_bytes, word};
 use crate::heapwalk::trim::{DEFAULT_TRIM_THRESHOLD, Trim};
-use crate::heapwalk::{CHUNK_HDR, Glibc, HEAP_MAX, Layout, MINSIZE, PAGE, SIZE_BITS, Unfinished, WINDOW, without};
+use crate::heapwalk::{
+    CHUNK_HDR, Glibc, HEAP_MAX, Layout, MINSIZE, PAGE, SIZE_BITS, Unfinished, WINDOW, unwalked, without,
+};
 use crate::stop::StoppedThread;
 
 /// How many words of threads' storage that point outside the memory a
@@ -317,22 +319,10 @@ pub(super) fn walk_arenas(
     // What is left of the anonymous mappings once the heaps walked so far
     // are taken out: the kernel merges a thread arena's heap with an
     // anonymous mapping that touches it, a part of the main arena or a
-    // block mapped on its own. Mappings that touch count as one: the kernel
-    // splits that of a block where the program asks for huge pages for a part of
-    // it, or locks one in RAM.
-    let mut areas: Vec<(u64, u64)> = Vec::new();
-    let brk = |v: &Vma| v.name.as_deref() == Some("[heap]");
-    for v in
-        maps.iter().filter(|v| v.perms.write && !v.perms.shared && (v.is_anonymous() || scattered.is_some() && brk(v)))
-    {
-        match areas.last_mut() {
-            Some(last) if last.1 == v.start => last.1 = v.end,
-            _ => areas.push((v.start, v.end)),
-        }
-    }
+    // block mapped on its own.
     let mut walked = out.regions.clone();
     walked.sort_unstable();
-    let areas = without(&areas, &walked);
+    let areas = without(&unwalked(maps, scattered.is_some()), &walked);
     let mut segments: Vec<(u64, u64, Vec<Raw>)> = Vec::new();
     if let Some(sc) = &scattered
         && let Some(f) = sc.first
@@ -341,34 +331,19 @@ pub(super) fn walk_arenas(
     {
         segments.push((f, seg_end, chunks));
     }
-    let mut pages_left = MAPPED_SCAN_PAGES;
-    for &(start, end) in &areas {
-        let (mut pos, mut search) = (start, MAPPED_RESYNC_PAGES);
-        // Each block found, or page looked at, counts as a step: a program can
-        // hold many blocks mapped on their own.
-        while pos < end && search > 0 && pages_left > 0 && w.step(pos).is_ok() {
-            if let Some(&(_, seg_end, _)) = segments.iter().find(|(s, e, _)| (*s..*e).contains(&pos)) {
-                (pos, search) = (seg_end, MAPPED_RESYNC_PAGES);
-                continue;
-            }
-            if let Some(block) = mapped_block(w, pos, end) {
-                mapped.push(block.chunk);
-                out.regions.push(block.region);
-                (pos, search) = (block.region.1, MAPPED_RESYNC_PAGES);
-                continue;
-            }
-            if let Some(sc) = &scattered
-                && let Ok((chunks, seg_end)) = walk_segment(w, pos, end, sc.top)
-            {
-                segments.push((pos, seg_end, chunks));
-                (pos, search) = (seg_end, MAPPED_RESYNC_PAGES);
-                continue;
-            }
-            pos = (pos & !(PAGE - 1)) + PAGE;
-            search -= 1;
-            pages_left -= 1;
+    along(w, &areas, |w, pos, end| {
+        if let Some(&(_, seg_end, _)) = segments.iter().find(|(s, e, _)| (*s..*e).contains(&pos)) {
+            return Some(seg_end);
         }
-    }
+        if let Some(block) = mapped_block(w, pos, end) {
+            mapped.push(block.chunk);
+            out.regions.push(block.region);
+            return Some(block.region.1);
+        }
+        let (chunks, seg_end) = walk_segment(w, pos, end, scattered.as_ref()?.top).ok()?;
+        segments.push((pos, seg_end, chunks));
+        Some(seg_end)
+    });
 
     if let Some(sc) = &scattered {
         // The segments holding the top chunk and the chunks of the bins,

@@ -69,6 +69,7 @@
 //!   chunks.
 //! - `mapped`: the blocks malloc mapped on their own.
 //! - `trim`: what `malloc_trim` would give back.
+//! - `tries`: stopping the program again where it was changing its heap.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -85,13 +86,14 @@ use mlv_core::walk::{Chunk, ChunkState, DOES_NOT_FIT, HeapWalk, WalkBound};
 use mlv_core::{Body, Event, Message, Source};
 
 use crate::heapwalk::arenas::{
-    Arenas, anonymous_areas, find_arenas, find_brk_heap, heap_records, struct_sized, writable_data,
+    Arenas, HeapRecords, anonymous_areas, find_arenas, find_brk_heap, heap_records, struct_sized, writable_data,
 };
 use crate::heapwalk::chunks::{ChunkSet, Raw};
 use crate::heapwalk::classify::walk_arenas;
 use crate::heapwalk::layout::{FIT_ALL, fit};
 use crate::heapwalk::memory::Window;
-use crate::heapwalk::trim::measure_trim;
+use crate::heapwalk::tries::{RETRIES, Tries};
+use crate::heapwalk::trim::measure_trim_of;
 use crate::stop::{Stopped, StoppedThread, TooLong};
 
 mod arenas;
@@ -102,6 +104,7 @@ mod mapped;
 mod memory;
 #[cfg(test)]
 mod tests;
+mod tries;
 mod trim;
 
 pub use layout::{GLIBC, Glibc, Layout, check_glibc, glibc_version, layout_for};
@@ -184,11 +187,9 @@ pub fn walk_process_within(
     clock: fn() -> u64,
     budget: Option<Duration>,
 ) -> Result<(u64, HeapWalk)> {
-    // How long the program stood still in the tries so far.
-    let mut spent = Duration::ZERO;
-    let mut tried = 0;
+    let mut tries = Tries::new(budget, retries);
     loop {
-        let left = budget.map(|b| b.saturating_sub(spent));
+        let left = tries.left();
         // The threads must be let go within what is left too: a stop that
         // would take longer gives up, and then nothing is walked, which the
         // walk says.
@@ -203,8 +204,8 @@ pub fn walk_process_within(
                             stop_limit(budget),
                             too_long.threads
                         )],
-                        stopped_ns: (spent + too_long.stood).as_nanos() as u64,
-                        retries: tried,
+                        stopped_ns: (tries.spent() + too_long.stood).as_nanos() as u64,
+                        retries: tries.failed(),
                         ..HeapWalk::default()
                     };
                     return Ok((clock(), walk));
@@ -232,8 +233,8 @@ pub fn walk_process_within(
                     took.as_millis(),
                     let_go.as_millis()
                 )],
-                stopped_ns: (spent + stopped.resume()).as_nanos() as u64,
-                retries: tried,
+                stopped_ns: (tries.spent() + stopped.resume()).as_nanos() as u64,
+                retries: tries.failed(),
                 ..HeapWalk::default()
             };
             return Ok((ts, walk));
@@ -242,18 +243,13 @@ pub fn walk_process_within(
             bail!("the process has exited");
         };
         let mem = crate::ProcessMemory::new(pid);
-        // Whether a locked arena is a reason to try again: the tries that
-        // find one may take half the budget, this one and the next counted
-        // as long as this one is so far, letting the threads go included.
-        let may_wait = || {
-            tried < retries && budget.is_none_or(|b| spent + (stopped.elapsed() + stopped.let_go_time()) * 2 <= b / 2)
-        };
+        let may_wait = || tries.allow_another(&stopped);
         let locked = Locked::Wait(&may_wait);
         let mut result = walk_unfinished(&mem, &maps, stopped.threads(), glibc, &locked, deadline, budget);
         if let Ok(Ok(unfinished)) = &mut result {
-            measure_trim(pid, unfinished, deadline);
+            measure_trim_of(pid, unfinished, deadline);
         }
-        spent += stopped.resume();
+        tries.let_go(stopped);
         match result {
             // What could not be read of a program that was killed meanwhile
             // is no part of its heap left out: the walk failed.
@@ -263,14 +259,10 @@ pub fn walk_process_within(
             Ok(Ok(unfinished)) => {
                 // Once the threads go on: it reads nothing of the program.
                 let mut walk = unfinished.finish();
-                walk.stopped_ns = spent.as_nanos() as u64;
-                walk.retries = tried;
+                tries.note_in(&mut walk);
                 return Ok((ts, walk));
             }
-            Ok(Err(Busy::Arena(_))) => {
-                tried += 1;
-                std::thread::sleep(Duration::from_millis(2));
-            }
+            Ok(Err(Busy::Arena(_))) => tries.wait(),
             Err(e) => return Err(e),
         }
     }
@@ -284,11 +276,6 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 /// reaches: at about 0.15 µs a chunk, an hour is 24 billion chunks. Its
 /// steps still bound it (see [`SEARCH_STEPS`]).
 const UNBOUNDED: Duration = Duration::from_secs(3600);
-
-/// How often a walk starts again while a stopped thread holds an arena's
-/// lock, 2 ms apart, before the locked arenas are left out (within a
-/// budget, fewer: see [`walk_process_within`]).
-const RETRIES: u32 = 50;
 
 /// Walks the heap of a process in a thread of its own: once at the start
 /// if asked to, and whenever a request comes through
@@ -345,13 +332,8 @@ impl HeapWalker {
                             }
                             let message = match walk_process(pid, bound, clock) {
                                 Ok((ts, mut walk)) => {
-                                    walk.skipped.extend(others(pid).iter().map(|name| {
-                                        format!(
-                                            "what {name} allocated: memlive can only walk the heap of glibc's malloc"
-                                        )
-                                    }));
-                                    let found = Body::HeapWalk(Arc::new(walk));
-                                    Message::Events(vec![Event::new(ts, Source::Walker, found)])
+                                    leave_out_others(&mut walk, &others(pid));
+                                    told(ts, walk)
                                 }
                                 Err(e) => Message::warning(
                                     clock(),
@@ -386,6 +368,18 @@ impl Drop for HeapWalker {
             mlv_core::fault::join(t);
         }
     }
+}
+
+/// Notes in `walk` that it left out what the program's allocators gave it that are
+/// not glibc's malloc, and that `others` names.
+fn leave_out_others(walk: &mut HeapWalk, others: &[String]) {
+    let left_out = |name| format!("what {name} allocated: memlive can only walk the heap of glibc's malloc");
+    walk.skipped.extend(others.iter().map(left_out));
+}
+
+/// What tells a model of `walk`, for which the program was stopped at `ts`.
+fn told(ts: u64, walk: HeapWalk) -> Message {
+    Message::Events(vec![Event::new(ts, Source::Walker, Body::HeapWalk(Arc::new(walk)))])
 }
 
 /// Chunk steps a walk may take beyond two passes over the memory chunks
@@ -606,8 +600,6 @@ fn walk_within(
 ) -> Result<Result<Unfinished, Busy>> {
     let data = writable_data(maps, &glibc.file);
     let mut w = Window::new(mem, budget);
-    let mut chosen: Option<(u32, Layout, Arenas)> = None;
-    let mut first_error = None;
     // Once for every layout tried: the records are read whole.
     let found = heap_records(mem, maps, w.budget.steps_until);
     if let Some(cut) = found.cut {
@@ -623,11 +615,38 @@ fn walk_within(
             return Ok(Ok(Unfinished::nothing(walk, l)));
         }
     }
+    let (l, arenas) = match choose(&mut w, maps, &data, &found, glibc, locked)? {
+        Ok(chosen) => chosen,
+        Err(busy) => return Ok(Err(busy)),
+    };
+    let mut unfinished = walk_arenas(&mut w, maps, &data, threads, l, arenas, glibc);
+    unfinished.walk.glibc = match &glibc.version {
+        Some(v) => v.clone(),
+        None if glibc.is_static() => format!("linked statically, {}", l.versions),
+        None if glibc.is_guessed() => format!("{} by its records", l.versions),
+        None => l.versions.to_string(),
+    };
+    Ok(Ok(unfinished))
+}
+
+/// Which of the layouts that the program's malloc can have fits its records best,
+/// and the arenas found with it. `data` is where malloc's records are outside the heap,
+/// and `found` what may start the heaps of thread arenas.
+fn choose(
+    w: &mut Window,
+    maps: &[Vma],
+    data: &[(u64, u64)],
+    found: &HeapRecords,
+    glibc: &Glibc,
+    locked: &Locked,
+) -> Result<Result<(Layout, Arenas), Busy>> {
+    let mut chosen: Option<(u32, Layout, Arenas)> = None;
+    let mut first_error = None;
     for l in &glibc.layouts {
-        match find_arenas(mem, &mut w, maps, &data, &found, l, locked) {
+        match find_arenas(w.mem, w, maps, data, found, l, locked) {
             Ok(Err(busy)) => return Ok(Err(busy)),
             Ok(Ok(arenas)) => {
-                let fit = if glibc.is_guessed() { fit(&mut w, l, &arenas) } else { FIT_ALL };
+                let fit = if glibc.is_guessed() { fit(w, l, &arenas) } else { FIT_ALL };
                 if chosen.as_ref().is_none_or(|c| fit > c.0) {
                     chosen = Some((fit, *l, arenas));
                 }
@@ -640,22 +659,13 @@ fn walk_within(
             }
         }
     }
-    let Some((_, l, arenas)) = chosen else {
-        return Err(first_error.unwrap_or_else(|| {
-            anyhow!(
-                "memlive found no arena of glibc's malloc in the program's \
-                                                          memory"
-            )
-        }));
-    };
-    let mut unfinished = walk_arenas(&mut w, maps, &data, threads, l, arenas, glibc);
-    unfinished.walk.glibc = match &glibc.version {
-        Some(v) => v.clone(),
-        None if glibc.is_static() => format!("linked statically, {}", l.versions),
-        None if glibc.is_guessed() => format!("{} by its records", l.versions),
-        None => l.versions.to_string(),
-    };
-    Ok(Ok(unfinished))
+    match chosen {
+        Some((_, l, arenas)) => Ok(Ok((l, arenas))),
+        None => {
+            Err(first_error
+                .unwrap_or_else(|| anyhow!("memlive found no arena of glibc's malloc in the program's memory")))
+        }
+    }
 }
 
 /// A walk read while the program's threads stood still, not yet made into
@@ -764,6 +774,22 @@ impl Unfinished {
         }
         walk
     }
+}
+
+/// The program's private anonymous memory that it can write, where malloc has the blocks
+/// that it mapped on their own. With `brk`, the brk heap too. Mappings that touch count
+/// as one: the kernel splits that of a block where the program asks for huge pages for
+/// a part of it, or locks one in RAM.
+fn unwalked(maps: &[Vma], brk: bool) -> Vec<(u64, u64)> {
+    let mut areas: Vec<(u64, u64)> = Vec::new();
+    let is_brk = |v: &Vma| v.name.as_deref() == Some("[heap]");
+    for v in maps.iter().filter(|v| v.perms.write && !v.perms.shared && (v.is_anonymous() || brk && is_brk(v))) {
+        match areas.last_mut() {
+            Some(last) if last.1 == v.start => last.1 = v.end,
+            _ => areas.push((v.start, v.end)),
+        }
+    }
+    areas
 }
 
 /// `regions` less `holes` (in address order, apart), each region's parts

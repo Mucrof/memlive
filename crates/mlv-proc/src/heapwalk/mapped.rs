@@ -19,9 +19,9 @@ use crate::heapwalk::{CHUNK_HDR, IS_MMAPPED, MINSIZE, PAGE, SIZE_BITS};
 /// the end of a block (or the start of an area) before the area is left:
 /// they bound the time the threads stand still in an anonymous area that
 /// holds no blocks.
-pub(super) const MAPPED_SCAN_PAGES: u32 = 1 << 16;
+const MAPPED_SCAN_PAGES: u32 = 1 << 16;
 
-pub(super) const MAPPED_RESYNC_PAGES: u32 = 64;
+const MAPPED_RESYNC_PAGES: u32 = 64;
 
 /// How many pages [`search_every_page`] reads the start of in one system call: as many
 /// places as one takes.
@@ -105,6 +105,28 @@ pub(super) fn mapped_block(w: &mut Window, pos: u64, end: u64) -> Option<Mapped>
     let heads = w.heads(&places);
     let aligned = places.into_iter().zip(heads).find_map(|(chunk, head)| at(chunk, head));
     aligned.or_else(|| at(pos, head))
+}
+
+/// Goes along each of `areas`, parts of the program's anonymous memory, from its
+/// start. `find` looks for something at a place, up to the end of its area, and says
+/// where that ends: there it is asked next. Where it finds nothing, it is asked at the
+/// next pages, for a while.
+pub(super) fn along(w: &mut Window, areas: &[(u64, u64)], mut find: impl FnMut(&mut Window, u64, u64) -> Option<u64>) {
+    let mut pages_left = MAPPED_SCAN_PAGES;
+    for &(start, end) in areas {
+        let (mut pos, mut search) = (start, MAPPED_RESYNC_PAGES);
+        // Each block found, or page looked at, counts as a step: a program can
+        // hold many blocks mapped on their own.
+        while pos < end && search > 0 && pages_left > 0 && w.step(pos).is_ok() {
+            if let Some(next) = find(w, pos, end) {
+                (pos, search) = (next, MAPPED_RESYNC_PAGES);
+                continue;
+            }
+            pos = (pos & !(PAGE - 1)) + PAGE;
+            search -= 1;
+            pages_left -= 1;
+        }
+    }
 }
 
 /// Looks for blocks at every page of `rest` that the program wrote, parts of

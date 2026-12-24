@@ -448,10 +448,12 @@ pub(super) fn heap_records(mem: &dyn MemoryReader, maps: &[Vma], until: Instant)
     HeapRecords { records, cut: None }
 }
 
+/// The heaps of thread arenas: start -> (arena, previous heap, size).
+pub(super) type Heaps = BTreeMap<u64, (u64, u64, u64)>;
+
 /// A program's arenas, found before their chunks are walked.
 pub(super) struct Arenas {
-    /// The heaps of thread arenas: start -> (arena, previous heap, size).
-    pub(super) heaps: BTreeMap<u64, (u64, u64, u64)>,
+    pub(super) heaps: Heaps,
     /// The arena states along their ring.
     pub(super) states: Vec<State>,
     /// malloc's parameters (`mp_`), when found.
@@ -460,10 +462,9 @@ pub(super) struct Arenas {
     pub(super) left_out: &'static str,
 }
 
-/// The heaps of thread arenas among the records found, with layout `l`: start
-/// -> (arena, previous heap, size).
-fn thread_heaps(found: &HeapRecords, l: &Layout) -> BTreeMap<u64, (u64, u64, u64)> {
-    let mut heaps: BTreeMap<u64, (u64, u64, u64)> = BTreeMap::new();
+/// The heaps of thread arenas among the records found, with layout `l`.
+fn thread_heaps(found: &HeapRecords, l: &Layout) -> Heaps {
+    let mut heaps = Heaps::new();
     for &(at, [ar_ptr, prev, size, mprotect_size, pagesize]) in &found.records {
         let sane = size <= HEAP_MAX
             && size <= mprotect_size
@@ -478,7 +479,7 @@ fn thread_heaps(found: &HeapRecords, l: &Layout) -> BTreeMap<u64, (u64, u64, u64
 
 /// The arena whose state starts the first heap made for it, of any of `heaps`:
 /// a way into the ring of arena states.
-fn thread_arena(heaps: &BTreeMap<u64, (u64, u64, u64)>, l: &Layout) -> Option<u64> {
+fn thread_arena(heaps: &Heaps, l: &Layout) -> Option<u64> {
     heaps.values().map(|&(a, _, _)| a).find(|&a| heaps.contains_key(&a.wrapping_sub(l.heap_info)))
 }
 
@@ -501,6 +502,30 @@ pub(super) fn find_arenas(
     l: &Layout,
     locked: &Locked,
 ) -> Result<Result<Arenas, Busy>> {
+    let (heaps, states) = match find_states(mem, w, maps, data, found, l, locked)? {
+        Ok(found) => found,
+        Err(busy) => return Ok(Err(busy)),
+    };
+    let main = states.iter().find(|s| is_main(s.addr, &heaps, data));
+    let par = main.and_then(|m| find_par(w, data, l, m));
+    let left_out = match locked {
+        Locked::Wait(_) => "a thread was using it at every try",
+        Locked::Walk => "a thread was in the middle of changing it",
+    };
+    Ok(Ok(Arenas { heaps, states, par, left_out }))
+}
+
+/// The heaps of a program's thread arenas and its arenas' states along their ring,
+/// for [`find_arenas`].
+pub(super) fn find_states(
+    mem: &dyn MemoryReader,
+    w: &mut Window,
+    maps: &[Vma],
+    data: &[(u64, u64)],
+    found: &HeapRecords,
+    l: &Layout,
+    locked: &Locked,
+) -> Result<Result<(Heaps, Vec<State>), Busy>> {
     // Thread arenas: heaps at 64 MiB boundaries starting with a heap_info
     // (see `heap_records`).
     let heaps = thread_heaps(found, l);
@@ -543,13 +568,7 @@ pub(super) fn find_arenas(
             bail!("the ring of arenas does not close");
         }
     }
-    let main = states.iter().find(|s| is_main(s.addr, &heaps, data));
-    let par = main.and_then(|m| find_par(w, data, l, m));
-    let left_out = match locked {
-        Locked::Wait(_) => "a thread was using it at every try",
-        Locked::Walk => "a thread was in the middle of changing it",
-    };
-    Ok(Ok(Arenas { heaps, states, par, left_out }))
+    Ok(Ok((heaps, states)))
 }
 
 /// Where the brk heap is in a program whose memory map does not name it, a core
@@ -604,7 +623,7 @@ pub(super) fn find_brk_heap(
 /// Whether the arena state at `addr` is the main arena's: it lies in
 /// glibc's data (with none known, outside every thread heap). A thread
 /// arena's state lies in its first heap.
-pub(super) fn is_main(addr: u64, heaps: &BTreeMap<u64, (u64, u64, u64)>, data: &[(u64, u64)]) -> bool {
+pub(super) fn is_main(addr: u64, heaps: &Heaps, data: &[(u64, u64)]) -> bool {
     match data {
         [] => !heaps.contains_key(&(addr & !(HEAP_MAX - 1))),
         data => data.iter().any(|&(s, e)| (s..e).contains(&addr)),
