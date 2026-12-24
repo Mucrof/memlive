@@ -102,8 +102,18 @@ impl ByName {
 /// Whether the program of `p` has the name, or its file. The kernel cuts long names: a
 /// script's file is its interpreter's, and only the command line then has all of it.
 fn is_named(p: &Proc, name: &str) -> bool {
-    let cut = || name.as_bytes().get(..KEPT) == Some(p.name.as_bytes()) && p.command.contains(name);
+    let cut = || kept_of_name(p).is_some_and(|kept| name.starts_with(kept) && p.command.contains(name));
     p.name == name || p.file == name || cut()
+}
+
+/// What the kernel kept of the name of `p`, if that can be longer. A letter that it cut in two
+/// is left out.
+fn kept_of_name(p: &Proc) -> Option<&str> {
+    match p.name.strip_suffix(char::REPLACEMENT_CHARACTER) {
+        // At most three bytes of a letter are there.
+        Some(kept) if (KEPT - 3..KEPT).contains(&kept.len()) => Some(kept),
+        _ => (p.name.len() == KEPT).then_some(&p.name),
+    }
 }
 
 /// Whether `arg` is `name`, or a path that ends with it.
@@ -166,15 +176,18 @@ mod tests {
         assert!(meant("chrome", &procs).0.is_empty());
     }
 
-    /// The kernel cuts a program's name after 15 bytes. Another program can have the
-    /// same start.
+    /// The kernel cuts a program's name after 15 bytes, also in the middle of a letter. Another
+    /// program can have the same start.
     #[test]
     fn a_name_that_the_kernel_cut_is_the_whole_name() {
         let procs = [
             process(20, "collect-metrics", "bash", &["/bin/bash", "./collect-metrics-daily.sh"]),
             process(21, "collect-metrics", "bash", &["/bin/bash", "./collect-metrics-hourly.sh"]),
             process(22, "nano", "nano", &["nano", "collect-metrics-daily.sh"]),
+            process(23, "przeglądarka-\u{fffd}", "bash", &["/bin/bash", "./przeglądarka-żółta"]),
+            process(24, "\u{fffd}", "bash", &["/bin/bash", "./przeglądarka-żółta"]),
         ];
+        assert_eq!(meant("przeglądarka-żółta", &procs), (vec![23], Has::Program));
         assert_eq!(meant("collect-metrics-daily.sh", &procs), (vec![20], Has::Program));
         assert_eq!(meant("collect-metrics", &procs), (vec![20, 21], Has::Program));
     }

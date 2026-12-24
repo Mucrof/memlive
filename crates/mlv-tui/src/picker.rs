@@ -69,13 +69,17 @@ pub fn parse_status(text: &str) -> Option<(u32, u64, u32, String)> {
     let mut threads = 1;
     let mut name = String::new();
     for line in text.lines() {
-        let Some((key, value)) = line.split_once(':') else { continue };
-        let value = value.trim();
+        let Some((key, value)) = line.split_once(":\t") else { continue };
         match key {
-            "Name" => name = value.to_string(),
+            // It can have spaces at its ends. The kernel writes a backslash in it as two, and a
+            // line break as `\n`.
+            "Name" => {
+                let parts: Vec<String> = value.split(r"\\").map(|part| part.replace(r"\n", "\n")).collect();
+                name = parts.join(r"\");
+            }
             "Uid" => uid = value.split_whitespace().next().and_then(|u| u.parse().ok()),
             "VmRSS" => rss = value.strip_suffix("kB").and_then(|k| k.trim().parse::<u64>().ok()).map(|k| k * 1024),
-            "Threads" => threads = value.parse().unwrap_or(1),
+            "Threads" => threads = value.trim().parse().unwrap_or(1),
             _ => {}
         }
     }
@@ -117,9 +121,8 @@ fn read_processes(uid: u32, own: u32) -> Vec<Proc> {
         if uid != 0 && owner != uid {
             continue;
         }
-        let Some(start) = std::fs::read_to_string(base.join("stat")).ok().as_deref().and_then(parse_start) else {
-            continue;
-        };
+        let stat = std::fs::read(base.join("stat")).unwrap_or_default();
+        let Some(start) = parse_start(&String::from_utf8_lossy(&stat)) else { continue };
         let args = arguments(&std::fs::read(base.join("cmdline")).unwrap_or_default());
         let command = command_line(&args, &name);
         let file = std::fs::read_link(base.join("exe")).unwrap_or_default();
@@ -599,6 +602,27 @@ mod tests {
         assert_eq!(parse_status(text), Some((1000, 5120 * 1024, 3, "bash".to_string())));
         let kernel = "Name:\tkworker/0:1\nUid:\t0\t0\t0\t0\nThreads:\t1\n";
         assert_eq!(parse_status(kernel), None, "a kernel thread has no RSS");
+        let odd = format!("Name:\t{}\nUid:\t1\nVmRSS:\t1 kB\n", r" a\\nb\nc  ");
+        assert_eq!(parse_status(&odd).map(|p| p.3).as_deref(), Some(" a\\nb\nc  "));
+    }
+
+    /// The kernel keeps 15 bytes of a name, which can end inside a letter. A command line can be
+    /// very long.
+    #[test]
+    fn a_process_is_listed_whatever_its_name_and_its_arguments_are() {
+        // The shell writes the name with the first of the two bytes of a letter at its end.
+        let script = r"printf 'aaaaaaaaaaaaaa\305' > /proc/$$/comm; echo; read line";
+        let mut sh = std::process::Command::new("sh");
+        sh.args(["-c", script]).args(["x"; 3].map(|x| x.repeat(100_000)));
+        let mut sh = sh.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        std::io::Read::read_exact(sh.stdout.as_mut().unwrap(), &mut [0]).expect("the shell has its name");
+        // SAFETY: geteuid has no preconditions.
+        let listed = read_processes(unsafe { libc::geteuid() }, 0).into_iter().find(|p| p.pid == sh.id());
+        let _ = sh.kill();
+        let _ = sh.wait();
+        let listed = listed.expect("it is listed");
+        assert_eq!(listed.name, "aaaaaaaaaaaaaa\u{fffd}");
+        assert_eq!(listed.args.iter().filter(|arg| arg.len() == 100_000).count(), 3);
     }
 
     #[test]
