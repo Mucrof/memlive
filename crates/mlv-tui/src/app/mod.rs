@@ -37,6 +37,7 @@ use mlv_core::units::parse_size;
 use mlv_core::walk::WalkBound;
 use mlv_core::{Body, Event, Message, Model};
 use mlv_format::Player;
+use ratatui::crossterm::event::KeyEvent;
 
 use crate::coreview::CoreView;
 use crate::describe::{code_behind, describe};
@@ -535,6 +536,9 @@ pub struct App {
     rate_sample: Option<(Instant, u64)>,
     pub events: EventsTab,
     pub help: HelpTab,
+    /// A key that Enter in the help asked for and that is not the session's own
+    /// (see [`App::take_key`]).
+    not_mine: Option<KeyEvent>,
     /// Where `Esc` goes back to.
     trail: Trail,
     /// The hex view, when open (it replaces the grid on the Map tab).
@@ -675,6 +679,7 @@ impl App {
             rate_sample: None,
             events: EventsTab { scroll: 0, filter: EventFilter::default() },
             help: HelpTab::default(),
+            not_mine: None,
             trail: Trail::default(),
             hex: None,
             leaving_out_kept: false,

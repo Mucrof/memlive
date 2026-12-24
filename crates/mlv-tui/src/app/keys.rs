@@ -28,7 +28,7 @@ impl App {
         self.sync_focus(true);
     }
 
-    fn handle_key_inner(&mut self, key: KeyEvent) {
+    pub(super) fn handle_key_inner(&mut self, key: KeyEvent) {
         if key.kind == KeyEventKind::Release {
             return;
         }

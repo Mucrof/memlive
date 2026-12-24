@@ -226,6 +226,7 @@ fn hints_of_a_program(app: &App, width: u16) -> Vec<Hint> {
         }
         Tab::Help => {
             let mut v = vec![(1, "j k", "select")];
+            v.extend(app.can_press_line().then_some((2, "Enter", "do it")));
             v.push((2, "/", "search"));
             if app.help.search().is_none() {
                 v.push((3, "Home", if app.unread() > 0 { "messages" } else { "top" }));

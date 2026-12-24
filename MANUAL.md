@@ -673,6 +673,7 @@ view or the Sites tab. `?` or Esc takes you back.
 | Home, End | go to the beginning, where the information about this session is, or to the end |
 | `/` | search the help: while you type, only the lines that fit stay on the screen. Other words work too, for example `leak`, `copy`, `screenshot` or `go back in time`. Press Enter when you have typed enough, and Esc to see the whole help again |
 | `n` `N` | go to the next or previous line that fits |
+| Enter | do what the selected line says, as if you had pressed its key in the view you came from. If that isn't possible there, memlive tells you why |
 
 ### The mouse
 
@@ -687,7 +688,8 @@ You can click almost everything:
 - Click a row to select it, and double-click it to do what Enter does: show a
   mapping, the blocks of a site, the stack of a thread or a result of a scan on
   the map. In the Sites tab, click the ▸ beside a site to see its call paths. In
-  the Threads tab of a core file, click a function to select it in the stack.
+  the Threads tab of a core file, click a function to select it in the stack. In the
+  help, double-click a line to do what it says.
 - On the map, a click moves the cursor, a double click zooms in, and dragging
   selects a range. In the hex view, a double click follows the pointer. Click the
   minimap to go to that address.

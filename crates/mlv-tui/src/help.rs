@@ -1,7 +1,7 @@
 //! The help as data: its lines, each under its title, with the keys that a line
 //! is about and the views in which they do what it says. So `?` opens the help
-//! at the part for the view shown, and `/` finds a line by other words than its
-//! own. The texts are in `ui::help`.
+//! at the part for the view shown, `/` finds a line by other words than its own,
+//! and Enter presses the key of a line. The texts are in `ui::help`.
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -10,6 +10,7 @@ use std::rc::Rc;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::Color;
 
+use crate::app::Tab;
 use crate::tour::presses;
 
 /// A view that has keys of its own.
@@ -37,6 +38,30 @@ pub(crate) enum Where {
     History,
     Heap,
     Help,
+}
+
+impl Where {
+    /// Where that is, and how to get there from the help.
+    fn told(self) -> (String, String) {
+        let tab = |tab: Tab| (format!("in the {} tab", tab.title()), format!("Press {} to go there", tab.digit()));
+        let map = Tab::Map.digit();
+        let told = |view: &str, way: &str| (view.to_string(), way.to_string());
+        match self {
+            Where::Map => told("on the map", &format!("Press {map} to go there")),
+            Where::Inspector => told("in the full inspector", "Press e on the map to open it"),
+            Where::Hex => told("in the hex view", "Press x on the map to open it"),
+            Where::Timeline => told("in the full-screen timeline", "Press t to open it"),
+            Where::Ram => told("in the RAM of the computer", "Press r to open it"),
+            Where::Mappings => tab(Tab::Mappings),
+            Where::Sites => tab(Tab::Sites),
+            Where::Threads | Where::CoreThreads => tab(Tab::Threads),
+            Where::Events => tab(Tab::Events),
+            Where::Keepers | Where::Found => told("in the results of a scan", "Press R to get some"),
+            Where::History => told("in the history of a piece of memory", "Press B on the map to see one"),
+            Where::Heap => tab(Tab::Heap),
+            Where::Help => told("in the help", ""),
+        }
+    }
 }
 
 /// The views in which the keys of a line do what it says.
@@ -77,6 +102,15 @@ pub(crate) enum Kind {
     Field,
 }
 
+/// What Enter does with a line that has keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Enter {
+    /// It presses the first of them.
+    Presses,
+    /// It says why not.
+    Says(&'static str),
+}
+
 /// A piece of the help: a title, or a paragraph under it.
 #[derive(Clone, Debug)]
 pub(crate) struct Piece {
@@ -89,12 +123,13 @@ pub(crate) struct Piece {
     /// A line without its own has that of its title. `?` opens the help at the
     /// title that names the view shown.
     on: Option<On>,
+    enter: Enter,
     /// Other words that somebody could look for.
     words: &'static str,
 }
 
 fn piece(kind: Kind, name: impl Into<Cow<'static, str>>, text: impl Into<Cow<'static, str>>) -> Piece {
-    Piece { kind, name: name.into(), color: None, text: text.into(), on: None, words: "" }
+    Piece { kind, name: name.into(), color: None, text: text.into(), on: None, enter: Enter::Presses, words: "" }
 }
 
 /// The title of what follows. In parentheses it can say more.
@@ -139,6 +174,16 @@ impl Piece {
     /// know the one it uses.
     pub(crate) fn words(self, words: &'static str) -> Piece {
         Piece { words, ..self }
+    }
+
+    /// Enter does not press the keys of this line, and says why.
+    pub(crate) fn says(self, why: &'static str) -> Piece {
+        Piece { enter: Enter::Says(why), ..self }
+    }
+
+    /// Its keys only move something, which from here is no use.
+    pub(crate) fn moves(self) -> Piece {
+        self.says("these keys only move and scroll. Press Esc to go back, and use them there")
     }
 }
 
@@ -201,7 +246,24 @@ pub(crate) struct HelpLine {
     keys: Vec<KeyEvent>,
 }
 
+/// What Enter does on a line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Pressed {
+    /// It has no key.
+    Nothing,
+    /// Presses this key where the help was opened.
+    There(KeyEvent),
+    /// Presses this key of the help's own.
+    Here(KeyEvent),
+    /// Says why it presses none.
+    Says(String),
+}
+
 impl HelpLine {
+    pub(crate) fn has_a_key(&self) -> bool {
+        !self.keys.is_empty()
+    }
+
     /// The title it stands under, without what that says in parentheses.
     pub(crate) fn title(&self) -> &str {
         self.title.name.split(" (").next().unwrap_or_default()
@@ -209,6 +271,12 @@ impl HelpLine {
 
     fn on(&self) -> On {
         self.pieces[0].on.or(self.title.on).unwrap_or(On::Except(&[]))
+    }
+
+    /// The first of its keys, by name.
+    fn key_name(&self) -> &str {
+        let name = self.pieces[0].name.split_whitespace().next().unwrap_or_default();
+        name.strip_suffix(',').filter(|name| !name.is_empty()).unwrap_or(name)
     }
 
     /// The words it is about: its title, its keys, its first sentence, and the
@@ -356,5 +424,40 @@ impl Help {
         }
         let words: Vec<String> = phrase.split_whitespace().map(|word| format!(" {word}")).collect();
         fitting(&|text| words.iter().all(|word| text.contains(word)))
+    }
+
+    /// What Enter does on `line`, where the help was opened in `view`.
+    pub(crate) fn press(&self, line: &HelpLine, view: Where) -> Pressed {
+        let Some(&key) = line.keys.first() else { return Pressed::Nothing };
+        let name = line.key_name();
+        if let Enter::Says(why) = line.pieces[0].enter {
+            return Pressed::Says(why.into());
+        }
+        let own = line.on();
+        if own.names(Where::Help) {
+            return Pressed::Here(key);
+        }
+        match own {
+            On::Only(views) if !own.has(view) => {
+                let (there, way) = views.first().map(|view| view.told()).unwrap_or_default();
+                Pressed::Says(format!("{name} does this only {there}. {way} first"))
+            }
+            On::Except(_) if !own.has(view) => {
+                let (there, _) = view.told();
+                Pressed::Says(format!(
+                    "{name} does not do this {there}. Press {} to go to the map first",
+                    Tab::Map.digit()
+                ))
+            }
+            On::Only(_) => Pressed::There(key),
+            // A view can have a use of its own for the key.
+            On::Except(_) => match self.lines.iter().find(|line| line.on().names(view) && line.keys.contains(&key)) {
+                Some(other) => Pressed::Says(format!(
+                    "where you came from, {name} does something else: {}",
+                    first_sentence(&other.pieces[0].text).trim_end().trim_end_matches('.')
+                )),
+                None => Pressed::There(key),
+            },
+        }
     }
 }

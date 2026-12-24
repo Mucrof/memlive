@@ -197,9 +197,9 @@ are: unmapped memory, reserved memory, or memory that memlive uses itself.
 | `1`–`7`, `?`, `q` | switch tabs, help, quit |
 
 The help (`?`) lists every key. Press `/` there to search it, for example for
-`leak`. You can also use the mouse: click a tab, a row, a cell or a moment on the
-timeline, double-click for Enter, drag to select or to move through time, and
-scroll to zoom.
+`leak`, and Enter to do what a line says. You can also use the mouse: click a
+tab, a row, a cell or a moment on the timeline, double-click for Enter, drag to
+select or to move through time, and scroll to zoom.
 
 ## Recording and replaying
 

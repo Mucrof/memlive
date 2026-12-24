@@ -1,16 +1,18 @@
-//! The Help tab: `?` opens it at the part for the view shown, and a search finds a
-//! line by other words too. Every key stands in it.
+//! The Help tab: `?` opens it at the part for the view shown, a search finds a line
+//! by other words too, and Enter does what a line says. Every key stands in it.
 
 mod common;
 
 use std::collections::BTreeSet;
+use std::sync::mpsc::channel;
 use std::time::Instant;
 
-use mlv_core::{Collector, Event};
+use mlv_core::{Collector, Event, Message};
 use mlv_tui::app::Tab;
+use mlv_tui::{App, Processes, TargetSummary};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 
-use common::{S, Screen, Session, click, draw, hints, press_at};
+use common::{S, Screen, Session, click, codes, draw, events, hints, press_at};
 
 /// Each view with keys of its own: the title of its part of the help, and what to
 /// press to get there, to one row and to another, so that every key that moves
@@ -384,6 +386,115 @@ fn a_search_ends_before_the_help_does() {
     assert_eq!(s.app.status(), Some("nothing in the help fits \"nosuchword\""));
 }
 
+/// Enter on a line does what its key does where the help was opened, or says why it
+/// does not. The way back is then the same too.
+#[test]
+fn enter_does_what_the_line_says() {
+    std::thread::scope(|scope| {
+        for (view, place) in [
+            ("Map", "1gheap⏎1+++JJ"),
+            ("Hex view", "1gheap⏎1xfjjl"),
+            ("Full-screen timeline", "1thhh"),
+            ("Results of a scan", "1gheap⏎1Rj"),
+            ("Heap tab", "6"),
+        ] {
+            scope.spawn(move || {
+                let all = lines(&{
+                    let mut s = at(place);
+                    s.press("?");
+                    whole(&mut s)
+                });
+                // The help with the line before selected, if Enter did not leave it.
+                let mut before: Option<Session> = None;
+                let mut pressed = 0;
+                for line in &all {
+                    let name = line.name.split_whitespace().next().unwrap_or_default();
+                    let name = name.strip_suffix(',').filter(|name| !name.is_empty()).unwrap_or(name);
+                    let mut s = before.take().map_or_else(
+                        || at(place),
+                        |mut s| {
+                            s.press("j");
+                            s
+                        },
+                    );
+                    if s.app.tab != Tab::Help {
+                        s.press("?");
+                        whole(&mut s);
+                        press_at(&mut s.app, (5, line.y));
+                        s.screen();
+                        // The rest of it comes on the screen, for the next `j` to leave it.
+                        s.press(if line == &all[0] { "" } else { "kj" });
+                    }
+                    let screen = s.screen();
+                    let on = lines(&screen).into_iter().find(|line| line.selected).unwrap();
+                    assert!(on.name == line.name && line.text.starts_with(&on.text), "{on:?} for {line:?}");
+                    let says_so = hints(&screen).contains(" Enter do it ");
+                    s.press("⏎");
+                    if s.app.tab == Tab::Help && s.app.prompt.is_none() {
+                        // Nothing at all happens only on a line without a key.
+                        let own = line.title == "Help" && s.app.status().is_none();
+                        assert_eq!(says_so, s.app.status().is_some() || own, "{view}: {line:?}");
+                        s.app.clear_status();
+                        // Some of its own keys select another line.
+                        before = (line.title != "Help").then_some(s);
+                        continue;
+                    }
+                    let key = match name {
+                        "space" => KeyEvent::from(KeyCode::Char(' ')),
+                        "Enter" => KeyEvent::from(KeyCode::Enter),
+                        "Esc" => KeyEvent::from(KeyCode::Esc),
+                        "Backspace" => KeyEvent::from(KeyCode::Backspace),
+                        name if name.starts_with("Ctrl+") => {
+                            let letter = name.chars().last().unwrap().to_ascii_lowercase();
+                            KeyEvent::new(KeyCode::Char(letter), KeyModifiers::CONTROL)
+                        }
+                        name => KeyEvent::from(KeyCode::Char(name.chars().next().expect("a key"))),
+                    };
+                    let apart = NOT_A_SESSIONS.map(KeyCode::Char).contains(&key.code);
+                    if apart || line.title == "Help" || line.title == "Sites tab" && name == "L" {
+                        continue;
+                    }
+                    pressed += 1;
+                    let mut other = at(place);
+                    other.app.handle_key(key);
+                    assert_eq!(s.screen(), other.screen(), "{view}: {line:?}");
+                    s.press("⎋⎋");
+                    other.press("⎋⎋");
+                    assert_eq!(s.screen(), other.screen(), "{view}, and back: {line:?}");
+                }
+                assert!(pressed > 15, "{view}: {pressed}");
+            });
+        }
+    });
+}
+
+/// The keys that no session knows are pressed too: those for the screen, for the
+/// processes, and for the demo.
+#[test]
+fn enter_also_does_what_no_session_does() {
+    let app = |pid| {
+        let mut app = App::new(TargetSummary { pid, name: "shop".into(), ..TargetSummary::default() });
+        app.ingest(Message::Events(events()));
+        (app, channel().1)
+    };
+    let mut procs = Processes::new(vec![app(100), app(101)]);
+    let mut press = |keys: &str| {
+        codes(keys).for_each(|key| procs.handle_key(key));
+        let app = procs.shown();
+        (app.target.pid, app.tab, app.prompt.is_some(), app.status().unwrap_or_default().to_string())
+    };
+    // The screen is saved without the help.
+    let (_, tab, asks, _) = press("2?/screenshot⏎⏎");
+    assert_eq!((tab, asks), (Tab::Mappings, true));
+    press("⎋");
+    let (pid, tab, ..) = press("?/next process⏎⏎");
+    assert_eq!((pid, tab), (101, Tab::Mappings));
+    let (pid, tab, ..) = press("⎋");
+    assert_eq!((pid, tab), (100, Tab::Mappings));
+    let (_, tab, _, said) = press("?/tutorial⏎⏎");
+    assert_eq!((tab, &said[..]), (Tab::Mappings, "; works only in the demo. To start it, run `memlive demo`"));
+}
+
 /// `⚠` leads to the messages, and counts them until they were on the screen. So does
 /// Home meanwhile, also where they do not fit on the first page.
 #[test]
@@ -416,7 +527,8 @@ fn the_badge_leads_to_the_messages() {
     }
 }
 
-/// A click selects a line. The wheel scrolls, while one types too.
+/// A click selects a line, and a second one does what it says. The wheel scrolls,
+/// while one types too.
 #[test]
 fn the_mouse_scrolls_and_selects() {
     let mut s = at("1gheap⏎1+");
@@ -427,6 +539,10 @@ fn the_mouse_scrolls_and_selects() {
     press_at(&mut s.app, place);
     assert_eq!(lines(&s.screen()).iter().find(|line| line.selected).unwrap().name, "-");
     assert_eq!(s.screen().replace('▌', " "), screen.replace('▌', " "), "nothing moves");
+    press_at(&mut s.app, place);
+    let mut zoomed = at("1gheap⏎1+");
+    zoomed.press("-");
+    assert_eq!(s.screen(), zoomed.screen());
 
     let mut s = at("1gheap⏎1+");
     let text = |s: &mut Session| rows(&draw(&mut s.app, 80, 24).replace('▌', " "));

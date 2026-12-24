@@ -202,7 +202,12 @@ impl App {
                     self.press_key(KeyCode::Enter);
                 }
             }
-            Spot::Help(line) => self.select_in_help(line),
+            Spot::Help(line) => {
+                self.select_in_help(line);
+                if again {
+                    self.press_key(KeyCode::Enter);
+                }
+            }
             Spot::InHelp(name) => self.stepping(|app| app.open_help_on(name)),
             Spot::Message => self.clear_status(),
             Spot::Cover | Spot::Answer(_) => return false,

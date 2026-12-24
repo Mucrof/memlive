@@ -466,6 +466,22 @@ fn the_tours_keys_are_free() {
     unanswered("1t", "the timeline");
 }
 
+/// The help has them, and Enter there presses the first.
+#[test]
+fn the_help_presses_the_tours_key() {
+    let mut tour = Played::new();
+    tour.acts();
+    tour.press('3');
+    tour.press(BACK);
+    tour.expect(&["1 of 4"]);
+    "?/tutorial".chars().for_each(|c| tour.press(c));
+    for _ in 0..2 {
+        tour.procs.handle_key(KeyEvent::from(KeyCode::Enter));
+    }
+    tour.expect(&["2 of 4"]);
+    assert_eq!(tour.procs.shown().tab, Tab::Sites);
+}
+
 /// What stands between backticks is a key by its name, or a text to type.
 #[test]
 fn keys_are_read_from_a_hint() {

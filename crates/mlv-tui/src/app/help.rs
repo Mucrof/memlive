@@ -1,11 +1,12 @@
-//! The Help tab: which of its lines is selected, and its search. The lines are
-//! data ([`crate::help`]), with their texts in `ui::help`.
+//! The Help tab: which of its lines is selected, its search, and Enter, which
+//! presses the key of the selected line in the view from which the help was
+//! opened. The lines are data ([`crate::help`]), with their texts in `ui::help`.
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
 use crate::app::keys::is_scroll_key;
 use crate::app::{App, Prompt, PromptKind, Tab};
-use crate::help::{Help, Nth, Where};
+use crate::help::{Help, HelpLine, Nth, Pressed, Where};
 use crate::typing::{Typed, edit};
 use crate::ui::help::{MESSAGES, OnPage, Page, help};
 
@@ -238,6 +239,7 @@ impl App {
                 self.prompt = Some(Prompt { kind: PromptKind::Help, input: String::new() });
             }
             KeyCode::Char(c @ ('n' | 'N')) => self.next_found(c == 'n'),
+            KeyCode::Enter => self.press_line(),
             _ if is_scroll_key(key) => self.move_in_help(key.code),
             _ => return false,
         }
@@ -358,8 +360,47 @@ impl App {
         self.help.stand(&page, next, if on_screen { top } else { from });
     }
 
+    /// The selected line. There is none where the search finds nothing.
+    fn line_selected<'a>(&self, help: &'a Help) -> Option<&'a HelpLine> {
+        let is_shown = |query: &String| help.finding(query).contains(&self.help.selected);
+        help.line(self.help.selected).filter(|_| self.help.search.as_ref().is_none_or(is_shown))
+    }
+
+    /// Enter: does what the selected line says.
+    fn press_line(&mut self) {
+        let help = help(self);
+        let Some(line) = self.line_selected(&help) else { return };
+        let view = self.view_of(self.came_from());
+        match help.press(line, view) {
+            Pressed::Nothing => {}
+            Pressed::Says(text) => self.set_status(text),
+            Pressed::Here(key) => {
+                self.handle_help_key(key);
+            }
+            Pressed::There(key) => {
+                self.close_help();
+                match key.code {
+                    // See [`App::take_key`].
+                    KeyCode::Char('S' | 'P' | ';' | ':') => self.not_mine = Some(key),
+                    _ => self.step_from_here(|app| app.handle_key_inner(key)),
+                }
+            }
+        }
+    }
+
     /// The keys that the help says do something in the view shown.
     pub fn keys_in_help(&self) -> Vec<KeyEvent> {
         help(self).keys_in(self.view_of(self.shows()))
+    }
+
+    /// Whether Enter does anything on the selected line.
+    pub(crate) fn can_press_line(&self) -> bool {
+        self.line_selected(&help(self)).is_some_and(HelpLine::has_a_key)
+    }
+
+    /// The key that Enter in the help asked for, if it is none of the session's
+    /// own: it saves the screen, shows another process, or is the demo's.
+    pub(crate) fn take_key(&mut self) -> Option<KeyEvent> {
+        self.not_mine.take()
     }
 }

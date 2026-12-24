@@ -170,9 +170,11 @@ fn pieces(app: &App) -> Vec<Piece> {
         )
         .words("safe harmless privacy passwords secret"),
         section("Map").on(MAP),
-        key("h j k l / arrows", "Move the cursor by one cell or row.").words("go left right up down"),
-        key("Shift+arrows, H J K L", "Move by 8 cells or rows.").words("faster"),
-        key("PgUp PgDn Home End", "Move by a page, or to the first or last row.").words("scroll beginning top bottom"),
+        key("h j k l / arrows", "Move the cursor by one cell or row.").moves().words("go left right up down"),
+        key("Shift+arrows, H J K L", "Move by 8 cells or rows.").moves().words("faster"),
+        key("PgUp PgDn Home End", "Move by a page, or to the first or last row.")
+            .moves()
+            .words("scroll beginning top bottom"),
         key(
             "+  Enter",
             "Zoom in ×4 at the cursor. On the way, zooming stops at 2 MiB per cell (a huge page), at 4 KiB (a page) \
@@ -474,16 +476,16 @@ fn pieces(app: &App) -> Vec<Piece> {
         .on(EVERYWHERE)
         .words("export record keep file share"),
         section("Full-screen timeline (t)").on(On::Only(&[Where::Timeline])),
-        key("h l ← →  H L Home End", "Move the cursor by one column, by eight columns, or to an end."),
+        key("h l ← →  H L Home End", "Move the cursor by one column, by eight columns, or to an end.").moves(),
         key("+ =  -  0", "Zoom in or out at the cursor, down to 100 ms, or show the whole session.")
             .words("closer farther"),
         key("'  \"", "Go to the next or previous mark."),
         key("Enter", "Go to the moment under the cursor. This pauses a live session."),
         key("a", "Scale each curve from zero, or from its lowest value in view. t or Esc closes the timeline."),
         section("RAM of the computer (r)").on(On::Only(&[Where::Ram])),
-        key("h j k l / arrows", "Move the cursor by one cell or row."),
-        key("Shift+arrows, H J K L", "Move by 8 cells or rows."),
-        key("PgUp PgDn Home End", "Move by a page, or to the first or last row."),
+        key("h j k l / arrows", "Move the cursor by one cell or row.").moves(),
+        key("Shift+arrows, H J K L", "Move by 8 cells or rows.").moves(),
+        key("PgUp PgDn Home End", "Move by a page, or to the first or last row.").moves(),
         key("+ =  Enter", "Zoom in at the cursor, down to one page per cell. Enter then shows this page on the map.")
             .words("closer"),
         key("-  0", "Zoom out, or show all of the RAM again.").words("farther everything overview"),
@@ -491,9 +493,9 @@ fn pieces(app: &App) -> Vec<Piece> {
         key("e", "Show the whole legend, where there is no room for it under the cells.").words("colors meaning"),
         key("r  Esc", "Close this view."),
         section("Hex view (x)").on(HEX),
-        key("h j k l / arrows", "Move by one byte or line."),
-        key("Shift+arrows, H J K L", "Move by 8 bytes or 8 lines."),
-        key("PgUp PgDn", "Move by a page."),
+        key("h j k l / arrows", "Move by one byte or line.").moves(),
+        key("Shift+arrows, H J K L", "Move by 8 bytes or 8 lines.").moves(),
+        key("PgUp PgDn", "Move by a page.").moves(),
         key(
             "f  Enter",
             "Follow the pointer under the cursor. Pointers are underlined, in the color of what they point to.",
@@ -596,6 +598,7 @@ fn pieces(app: &App) -> Vec<Piece> {
              much memory malloc has from the system, how much of it is in use, how much is free but still in RAM, and \
              how much malloc_trim(0) would give back.",
         )
+        .moves()
         .words("stats statistics malloc bloat overhead fragmentation trim"),
         also(
             "For the arena that you choose, it also shows where the free chunks are: in malloc's free lists (bins), in \
@@ -604,8 +607,8 @@ fn pieces(app: &App) -> Vec<Piece> {
         ),
         key("Enter", "Show the arena on the map."),
         section("Lists").on(LISTS),
-        key("j k ↑ ↓", "Select the next or previous row, or scroll."),
-        key("PgUp PgDn Home End", "Move by a page, or to the first or last row."),
+        key("j k ↑ ↓", "Select the next or previous row, or scroll.").moves(),
+        key("PgUp PgDn Home End", "Move by a page, or to the first or last row.").moves(),
         key(
             "B  p  w  X",
             "Do what they do on the map, for the selected row: a mapping, the stack of a thread, an arena, a result of \
@@ -621,6 +624,12 @@ fn pieces(app: &App) -> Vec<Piece> {
         )
         .words("find look for"),
         key("n  N", "Go to the next or previous line that fits."),
+        key(
+            "Enter",
+            "Do what the selected line says, as if you had pressed its key where you came from. If a line has several \
+             keys, Enter presses the first one.",
+        )
+        .says("select the line of another key first, then press Enter"),
         key("j k ↑ ↓", "Select the next or previous line."),
         key("PgUp PgDn Home End", "Move by a page, or to the beginning or the end."),
         section("Processes (start memlive with -f to follow child processes)"),
@@ -662,8 +671,9 @@ fn pieces(app: &App) -> Vec<Piece> {
              tmux, the mouse only works with `mouse on`.",
         ),
         section("Everywhere"),
-        key("1-7, Tab, Shift+Tab", tabs).words("page view"),
+        key("1-7, Tab, Shift+Tab", tabs).says("press the number of the tab that you want to see").words("page view"),
         key("?", "Show this help, at the part for the view you are in. Press ? or Esc to go back.")
+            .says("this is the help")
             .words("manual documentation"),
         key("space", "Pause the display. memlive keeps collecting data.").on(NOT_IN_RAM).words("stop freeze hold"),
         key(
@@ -688,6 +698,7 @@ fn pieces(app: &App) -> Vec<Piece> {
             .words("refresh repaint"),
         key("Ctrl+U, Ctrl+W", "In a prompt: delete everything, or the last word.")
             .on(On::Only(&[]))
+            .says("these keys work while you type on the last line, for example after g or /")
             .words("erase clear"),
         key(
             "Esc",
@@ -701,6 +712,7 @@ fn pieces(app: &App) -> Vec<Piece> {
             "Quit. If memlive started the program, the program ends too, but not the processes that it started. In a \
              prompt, Ctrl+C only cancels the prompt.",
         )
+        .says("to quit, press q")
         .words("exit leave close end"),
         key("; :", "In the demo: go to the next step, or back to the previous one.").words("tutorial tour lesson"),
     ]);

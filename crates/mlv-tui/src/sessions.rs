@@ -714,6 +714,19 @@ impl Processes {
         if self.with_tour(|tour, procs| tour.handle_key(procs, key)).is_none() {
             self.press(key);
         }
+        self.press_from_help();
+    }
+
+    /// Presses the key that Enter in the help asked for, if it is one that no
+    /// session knows.
+    fn press_from_help(&mut self) {
+        let Some(key) = self.shown().take_key() else { return };
+        match key.code {
+            KeyCode::Char(c @ (NEXT | BACK)) if self.tour.is_none() => {
+                self.shown().set_status(format!("{c} works only in the demo. To start it, run `memlive demo`"));
+            }
+            _ => self.handle_key(key),
+        }
     }
 
     /// A key for the session shown, or one that shows another.
@@ -773,6 +786,7 @@ impl Processes {
             false => self.shown().handle_mouse_at(ev, now),
         };
         self.go_back();
+        self.press_from_help();
         if acted {
             self.with_tour(|tour, procs| tour.clicked(procs));
         }

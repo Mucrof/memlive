@@ -435,6 +435,33 @@ impl App {
         }
     }
 
+    /// What was on the screen where the help was opened (see [`App::shows`]).
+    pub(super) fn came_from(&self) -> (Tab, [bool; 4]) {
+        match self.trail.steps.last() {
+            Some(Step { left, process: None, .. }) => {
+                let over = [left.time_view.is_some(), left.ram_view.is_some(), left.inspector.open, left.hex.is_some()];
+                (left.tab, over)
+            }
+            // It closes to the map.
+            _ => (Tab::Map, [false, false, self.inspector.open, self.hex.is_some()]),
+        }
+    }
+
+    /// Closes the help, as if it had not been opened.
+    pub(super) fn close_help(&mut self) {
+        match self.trail.steps.last() {
+            Some(Step { process: None, .. }) => self.go_back(),
+            _ => self.tab = Tab::Map,
+        }
+    }
+
+    /// Does what a key asks for that another key stands for. The way back leads
+    /// from there to what is on the screen now.
+    pub(super) fn step_from_here(&mut self, does: impl FnOnce(&mut App)) {
+        self.stepping(does);
+        (self.trail.no_step, self.trail.told) = (true, None);
+    }
+
     /// Closes the whole inspector.
     pub(super) fn close_inspector(&mut self) {
         self.inspector.open = false;
