@@ -216,6 +216,8 @@ pub enum PromptKind {
     Search,
     /// The filter of the Events tab (`f` there).
     EventFilter,
+    /// What to look for in the help (`/` there), which shows what fits meanwhile.
+    Help,
     /// The name of a copy of the recording (Ctrl+S).
     Save,
     /// The name of a file for this screen (`S`).

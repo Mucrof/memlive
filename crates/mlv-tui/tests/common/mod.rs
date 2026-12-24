@@ -29,7 +29,7 @@ use mlv_tui::{App, TargetSummary, ui};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use ratatui::style::Style;
+use ratatui::style::{Color, Style};
 
 pub const S: u64 = 1_000_000_000;
 pub const EXE: u64 = 0x5555_5555_4000;
@@ -100,6 +100,25 @@ pub struct Screen {
     text: String,
     looks: Vec<Style>,
     width: usize,
+}
+
+impl Screen {
+    /// The words that are black on gray, as what a search found is.
+    pub fn marked(&self) -> Vec<String> {
+        let is_marked = |look: &Style| (look.fg, look.bg) == (Some(Color::Black), Some(Color::Gray));
+        let mut words = vec![String::new()];
+        for (row, looks) in self.text.lines().zip(self.looks.chunks(self.width)) {
+            for (c, look) in row.chars().zip(looks) {
+                match is_marked(look) {
+                    true => words.last_mut().unwrap().push(c),
+                    false if words.last().is_some_and(|word| !word.is_empty()) => words.push(String::new()),
+                    false => {}
+                }
+            }
+        }
+        words.retain(|word| !word.is_empty());
+        words
+    }
 }
 
 impl Deref for Screen {

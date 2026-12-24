@@ -1,5 +1,5 @@
-//! The Help tab: `?` opens it at the part for the view shown, and there is room
-//! between its lines. Every key stands in it.
+//! The Help tab: `?` opens it at the part for the view shown, and a search finds a
+//! line by other words too. Every key stands in it.
 
 mod common;
 
@@ -183,7 +183,10 @@ fn the_help_opens_at_the_part_for_the_view() {
                 assert!(screen.contains(&format!(" help · {view}")), "{screen}");
             }
             let last = hints(&screen);
-            assert!(last.contains(" Home top ") && last.contains("? Esc back"), "{last}");
+            assert!(
+                last.contains(" Home top ") && last.contains(" / search ") && last.contains("? Esc back"),
+                "{last}"
+            );
             s.press("⇱");
             assert_eq!(rows(&draw(&mut s.app, width, height))[0], "This session");
         }
@@ -197,31 +200,34 @@ fn the_help_opens_at_the_part_for_the_view() {
     assert_eq!(s.screen(), there);
 }
 
-/// One empty row follows every line, and two are above a title.
+/// One empty row follows every line, whole or found, and two are above a title.
 /// Nothing is wider than the screen.
 #[test]
 fn an_empty_row_follows_every_line() {
-    let mut s = at("1⇤");
-    for width in [80, 120] {
-        let screen = draw(&mut s.app, width, 1200);
-        let rows = rows(&screen);
-        let rows = &rows[..rows.iter().rposition(|row| !row.is_empty()).unwrap()];
-        let is_title = |row: &str| !row.is_empty() && !row.starts_with([' ', '▌']);
-        assert!(is_title(&rows[0]));
-        for (i, row) in rows.iter().enumerate().skip(1).filter(|(_, row)| !row.is_empty()) {
-            let empty = rows[..i].iter().rev().take_while(|row| row.is_empty()).count();
-            // The first column of a line that goes on is empty.
-            let begins = row.replace('▌', " ").chars().take(5).any(|c| c != ' ');
-            match empty {
-                0 if is_title(row) => assert!(is_title(&rows[i - 1]), "above {row}"),
-                _ if is_title(row) => assert_eq!(empty, 2, "above {row}"),
-                _ if begins => assert!(empty <= 1, "above {row}"),
-                _ => assert_eq!(empty, 0, "above {row}"),
+    for search in ["", "/memory⏎"] {
+        let mut s = at("1⇤");
+        s.press(search);
+        for width in [80, 120] {
+            let screen = draw(&mut s.app, width, 1200);
+            let rows = rows(&screen);
+            let rows = &rows[..rows.iter().rposition(|row| !row.is_empty()).unwrap()];
+            let is_title = |row: &str| !row.is_empty() && !row.starts_with([' ', '▌']);
+            assert!(is_title(&rows[0]));
+            for (i, row) in rows.iter().enumerate().skip(1).filter(|(_, row)| !row.is_empty()) {
+                let empty = rows[..i].iter().rev().take_while(|row| row.is_empty()).count();
+                // The first column of a line that goes on is empty.
+                let begins = row.replace('▌', " ").chars().take(5).any(|c| c != ' ');
+                match empty {
+                    0 if is_title(row) => assert!(is_title(&rows[i - 1]), "above {row}"),
+                    _ if is_title(row) => assert_eq!(empty, 2, "above {row}"),
+                    _ if begins => assert!(empty <= 1, "above {row}"),
+                    _ => assert_eq!(empty, 0, "above {row}"),
+                }
             }
+            let found = lines(&screen);
+            assert!(found.len() > 10, "{screen}");
+            assert_eq!(found.iter().filter(|line| line.selected).count(), 1);
         }
-        let found = lines(&screen);
-        assert!(found.len() > 10, "{screen}");
-        assert_eq!(found.iter().filter(|line| line.selected).count(), 1);
     }
     // Each key has a line of its own.
     let all = lines(&whole(&mut at("1⇤")));
@@ -280,6 +286,104 @@ fn a_page_keeps_a_row_of_the_one_before() {
     }
 }
 
+/// What fits stays on the screen while one types, under its title, also where the
+/// help has another word for it.
+#[test]
+fn a_search_finds_a_line_by_other_words_too() {
+    for (typed, expected) in [
+        ("leak", &["R"][..]),
+        ("copy", &["y"]),
+        ("go back in time", &["space", ",  .", "<  >", "^  $"]),
+        ("screenshot", &["S"]),
+        ("undo", &["Backspace"]),
+        ("exit", &["q, Ctrl+C"]),
+        ("Ctrl+S", &["Ctrl+S"]),
+        ("B", &["B"]),
+        ("stack allocated", &["i  I"]),
+    ] {
+        let all = lines(&whole(&mut at("1?")));
+        let mut s = at("1?/");
+        for c in typed.chars() {
+            s.press(&c.to_string());
+            let found = lines(&whole(&mut s));
+            assert!(found[0].selected && found.len() < all.len(), "{typed}: {found:?}");
+        }
+        let screen = whole(&mut s);
+        let found = lines(&screen);
+        assert_eq!(names(&found)[0], expected[0], "{typed}: {screen}");
+        assert!(expected.iter().all(|name| names(&found).contains(name)), "{typed}: {screen}");
+        assert!(found.len() < all.len() / 3, "{typed}: {screen}");
+        for line in &found {
+            assert!(
+                all.iter().any(|l| (&l.title, &l.name, &l.text) == (&line.title, &line.name, &line.text)),
+                "{line:?}"
+            );
+        }
+        let title = format!(" help · {} place", found.len());
+        assert!(screen.contains(&title) && screen.contains(&format!(" for \"{typed}\" ")), "{screen}");
+        assert!(hints(&screen).starts_with(&format!("search the help: {typed}█")), "{screen}");
+    }
+    // The words are marked, on the selected line as on the others.
+    let mut s = at("1?/leak");
+    let marked = s.screen().marked();
+    assert!(marked.len() > 5 && marked.iter().all(|word| word == "leak"), "{marked:?}");
+}
+
+/// Enter ends the typing, `n` and `N` go on, `Esc` ends the search, with the line
+/// that was found among the others, and then the help.
+#[test]
+fn a_search_ends_before_the_help_does() {
+    let mut s = at("1gheap⏎1+");
+    let map = s.screen();
+    s.press("?jjj");
+    let help = s.screen();
+    let selected = |s: &mut Session| {
+        let screen = s.screen();
+        let lines = lines(&screen).into_iter().filter(|line| line.selected).map(|line| line.name).collect::<Vec<_>>();
+        assert_eq!(lines.len(), 1, "{screen}");
+        lines[0].clone()
+    };
+    // Left while it is typed, all is as before.
+    s.press("/leak⎋");
+    assert_eq!(s.screen(), help);
+    // Nothing is typed.
+    s.press("/⏎");
+    assert_eq!(s.screen(), help);
+    s.press("/leak⏎");
+    let found = lines(&s.screen());
+    assert!(found.len() > 2 && found[0].selected);
+    assert!(hints(&s.screen()).contains(" Esc whole help "), "{}", s.screen());
+    s.press("n");
+    assert_eq!(selected(&mut s), found[1].name);
+    s.press("Nnj");
+    let there = lines(&s.screen()).into_iter().find(|line| line.selected).unwrap();
+    assert_eq!(there.name, found[2].name);
+    s.press("⎋");
+    let around = lines(&s.screen());
+    assert!(around.len() > 5 && around.iter().any(|line| line.selected && line.text == there.text), "{around:?}");
+    assert_eq!(s.app.tab, Tab::Help);
+    // `n` goes on in the whole help, and past its end from the top.
+    let mut seen = BTreeSet::new();
+    for _ in 0..found.len() {
+        s.press("n");
+        seen.insert(lines(&s.screen()).into_iter().find(|line| line.selected).unwrap().text);
+    }
+    assert_eq!(seen.len(), found.len());
+    s.press("⎋");
+    assert_eq!(s.screen(), map);
+
+    // What is not there is said, and `Esc` leads back to where one was.
+    s.press("?jjj");
+    s.press("/nosuchword");
+    let nothing = "Nothing in the help fits \"nosuchword\". Try another word, or press Esc to see the whole help.";
+    assert!(s.screen().contains(nothing), "{}", s.screen());
+    // Nor does Enter then do what is no longer on the screen.
+    s.press("⏎⏎jk⏎⎋");
+    assert_eq!(s.screen(), help);
+    s.press("n");
+    assert_eq!(s.app.status(), Some("nothing in the help fits \"nosuchword\""));
+}
+
 /// `⚠` leads to the messages, and counts them until they were on the screen. So does
 /// Home meanwhile, also where they do not fit on the first page.
 #[test]
@@ -312,7 +416,7 @@ fn the_badge_leads_to_the_messages() {
     }
 }
 
-/// A click selects a line, and the wheel scrolls.
+/// A click selects a line. The wheel scrolls, while one types too.
 #[test]
 fn the_mouse_scrolls_and_selects() {
     let mut s = at("1gheap⏎1+");
@@ -338,7 +442,13 @@ fn the_mouse_scrolls_and_selects() {
     assert_eq!(wheel(&mut s, MouseEventKind::ScrollUp, KeyModifiers::NONE)[0], before[0]);
     let after = wheel(&mut s, MouseEventKind::ScrollDown, KeyModifiers::ALT);
     assert_eq!(&after[0], before.iter().rfind(|row| !row.is_empty()).unwrap());
-    s.press("⎋");
+    // A turn among what was found goes on with that.
+    s.press("/memory");
+    let found = text(&mut s);
+    let after = wheel(&mut s, MouseEventKind::ScrollDown, KeyModifiers::NONE);
+    assert_eq!(after[0], found[3]);
+    assert!(s.app.prompt.is_none());
+    s.press("⎋⎋");
     assert_eq!(s.screen(), map);
 }
 
@@ -348,7 +458,7 @@ fn esc_goes_back_to_the_line_in_the_help() {
     for keys in ["glibfoo⏎", "R", "E"] {
         let mut s = at("1gheap⏎1+");
         let map = s.screen();
-        s.press("?⇟jj");
+        s.press("?⇟jj/leak⏎j");
         let help = s.shows("");
         s.shows(keys);
         assert_ne!(s.app.tab, Tab::Help);
@@ -356,7 +466,7 @@ fn esc_goes_back_to_the_line_in_the_help() {
         s.shows("⎋");
         assert_ne!(s.app.tab, Tab::Help);
         assert_eq!(s.shows("⎋"), help, "{keys}");
-        s.press("⎋");
+        s.press("⎋⎋");
         assert_eq!(s.shows(""), map, "{keys}");
     }
 }

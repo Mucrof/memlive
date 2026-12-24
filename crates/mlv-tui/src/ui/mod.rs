@@ -571,6 +571,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
             PromptKind::Search if narrow => "search (name, size, tid N, \"text\", x:ff, =42): ".into(),
             PromptKind::Search => "search (name; size 1K-4K, >1M; tid N; contents \"text\", x:de ad, =42): ".into(),
             PromptKind::EventFilter => "show only events: ".into(),
+            PromptKind::Help => "search the help: ".into(),
             PromptKind::Save if narrow => "save as: ".into(),
             PromptKind::Save => format!("save {} as (Esc: cancel): ", app.what_is_saved()),
             PromptKind::Screen(taken) => taken.question(width),

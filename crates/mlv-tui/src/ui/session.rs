@@ -14,7 +14,7 @@ use crate::app::App;
 use crate::heapview::{is_traced, sees_calls, settled_error_count};
 use crate::help::{Piece, field};
 use crate::ui::corefile::parts;
-use crate::ui::help::MESSAGES;
+use crate::ui::help::{MESSAGES, WARNINGS};
 
 /// How many places where a recording is damaged are listed one by one.
 const LISTED_GAPS: usize = 8;
@@ -92,9 +92,9 @@ fn what_is_wrong(app: &App) -> Vec<Piece> {
     let messages = if messages.is_empty() { none() } else { messages };
     let losses = if losses.is_empty() { none() } else { losses };
     let mut lines = Vec::new();
-    for (name, all) in [(MESSAGES, messages), ("affected", affected), ("losses", losses)] {
+    for (name, words, all) in [(MESSAGES, WARNINGS, messages), ("affected", "", affected), ("losses", "", losses)] {
         for (i, (what, color)) in all.into_iter().enumerate() {
-            lines.push(field(if i == 0 { name } else { "" }, what).colored(color));
+            lines.push(field(if i == 0 { name } else { "" }, what).words(words).colored(color));
         }
     }
     lines

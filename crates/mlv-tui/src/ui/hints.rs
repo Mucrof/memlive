@@ -22,8 +22,11 @@ pub(super) type Hint = (u8, &'static str, &'static str);
 fn pinned(app: &App, width: u16) -> (&'static str, &'static str) {
     // On a narrower screen, it leaves the place of other hints to them.
     let back = app.way_back().filter(|_| width >= 100).unwrap_or("back");
-    let covered = app.time_view.is_some() || app.ram_view.is_some();
-    if app.tab == Tab::Help && !covered { ("? Esc", back) } else { ("?", "help") }
+    match app.esc() {
+        _ if app.tab != Tab::Help || app.time_view.is_some() || app.ram_view.is_some() => ("?", "help"),
+        EscDoes::WholeHelp => ("?", back),
+        _ => ("? Esc", back),
+    }
 }
 
 /// The keys of what is shown on a terminal `width` columns wide, in the
@@ -54,7 +57,7 @@ fn hints(app: &App, width: u16) -> Vec<Hint> {
             };
         }
     }
-    if let Some(what) = app.esc_hint().filter(|_| app.tab != Tab::Help) {
+    if let Some(what) = app.esc_hint().filter(|_| pinned(app, width).0 == "?") {
         let last = list.iter().position(|&(_, keys, _)| keys == "q").unwrap_or(list.len());
         list.insert(last, (1, "Esc", what));
     }
@@ -222,8 +225,13 @@ fn hints_of_a_program(app: &App, width: u16) -> Vec<Hint> {
             v
         }
         Tab::Help => {
-            let top = if app.unread() > 0 { "messages" } else { "top" };
-            vec![(1, "j k", "select"), (3, "Home", top), (5, "Tab", "next tab"), (4, "q", "quit")]
+            let mut v = vec![(1, "j k", "select")];
+            v.push((2, "/", "search"));
+            if app.help.search().is_none() {
+                v.push((3, "Home", if app.unread() > 0 { "messages" } else { "top" }));
+            }
+            v.extend([(5, "Tab", "next tab"), (4, "q", "quit")]);
+            v
         }
     }
 }

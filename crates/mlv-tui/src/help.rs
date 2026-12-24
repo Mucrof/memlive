@@ -1,8 +1,10 @@
 //! The help as data: its lines, each under its title, with the keys that a line
 //! is about and the views in which they do what it says. So `?` opens the help
-//! at the part for the view shown. The texts are in `ui::help`.
+//! at the part for the view shown, and `/` finds a line by other words than its
+//! own. The texts are in `ui::help`.
 
 use std::borrow::Cow;
+use std::ops::Range;
 use std::rc::Rc;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -87,10 +89,12 @@ pub(crate) struct Piece {
     /// A line without its own has that of its title. `?` opens the help at the
     /// title that names the view shown.
     on: Option<On>,
+    /// Other words that somebody could look for.
+    words: &'static str,
 }
 
 fn piece(kind: Kind, name: impl Into<Cow<'static, str>>, text: impl Into<Cow<'static, str>>) -> Piece {
-    Piece { kind, name: name.into(), color: None, text: text.into(), on: None }
+    Piece { kind, name: name.into(), color: None, text: text.into(), on: None, words: "" }
 }
 
 /// The title of what follows. In parentheses it can say more.
@@ -129,6 +133,12 @@ impl Piece {
     /// Written in `color`, if there is one.
     pub(crate) fn colored(self, color: Option<Color>) -> Piece {
         Piece { color, ..self }
+    }
+
+    /// Other words that find this line, as somebody would type them who does not
+    /// know the one it uses.
+    pub(crate) fn words(self, words: &'static str) -> Piece {
+        Piece { words, ..self }
     }
 }
 
@@ -200,6 +210,64 @@ impl HelpLine {
     fn on(&self) -> On {
         self.pieces[0].on.or(self.title.on).unwrap_or(On::Except(&[]))
     }
+
+    /// The words it is about: its title, its keys, its first sentence, and the
+    /// words that stand for others.
+    fn about(&self) -> String {
+        let first = &self.pieces[0];
+        let mut words = [self.title(), &first.name, first_sentence(&first.text)].map(in_words).join("|");
+        self.pieces.iter().for_each(|piece| words.push_str(&format!("|{}", in_words(piece.words))));
+        words
+    }
+
+    /// Every word it says.
+    fn says(&self) -> String {
+        self.pieces.iter().map(|piece| in_words(&piece.text) + "|").collect()
+    }
+}
+
+fn first_sentence(text: &str) -> &str {
+    text.split_inclusive(". ").next().unwrap_or_default()
+}
+
+/// The words of `text`, and where they are in it.
+fn words_of(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    let words = text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty());
+    words.map(|word| (word.as_ptr() as usize - text.as_ptr() as usize, word))
+}
+
+/// The words of `text`, in lower case, with a space before each one.
+fn in_words(text: &str) -> String {
+    words_of(text).flat_map(|(_, word)| [" ".to_string(), word.to_lowercase()]).collect()
+}
+
+/// Where `text` has what `query` finds: its words side by side, of the last one
+/// at least the beginning, or else its longer words.
+pub(crate) fn marks(text: &str, query: &str) -> Vec<Range<usize>> {
+    let sought: Vec<String> = words_of(query).map(|(_, word)| word.to_lowercase()).collect();
+    let words: Vec<(usize, &str)> = words_of(text).collect();
+    // The end of the word at `at`, or of the part of it that `sought` is.
+    let begins = |(at, word): (usize, &str), sought: &str| {
+        let end = word.char_indices().map(|(i, c)| i + c.len_utf8()).nth(sought.chars().count() - 1)?;
+        (word[..end].to_lowercase() == sought).then_some(at + end)
+    };
+    let Some((last, before)) =
+        sought.split_last().filter(|(last, before)| !before.is_empty() || last.chars().count() > 1)
+    else {
+        return Vec::new();
+    };
+    let phrases = words.windows(sought.len()).filter_map(|found| {
+        let whole = found.iter().zip(before).all(|((_, word), sought)| word.to_lowercase() == *sought);
+        let end = begins(found[found.len() - 1], last).filter(|_| whole)?;
+        Some(found[0].0..end)
+    });
+    let phrases: Vec<Range<usize>> = phrases.collect();
+    if !phrases.is_empty() {
+        return phrases;
+    }
+    let long: Vec<&String> = sought.iter().filter(|word| word.chars().count() > 3).collect();
+    let word = |&word: &(usize, &str)| Some(word.0..long.iter().find_map(|sought| begins(word, sought))?);
+    words.iter().filter_map(word).collect()
 }
 
 /// All lines of the help.
@@ -253,5 +321,40 @@ impl Help {
     /// The keys that do something in `view`, as the lines have them.
     pub(crate) fn keys_in(&self, view: Where) -> Vec<KeyEvent> {
         self.lines.iter().filter(|line| line.on().has(view)).flat_map(|line| line.keys.clone()).collect()
+    }
+
+    /// The lines that `query` finds, first those that are about it, then those
+    /// that only mention it. Words count from their beginning. A letter is the
+    /// name of a key.
+    pub(crate) fn finding(&self, query: &str) -> Vec<Nth> {
+        let query = query.trim();
+        let mut letters = query.chars();
+        if let (Some(letter), None) = (letters.next(), letters.next()) {
+            let is_it = |line: &&HelpLine| line.keys.iter().any(|key| *key == KeyEvent::from(KeyCode::Char(letter)));
+            let found: Vec<Nth> = self.lines.iter().filter(is_it).map(|line| line.nth).collect();
+            if !found.is_empty() {
+                return found;
+            }
+        }
+        let phrase = in_words(query);
+        if phrase.is_empty() {
+            // "??", "¾": as it is typed.
+            let says = |piece: &Piece| [&piece.name[..], &piece.text, piece.words].iter().any(|s| s.contains(query));
+            let has = |line: &&HelpLine| line.pieces.iter().any(says);
+            return self.lines.iter().filter(has).map(|line| line.nth).collect();
+        }
+        let texts: Vec<(Nth, String, String)> =
+            self.lines.iter().map(|line| (line.nth, line.about(), line.says())).collect();
+        let fitting = |fits: &dyn Fn(&str) -> bool| -> Vec<Nth> {
+            let about = texts.iter().filter(|(_, about, _)| fits(about));
+            let mention = texts.iter().filter(|(_, about, says)| !fits(about) && fits(&format!("{about}|{says}")));
+            about.chain(mention).map(|(nth, ..)| *nth).collect()
+        };
+        let found = fitting(&|text| text.contains(&phrase));
+        if !found.is_empty() {
+            return found;
+        }
+        let words: Vec<String> = phrase.split_whitespace().map(|word| format!(" {word}")).collect();
+        fitting(&|text| words.iter().all(|word| text.contains(word)))
     }
 }

@@ -143,7 +143,16 @@ impl App {
     /// may be the terminal's own.
     fn unbound(&mut self, key: KeyEvent) {
         if let KeyCode::Char(c) = key.code {
-            self.set_status(does_nothing(c));
+            self.set_status(self.does_nothing(c));
+        }
+    }
+
+    /// The answer to `key`, which does nothing on the tab shown.
+    pub(super) fn does_nothing(&self, key: char) -> String {
+        match self.tab {
+            // `?` closes it.
+            Tab::Help => format!("{key} does nothing here. Press / to search the help"),
+            _ => format!("{key} does nothing here. Press ? for help"),
         }
     }
 
@@ -494,6 +503,9 @@ impl App {
 
     fn handle_prompt_key(&mut self, key: KeyEvent) {
         let Some(prompt) = self.prompt.as_mut() else { return };
+        if prompt.kind == PromptKind::Help {
+            return self.type_in_help(key);
+        }
         if let PromptKind::Copy(offers) = &mut prompt.kind {
             let taken = offers.iter().position(|offer| alone(&key) && key.code == KeyCode::Char(offer.key));
             let taken = taken.map(|i| offers.swap_remove(i));
@@ -515,8 +527,8 @@ impl App {
                     PromptKind::Search => self.start_search(&input),
                     PromptKind::Save => self.save_to(&input),
                     PromptKind::Screen(taken) => self.save_screen(&input, &taken),
-                    // Answered by a key of its own.
-                    PromptKind::Copy(_) => {}
+                    // Answered above.
+                    PromptKind::Copy(_) | PromptKind::Help => {}
                     PromptKind::EventFilter => match EventFilter::parse(&input) {
                         Ok(f) => {
                             self.events.filter = f;
@@ -531,11 +543,6 @@ impl App {
             }
         }
     }
-}
-
-/// The answer to a key that does nothing where it was pressed.
-pub(super) fn does_nothing(key: char) -> String {
-    format!("{key} does nothing here. Press ? for help")
 }
 
 /// Whether `key` moves through a list or a text: the arrows, `j` `k`,

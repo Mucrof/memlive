@@ -4,7 +4,6 @@
 
 use mlv_core::units::counted;
 
-use crate::app::keys::does_nothing;
 use crate::app::{App, BiographyView, HEX_ROW_BYTES, Tab};
 use crate::heapview::{self, SitesLine, short_name};
 use crate::lists::List;
@@ -63,7 +62,7 @@ impl App {
                     format!("{key} needs a range of addresses. First add a range, or `cell`, to the filter (f)")
                 }),
             },
-            Tab::Help => Err(does_nothing(key)),
+            Tab::Help => Err(self.does_nothing(key)),
         }
     }
 

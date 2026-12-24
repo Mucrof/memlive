@@ -440,10 +440,10 @@ From top to bottom:
   memlive's clock stands still too.
 - **The last line** shows the main keys of the current tab.
 
-The Help tab (`?`) explains the colors and keys (see [The help](#the-help-)). It
-starts with information about this session: where the data comes from, what was
-lost, and all messages and warnings. If there are new messages, the header shows
-how many: `⚠ 2`. Click on it to read them.
+The Help tab (`?`) explains the colors and keys, and you can search it (see
+[The help](#the-help-)). It starts with information about this session: where the
+data comes from, what was lost, and all messages and warnings. If there are new
+messages, the header shows how many: `⚠ 2`. Click on it to read them.
 
 ### Narrow and wide terminals
 
@@ -671,6 +671,8 @@ view or the Sites tab. `?` or Esc takes you back.
 | `j` `k`, arrows | select the next or previous line |
 | PgUp, PgDn | move by a page. One line of the page before stays on the screen, so that you don't lose your place |
 | Home, End | go to the beginning, where the information about this session is, or to the end |
+| `/` | search the help: while you type, only the lines that fit stay on the screen. Other words work too, for example `leak`, `copy`, `screenshot` or `go back in time`. Press Enter when you have typed enough, and Esc to see the whole help again |
+| `n` `N` | go to the next or previous line that fits |
 
 ### The mouse
 

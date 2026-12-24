@@ -1166,7 +1166,7 @@ fn a_key_acts_on_the_selected_row() {
     assert_eq!(watched("3w"), Err(several.into()));
     assert_eq!(watched("3jw"), Ok((0x400010, 0x400050)), "the only block of the site selected");
     assert_eq!(watched("6w"), Ok(heap), "the arena selected");
-    assert_eq!(watched("7w"), Err("w does nothing here. Press ? for help".into()));
+    assert_eq!(watched("7w"), Err("w does nothing here. Press / to search the help".into()));
     assert_eq!(watched("1xg400014\nw"), Ok((0x400010, 0x400050)), "the block under the hex cursor");
     assert_eq!(watched("g10014\nw"), Ok((0x10010, 0x10020)), "the line, where no block is");
     assert_eq!(watched("2kw"), Ok((0x10000, 0x12000)), "the mapping selected, not the byte in the hex view");
@@ -1387,7 +1387,8 @@ fn keys_that_do_nothing_say_so() {
         app.tab = tab;
         app.clear_status();
         app.handle_key(key(KeyCode::Char('Y')));
-        assert_eq!(app.status(), Some("Y does nothing here. Press ? for help"), "{tab:?}");
+        let what = if tab == Tab::Help { "/ to search the help" } else { "? for help" };
+        assert_eq!(app.status(), Some(format!("Y does nothing here. Press {what}").as_str()), "{tab:?}");
         app.clear_status();
         app.handle_key(key(KeyCode::Down));
         assert_eq!(app.status(), None, "{tab:?}: Down moves");

@@ -1,11 +1,12 @@
-//! The Help tab: which of its lines is selected, and which rows it shows. The
-//! lines are data ([`crate::help`]), with their texts in `ui::help`.
+//! The Help tab: which of its lines is selected, and its search. The lines are
+//! data ([`crate::help`]), with their texts in `ui::help`.
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
 use crate::app::keys::is_scroll_key;
-use crate::app::{App, Tab};
+use crate::app::{App, Prompt, PromptKind, Tab};
 use crate::help::{Help, Nth, Where};
+use crate::typing::{Typed, edit};
 use crate::ui::help::{MESSAGES, OnPage, Page, help};
 
 /// How many rows of the help the wheel goes by.
@@ -20,6 +21,12 @@ pub struct HelpTab {
     /// before it can grow while it is read: by a message, or in a window that got
     /// narrower.
     row: isize,
+    /// What is searched for. Only the lines that this finds are shown.
+    search: Option<String>,
+    /// The latest search, which `n` and `N` go on with.
+    latest: String,
+    /// The line selected before the search, and its row.
+    before: Option<(Nth, isize)>,
     /// How many columns and rows there are for the text, set by the renderer.
     size: (u16, u16),
 }
@@ -27,11 +34,17 @@ pub struct HelpTab {
 impl Default for HelpTab {
     fn default() -> HelpTab {
         // As far down as the text allows: at its top.
-        HelpTab { selected: Nth::Session(0), row: isize::MAX, size: (78, 20) }
+        let row = isize::MAX;
+        HelpTab { selected: Nth::Session(0), row, search: None, latest: String::new(), before: None, size: (78, 20) }
     }
 }
 
 impl HelpTab {
+    /// The search whose lines are shown.
+    pub(crate) fn search(&self) -> Option<&str> {
+        self.search.as_deref()
+    }
+
     pub(crate) fn selected(&self) -> Nth {
         self.selected
     }
@@ -155,7 +168,8 @@ impl App {
     }
 
     fn open_help_at(&mut self, help: &Help, line: Option<Nth>) {
-        self.help = HelpTab { size: self.help.size, ..HelpTab::default() };
+        let HelpTab { size, ref latest, .. } = self.help;
+        self.help = HelpTab { size, latest: latest.clone(), ..HelpTab::default() };
         let page = self.page_of(help);
         if let Some(at) = page.lines.iter().position(|shown| Some(shown.nth) == line) {
             self.help.stand(&page, at, page.lines[at].top);
@@ -196,9 +210,13 @@ impl App {
         }
     }
 
-    /// The help on rows, as the tab shows it.
+    /// The help as the tab shows it: all lines, or those that the search finds.
     fn page_of(&self, help: &Help) -> Page {
-        Page::of(&help.lines, self.help.columns())
+        let width = self.help.columns();
+        match &self.help.search {
+            None => Page::of(help.lines.iter(), "", width),
+            Some(query) => Page::of(help.finding(query).into_iter().filter_map(|nth| help.line(nth)), query, width),
+        }
     }
 
     /// The help for a tab with room for so many columns and rows, and the first row
@@ -214,11 +232,16 @@ impl App {
 
     /// The keys of the Help tab. Returns false for the others.
     pub(super) fn handle_help_key(&mut self, key: KeyEvent) -> bool {
-        let moves = is_scroll_key(key);
-        if moves {
-            self.move_in_help(key.code);
+        match key.code {
+            KeyCode::Char('/') => {
+                self.help.before.get_or_insert((self.help.selected, self.help.row));
+                self.prompt = Some(Prompt { kind: PromptKind::Help, input: String::new() });
+            }
+            KeyCode::Char(c @ ('n' | 'N')) => self.next_found(c == 'n'),
+            _ if is_scroll_key(key) => self.move_in_help(key.code),
+            _ => return false,
         }
-        moves
+        true
     }
 
     fn move_in_help(&mut self, key: KeyCode) {
@@ -250,6 +273,89 @@ impl App {
         if let Some(at) = page.lines.iter().position(|shown| shown.nth == line) {
             self.help.stand(&page, at, top);
         }
+    }
+
+    /// Whether something to look for in the help is being typed.
+    pub(super) fn is_typing_in_help(&self) -> bool {
+        matches!(&self.prompt, Some(Prompt { kind: PromptKind::Help, .. }))
+    }
+
+    /// A key meanwhile: what fits is shown as it is typed, and the arrows go
+    /// through it.
+    pub(super) fn type_in_help(&mut self, key: KeyEvent) {
+        if is_scroll_key(key) && !matches!(key.code, KeyCode::Char(_)) {
+            return self.move_in_help(key.code);
+        }
+        let Some(prompt) = self.prompt.as_mut() else { return };
+        let before = prompt.input.clone();
+        match edit(&mut prompt.input, &key) {
+            Typed::On if prompt.input != before => {
+                let typed = prompt.input.clone();
+                self.show_found(typed);
+            }
+            Typed::On => {}
+            Typed::Enter => self.end_typing_in_help(),
+            Typed::Leave => {
+                self.prompt = None;
+                self.end_help_search();
+            }
+        }
+    }
+
+    /// Shows only what `query` finds, from the first of it on.
+    fn show_found(&mut self, query: String) {
+        if query.trim().is_empty() {
+            self.help.search = None;
+            (self.help.selected, self.help.row) = self.help.before.unwrap_or((Nth::Session(0), isize::MAX));
+            return;
+        }
+        (self.help.search, self.help.latest) = (Some(query.clone()), query);
+        let page = self.page_of(&help(self));
+        self.help.stand(&page, 0, 0);
+    }
+
+    /// Goes on with what the search found.
+    pub(super) fn end_typing_in_help(&mut self) {
+        self.prompt = None;
+        if self.help.search.is_none() {
+            self.end_help_search();
+        } else if !self.page_of(&help(self)).lines.is_empty() {
+            // Esc then leads to the line selected here, rather than back.
+            self.help.before = None;
+        }
+    }
+
+    /// Shows the whole help again: around the line selected among those that the
+    /// search found, or else where it was before the search.
+    pub(super) fn end_help_search(&mut self) {
+        if let Some(before) = self.help.before.take() {
+            (self.help.selected, self.help.row) = before;
+        }
+        self.help.search = None;
+    }
+
+    /// `n` and `N`: the next or previous line that the latest search finds, in the
+    /// whole help as well.
+    fn next_found(&mut self, forward: bool) {
+        if self.help.latest.is_empty() {
+            return self.set_status("press / first to search the help");
+        }
+        let help = help(self);
+        let page = self.page_of(&help);
+        let found = help.finding(&self.help.latest);
+        let (at, top) = self.help.stands(&page);
+        let mut fits = (0..page.lines.len()).filter(|&i| found.contains(&page.lines[i].nth));
+        // Past an end, it goes on from the other one.
+        let next = match forward {
+            true => fits.clone().find(|&i| i > at).or_else(|| fits.next()),
+            false => fits.clone().rfind(|&i| i < at).or_else(|| fits.next_back()),
+        };
+        let Some(next) = next else {
+            return self.set_status(format!("nothing in the help fits \"{}\"", self.help.latest.trim()));
+        };
+        let OnPage { top: from, first, end, .. } = page.lines[next];
+        let on_screen = first >= top && end <= top + self.help.room();
+        self.help.stand(&page, next, if on_screen { top } else { from });
     }
 
     /// The keys that the help says do something in the view shown.

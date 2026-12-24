@@ -91,6 +91,12 @@ impl App {
         if !matches!(ev.kind, MouseEventKind::Drag(_) | MouseEventKind::Up(_) | MouseEventKind::Moved) {
             self.catch_up();
         }
+        // What was found so far can be scrolled and chosen from while one types.
+        if self.is_typing_in_help()
+            && matches!(ev.kind, MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown)
+        {
+            self.end_typing_in_help();
+        }
         let acted = match ev.kind {
             MouseEventKind::Moved => {
                 // A pointer moved to another cell points anew.

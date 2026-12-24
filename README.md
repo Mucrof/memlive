@@ -196,9 +196,10 @@ are: unmapped memory, reserved memory, or memory that memlive uses itself.
 | Esc | close what is open, or go back to where you were |
 | `1`–`7`, `?`, `q` | switch tabs, help, quit |
 
-The Help tab lists every key. You can also use the mouse: click a tab, a row, a
-cell or a moment on the timeline, double-click for Enter, drag to select or to
-move through time, and scroll to zoom.
+The help (`?`) lists every key. Press `/` there to search it, for example for
+`leak`. You can also use the mouse: click a tab, a row, a cell or a moment on the
+timeline, double-click for Enter, drag to select or to move through time, and
+scroll to zoom.
 
 ## Recording and replaying
 

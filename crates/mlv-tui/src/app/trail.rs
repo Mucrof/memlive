@@ -70,6 +70,8 @@ pub(crate) enum EscDoes {
     CloseLeaked,
     /// Takes the marks of a search for contents off the map.
     Unmark,
+    /// Ends the search of the help, and shows all of it.
+    WholeHelp,
     GoBack,
     /// Closes a list of the Events tab that no step leads back from.
     CloseList,
@@ -380,6 +382,8 @@ impl App {
             EscDoes::CloseLeaked
         } else if in_events && self.findings.is_none() && filtered {
             EscDoes::ClearFilter
+        } else if self.tab == Tab::Help && self.help.search().is_some() {
+            EscDoes::WholeHelp
         } else if last.is_some() {
             EscDoes::GoBack
         } else if in_events && (self.findings.is_some() || self.biography.is_some()) {
@@ -415,6 +419,7 @@ impl App {
             }
             EscDoes::CloseLeaked | EscDoes::CloseList => self.close_list(),
             EscDoes::Unmark | EscDoes::Nothing => self.unmark_contents(),
+            EscDoes::WholeHelp => self.end_help_search(),
             EscDoes::GoBack => self.go_back(),
             EscDoes::CloseHelp => self.tab = Tab::Map,
         }
@@ -618,6 +623,7 @@ impl App {
             EscDoes::CloseLeaked => Some("back to the list"),
             EscDoes::CloseList => Some("back to the events"),
             EscDoes::Unmark => Some("remove the marks"),
+            EscDoes::WholeHelp => Some("whole help"),
             _ => None,
         }
     }
