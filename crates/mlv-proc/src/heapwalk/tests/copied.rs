@@ -1,8 +1,11 @@
 //! Tests of the walk in a copy of the program's memory: what the copy has of it, and
 //! that the walk finds in it what it finds in the program.
 
+use std::cell::Cell;
+
 use mlv_core::leaks::image::MemoryImage;
 
+use super::budget::Slow;
 use super::*;
 use crate::heapwalk::copied::{Copied, walk_copied};
 
@@ -68,6 +71,26 @@ fn a_walk_of_a_copy_finds_what_one_of_the_program_does() {
             assert!(copied == live, "{l:?}, seed {seed}");
         }
     }
+}
+
+/// Where the chunks take longer to follow than their memory to copy, a walk that may do
+/// so ends for a copy to be made. One that may not goes on to the end, and so does one
+/// of memory that is read fast, unless the machine is busy just then.
+#[test]
+fn a_walk_ends_where_a_copy_would_be_made_sooner() {
+    let Image { mem, maps, threads, .. } = heap_image(&L, 1, false);
+    let glibc = Glibc::with_layout("libc.so.6", L);
+    let mut mem = Slow { mem, takes: Duration::from_millis(2), reads: Cell::new(0) };
+    let walk = |mem: &Slow, or_copy| {
+        let budget = Budget { or_copy, ..Budget::new(far(), u64::MAX) };
+        let walk = walk_within(mem, &maps, &threads, &glibc, &Locked::Walk, budget).unwrap();
+        walk.map(|unfinished| unfinished.walk.skipped)
+    };
+    let ended = walk(&mem, true);
+    assert!(matches!(ended, Err(Busy::Large(bytes)) if bytes == IMAGE_BYTES), "{ended:?}");
+    assert_eq!(walk(&mem, false).unwrap(), [""; 0]);
+    mem.takes = Duration::ZERO;
+    assert!((0..100).any(|_| walk(&mem, true).is_ok()));
 }
 
 /// An arena that a thread was changing as the copy was made is left out, and named.

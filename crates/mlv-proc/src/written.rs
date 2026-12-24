@@ -34,6 +34,9 @@ const MOST_READERS: usize = 4;
 /// Memory is read in parts of this size, the clock read after each.
 pub(crate) const PART: usize = 1 << 20;
 
+/// The most ranges that one system call reads (`IOV_MAX`).
+const MOST_RANGES: usize = 1024;
+
 /// How much is read before the machine's speed is judged by it.
 const FIRST_BYTES: u64 = 16 << 20;
 
@@ -205,8 +208,21 @@ pub(crate) trait Bytes: Sync {
 pub(crate) struct ByThread(pub u32);
 
 impl Bytes for ByThread {
-    /// In one call where every page can be read; else page by page.
     fn read_ranges(&self, ranges: &[(u64, u64)], room: &mut [u8]) -> u64 {
+        let (mut rest, mut unread) = (room, 0);
+        for some in ranges.chunks(MOST_RANGES) {
+            let (here, after) = rest.split_at_mut(size(some) as usize);
+            unread += self.read_some(some, here);
+            rest = after;
+        }
+        unread
+    }
+}
+
+impl ByThread {
+    /// Reads up to [`MOST_RANGES`] ranges, as [`Bytes::read_ranges`] does: in one call
+    /// where every page can be read; else page by page.
+    fn read_some(&self, ranges: &[(u64, u64)], room: &mut [u8]) -> u64 {
         let remote: Vec<libc::iovec> = ranges
             .iter()
             .map(|&(start, end)| libc::iovec { iov_base: start as *mut libc::c_void, iov_len: (end - start) as usize })
@@ -229,9 +245,7 @@ impl Bytes for ByThread {
         }
         unread
     }
-}
 
-impl ByThread {
     /// Reads `remote`, ranges of the program's memory, into `room`, one after
     /// the other; returns how many bytes were read.
     fn read_into(&self, remote: &[libc::iovec], room: &mut [u8]) -> usize {

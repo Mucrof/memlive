@@ -236,6 +236,15 @@ pub(super) fn read_cache(
 /// of 16 bytes, as on aarch64 (variant I).
 pub(super) const TLS_BELOW: bool = mlv_ebpf_common::arch::native::TLS_BELOW_THREAD_POINTER;
 
+/// Where a walk looks at the storage of a thread whose thread pointer is `tp`, `[start,
+/// end)`, as far as the mapping goes that holds it (see [`tls_window`]).
+pub(super) fn storage(maps: &[Vma], tp: u64) -> Option<(u64, u64)> {
+    let v = maps.get(maps.partition_point(|v| if TLS_BELOW { v.end < tp } else { v.end <= tp }))?;
+    let (start, end) =
+        if TLS_BELOW { (tp.saturating_sub(TLS_WINDOW), tp) } else { (tp, tp.saturating_add(TLS_WINDOW)) };
+    Some((start.max(v.start), end.min(v.end))).filter(|(start, end)| start < end)
+}
+
 /// The bytes next to a thread pointer `tp` where the static thread-local
 /// blocks are (see [`TLS_BELOW`]), at most [`TLS_WINDOW`] of them, cut
 /// where the mapping holding them ends if that is nearer: the main

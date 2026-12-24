@@ -596,6 +596,64 @@ fn a_heap_too_large_for_the_walk_at_attach_is_left_out_and_walked_whole_on_deman
     drop(walker);
 }
 
+/// A heap of many small blocks is walked whole at attach. Following its chunks one by
+/// one takes longer than an attach may stop the program, but copying their memory does
+/// not, and the copy is walked once the program goes on. The program stands still for
+/// 100 ms at most, as it sees it itself. The walk finds the same as one that takes its
+/// time in the program's own memory: every chunk with its state, the arenas with their
+/// lists and caches, the blocks mapped on their own, and what malloc_trim would give
+/// back. The machine can be busy with something else, so an attach is tried a few times.
+#[test]
+fn a_heap_of_many_small_blocks_is_walked_whole_at_attach() {
+    let _one = one_at_a_time();
+    let Some(heap_cases) = built!("MLV_HEAP_CASES") else { return };
+    use mlv_core::walk::{ATTACH_BUDGET, HeapWalk, WalkBound};
+    use mlv_proc::heapwalk::walk_process;
+
+    let mut child = Reap(
+        Command::new(heap_cases)
+            .args(["tick", "threads", "mapped", "small", "many=2000000"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("starting heap-cases"),
+    );
+    let pid = child.0.id();
+    let mut stdin = child.0.stdin.take().expect("piped");
+    let lines = lines_of(&mut child.0);
+    next_line(&lines, "ready");
+    let mut stood_still = || {
+        writeln!(stdin, "gap").expect("asking heap-cases how long it stood still");
+        Duration::from_micros(next_line(&lines, "gap")[1].parse().expect("microseconds"))
+    };
+    let walk = |bound| walk_process(pid, bound, mlv_proc::clock::monotonic_ns).expect("walking the heap").1;
+    let whole = walk(WalkBound::Whole);
+    assert!(whole.skipped.is_empty(), "parts not walked: {:?}", whole.skipped);
+    assert!(whole.chunks.len() > 1_900_000, "{} chunks", whole.chunks.len());
+    let ms = |walk: &HeapWalk| walk.stopped_ns as f64 / 1e6;
+    let mut tried = 0;
+    let at_attach = loop {
+        tried += 1;
+        stood_still();
+        let walk = walk(WalkBound::Attach);
+        let still = stood_still();
+        eprintln!(
+            "threads stopped {:.1} ms, the program stood still {:.1} ms; not walked: {:?}; the whole walk: {:.1} ms",
+            ms(&walk),
+            still.as_secs_f64() * 1e3,
+            walk.skipped,
+            ms(&whole)
+        );
+        assert!(still <= ATTACH_BUDGET, "the program stood still {still:?} at attach");
+        if walk.skipped.is_empty() || tried == 5 {
+            break walk;
+        }
+    };
+    assert!(at_attach.skipped.is_empty(), "parts not walked: {:?}", at_attach.skipped);
+    let but_for_the_stop = |walk: HeapWalk| HeapWalk { stopped_ns: 0, retries: 0, ..walk };
+    assert!(but_for_the_stop(at_attach) == but_for_the_stop(whole), "the walks found different heaps");
+}
+
 /// The walk at attach keeps the program still 100 ms at most, from its first
 /// thread stopped to its last let go, however many threads it has. A program of
 /// 1 000 threads that wait for ever, between two threads that note the longest

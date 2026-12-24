@@ -82,6 +82,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use mlv_core::memory::MemoryReader;
+use mlv_core::units::format_size;
 use mlv_core::vma::Vma;
 pub use mlv_core::walk::{ATTACH_BUDGET, WALK_BUDGET};
 use mlv_core::walk::{Chunk, ChunkState, DOES_NOT_FIT, HeapWalk, WalkBound};
@@ -112,6 +113,7 @@ mod tests;
 mod tries;
 mod trim;
 
+use copied::HeapCopy;
 pub(crate) use copied::walk_copied;
 pub use layout::{GLIBC, Glibc, Layout, check_glibc, glibc_version, layout_for};
 pub(crate) use layout::{OTHER_C_LIBRARY, uses_musl};
@@ -154,12 +156,25 @@ const TLS_WINDOW: u64 = 16 << 10;
 /// Memory is read in windows of this size.
 const WINDOW: u64 = 64 << 10;
 
-/// Why a walk could not be done now, but may succeed if tried again.
+/// Why a walk was not done, but may be later or in another way.
 #[derive(Debug)]
 pub enum Busy {
     /// A thread was stopped while holding the lock of the arena whose state
     /// is at this address, so the arena may be half changed.
     Arena(u64),
+    /// Copying the memory of the arenas, so many bytes, would have been done sooner
+    /// than their chunks are followed: the walk should go through a copy (see
+    /// [`copied`]).
+    Large(u64),
+}
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Busy::Arena(at) => write!(f, "the arena at {at:#x} is locked"),
+            Busy::Large(bytes) => write!(f, "it takes long to walk {}", format_size(*bytes)),
+        }
+    }
 }
 
 /// Walks the heap of process `pid` within `bound`: stops its threads, reads,
@@ -188,6 +203,9 @@ pub fn walk_process(pid: u32, bound: WalkBound, clock: fn() -> u64) -> Result<(u
 /// the try after them walks the arenas not locked and names the others, in the
 /// rest (a test lowers the budget to reach its end on a heap it can afford to
 /// build).
+///
+/// Within a budget, a heap of many small blocks is copied rather than walked
+/// while the program stands still (see [`copied`]).
 pub fn walk_process_within(
     pid: u32,
     glibc: &Glibc,
@@ -253,7 +271,23 @@ pub fn walk_process_within(
         let mem = crate::ProcessMemory::new(pid);
         let may_wait = || tries.allow_another(&stopped);
         let locked = Locked::Wait(&may_wait);
-        let mut result = walk_unfinished(&mem, &maps, stopped.threads(), glibc, &locked, deadline, budget);
+        let walk = |or_copy| {
+            let budget = Budget { limit: budget, or_copy, ..Budget::new(deadline, steps(&maps)) };
+            walk_within(&mem, &maps, stopped.threads(), glibc, &locked, budget)
+        };
+        // Without a limit, the program waits for the walk rather than memlive take the
+        // memory for a copy.
+        let mut result = walk(budget.is_some());
+        if let Ok(Err(Busy::Large(bytes))) = result {
+            if let Some(copy) = HeapCopy::of(pid, &maps, stopped.threads(), glibc, bytes, deadline) {
+                let threads = stopped.threads().to_vec();
+                tries.let_go(stopped);
+                let mut walk = copy.walk(&maps, &threads, glibc)?;
+                tries.note_in(&mut walk);
+                return Ok((ts, walk));
+            }
+            result = walk(false);
+        }
         if let Ok(Ok(unfinished)) = &mut result {
             measure_trim_of(pid, unfinished, deadline);
         }
@@ -270,7 +304,7 @@ pub fn walk_process_within(
                 tries.note_in(&mut walk);
                 return Ok((ts, walk));
             }
-            Ok(Err(Busy::Arena(_))) => tries.wait(),
+            Ok(Err(_)) => tries.wait(),
             Err(e) => return Err(e),
         }
     }
@@ -427,6 +461,8 @@ struct Budget {
     /// How long the walk may keep the program stopped, for its messages
     /// (`None` where only the deadline is known).
     limit: Option<Duration>,
+    /// Whether the walk ends where a copy would be made sooner ([`Busy::Large`]).
+    or_copy: bool,
 }
 
 /// What ran out of a walk's budget.
@@ -444,7 +480,16 @@ impl Budget {
     fn new(deadline: Instant, steps: u64) -> Budget {
         let now = Instant::now();
         let steps_until = now + deadline.saturating_duration_since(now) * STEPS_SHARE / 100;
-        Budget { steps_until, deadline, steps_left: steps, until_clock: 0, spent_at: None, late: false, limit: None }
+        Budget {
+            steps_until,
+            deadline,
+            steps_left: steps,
+            until_clock: 0,
+            spent_at: None,
+            late: false,
+            limit: None,
+            or_copy: false,
+        }
     }
 
     /// The time the walk may keep the program stopped, as its messages say
@@ -541,7 +586,7 @@ pub fn walk_for_good(
     let budget = Budget::new(Instant::now() + UNBOUNDED, room);
     match walk_within(mem, maps, threads, glibc, &Locked::Walk, budget)? {
         Ok(unfinished) => Ok(unfinished.finish()),
-        Err(Busy::Arena(at)) => bail!("the arena at {at:#x} is locked"),
+        Err(busy) => bail!("{busy}"),
     }
 }
 
@@ -574,7 +619,7 @@ pub(crate) fn walk_stopped(
             measure_trim_of(pid, &mut unfinished, deadline);
             Ok(unfinished)
         }
-        Err(Busy::Arena(at)) => bail!("the arena at {at:#x} is locked"),
+        Err(busy) => bail!("{busy}"),
     }
 }
 
@@ -666,7 +711,10 @@ fn walk_within(
         Ok(chosen) => chosen,
         Err(busy) => return Ok(Err(busy)),
     };
-    let mut unfinished = walk_arenas(&mut w, maps, &data, threads, l, arenas, glibc);
+    let mut unfinished = match walk_arenas(&mut w, maps, &data, threads, l, arenas, glibc) {
+        Ok(unfinished) => unfinished,
+        Err(busy) => return Ok(Err(busy)),
+    };
     unfinished.walk.glibc = match &glibc.version {
         Some(v) => v.clone(),
         None if glibc.is_static() => format!("linked statically, {}", l.versions),
@@ -842,6 +890,19 @@ fn unwalked(maps: &[Vma], brk: bool) -> Vec<(u64, u64)> {
         }
     }
     areas
+}
+
+/// `ranges` in address order, those that touch or overlap as one.
+fn joined(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    ranges.sort_unstable();
+    ranges.dedup_by(|next, last| {
+        let touches = next.0 <= last.1;
+        if touches {
+            last.1 = last.1.max(next.1);
+        }
+        touches
+    });
+    ranges
 }
 
 /// `regions` less `holes` (in address order, apart), each region's parts

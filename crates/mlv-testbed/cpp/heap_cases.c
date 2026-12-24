@@ -2,7 +2,7 @@
  * statically, and by the glibc matrix in containers:
  *
  *   heap-cases [scattered] [sbrk] [threads] [mapped] [stay] [tick]
- *              [many=N] [reserve=GIB] [zeros] [idle=N]
+ *              [many=N] [small] [reserve=GIB] [zeros] [idle=N]
  *
  * The main thread allocates blocks of many sizes (and, with "threads", two
  * more threads do the same, each in an arena of its own), writes to them so
@@ -11,7 +11,8 @@
  * each arena then hold free memory, some of it in whole pages. With
  * "many=N", N blocks of 16 to 176 bytes instead (split between the three
  * threads with "threads"), every eighth of them freed: a heap too large to
- * walk within a short budget. With "scattered", the main arena's memory is made
+ * walk within a short budget. With "small" as well, each has 16 bytes: such a
+ * heap is copied far sooner than walked. With "scattered", the main arena's memory is made
  * not contiguous first: after its first allocation a page is mapped where the
  * brk heap would grow, so that glibc has to take mappings of its own instead.
  * With "sbrk", the program moves the break itself, several times between the
@@ -100,6 +101,7 @@ static size_t *changed[2];
 static size_t kept[2];
 /* With "many=N": the blocks each thread allocated, and how many. */
 static long many;
+static int small;
 /* With "reserve=GIB": the GiB mapped and never touched; with "zeros",
  * every other page of them read. */
 static long reserve_gib;
@@ -144,8 +146,8 @@ static void churn(void **b) {
     }
 }
 
-/* Allocates n blocks of 16 to 176 bytes as thread k, each holding words
- * of its own, then frees every eighth. */
+/* Allocates n blocks of 16 to 176 bytes as thread k, or of 16 with "small", each
+ * holding words of its own, then frees every eighth. */
 static void fill(int k, long n) {
     void **b = malloc(n * sizeof *b);
     unsigned long r = 0x9e3779b97f4a7c15ul * (k + 1);
@@ -153,7 +155,7 @@ static void fill(int k, long n) {
         r ^= r << 13;
         r ^= r >> 7;
         r ^= r << 17;
-        b[i] = malloc(16 + r % 11 * 16);
+        b[i] = malloc(small ? 16 : 16 + r % 11 * 16);
         if (b[i]) {
             ((unsigned long *)b[i])[0] = 2 * i + 1;
             ((unsigned long *)b[i])[1] = r | 1;
@@ -347,6 +349,7 @@ int main(int argc, char **argv) {
         mapped |= strcmp(argv[i], "mapped") == 0;
         stay |= strcmp(argv[i], "stay") == 0;
         tick |= strcmp(argv[i], "tick") == 0;
+        small |= strcmp(argv[i], "small") == 0;
         if (strncmp(argv[i], "many=", 5) == 0)
             many = atol(argv[i] + 5);
         if (strncmp(argv[i], "reserve=", 8) == 0)

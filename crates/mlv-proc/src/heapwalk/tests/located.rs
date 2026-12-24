@@ -13,12 +13,25 @@ fn the_memory_of_the_heap_is_told_without_a_walk() {
         img.mem.0.borrow_mut().insert(own, vec![1; PAGE as usize]);
         img.maps.insert(1, anon(own, own + 2 * HEAP_MAX, "rw-p"));
         let glibc = Glibc::with_layout("libc.so.6", l);
-        let ranges = locate(&mut window(&img.mem), &img.maps, &glibc).unwrap();
+        let ranges = locate(&mut window(&img.mem), &img.maps, &glibc).unwrap().all();
         assert!(ranges.is_sorted_by(|a, b| a.1 < b.0), "in address order, apart: {ranges:x?}");
         let holds = |at: u64| ranges.iter().any(|r| (r.0..r.1).contains(&at));
         assert!(img.chunks.iter().all(|chunk| holds(chunk.0)), "{ranges:x?}");
         assert!(holds(img.parts[3].0) && !holds(own), "{ranges:x?}");
     }
+}
+
+/// The kernel shows a block and the program's own memory before it as one mapping. The
+/// block is found all the same.
+#[test]
+fn a_block_behind_the_programs_own_memory_is_found() {
+    let mut img = heap_image(&L, 1, false);
+    let (block, own) = (img.parts[2].0, img.parts[2].0 - 100 * PAGE);
+    img.mem.0.borrow_mut().insert(own, vec![1; 100 * PAGE as usize]);
+    img.maps.iter_mut().find(|v| v.start == block).unwrap().start = own;
+    let glibc = Glibc::with_layout("libc.so.6", L);
+    let located = locate(&mut window(&img.mem), &img.maps, &glibc).unwrap();
+    assert_eq!(located.mapped.iter().map(|b| b.region).collect::<Vec<_>>(), [img.parts[2]]);
 }
 
 /// Nothing is said where a block that malloc counts is not found, where the main arena

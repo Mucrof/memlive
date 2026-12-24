@@ -2,6 +2,7 @@
 //! read, from the arenas' bins and the threads' caches.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use mlv_core::units::format_size;
 use mlv_core::vma::Vma;
@@ -19,7 +20,8 @@ use crate::heapwalk::mapped::{along, mapped_block, search_every_page};
 use crate::heapwalk::memory::{Window, read_bytes, word};
 use crate::heapwalk::trim::{DEFAULT_TRIM_THRESHOLD, Trim};
 use crate::heapwalk::{
-    CHUNK_HDR, Glibc, HEAP_MAX, Layout, MINSIZE, PAGE, SIZE_BITS, Unfinished, WINDOW, unwalked, without,
+    Busy, CHUNK_HDR, Glibc, HEAP_MAX, Layout, MINSIZE, PAGE, SIZE_BITS, Spent, Unfinished, WINDOW, copied, unwalked,
+    without,
 };
 use crate::stop::StoppedThread;
 
@@ -69,6 +71,9 @@ struct Scattered {
 /// own, and classifies the chunks read: all that reads the program's
 /// memory, while its threads stand still. Making the chunks read into the
 /// walk's result is left to [`Unfinished::finish`], once they go on.
+///
+/// Where the budget says so ([`Budget::or_copy`]), it ends instead once the chunks of
+/// the arenas took longer to follow than their memory to copy.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn walk_arenas(
     w: &mut Window,
@@ -78,7 +83,7 @@ pub(super) fn walk_arenas(
     mut l: Layout,
     arenas: Arenas,
     glibc: &Glibc,
-) -> Unfinished {
+) -> Result<Unfinished, Busy> {
     let mut out = HeapWalk::default();
     let Arenas { heaps, states, par, left_out } = arenas;
     let heap_vma = brk_heap(maps);
@@ -224,6 +229,12 @@ pub(super) fn walk_arenas(
     // The arenas a heap of which is damaged, and what the walk leaves out there.
     let mut damaged: HashSet<usize> = HashSet::new();
     let mut left_out: Vec<(u64, u64)> = Vec::new();
+    let bytes = states.iter().fold(0u64, |sum, s| sum.saturating_add(s.system_mem));
+    let or_copy = w.budget.or_copy && scattered.is_none() && copied::fits(bytes, w.budget.deadline);
+    let steps_until = w.budget.steps_until;
+    if or_copy {
+        w.budget.steps_until = steps_until.min(Instant::now() + copied::takes(bytes));
+    }
     for p in &plan {
         let name = match p.main {
             true => "the main arena".to_string(),
@@ -303,6 +314,10 @@ pub(super) fn walk_arenas(
             });
         }
     }
+    if or_copy && matches!(w.budget.spent_at, Some((_, Spent::Time))) {
+        return Err(Busy::Large(bytes));
+    }
+    w.budget.steps_until = steps_until;
     // Each arena lists its heaps as they were found: a thread arena's from
     // the one holding its top chunk back.
     walked_heaps.sort_by_key(|h| h.0);
@@ -808,7 +823,7 @@ pub(super) fn walk_arenas(
     out.regions.sort_unstable();
     let keep = segs.get(classified).map_or(raws.len(), |s| s.chunks.start);
     let structs = structs.into_keys().collect();
-    Unfinished { walk: out, damaged, raws, keep, cached, unknown, mapped, l, structs, owner, cached_by }
+    Ok(Unfinished { walk: out, damaged, raws, keep, cached, unknown, mapped, l, structs, owner, cached_by })
 }
 
 /// How many chunks a walk reads at most to follow glibc's lists through memory

@@ -887,9 +887,9 @@ pub(super) struct PollArgs {
     ///
     /// By default, memlive stops the program for 100 ms at most and reads malloc's
     /// own records, to find the blocks from before tracing started. If the heap is
-    /// too large for that (about half a million blocks), memlive leaves it out and
-    /// tells you. You can walk the heap at any time with W (1 second at most), or
-    /// with A, which takes as long as it needs.
+    /// too large for that (more than about 150 MiB), memlive leaves it out and tells
+    /// you. You can walk the heap at any time with W (1 second at most), or with A,
+    /// which takes as long as it needs.
     #[arg(long)]
     pub(super) no_heap_walk: bool,
     /// Don't look for leaks when the program exits.

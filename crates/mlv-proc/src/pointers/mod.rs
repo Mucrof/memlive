@@ -55,7 +55,7 @@ fn too_long(what: String) -> String {
 
 /// How long a scan looks for the memory that the heap is in, to copy no other. That is
 /// done in far less, but for a program with very many blocks that malloc mapped on
-/// their own.
+/// their own, or with a lot of its own memory between them.
 const LOCATED_WITHIN: Duration = Duration::from_millis(50);
 
 pub struct ProcessPointers {

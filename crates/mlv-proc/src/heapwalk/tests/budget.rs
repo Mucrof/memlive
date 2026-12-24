@@ -77,10 +77,10 @@ fn a_spent_budget_ends_the_walk_and_says_where() {
 }
 
 /// Memory whose reads are counted, and take as long as told.
-struct Slow {
-    mem: Fake,
-    takes: Duration,
-    reads: Cell<u32>,
+pub(super) struct Slow {
+    pub mem: Fake,
+    pub takes: Duration,
+    pub reads: Cell<u32>,
 }
 
 impl MemoryReader for Slow {

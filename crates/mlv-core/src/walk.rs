@@ -43,8 +43,8 @@ impl WalkBound {
 
 /// How long the walk when attaching may keep the program stopped
 /// (chosen by the user): a service stopped longer may fail its health checks.
-/// It walks heaps of about half a million chunks in all: the steps along chunks
-/// end at half of it, and the heaps they finished are classified in the rest.
+/// A heap of up to about 150 MiB fits: one of small blocks is copied in half of that,
+/// and one of larger blocks is walked in place.
 pub const ATTACH_BUDGET: Duration = Duration::from_millis(100);
 
 /// How long a walk asked for with `W` may keep the program stopped: past it,
@@ -52,7 +52,8 @@ pub const ATTACH_BUDGET: Duration = Duration::from_millis(100);
 /// heap whose records are damaged ends a walk much sooner, at the first record
 /// that cannot be (each walk along chunks is bounded), so this bounds the walk
 /// of a very large heap, or a search through memory that looks like chunks.
-/// Walks were 8 ms long for 8 850 chunks, and 0.58 s for 4 million.
+/// Programs stood still for 1 ms with 1 000 blocks, and for 0.16 s with 4 million of
+/// 64 bytes, which were copied.
 pub const WALK_BUDGET: Duration = Duration::from_secs(1);
 
 /// What the message of a part left out because the walk's time ran out
