@@ -138,6 +138,7 @@ only this build works.
 | `attach PID` | Watches a running process. Without a PID, you can pick one from the list that `top` shows. |
 | `attach NAME` | Watches the process whose program or program file has this name, for example `firefox`. If there is none, an argument with this name counts, for example the script in `python3 server.py`. If several processes match, or if the name is only a part of a command line, you can pick the process from a list. As root, memlive looks at the processes of all users. |
 | `top` | Lists your processes (or all processes, as root) with their memory and how much it grew in the last ten seconds. `s` sorts by memory or by growth, `/` filters the list, Enter watches the selected process. |
+| `show PID`, `show NAME` | Prints the map of a process once, with its main figures, and ends (see [The map in the shell](#the-map-in-the-shell-show)). |
 | `run -- CMD ARGS` | Starts a program and watches it from the beginning. The program gets no input, and what it prints is thrown away unless you use `--program-output FILE`. When you quit memlive, the program ends, but not the processes that it started. |
 | `record` | Records without the interface (see [Recording](#recording-replay-and-export)). |
 | `serve PID`, `serve CMD ARGS` | Collects data for a viewer in another terminal (see [serve and view](#serve-and-view)). |
@@ -215,6 +216,48 @@ The example program is built into memlive. memlive writes it to a directory of
 its own and deletes it when you quit. It uses the first of these places that
 allows programs to run: your runtime directory (`/run/user/UID`), the temporary
 directory, your home directory.
+
+### The map in the shell (show)
+
+`memlive show firefox` prints the map of a process once, and ends. This is good
+for a quick look, or to show someone the memory of a program. You see:
+
+- which process it is, how much memory it has in RAM, and how long it has been
+  running
+- the whole address space with its gaps, as memlive shows it when it opens
+- what the colors mean, how much of each kind of memory is in RAM, and a few more
+  figures
+
+The picture is as wide as your terminal. It fits on it together with your command
+and the next prompt, unless the terminal has very few rows. To draw it for another
+size, use for example `--size 120x40`.
+
+If you set `MEMLIVE_CELL_SCALE` (see [Larger cells](#larger-cells)), the printed
+cells are that large too. Each of them stands for more memory then, so that all of
+the map is there. If the picture is higher than your terminal, scroll up to see its
+beginning.
+
+memlive only looks at the process: it doesn't stop it, and loads nothing into it.
+For your own processes, you don't need root. The command takes about 5 ms for a
+small program, and 0.1 s for one with 20,000 mappings. Each GiB in RAM adds about
+20 ms.
+
+- **By name.** `show` finds a process by its name as `attach` does, but has no list
+  to pick from. If several processes match, it prints them with their IDs and their
+  memory in RAM, and ends with status 1.
+- **Without color.** In a pipe or a file, the map has letters in place of colors.
+  Each kind of memory has its own letter, and the legend lists them. For code,
+  `CC` is a cell that is all in RAM, `Cc` one with a part in RAM, and `cc` one with
+  nothing in RAM. `C·` is a cell of which less than half is mapped. On a terminal,
+  you get letters with `--color never`, or if the variable `NO_COLOR` is set.
+- **Color in a pipe.** `--color always` keeps the colors, for example for `less -R`.
+- **Again and again.** `watch memlive show firefox` prints the map every two
+  seconds. For color, use `watch -c memlive show --color always firefox`. Many
+  versions of `watch` know only 16 colors. memlive then uses the closest ones, so
+  some kinds of memory look the same, for example data and malloc arenas.
+
+Before you show the picture to others, look at its first line: the arguments of a
+program can hold private data.
 
 ### serve and view
 
@@ -1654,6 +1697,8 @@ You can use these with `run`, `record` and `serve`:
 | `MEMLIVE_CELL_SCALE=2` | start with cells 2 times as wide and high as normal, or with `4` or `8` as many times (see [Larger cells](#larger-cells)) |
 | `MEMLIVE_DEBUGINFOD=1` | always use `--debuginfod`, or give the servers instead of `1`. sudo removes environment variables, so use the option there |
 | `MEMLIVE_REORDER_MS` | how long memlive waits for events from other threads, to show all events in the right order (60 ms by default). On a very slow or emulated machine, events can arrive later than that, and memlive then shows frees of unknown blocks. `MEMLIVE_REORDER_MS=200` waits longer, so everything appears a bit later |
+| `NO_COLOR=1` | `memlive show` prints letters in place of colors (any value works) |
+| `COLUMNS`, `LINES` | the size for which `memlive show` draws the map in a pipe. `watch` sets them |
 | `COLORTERM=truecolor` (or `24bit`) | use 24-bit color; otherwise memlive uses 256 colors |
 | `MEMLIVE_NO_EBPF=1` | when building: leave out the eBPF programs |
 | `MEMLIVE_REQUIRE_EBPF=1` | when building: stop with an error if the eBPF programs or the agent cannot be built |

@@ -105,6 +105,7 @@ memlive run -- cmd args      # start a program and watch it from the beginning
 memlive attach PID           # watch one of your running processes
 memlive attach firefox       # the same, by the name of the program
 memlive top                  # pick a process from a list
+memlive show firefox         # print the map once, without the interface
 sudo memlive attach PID      # watch a process with all its allocations
 memlive core FILE            # look at a core file after a crash
 memlive doctor [PID]         # check what memlive can do on this machine
