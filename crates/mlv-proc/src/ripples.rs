@@ -3,10 +3,15 @@
 //! and what is left out is the same as for a search (see [`crate::search`]).
 
 use std::sync::Mutex;
+use std::time::Duration;
 
 use mlv_core::ripples::{LiveBlocks, Progress, RippleReader, Ripples, spread};
 
 use crate::search::{CoreContents, Held, Live, ProcessContents};
+
+/// How long a reading waits for pages on the move, in all. What is not read of a
+/// list hides all the nodes that come after it.
+const PATIENCE: Duration = Duration::from_millis(200);
 
 /// Held while a program's memory is read: one reading at a time keeps a
 /// processor busy, however many viewers of `memlive serve` ask.
@@ -16,7 +21,7 @@ impl RippleReader for ProcessContents {
     fn ripples(&self, blocks: &LiveBlocks, start: u64, end: u64, progress: &Progress) -> Result<Ripples, String> {
         let _one = READING.lock().unwrap_or_else(|e| e.into_inner());
         self.ended()?;
-        let found = spread(&mut Live::of(self.pid())?, blocks, start, end, progress);
+        let found = spread(&mut Live::of(self.pid(), PATIENCE)?, blocks, start, end, progress);
         // What was read by the pid is the program's if it has not ended.
         self.ended()?;
         found
