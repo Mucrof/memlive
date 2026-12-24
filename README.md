@@ -95,9 +95,9 @@ allocations of:
 - **Other malloc libraries**: jemalloc and mimalloc, with or without root, and
   tcmalloc if it is linked into the program, as root.
 
-The heap walk and the Malloc tab read the internal records of glibc's malloc
-(glibc 2.30 to 2.43), so they only work for programs that use it. If memlive
-cannot trace the allocator of a program, it says so. The
+The heap walk reads the internal records of glibc's malloc (glibc 2.30 to 2.43),
+so it only works for programs that use it. With other allocators, the Heap tab
+shows less. If memlive cannot trace the allocator of a program, it says so. The
 [manual](MANUAL.md#languages-and-allocators) has the full table.
 
 ## Usage
@@ -156,8 +156,8 @@ From top to bottom, you see:
 
 - A header with the process, how much memory it uses, and which moment you are
   looking at (LIVE, PAUSED, PAST or REPLAY), or how the program ended.
-- The tabs: `1` Map, `2` Mappings, `3` Sites, `4` Threads, `5` Events, `6` Stats,
-  `7` Malloc, `8` Help.
+- The tabs: `1` Map, `2` Mappings, `3` Sites, `4` Threads, `5` Events, `6` Heap,
+  `7` Help.
 - The map. The inspector beside it describes the cell under the cursor, and the
   legend explains every color on the screen.
 - A timeline with the memory in RAM, the live heap and the number of events.
@@ -188,7 +188,7 @@ are: unmapped memory, reserved memory, or memory that memlive uses itself.
 | `y` | copy an address, a block, a call stack, or a gdb command that stops when the block changes |
 | `d` | set a baseline: what has grown since then is green, what has shrunk is orange |
 | `S` | save the screen as a picture |
-| `1`–`8`, `?`, `q` | switch tabs, help, quit |
+| `1`–`7`, `?`, `q` | switch tabs, help, quit |
 
 The Help tab lists every key. You can also use the mouse: click a tab, a row, a
 cell or a moment on the timeline, double-click for Enter, drag to select or to

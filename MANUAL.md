@@ -59,8 +59,8 @@ which pages are in RAM, and on 6.11 and later it looks up mappings faster. To
 show recent accesses, the kernel needs idle page tracking. To show recent writes,
 it needs soft-dirty bits, which arm64 kernels don't have so far.
 
-**The views of the allocator** (heap walk, arenas, the Malloc tab) work with
-glibc 2.30 to 2.43. Mappings, pages and threads work with any program.
+**The views of the allocator** (heap walk, arenas, free chunks) work with glibc
+2.30 to 2.43. Mappings, pages and threads work with any program.
 
 **The terminal** needs 256 colors and a font with braille and block characters.
 memlive uses 24-bit color if `COLORTERM` says that the terminal supports it.
@@ -423,9 +423,9 @@ From top to bottom:
   - at the right end, if there is room, what memlive itself uses: its CPU time as
     a share of one core, and its memory in RAM. In `memlive view`, this is what
     the viewer uses.
-- **The tabs**, `1` to `8`: Map; Mappings; Sites (the code that allocates);
-  Threads; Events (a log of all changes); Stats (the memory of each arena, and
-  what memlive itself uses); Malloc (the internal records of glibc); Help.
+- **The tabs**, `1` to `7`: Map; Mappings; Sites (the code that allocates);
+  Threads; Events (a log of all changes); Heap (how much memory malloc has, and
+  how much of it is free); Help.
 - **The map.** Each row starts with its address. The ruler above the map shows
   the offset of the columns, so the address of a cell is the address of its row
   plus the offset of its column. Long stretches with nothing to show are folded
@@ -588,10 +588,11 @@ mapping.
 
 | Key | |
 |---|---|
-| `1` to `8`, Tab, Shift+Tab | switch tabs (`?` opens Help too) |
+| `1` to `7`, Tab, Shift+Tab | switch tabs (`?` opens Help too) |
 | `s` (Mappings) | sort by address, size, RSS or swap; Enter shows the mapping on the map |
 | `s` (Sites) | sort by live bytes, live blocks, allocations, temporary allocations, growth since the baseline, or growth rate, which puts the sites first that keep growing. Enter shows the site on the map, `l` and `h` open and close its call paths |
 | `L` (Sites) | split the sites by line, if the program has debug information; press it again to join them |
+| `↑` `↓` (Heap) | choose an arena, to see where its free chunks are; Enter shows the arena on the map |
 | `f` (Events) | filter the events by kind, thread, address range or the cell under the cursor; Esc removes the filter |
 | `P` | switch to the next process, with `-f` |
 | `S` | save the screen as a picture |
@@ -790,7 +791,7 @@ memlive records every malloc, free and realloc with its call stack and its threa
   part of it out and tells you which. Press `A` to walk the whole heap, no matter
   how long that takes.
 - **If memlive does not trace the allocations**, it does not know the program's
-  blocks. The Stats tab then shows `?` for their number and their size, and a search for
+  blocks. The Heap tab then only shows how much memory malloc has, and a search for
   blocks says why it finds none. A heap walk (`W`) finds the blocks of that moment.
 - **Sites.** The site of a block is the code that allocated it: the first function
   in its call stack that is not part of malloc. For each site, memlive shows how
@@ -808,19 +809,29 @@ memlive records every malloc, free and realloc with its call stack and its threa
   and line. Inlined functions have their own rows: `make_node (inlined) node.h:12`,
   then `build tree.cc:57`. The debug information can also be in a separate file: see
   [Names of functions](#names-of-functions).
-- **Arenas** are the separate heaps of glibc. The Stats tab shows their bloat (free
-  memory that is still in RAM), their fragmentation, and how much of the bloat
+- **The Heap tab** (`6`) shows why a program can take up a lot of RAM although it has
+  freed most of its memory: malloc keeps free memory for later. The tab starts with how
+  much memory malloc has from the system, how much of it is in blocks in use, and how
+  much is free but still in RAM. After a heap walk (`W`), it also says how much of that
   `malloc_trim(0)` would give back.
+- **Arenas** are the separate heaps of glibc. The Heap tab lists them, with the thread
+  that uses each one. malloc can only give back whole pages, so free memory in many small
+  pieces often has to stay. `frag` is how much of the free memory is outside its longest
+  piece. If a program has millions of blocks, memlive only counts them every few seconds.
+  The title of the table then says how often, for example `counted every 2 s`.
+- **Free chunks.** For the arena that you choose with `↑` `↓`, the Heap tab shows where
+  its free chunks were at the latest heap walk: in the free lists of glibc (bins), in the
+  caches of the threads, and at the end of the arena, which glibc calls the top. The last
+  lines are malloc's settings, such as the size from which a block gets its own mapping
+  (the mmap threshold).
 - **Overhead.** glibc puts a header of 8 bytes before each block and rounds the size
   up to a multiple of 16, with 32 bytes as the minimum. So a block of 24 bytes takes
-  32 bytes, and a block of 40 bytes takes 48. The Stats tab shows these extra bytes as
+  32 bytes, and a block of 40 bytes takes 48. The Heap tab shows these extra bytes as
   *overhead*, not as free memory. memlive calculates them from the size that the
   program asked for. For about one block in 50, glibc adds 16 bytes more, and memlive
-  may count those as free. With another allocator, such as jemalloc, the overhead is
-  not known: the column shows `?`, and the free memory includes the overhead.
-- **The Malloc tab** shows the internal records of glibc at the latest heap walk
-  (`W`): its thresholds, the memory and the free lists (bins) of each arena, and the
-  cache of each thread.
+  may count those as free. With another allocator, such as jemalloc, memlive knows
+  neither the overhead nor how much is free. The Heap tab then only shows how much memory
+  the allocator has, and how much of it is in use.
 
 ### Bad frees
 
@@ -1034,7 +1045,7 @@ them.
 - The agent cannot start in every child: not in one that is statically linked, or that
   runs with other rights than the program. memlive then follows the child in `/proc`: you
   see its mappings, but not its blocks, and the child's session says why.
-- A child that memlive cannot follow at all is counted among the losses in the Stats tab (`6`).
+- A child that memlive cannot follow at all is counted among the losses in Help (`?`).
 - memlive shows at most 16 processes. New children replace the ones that ended first.
 - When you quit, memlive ends a program that it started, but not the processes that this
   program started. What memlive prints then names those that still run.
@@ -1254,9 +1265,9 @@ programs that use the mimalloc and jemalloc crates. For each allocation site, me
 match the ones that the programs count themselves.
 
 **What only works with glibc.** The heap walk reads the internal records of glibc (2.30 to 2.43,
-dynamic or static). Without it, you don't see the blocks from before memlive attached, the bloat
-and fragmentation in the Stats tab, or the Malloc tab. If you start the program with `run`, you
-still see every block, because memlive traces it from the first allocation.
+dynamic or static). Without it, you don't see the blocks from before memlive attached, and the Heap
+tab cannot tell how much memory is free. If you start the program with `run`, you still see every
+block, because memlive traces it from the first allocation.
 
 ### Python programs
 
@@ -1290,7 +1301,7 @@ the [time keys](#time). Press `$` to return to live. memlive keeps recording all
   share this limit: the program gets the largest part, and each child at least a 64th. When the
   buffer is full, its oldest part is dropped.
 - The title of the timeline shows how large the buffer is, and whether it is in RAM or on disk.
-  The Stats tab also shows its limit, the reason for that limit, and its directory.
+  Help (`?`) also shows its limit, the reason for that limit, and its directory.
 - Press Ctrl+S to save the buffer as a recording. memlive asks for a file name and suggests the
   name and ID of the program, such as `prog-1234.mlvr`, in the directory where you started
   memlive. `~/` stands for your home directory. The session goes on while memlive saves the copy,
@@ -1407,7 +1418,7 @@ If memlive was killed or the file is damaged, memlive uses every chunk that is s
   not know what happened in them: a block that was freed in a missing part still looks live, and
   new memory is missing on the map. The header shows `INCOMPLETE` until the next snapshot in the
   recording, usually a few seconds later. From there on, everything is correct again.
-- The Stats tab lists each missing part, and from when on everything is known again.
+- Help (`?`) lists the missing parts, and from when on everything is known again.
 - Everything after the last complete chunk is lost. The status line says how much of the file
   could not be read.
 - The beginning of a recording says which program was recorded, and when. If this part is damaged,
@@ -1573,7 +1584,7 @@ led there (press `x` to see the bytes). Press `E` to go back to it.
 - the search with `/`, also for contents. It searches everything in the file and says how much of
   the memory is missing;
 - the heap: when memlive opens the file, it walks the heap once, so the map shows the blocks, and
-  the Stats and Malloc tabs work;
+  the Heap tab works;
 - `p` to find what points to a block, and `R` to see what keeps the memory alive and what leaked;
 - `g` for addresses, mappings and functions;
 - `S` to save the screen as a picture, so you can show the crash to others. You cannot export a
