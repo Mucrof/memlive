@@ -18,13 +18,14 @@ use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mlv_core::FrameName;
+use mlv_core::event::{Body, Event, Source};
 use mlv_core::leaks::KnownHeap;
 use mlv_core::leaks::keepers::Keepers;
 use mlv_core::memory::MemoryReader;
 use mlv_core::pointers::{Holder, PointerHit, PointerScanner};
-use mlv_core::symbols::bare_name;
+use mlv_core::symbols::{MappedFile, SymbolFinder, bare_name};
 use mlv_core::walk::{HeapWalk, WalkBound};
+use mlv_core::{FrameName, Model};
 use mlv_proc::corefile::{Cause, CoreFile, CoreMapping, Missing, OnDisk, Writer};
 use mlv_proc::heapwalk;
 use mlv_proc::mapped::{self, Mapping};
@@ -460,7 +461,17 @@ fn a_core_file_says_what_the_live_program_says() {
     }
 
     let core = Arc::new(core);
-    let of_core = core.pointers().with_names(Arc::new(ElfSymbols::of_core(core.clone())));
+    let symbols = Arc::new(ElfSymbols::of_core(core.clone()));
+    let mut model = Model::default();
+    core.mappings.iter().for_each(|m| model.apply(Event::new(1, Source::ProcPoll, Body::map(m.vma.clone()))));
+    let files: Vec<MappedFile> = model.vmas().filter_map(MappedFile::of).collect();
+    let main = symbols.find("main", &files).found[0].addr;
+    let of_its_file = MappedFile::of(model.vma_at(main).unwrap()).unwrap();
+    let names = symbols.names(&of_its_file, 0).unwrap().expect("the names of the program");
+    let there = names.thing_around(&names.loaded_at(&model, main).unwrap(), main, main + 1);
+    assert_eq!(there.map(|thing| (names.name(&thing), thing.start)), Some(("main".to_string(), main)));
+
+    let of_core = core.pointers().with_names(symbols);
     let of_live = ProcessPointers::new(pid).with_names(Arc::new(ElfSymbols::of_process(pid)));
     let heap = KnownHeap::from(in_use.clone());
     let (a, b) = (of_core.reachability(&heap, None).unwrap(), of_live.reachability(&heap, None).unwrap());

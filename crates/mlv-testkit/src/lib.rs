@@ -316,6 +316,17 @@ pub mod programs {
         crate::built!("MLV_KEEPS_STRIPPED")
     }
 
+    /// `variables.c`: a program that says where its variables and functions are, and
+    /// the library that it loads twice, for the tests of what memlive calls them.
+    pub fn variables() -> Option<(&'static str, &'static str)> {
+        Some((crate::built!("MLV_VARIABLES")?, crate::built!("MLV_VARIABLES_LIBRARY")?))
+    }
+
+    /// `variables.cpp`: the same in C++, with templates and static members.
+    pub fn variables_cpp() -> Option<&'static str> {
+        crate::built!("MLV_VARIABLES_CPP")
+    }
+
     /// `structures.c`: a program that keeps two lists and a tree, and says how
     /// many blocks each has, for the tests of what a block leads to.
     pub fn structures() -> Option<&'static str> {

@@ -116,6 +116,12 @@ fn main() {
     build("MLV_SCOPES_SPLIT", "scopes-split", "programs/scopes.cpp", &[&split], &out);
     let version_4 = [&split[..], &["-gdwarf-4"]].concat();
     build("MLV_SCOPES_SPLIT_4", "scopes-split-4", "programs/scopes.cpp", &[&version_4], &out);
+    // Older C libraries have dlmopen in a library of its own.
+    let loads: &[&str] = &["-O1", "-Wl,--no-as-needed", "-ldl"];
+    build("MLV_VARIABLES", "variables", "programs/variables.c", &[loads], &out);
+    let library: &[&str] = &["-O1", "-shared", "-fPIC", "-DLIBRARY"];
+    build("MLV_VARIABLES_LIBRARY", "libvariables.so", "programs/variables.c", &[library], &out);
+    build("MLV_VARIABLES_CPP", "variables-cpp", "programs/variables.cpp", &[&["-O1"]], &out);
     // A program that has its functions' names in another file, as dwz leaves
     // them: where each is there, and the build ID both agree on.
     let places = ["-nostdlib", "-DSHARED_WORK=12", "-DSHARED_STEP=25"];

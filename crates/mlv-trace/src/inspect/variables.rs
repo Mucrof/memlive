@@ -71,7 +71,7 @@ impl VariableFinder for ElfSymbols {
 
 /// `name` without the tags that no source has: the compiler tells with them what
 /// uses the new form of C++ strings, as in `sessions[abi:cxx11]`.
-fn without_tags(mut name: String) -> String {
+pub(super) fn without_tags(mut name: String) -> String {
     while let Some(at) = name.find("[abi:")
         && let Some(end) = name[at..].find(']')
     {

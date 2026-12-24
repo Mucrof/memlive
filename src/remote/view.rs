@@ -245,7 +245,7 @@ impl ViewContext {
         // `g` finds functions by name in the program's files, which are
         // there only when serve runs on this machine.
         #[cfg(feature = "collect")]
-        let app = app.with_symbols(Arc::new(mlv_trace::inspect::ElfSymbols::of_process(pid)));
+        let app = app.with_symbols(Arc::new(mlv_trace::inspect::ElfSymbols::of_served(pid)));
         let mut app = app;
         // memlive's own footprint shown is the viewer's: the collectors run
         // in serve.

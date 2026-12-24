@@ -33,6 +33,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 /// One line of `/proc/PID/maps`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -176,6 +177,16 @@ pub fn is_musl(file_name: &[u8]) -> bool {
 /// always.
 pub const MAX_FILE_BYTES: u64 = 1 << 30;
 
+/// A file as it was at one time. Another file is not equal to it, nor is the same one
+/// after somebody has changed it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Version {
+    id: (u64, u64),
+    size: i64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
 /// A file a process maps, opened as the very file mapped.
 #[derive(Debug)]
 pub struct MappedFile {
@@ -212,6 +223,28 @@ impl MappedFile {
     pub fn has_changed(&self) -> bool {
         fstat(&self.file)
             .is_ok_and(|st| (st.st_size as u64, (st.st_mtime, st.st_mtime_nsec)) != (self.size, self.modified))
+    }
+
+    /// The file as it is now.
+    pub fn version(&self) -> io::Result<Version> {
+        let st = fstat(&self.file)?;
+        let (modified, changed) = ((st.st_mtime, st.st_mtime_nsec), (st.st_ctime, st.st_ctime_nsec));
+        Ok(Version { id: self.id(), size: st.st_size, modified, changed })
+    }
+
+    /// Whether nobody has written to the file since `when`, as far as its file system
+    /// tells. It can have been deleted, and `renamed` if the caller knows that.
+    pub fn is_unchanged_since(&self, when: SystemTime, renamed: bool) -> bool {
+        let Ok(st) = fstat(&self.file) else { return false };
+        let is_before = |s: i64, ns: i64| {
+            let since_1970 = Duration::new(s.max(0) as u64, ns as u32);
+            SystemTime::UNIX_EPOCH.checked_add(since_1970).is_some_and(|t| t <= when)
+        };
+        // Who writes to a file can set its time back, as `cp -a` does, but not the time
+        // of the last change to what the file system knows of it. A new name or the
+        // loss of the last one is such a change too.
+        let other_change = renamed || st.st_nlink == 0;
+        is_before(st.st_mtime, st.st_mtime_nsec) && (other_change || is_before(st.st_ctime, st.st_ctime_nsec))
     }
 
     /// The file's device and inode, as `fstat` gives them.

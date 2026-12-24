@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use crate::names::FileNames;
 use crate::vma::Vma;
 
 /// A file the program maps: `[start, end)` holds `path` from `offset`.
@@ -88,6 +89,22 @@ pub trait SymbolFinder: Send + Sync {
     /// memlive's agent comes after every other file. Nobody looks for its
     /// functions, but some have names that a program's functions have too.
     fn find(&self, name: &str, files: &[MappedFile]) -> SymbolSearch;
+
+    /// The names of all functions and variables in `file`, which the program has mapped,
+    /// for what memlive says of the memory at an address. A name at a wrong place is
+    /// worse than none: they come only from the very file, if nobody has changed it
+    /// since the program mapped it. `seen_ns` is when memlive saw the program do that, or
+    /// found the file mapped, on the events' clock (0 if that is not known). None for a
+    /// file that is no program or library. The error says why memlive cannot tell.
+    fn names(&self, _file: &MappedFile, _seen_ns: u64) -> Result<Option<Arc<FileNames>>, String> {
+        Ok(None)
+    }
+
+    /// Whether somebody has written to the file of `names` since they were read: they are
+    /// those of another build then.
+    fn are_outdated(&self, _names: &Arc<FileNames>) -> bool {
+        false
+    }
 }
 
 /// A variable, where the program has it.

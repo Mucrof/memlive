@@ -9,7 +9,9 @@ use std::ops::ControlFlow;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
+use mlv_core::names::FileNames;
 use mlv_core::site::is_in_agent;
 use mlv_core::symbols::{FoundSymbol, MappedFile, SymbolFinder, SymbolSearch, bare_name, named};
 use mlv_proc::corefile::{CoreFile, OnDisk};
@@ -18,11 +20,13 @@ use mlv_proc::elffile::ElfHeaders;
 use mlv_proc::mapped;
 use mlv_proc::symtab::Symbol;
 
+use self::names::Begun;
 use crate::corestack::places_of_core;
 use crate::demangle::{demangle, without_version};
 use crate::readable::Readable;
 use crate::symbols::places;
 
+mod names;
 mod variables;
 
 /// At most this many matches are kept.
@@ -51,22 +55,38 @@ pub struct ElfSymbols {
     /// The core file whose program's files are searched: those found to be the
     /// very ones.
     core: Option<Arc<CoreFile>>,
+    /// Since when memlive knows what the program has mapped, if that is known.
+    begun: Option<Begun>,
+    /// The program can be on another computer.
+    elsewhere: bool,
 }
 
 impl ElfSymbols {
     pub fn new(pid: Option<u32>) -> ElfSymbols {
-        ElfSymbols { pid, core: None }
+        ElfSymbols { pid, core: None, begun: pid.map(Begun::now), elsewhere: false }
     }
 
     /// For the program of a core file.
     pub fn of_core(core: Arc<CoreFile>) -> ElfSymbols {
-        ElfSymbols { pid: None, core: Some(core) }
+        ElfSymbols { core: Some(core), ..ElfSymbols::new(None) }
     }
 
     /// For the live program `pid`, whose files may be in another mount
     /// namespace (a container).
     pub fn of_process(pid: u32) -> ElfSymbols {
         ElfSymbols::new(Some(pid))
+    }
+
+    /// For the program `pid` of a `memlive serve`, which can run on another computer.
+    pub fn of_served(pid: u32) -> ElfSymbols {
+        ElfSymbols { elsewhere: true, ..ElfSymbols::new(Some(pid)) }
+    }
+
+    /// For the program of a recording that was begun `unix_ms` milliseconds after 1970,
+    /// when the events' clock showed `clock_ns`.
+    pub fn of_recording(unix_ms: u64, clock_ns: u64) -> ElfSymbols {
+        let wall = SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(unix_ms));
+        ElfSymbols { begun: wall.map(|wall| Begun { wall, clock_ns, before: None }), ..ElfSymbols::new(None) }
     }
 
     /// Where the debug files of the program can be.
@@ -178,6 +198,14 @@ impl SymbolFinder for ElfSymbols {
         search.more = search.found.len().saturating_sub(MAX_FOUND);
         search.found.truncate(MAX_FOUND);
         search
+    }
+
+    fn names(&self, file: &MappedFile, seen_ns: u64) -> Result<Option<Arc<FileNames>>, String> {
+        self.names_of(file, seen_ns)
+    }
+
+    fn are_outdated(&self, names: &Arc<FileNames>) -> bool {
+        names::are_outdated(names)
     }
 }
 
@@ -426,8 +454,10 @@ mod tests {
         let everywhere = find(&files);
         files.truncate(1);
         let in_agent_alone = find(&files);
-        // The program has a longer name with this one in it.
-        files.extend(own_files());
+        // The program has a longer name with this one in it. The files that other
+        // tests map meanwhile can have this very name.
+        let these_tests = std::env::current_exe().unwrap();
+        files.extend(own_files().into_iter().filter(|f| Path::new(&f.path) == these_tests));
         let (part_of_a_name, exact) = find(&files);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(everywhere, (vec![program + work, below + work, above + work, agent + work], true));

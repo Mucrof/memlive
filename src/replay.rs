@@ -357,12 +357,17 @@ pub(super) fn replay(files: &[PathBuf]) -> Result<()> {
     for file in files {
         let reader = Reader::open(file)?;
         let damage = damage(file, &reader);
-        headers.push(reader.header().clone());
+        let header = reader.header().clone();
         let app = replaying(reader);
-        // `g` finds functions by name in the program's files, read where
-        // the recording says they were: only where they were recorded.
+        // `g` finds functions by name in the program's files, and the panel tells
+        // the name of what is under the cursor. They are read where the recording
+        // says they were: only where they were recorded.
         #[cfg(feature = "collect")]
-        let app = app.with_symbols(Arc::new(mlv_trace::inspect::ElfSymbols::new(None)));
+        let app = app.with_symbols(Arc::new(mlv_trace::inspect::ElfSymbols::of_recording(
+            header.created_unix_ms,
+            header.monotonic_at_creation_ns,
+        )));
+        headers.push(header);
         let mut app = app;
         if let Some(status) = damage {
             app.set_status(status);

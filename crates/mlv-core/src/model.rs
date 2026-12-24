@@ -761,8 +761,9 @@ impl Model {
         self.execs.last().is_some_and(|(exec, _)| ts < *exec)
     }
 
-    /// When the mapping starting at `start` was created (0 if unknown, for
-    /// mappings that existed before the first snapshot).
+    /// When the mapping starting at `start` was created, or when a snapshot of
+    /// /proc was taken that lists it: then it can be older. 0 if there is no
+    /// mapping that starts there.
     pub fn born_ns(&self, start: u64) -> u64 {
         self.born_at(start)
     }
