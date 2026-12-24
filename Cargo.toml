@@ -31,7 +31,7 @@ mlv-testkit = { path = "crates/mlv-testkit" }
 mlv-demo = { path = "crates/mlv-demo" }
 anyhow = "1"
 serde = { version = "1", features = ["derive", "rc"] }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "wrap_help"] }
 libc = "0.2"
 ratatui = "0.30"
 
