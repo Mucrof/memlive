@@ -1388,9 +1388,19 @@ const STATIC_ALLOCATORS: &[(&str, &[Probe])] = &[
 ];
 
 /// The tracepoint layouts this kernel uses, and the offsets in its
-/// structures (see [`btf::KernelOffsets`]).
-fn layout() -> Config {
-    let get = |cat: &str, name: &str, field: &str| tracefs::offset(cat, name, field).unwrap_or(u32::MAX);
+/// structures (see [`btf::KernelOffsets`]). A field that an event of this kernel does not
+/// have goes into `missing`: the kernel side takes it for 0.
+fn layout(missing: &mut Vec<String>) -> Config {
+    let mut get = |cat: &str, name: &str, field: &str| {
+        let format = tracefs::format(cat, name).unwrap_or_default();
+        tracefs::offset_in(&format, field).unwrap_or_else(|| {
+            // Attaching to an event that the kernel does not have says so.
+            if !format.is_empty() {
+                missing.push(format!("this kernel's event {cat}:{name} has no field {field}"));
+            }
+            u32::MAX
+        })
+    };
     let program = btf::KernelOffsets::kernel();
     Config {
         newtask_pid: get("task", "task_newtask", "pid"),
@@ -1398,7 +1408,8 @@ fn layout() -> Config {
         newtask_flags: get("task", "task_newtask", "clone_flags"),
         rename_pid: get("task", "task_rename", "pid"),
         rename_newcomm: get("task", "task_rename", "newcomm"),
-        exit_group_dead: get("sched", "sched_process_exit", "group_dead"),
+        // Many kernels do not say it: see `sched_process_exit` in the eBPF programs.
+        exit_group_dead: tracefs::offset("sched", "sched_process_exit", "group_dead").unwrap_or(u32::MAX),
         rss_curr: get("kmem", "rss_stat", "curr"),
         rss_member: get("kmem", "rss_stat", "member"),
         rss_size: get("kmem", "rss_stat", "size"),
@@ -1531,7 +1542,8 @@ impl Tracer {
         let files = if cfg.allocator_objects.is_empty() { allocator_files(pid) } else { cfg.allocator_objects.clone() };
         let program = cfg.program.clone().unwrap_or_else(|| program_path(pid));
         let headers = glibc_headers(&files, &program);
-        let mut layout = layout();
+        let mut missing = Vec::new();
+        let mut layout = layout(&mut missing);
         layout.sp_interval_ns = cfg.sp_interval.as_nanos() as u64;
         layout.min_alloc = cfg.min_alloc;
         layout.glibc_headers = (headers == Headers::All) as u32;
@@ -1540,7 +1552,6 @@ impl Tracer {
         exits::configure(&mut layout);
         Array::<_, Config>::try_from(ebpf.map_mut("CONFIG").context("CONFIG map")?)?.set(0, &layout, 0)?;
 
-        let mut missing = Vec::new();
         for &(prog, cat, tp, required) in ATTACH {
             let attached = (|| -> Result<()> {
                 let p: &mut TracePoint = ebpf.program_mut(prog).context("missing from the object")?.try_into()?;
