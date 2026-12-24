@@ -945,7 +945,8 @@ memlive records every malloc, free and realloc with its call stack and its threa
   how long that takes.
 - **If memlive does not trace the allocations**, it does not know the program's
   blocks. The Heap tab then only shows how much memory malloc has, and a search for
-  blocks says why it finds none. A heap walk (`W`) finds the blocks of that moment.
+  blocks says why it finds none. A heap walk (`W`) finds the blocks of that moment,
+  and so does a search for leaks (`R`).
 - **Sites.** The site of a block is the code that allocated it: the first function
   in its call stack that is not part of malloc. For each site, memlive shows how
   much memory it holds and how that changed over time, how long its blocks live,
@@ -1171,7 +1172,8 @@ keeps alive only it  blocks   held by
   memory, marks those whose memory keeps growing with ↗, and says how fast they grow.
 - **If memlive does not know every block**, it cannot follow the pointers in the others, so a
   variable can keep more than the list says. The list then tells you so. With glibc's
-  malloc, walk the heap first (`W`).
+  malloc, walk the heap first (`W`). If memlive does not trace the allocations at all, `R`
+  finds the blocks itself.
 - **Another allocator**, such as jemalloc, has records of its own that point to the blocks.
   memlive cannot tell them from the program's pointers. So "only it" can be too low, and a
   leak can stay hidden.
@@ -1233,6 +1235,10 @@ the program and searches its data, its stacks, its registers and its heap.
   much, because there may be more pointers in it.
 - **`R` looks for leaks in the same way as the report [at the end of a
   run](#leaks-at-the-end-of-a-run).** What that report can miss or get wrong, `R` can too.
+- **If memlive does not trace the allocations**, `R` walks the heap to find the blocks that the
+  program has at that moment. The program is not stopped longer for that. The map and the Heap
+  tab then show these blocks too. If memlive could not read a part of the heap, the list says
+  which part, and why.
 
 ### Child processes (`-f`)
 
