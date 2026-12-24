@@ -207,6 +207,7 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("0", "Fit the whole address space on the screen, with cells of at least 4 KiB."),
         key("Z", "Fit the mapping under the cursor to the screen, or the selection (v)."),
         key("= <size>", "Set the size of a cell: a power of two from 1 byte to 64G, for example 16, 4K or 2M."),
+        key("*  _", "Make the cells larger or smaller on the screen. Each stands for as much memory as before."),
         key("[  ]", "Go to the previous or next mapping."),
         key(
             "g <addr|name>",
@@ -252,8 +253,8 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         key("b", "Turn the outlines of mappings on or off. At 16 B per cell or less, blocks are outlined too."),
         key(
             "F",
-            "Turn flashes on or off. Cells that changed in the last second are brighter, and ▏▕ marks memory that was \
-             just freed.",
+            "Turn flashes on or off. Cells that changed in the last second are brighter, and ▏▕ (or an empty frame) \
+             marks memory that was just freed.",
         ),
         key("D", "Dense mode: four times as many cells, but with colors only."),
         key("u", "True scale: draw unmapped and reserved memory at its real size, instead of folding it into ┄ lines."),

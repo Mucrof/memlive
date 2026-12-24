@@ -265,6 +265,6 @@ styles, 256 colors:
 68|└ peak RSS 3M · heap 77.3K · ev/s 159 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
   24  50a4×1 7a69×6 4149×4 7a69×2 50a4×3 1026×5 7a69×5 50a4×3 fe34×5 7a69×3 50a4×213
   256 50a4×1 7a69×6 4149×4 7a69×2 50a4×3 1026×5 7a69×5 50a4×3 fe34×5 7a69×3 50a4×213
-69| hjkl move  + - zoom  0 fit all  Z fit mapping  [ ] mapping  g go to  v select  y copy  c color  o shade  f bars  b outlines  D dense  # hilbert  x hex  t timeline  space pause  q quit  ? help
-  24  7a69×192 d245×58
-  256 7a69×192 d245×58
+69| hjkl move  + - zoom  0 fit all  Z fit mapping  [ ] mapping  g go to  v select  * _ larger cells  y copy  c color  o shade  f bars  b outlines  D dense  # hilbert  x hex  t timeline  space pause  q quit  ? help
+  24  7a69×210 d245×40
+  256 7a69×210 d245×40

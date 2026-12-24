@@ -35,7 +35,7 @@ styles, 256 colors:
 02| 1 Map │ 2 Mappings │ 3 Sites │ 4 Threads │ 5 Events │ 6 Stats │ 7 Malloc │ 8 Help
   24  7a69×76 abf8×6 7a69×168
   256 7a69×76 abf8×6 7a69×168
-03|┌ help · lines 1–58 of 260 · j/k PgUp/PgDn scroll · ? Esc back ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+03|┌ help · lines 1–58 of 261 · j/k PgUp/PgDn scroll · ? Esc back ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
   24  50a4×250
   256 50a4×250
 04|│This session                                                                                                                                                                                                                                            │
@@ -161,57 +161,57 @@ styles, 256 colors:
 44|│  = <size>              Set the size of a cell: a power of two from 1 byte to 64G, for example 16, 4K or 2M.                                                                                                                                            │
   24  50a4×1 4149×24 d245×224 50a4×1
   256 50a4×1 4149×24 d245×224 50a4×1
-45|│  [  ]                  Go to the previous or next mapping.                                                                                                                                                                                             │
+45|│  *  _                  Make the cells larger or smaller on the screen. Each stands for as much memory as before.                                                                                                                                       │
   24  50a4×1 4149×24 d245×224 50a4×1
   256 50a4×1 4149×24 d245×224 50a4×1
-46|│  g <addr|name>         Go to a hex address, to a mapping, or to a function or variable of the program, for example                                                                                                                                     │
+46|│  [  ]                  Go to the previous or next mapping.                                                                                                                                                                                             │
   24  50a4×1 4149×24 d245×224 50a4×1
   256 50a4×1 4149×24 d245×224 50a4×1
-47|│                        main, malloc or Cache::grow. If several match, n and N go through them. memlive reads the                                                                                                                                       │
-  24  50a4×1 d245×248 50a4×1
-  256 50a4×1 d245×248 50a4×1
-48|│                        names from the program's files on disk.                                                                                                                                                                                         │
-  24  50a4×1 d245×248 50a4×1
-  256 50a4×1 d245×248 50a4×1
-49|│  c  C                  Color the map by something else; C goes the other way. You can choose between kind,                                                                                                                                             │
+47|│  g <addr|name>         Go to a hex address, to a mapping, or to a function or variable of the program, for example                                                                                                                                     │
   24  50a4×1 4149×24 d245×224 50a4×1
   256 50a4×1 4149×24 d245×224 50a4×1
-50|│                        permissions, mapped file, page state, recent writes, recent accesses, sharing, site, thread,                                                                                                                                    │
+48|│                        main, malloc or Cache::grow. If several match, n and N go through them. memlive reads the                                                                                                                                       │
   24  50a4×1 d245×248 50a4×1
   256 50a4×1 d245×248 50a4×1
-51|│                        arena, block age and block size.                                                                                                                                                                                                │
+49|│                        names from the program's files on disk.                                                                                                                                                                                         │
   24  50a4×1 d245×248 50a4×1
   256 50a4×1 d245×248 50a4×1
-52|│                        Site: the code that allocated each heap block. Memory outside the heap is colored by the code                                                                                                                                   │
+50|│  c  C                  Color the map by something else; C goes the other way. You can choose between kind,                                                                                                                                             │
   24  50a4×1 4149×24 d245×224 50a4×1
   256 50a4×1 4149×24 d245×224 50a4×1
-53|│                        that mapped it (with mmap, mremap, brk or shmat), if memlive saw that call. The inspector and                                                                                                                                   │
+51|│                        permissions, mapped file, page state, recent writes, recent accesses, sharing, site, thread,                                                                                                                                    │
   24  50a4×1 d245×248 50a4×1
   256 50a4×1 d245×248 50a4×1
-54|│                        the Mappings tab show this code as "made by", and the Events tab shows it behind ←.                                                                                                                                             │
+52|│                        arena, block age and block size.                                                                                                                                                                                                │
   24  50a4×1 d245×248 50a4×1
   256 50a4×1 d245×248 50a4×1
-55|│                        Block age and block size: a cell has the color of its largest block, from orange (new, or                                                                                                                                       │
+53|│                        Site: the code that allocated each heap block. Memory outside the heap is colored by the code                                                                                                                                   │
   24  50a4×1 4149×24 d245×224 50a4×1
   256 50a4×1 4149×24 d245×224 50a4×1
-56|│                        small) to blue (old, or large). The steps are 1 second, 10 seconds and 1 minute, and 64 B, 1                                                                                                                                    │
+54|│                        that mapped it (with mmap, mremap, brk or shmat), if memlive saw that call. The inspector and                                                                                                                                   │
   24  50a4×1 d245×248 50a4×1
   256 50a4×1 d245×248 50a4×1
-57|│                        KiB and 128 KiB.                                                                                                                                                                                                                │
+55|│                        the Mappings tab show this code as "made by", and the Events tab shows it behind ←.                                                                                                                                             │
   24  50a4×1 d245×248 50a4×1
   256 50a4×1 d245×248 50a4×1
-58|│                        Recent writes: memlive resets the program's soft-dirty bits every second to see which pages                                                                                                                                     │
+56|│                        Block age and block size: a cell has the color of its largest block, from orange (new, or                                                                                                                                       │
   24  50a4×1 4149×24 d245×224 50a4×1
   256 50a4×1 4149×24 d245×224 50a4×1
-59|│                        are written to. This costs the program one page fault for each page that it writes to in that                                                                                                                                   │
+57|│                        small) to blue (old, or large). The steps are 1 second, 10 seconds and 1 minute, and 64 B, 1                                                                                                                                    │
   24  50a4×1 d245×248 50a4×1
   256 50a4×1 d245×248 50a4×1
-60|│                        second, about 1% of a core for a busy C++ program.                                                                                                                                                                              │
+58|│                        KiB and 128 KiB.                                                                                                                                                                                                                │
   24  50a4×1 d245×248 50a4×1
   256 50a4×1 d245×248 50a4×1
-61|│                        Recent accesses (needs root): every second, memlive marks the pages in view as idle and then                                                                                                                                    │
+59|│                        Recent writes: memlive resets the program's soft-dirty bits every second to see which pages                                                                                                                                     │
   24  50a4×1 4149×24 d245×224 50a4×1
   256 50a4×1 4149×24 d245×224 50a4×1
+60|│                        are written to. This costs the program one page fault for each page that it writes to in that                                                                                                                                   │
+  24  50a4×1 d245×248 50a4×1
+  256 50a4×1 d245×248 50a4×1
+61|│                        second, about 1% of a core for a busy C++ program.                                                                                                                                                                              │
+  24  50a4×1 d245×248 50a4×1
+  256 50a4×1 d245×248 50a4×1
 62|└────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
   24  50a4×250
   256 50a4×250

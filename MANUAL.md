@@ -400,6 +400,21 @@ At some widths, such as 120 columns, the address of the kernel's `[vsyscall]`
 page is shortened to `…fffff600000`. Its 16 digits would otherwise cost half of
 the cells in every row.
 
+### Larger cells
+
+If the cells are too small for your eyes, press `*`: they become 2, 4 and then 8
+times as wide and high as normal. `_` makes them smaller again. Each cell goes on
+standing for as much memory as before, so fewer of them fit on the screen, and the
+cell under the cursor stays under it. At least 2 rows of 8 cells must fit. The
+largest cells need about 185 columns and 30 rows.
+
+To start with larger cells every time, set `MEMLIVE_CELL_SCALE` to `2`, `4` or
+`8` in your shell, for example with `export MEMLIVE_CELL_SCALE=2`. This also works
+with sudo.
+
+The text stays as large as the font of your terminal. Most terminals make the text
+and the cells larger together with Ctrl and `+`.
+
 ## Keys
 
 ### Moving and zooming
@@ -413,6 +428,7 @@ the cells in every row.
 | `z` | choose where the cursor goes when you zoom in: to the first data in the cell (a live block in the heap, a block of the site in solo mode, mapped memory elsewhere), to the first mapped byte, or nowhere. The header shows the last two. After you go to an address with `g`, zooming in always goes to that address |
 | `0`, `Z` | show the whole address space (with at least 4 KiB per cell), or fit the mapping under the cursor |
 | `=` | set the size of a cell: a power of two from 1 byte to 64G |
+| `*` `_` | make the cells larger or smaller on the screen, without changing how much memory each stands for: for eyes that need it (see [Larger cells](#larger-cells)) |
 | `[` `]` | go to the previous or next mapping |
 | `g` | go to a hex address, to a mapping, or to a function or variable of the program. If several functions or variables match, memlive goes to the best one first, and `n` and `N` go through them |
 
@@ -424,7 +440,7 @@ the cells in every row.
 | `o` | shades: the darker a cell, the less of it is in RAM |
 | `f` | bars: their height shows how much of the cell is mapped (in the heap: how much of it is in live blocks) |
 | `b` | outlines around mappings, and around blocks at 16 B per cell or less |
-| `F` | flashes: cells that changed in the last second are brighter, and `▏▕` marks memory that was just freed |
+| `F` | flashes: cells that changed in the last second are brighter, and `▏▕` (in larger cells: an empty frame) marks memory that was just freed |
 | `D` | dense mode: four times as many cells, but with colors only |
 | `u` | true scale: draw unmapped and reserved memory at its real size instead of folding it |
 | `#` | Hilbert layout: tiles of 8×8 cells, so that nearby addresses stay close together |
@@ -1609,6 +1625,7 @@ You can use these with `run`, `record` and `serve`:
 |---|---|
 | `MEMLIVE_GRAPHICS=off` | always show the minimap as dots, never as a picture |
 | `MEMLIVE_NO_MOUSE=1` | don't use the mouse (any value works) |
+| `MEMLIVE_CELL_SCALE=2` | start with cells 2 times as wide and high as normal, or with `4` or `8` as many times (see [Larger cells](#larger-cells)) |
 | `MEMLIVE_DEBUGINFOD=1` | always use `--debuginfod`, or give the servers instead of `1`. sudo removes environment variables, so use the option there |
 | `MEMLIVE_REORDER_MS` | how long memlive waits for events from other threads, to show all events in the right order (60 ms by default). On a very slow or emulated machine, events can arrive later than that, and memlive then shows frees of unknown blocks. `MEMLIVE_REORDER_MS=200` waits longer, so everything appears a bit later |
 | `COLORTERM=truecolor` (or `24bit`) | use 24-bit color; otherwise memlive uses 256 colors |

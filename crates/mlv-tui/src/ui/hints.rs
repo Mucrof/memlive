@@ -105,6 +105,7 @@ fn hints_of_a_program(app: &App, width: u16) -> Vec<Hint> {
                 (10, "[ ]", "mapping"),
                 (3, "g", "go to"),
                 (11, "v", "select"),
+                (12, "* _", "larger cells"),
                 (13, "y", "copy"),
                 (4, "c", "color"),
                 (13, "o", "shade"),
