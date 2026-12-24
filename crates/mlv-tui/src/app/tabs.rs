@@ -290,14 +290,15 @@ impl App {
     pub fn sorted_mappings(&self) -> Vec<&Vma> {
         let mut v: Vec<&Vma> = self.view().vmas().collect();
         let usage = |x: &Vma, f: fn(&mlv_core::VmaUsage) -> u64| self.view().usage(x).map(f).unwrap_or(0);
+        // Each mapping is looked up once, not for each comparison: there can be a great many.
         match self.mappings.sort {
             SortKey::Address => {}
             SortKey::Size => v.sort_by_key(|x| std::cmp::Reverse(x.len())),
-            SortKey::Rss => v.sort_by_key(|x| std::cmp::Reverse(usage(x, |u| u.rss))),
-            SortKey::Swap => v.sort_by_key(|x| std::cmp::Reverse(usage(x, |u| u.swap))),
+            SortKey::Rss => v.sort_by_cached_key(|x| std::cmp::Reverse(usage(x, |u| u.rss))),
+            SortKey::Swap => v.sort_by_cached_key(|x| std::cmp::Reverse(usage(x, |u| u.swap))),
             SortKey::InCore => {
                 let held = |x: &Vma| self.core.as_ref().and_then(|c| c.mapping(x.start)).map_or(0, |m| m.held);
-                v.sort_by_key(|x| std::cmp::Reverse(held(x)));
+                v.sort_by_cached_key(|x| std::cmp::Reverse(held(x)));
             }
         }
         v
