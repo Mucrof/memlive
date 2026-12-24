@@ -232,10 +232,8 @@ impl Rebuilds {
 /// Where nobody sees the program's calls of malloc, what is known of its blocks can be
 /// old: some are freed, and new ones lead to others. The scan walks the heap itself. It
 /// names the blocks that the program lost, and no other. All others hang on the list,
-/// and only on that.
-#[test]
-fn a_program_that_is_not_traced_is_judged_by_the_blocks_that_it_has() {
-    let Some(path) = programs::rebuilds() else { return };
+/// and only on that, but for `by_chance`: a number can look like a block's address.
+fn names_what_was_lost(path: &str, by_chance: u64) {
     let mut program = Rebuilds::start(path);
     let pid = program.child.id();
     let mut model = Model::default();
@@ -246,5 +244,20 @@ fn a_program_that_is_not_traced_is_judged_by_the_blocks_that_it_has() {
     let r = scanner.reachability(&KnownHeap::of(model.heap()), None).expect("leak scan");
     let leaked: BTreeSet<u64> = r.unreachable.iter().map(|b| b.0).collect();
     assert_eq!(leaked, program.lost);
-    assert_eq!(figures(&r.keepers, "list"), (program.kept, program.kept), "{:#?}", r.keepers.kept);
+    let (all, only) = figures(&r.keepers, "list");
+    assert!(all == program.kept && only.blocks + by_chance >= all.blocks, "{:#?}", r.keepers.kept);
+}
+
+#[test]
+fn a_program_that_is_not_traced_is_judged_by_the_blocks_that_it_has() {
+    let Some(path) = programs::rebuilds() else { return };
+    names_what_was_lost(path, 0);
+}
+
+/// In a program linked statically the heap starts with memory that is not malloc's. It
+/// lies at low addresses, which some of the sizes in the program's data look like.
+#[test]
+fn a_static_program_is_judged_by_the_blocks_that_it_has() {
+    let Some(path) = programs::rebuilds_static() else { return };
+    names_what_was_lost(path, 3);
 }

@@ -334,6 +334,11 @@ pub mod programs {
         crate::built!("MLV_REBUILDS")
     }
 
+    /// The same program linked statically, whose calls of malloc memlive cannot see.
+    pub fn rebuilds_static() -> Option<&'static str> {
+        crate::built!("MLV_REBUILDS_STATIC")
+    }
+
     /// `structures.c`: a program that keeps two lists and a tree, and says how
     /// many blocks each has, for the tests of what a block leads to.
     pub fn structures() -> Option<&'static str> {

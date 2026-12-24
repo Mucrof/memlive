@@ -259,6 +259,9 @@ pub struct KnownHeap {
     born: Vec<u64>,
     /// Where every block is known: `None` for everywhere.
     known: Option<Vec<(u64, u64)>>,
+    /// Where glibc's malloc has its memory, if a walk at the moment of the scan tells.
+    /// Without one, malloc's records do, as far as they can be found.
+    mallocs: Vec<(u64, u64)>,
     /// Memory known to be free. It says nothing where the blocks are glibc's,
     /// whose own records do.
     free: Vec<(u64, u64)>,
@@ -314,6 +317,7 @@ impl KnownHeap {
         KnownHeap {
             blocks: blocks.collect(),
             known: Some(walk.regions.clone()),
+            mallocs: walk.regions.clone(),
             complete: walk.complete(),
             ..KnownHeap::default()
         }
@@ -326,7 +330,7 @@ impl KnownHeap {
         born.extend(programs(heap).map(|(_, al)| al.born_ns));
         let known = (!heap.all_known()).then(|| heap.known_ranges().collect());
         let (complete, traced) = (heap.every_block_known(), heap.is_traced());
-        KnownHeap { blocks, born, known, free: Vec::new(), complete, traced }
+        KnownHeap { blocks, born, known, mallocs: Vec::new(), free: Vec::new(), complete, traced }
     }
 
     fn is_glibcs(&self, image: &MemoryImage) -> bool {
@@ -487,7 +491,8 @@ impl Outside {
     fn of(blocks: &Blocks, heap: &KnownHeap) -> Outside {
         let Blocks { image, glibcs, .. } = *blocks;
         let threads = Threads::of(image);
-        let arenas = if glibcs { roots::joined(roots::arenas(image)) } else { Vec::new() };
+        let mallocs = || [roots::arenas(image), heap.mallocs.clone()].concat();
+        let arenas = if glibcs { roots::joined(mallocs()) } else { Vec::new() };
         let mut not_its = threads.unused.clone();
         if !glibcs {
             not_its.extend_from_slice(&heap.free);
@@ -891,6 +896,24 @@ pub(crate) mod tests {
         let r = scan(&walk);
         assert_eq!(r.unreachable.iter().map(|b| b.0).collect::<Vec<_>>(), [lost, by_rest]);
         assert!(r.keepers.all_known);
+    }
+
+    /// In the brk heap of a program linked statically, the storage of its main thread
+    /// comes before the first chunk. Where malloc's memory begins, the walk knows.
+    #[test]
+    fn what_lies_before_mallocs_memory_counts() {
+        let mut p = Program::new(false);
+        p.top += 0x500;
+        let from = p.top;
+        let [kept, lost, freed] = [100; 3].map(|size| p.chunk(size));
+        p.write(BRK + 0x40, kept);
+        p.write(freed + 32, lost);
+        let states = [(kept, ChunkState::InUse), (lost, ChunkState::InUse), (freed, ChunkState::Binned)];
+        let chunk = |(block, state)| Chunk { addr: block - roots::CHUNK_HEADER, size: 0x70, state };
+        let walk = HeapWalk { regions: vec![(from, p.top)], chunks: states.map(chunk).into(), ..HeapWalk::default() };
+        let known = KnownHeap::walked(&walk);
+        let r = reach(&p.image(), Elsewhere::default(), &known, |_| DataNames::default());
+        assert_eq!((r.unreachable, r.blocks), (vec![(lost, lost + 0x68)], 2));
     }
 
     /// A scan that the user asks for goes by the same words. Those in a mapping
