@@ -874,7 +874,8 @@ pub(super) struct PollArgs {
     /// Recursive programs, interpreters and compilers often need more than 16.
     /// memlive marks a call stack that was cut off. Each caller costs about 12 ns
     /// per call, and some memory. With uprobes, the limit is always 16 (8 with
-    /// --alloc state).
+    /// --alloc state). In a Python program, the agent always records up to 64
+    /// Python functions.
     #[arg(long, value_name = "N", default_value_t = DEFAULT_FRAMES, value_parser = clap::value_parser!(u32).range(1..=MOST_FRAMES))]
     pub(super) frames: u32,
     /// How many times per second to read the list of mappings (1-100).
@@ -1001,10 +1002,10 @@ pub(super) struct ServeArgs {
 pub(super) struct SiteArgs {
     /// Don't count functions whose names start with PREFIX as allocation sites.
     ///
-    /// Use this if the program has its own wrapper around malloc, such as xmalloc,
-    /// g_malloc or PyMem_. Otherwise all blocks belong to the wrapper, and not to
-    /// the code that called it. Repeat the option for more prefixes. A recording
-    /// doesn't store this, so give it again for replay and export.
+    /// Use this if the program has its own wrapper around malloc, such as xmalloc
+    /// or g_malloc. Otherwise all blocks belong to the wrapper, and not to the code
+    /// that called it. Repeat the option for more prefixes. A recording doesn't
+    /// store this, so give it again for replay and export.
     #[arg(long = "site-skip", value_name = "PREFIX", value_parser = parse_site_prefix)]
     pub(super) site_skip: Vec<String>,
 }

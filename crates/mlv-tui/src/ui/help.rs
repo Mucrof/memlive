@@ -18,7 +18,7 @@ use crate::heapview::untraced_program;
 use crate::help::{Help, HelpLine, Kind, Nth, On, Piece, Where, also, channel, field, key, marks, section, text};
 use crate::spots::Spot;
 use crate::ui::fit::{flowed, wrapped};
-use crate::ui::{corefile, hit_style, session, table_block};
+use crate::ui::{corefile, hit_style, python, session, table_block};
 
 /// What the lines about the session's messages are called.
 pub(crate) const MESSAGES: &str = "messages";
@@ -118,6 +118,7 @@ fn session_lines(app: &App) -> Vec<Piece> {
             format!("the first caller that is not part of malloc or of {} (--site-skip)", names.join(", ")),
         ));
     }
+    collected.extend(python::facts(app.view()));
     lines.extend(session::lines(app, collected));
     lines
 }
@@ -324,7 +325,8 @@ fn pieces(app: &App) -> Vec<Piece> {
             "i  I",
             "Go to the next or previous block in the cell under the cursor. The inspector shows the call stack that \
              allocated it, with the innermost function first. \"cut at N\" means that there are more callers than \
-             these N. memlive keeps 16 by default, up to 64 with --frames, and fewer where it cannot find the next one.",
+             these N. memlive keeps 16 by default, up to 64 with --frames or in a Python program, and fewer where it \
+             cannot find the next one.",
         )
         .on(MAP)
         .words("allocation malloc who allocated backtrace trace"),

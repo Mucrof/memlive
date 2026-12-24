@@ -5,6 +5,7 @@ use mlv_core::Model;
 use mlv_core::python::is_free_threaded;
 use ratatui::text::Line;
 
+use crate::help::{Piece, field};
 use crate::ui::dim;
 
 /// The objects of a Python program that memlive does not see.
@@ -37,6 +38,31 @@ pub(super) fn missing_objects(model: &Model, width: u16) -> Option<Line<'static>
         ),
     };
     Some(Line::styled(if long.len() <= width as usize { long } else { short }, dim()))
+}
+
+/// What Help says of a session with a Python program.
+pub(super) fn facts(model: &Model) -> Vec<Piece> {
+    if !model.heap().is_of_python() {
+        return Vec::new();
+    }
+    let sites = "\"Python itself\" is memory that Python allocated while no Python function was running, most of it as it \
+                 started. If a site is a C function, it is part of a C extension of the program, or memlive could not \
+                 tell which Python function was running. For example, a library can allocate memory in a thread of its \
+                 own";
+    let mut facts = vec![field("Python", sites)];
+    facts.extend(missing(model).map(|missing| match missing {
+        Missing::Small => field(
+            "small objects",
+            "missing. Python keeps objects of up to 512 bytes in memory that it manages itself. To see them, start the \
+             program with --python-objects, which makes it slower",
+        ),
+        Missing::All => field(
+            "Python objects",
+            "missing. This Python runs threads at the same time (it is free-threaded), and it manages the memory of all \
+             its objects itself. memlive only sees what else it asks malloc for",
+        ),
+    }));
+    facts
 }
 
 #[cfg(test)]

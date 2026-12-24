@@ -1181,7 +1181,8 @@ keeps alive only it  blocks   held by
   where it allocated memory that it has not written to yet. The list then shows a little too much
   under "keeps alive" and a little too little under "only it".
 - **Python** keeps its small objects in memory of its own, outside malloc's heap. What only they
-  point to is all in one row, `other memory of the program`.
+  point to is all in one row, `other memory of the program`. With `--python-objects`, they are
+  blocks of the heap too.
 
 ### Where a block leads
 
@@ -1211,8 +1212,8 @@ along the heap. If they were not, it jumps around. A tree lights up level by lev
   stored at a multiple of 8 bytes. memlive does not see pointers that a program stores in
   another form, such as packed pointers, handles or indexes. What only they lead to stays gray.
 - **The ripples go from one malloc block to another.** Python keeps its small objects in memory of
-  its own, so the ripples do not go through them. If a program divides one large block among its
-  objects, the whole block counts as one.
+  its own, so the ripples only go through them if you start the program with `--python-objects`. If
+  a program divides one large block among its objects, the whole block counts as one.
 - **memlive only reads memory that is in RAM.** If some of it is swapped out, the inspector says
   how much. memlive also stops after 1,048,576 blocks and tells you so.
 - **memlive may not know every block of the heap**, for example right after it attached to a
@@ -1401,10 +1402,10 @@ call path in the Sites tab starts with "(cut)", and a pprof export ends with a f
 "[cut at 16 frames]". A stack whose next caller memlive did not find is marked in the same way,
 with fewer frames. For most C and Rust programs, this only loses callers that all stacks have
 in common, such as `main`. For interpreters and compilers, which use recursion, it can hide
-differences between stacks. In a Python program, about half of all paths go deeper than 16
-frames. Use `--frames N` to keep up to 64 frames with the agent. Each frame costs about 12 ns
-per call and more memory: with 32 frames, a compiler that has hundreds of thousands of
-different stacks needs about twice the memory. With uprobes, memlive always keeps 16 frames.
+differences between stacks. Use `--frames N` to keep up to 64 frames with the agent. Each frame
+costs about 12 ns per call and more memory: with 32 frames, a compiler that has hundreds of
+thousands of different stacks needs about twice the memory. With uprobes, memlive always keeps 16
+frames. In a [Python program](#python-programs), the agent always keeps up to 64 Python functions.
 
 ### Names of functions
 
@@ -1473,7 +1474,7 @@ depends on the allocator of the program:
 | Statically linked programs | only as root | With uprobes, because a static program cannot load the agent. |
 | A stripped program with a Rust allocator crate | no | Without its symbol table, memlive cannot find the functions to trace. It only recognizes the allocator by its messages, and says that it is not traced. |
 | A Rust allocator that never calls malloc or other C functions (for example a bump allocator) | no | There is nothing that memlive can hook into. |
-| Python | only large objects | Python keeps objects of up to 512 bytes in memory that it manages itself, and asks malloc for larger ones. If you set `PYTHONMALLOC=malloc`, it asks malloc for every object (see [Python programs](#python-programs)). |
+| Python | large objects, or all with `--python-objects` | Python keeps objects of up to 512 bytes in memory that it manages itself, and asks malloc for larger ones. With `--python-objects`, it asks malloc for every object. memlive shows the names of the Python functions (see [Python programs](#python-programs)). |
 | Go | no | Go manages its memory itself. memlive tells you that it doesn't trace the allocations. |
 | Java, JavaScript | no | The runtime keeps the objects in memory that it manages itself. You only see what the runtime asks malloc for. |
 
@@ -1488,21 +1489,70 @@ block, because memlive traces it from the first allocation.
 
 ### Python programs
 
-The allocation sites of a Python program are functions of the interpreter, such as
-`_PyEval_EvalFrameDefault`. Python 3.12 and later can also tell memlive the names of the Python
-functions. Start the program like this:
+With Python 3.13 or later, the allocation sites are the functions of your Python program, each with
+its file:
 
 ```
-PYTHONMALLOC=malloc PYTHONPERFSUPPORT=1 memlive run \
-    --site-skip Py --site-skip _Py --site-skip python3 -- python3 program.py
+ live   share   site
+ 3.8M   50%     note    crawler.py
+ 1.2M   16%     fetch   crawler.py
 ```
 
-`PYTHONMALLOC=malloc` has Python ask malloc for every object, and `PYTHONPERFSUPPORT=1` gives the
-names. The `--site-skip` options leave out the functions of the interpreter. The sites are then
-called `py::load_rows`, for example. Both settings slow the program down.
+This needs no option. It works if memlive starts the program (`run`, `record`, `serve`), also for
+its child processes (`-f`), and if you attach to a running program as root. You see the names
+everywhere: in the Sites tab, in the call stacks, in the colors by site, in recordings and exports,
+and in the report at the end.
 
-The names only appear without `sudo`. memlive reads them while the program runs. If the program
-ends within a second, some of its functions can show up as addresses, such as `0x72aa47c85b0a`.
+- **memlive only sees large objects at first.** Python keeps objects of up to 512 bytes in memory
+  that it manages itself: numbers, short strings, and most objects of your classes. It asks malloc
+  only for larger ones, such as long strings, and the tables of lists and dictionaries. The Sites
+  tab tells you about this. To see every object, start the program with `--python-objects`:
+
+  ```
+  memlive run --python-objects -- python3 program.py
+  ```
+
+  Python then asks malloc for every object. This makes the program slower: code that creates many
+  objects, for example to read JSON, takes 6 to 12 times as long. Arithmetic takes hardly longer.
+  The program also needs a little more memory. You cannot turn this on for a program that is already
+  running. `python3 -I` and `python3 -E` ignore it.
+- **A free-threaded Python** (`python3.14t`) manages the memory of all its objects itself, large
+  ones too. The Sites tab is then almost empty, and `--python-objects` changes nothing. To see the
+  objects, run your program with a normal Python.
+- **The site is a function of your program.** If your function `load_rows` calls `json.loads`, the
+  site is `load_rows`. Python's own library and installed packages (in `site-packages` or
+  `dist-packages`) count as libraries. If only functions of libraries were running, the site is the
+  innermost one.
+- **The call stack shows every function.** The inspector shows it for a block, and `l` shows the
+  callers of a site. C functions that Python called come first, and then the Python functions up to
+  `<module>`, which is the code of a file outside of any function. The functions with which Python
+  carries out an `import` are left out, as in Python's own tracebacks. The agent keeps up to 64
+  Python functions of each stack, no matter what you give with `--frames`.
+- **C extensions.** If your program has a C extension of its own, for example a `.so` file next to
+  the script, its functions can be sites too. The functions of installed extensions are not.
+- **`Python itself`** is the memory that Python allocated while no Python function was running, most
+  of it as it started. Press `l` to see the C functions.
+- **If a site is a C function of Python or of a library**, memlive could not tell which Python
+  function was running. For example, a library can allocate memory in a thread of its own.
+- **Two things only know C functions.** `record --level filtered --site` cannot pick a Python
+  function: record everything, and look for the function in the replay. In a `jsonl` export,
+  `frames` has a number of memlive's own for each Python function, and its name is in the
+  `StackNames` line with the same `id`.
+
+With older versions of Python, the sites are functions of the interpreter, such as
+`_PyEval_EvalFrameDefault`, because these versions don't tell other programs where they keep the
+call stack. The same is true for programs that contain Python in their own file, such as Blender,
+and if memlive traces the allocations with uprobes instead of the agent. Python 3.12 can give
+memlive the names in another way, which is slower:
+
+```
+PYTHONPERFSUPPORT=1 memlive run --site-skip Py --site-skip _Py \
+    --site-skip python3 --site-skip libpython3 -- python3 program.py
+```
+
+The sites are then called `py::load_rows:/srv/app/rows.py`, for example. This only works without
+`sudo`. If the program ends within a second, some functions can show up as addresses, such as
+`0x72aa47c85b0a`.
 
 ## Recording, replay and export
 
@@ -1919,9 +1969,9 @@ tells you where it belongs.
 The site of a block is the first function in its call stack that is your program's own. memlive skips
 malloc, `operator new`, and the functions of the C library and of the C++ and Rust standard libraries,
 because they allocate memory for the code that called them. If your program allocates through its own
-function (such as `xmalloc`, `g_malloc` or `PyMem_Malloc`), every block seems to come from that
-function. With `--site-skip PREFIX`, memlive also skips functions whose name starts with PREFIX, so
-the callers of your function become the sites:
+function (such as `xmalloc` or `g_malloc`), every block seems to come from that function. With
+`--site-skip PREFIX`, memlive also skips functions whose name starts with PREFIX, so the callers of
+your function become the sites:
 
 ```
 memlive run --site-skip xmalloc --site-skip xstrdup -- ./prog
@@ -1954,6 +2004,7 @@ You can use these with `run`, `record` and `serve`:
 | `--on-full drop` | if the agent has data that memlive has not read yet, drop it instead of making the program wait. memlive then counts the lost calls, and the heap view can be wrong. By default, the program waits and nothing is lost |
 | `--unwind fp` | only use frame pointers for call stacks. See [Call stacks](#call-stacks) |
 | `--no-free-stacks` | don't record the call stack of frees. This makes the agent about a tenth faster, but a double free then shows only one call stack |
+| `--python-objects` | show the small objects of a Python program too. This makes the program slower. See [Python programs](#python-programs) |
 | `--as-root` | with sudo, run the program as root too. By default, it runs as you (see [With or without root](#with-or-without-root)) |
 | `--program-output FILE` (`run`, `record`) | write what the program prints to this file. memlive adds to the end of an existing file. You can also use a terminal, `/dev/null` or a named pipe. Without this option, `run` throws the program's output away, and `record` doesn't touch it. `run` doesn't have `-o` (`record` does), and memlive tells you which option you need instead |
 
