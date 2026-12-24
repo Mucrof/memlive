@@ -32,6 +32,7 @@ pub mod pointers;
 pub mod poller;
 pub mod residency;
 pub mod rest;
+mod ripples;
 pub mod search;
 pub mod segments;
 pub mod sequencer;

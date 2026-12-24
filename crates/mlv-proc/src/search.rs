@@ -83,7 +83,12 @@ impl ProcessContents {
         self
     }
 
-    fn ended(&self) -> Result<(), String> {
+    pub(crate) fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// An error once the program has ended.
+    pub(crate) fn ended(&self) -> Result<(), String> {
         match self.pin.as_deref().is_some_and(Pin::ended) {
             true => Err("the program has ended".into()),
             false => Ok(()),
@@ -104,8 +109,7 @@ impl ContentSearcher for ProcessContents {
             Ok(MapsRead::Gone) => return Err("the process has exited".into()),
             Err(e) => return Err(format!("{e:#}")),
         };
-        let pages = PageScanner::open(self.pid).map_err(|e| format!("{e:#}"))?;
-        let mut live = Live { memory: ProcessMemory::new(self.pid), pages, runs: Vec::new() };
+        let mut live = Live::of(self.pid)?;
         let found = step(&mut live, searched(&maps), what, from, limit, || Instant::now() >= until);
         // What was read by the pid is the program's if it has not ended.
         self.ended()?;
@@ -113,11 +117,19 @@ impl ContentSearcher for ProcessContents {
     }
 }
 
-struct Live {
+/// A running program's memory: only what it has in RAM is there to read.
+pub(crate) struct Live {
     memory: ProcessMemory,
     pages: PageScanner,
     /// The pages of the part looked at last.
     runs: Vec<PageRun>,
+}
+
+impl Live {
+    pub(crate) fn of(pid: u32) -> Result<Live, String> {
+        let pages = PageScanner::open(pid).map_err(|e| format!("{e:#}"))?;
+        Ok(Live { memory: ProcessMemory::new(pid), pages, runs: Vec::new() })
+    }
 }
 
 impl Memory for Live {
@@ -168,6 +180,10 @@ impl CoreContents {
     pub(crate) fn new(memory: CoreMemory, maps: &[Vma]) -> CoreContents {
         CoreContents { memory, maps: searched(maps).collect() }
     }
+
+    pub(crate) fn memory(&self) -> &CoreMemory {
+        &self.memory
+    }
 }
 
 impl ContentSearcher for CoreContents {
@@ -179,7 +195,8 @@ impl ContentSearcher for CoreContents {
     }
 }
 
-struct Held<'a>(&'a CoreMemory);
+/// What a core file holds of a program's memory.
+pub(crate) struct Held<'a>(pub(crate) &'a CoreMemory);
 
 impl Memory for Held<'_> {
     /// From the next data in the file on: a damaged file can claim far more
