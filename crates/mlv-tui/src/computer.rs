@@ -177,10 +177,15 @@ impl Subject for Programs<'_> {
         programs
     }
 
-    fn notes(&self, _view: &RamView, _picture: &Picture) -> Vec<String> {
-        Vec::new()
+    fn notes(&self, view: &RamView, picture: &Picture) -> Vec<String> {
+        let (first, end) = view.cursor();
+        let unseen = picture.tally(first, end).sum(|what| what == Use::Unseen) > 0;
+        Vec::from_iter(unseen.then(|| format!("{IN_A_CONTAINER}.")))
     }
 }
+
+/// Why the program that has some memory can stay unknown.
+const IN_A_CONTAINER: &str = "memlive only sees the programs of this container, or of WSL 2";
 
 /// Which of these processes has the most of its memory in the frames from the first
 /// to before the second number.
@@ -270,10 +275,13 @@ impl Ram<'_> {
         let (first, end) = self.view.cursor();
         let Some(program) = self.see(|programs, picture| programs.most_of(picture, (first, end)).cloned()).flatten()
         else {
-            let taken = |picture: &Picture| picture.tally(first, end).sum(|what| what == Use::Unattributed) > 0;
-            let said = match self.board.see(taken) {
-                Some(true) => "memlive does not know yet which program has the memory in this cell",
-                _ => "no program has memory of its own in this cell",
+            let has = |what| self.board.see(|picture| picture.tally(first, end).sum(|of| of == what) > 0) == Some(true);
+            let said = if has(Use::Unseen) {
+                "memlive cannot see which program has the memory in this cell"
+            } else if has(Use::Unattributed) {
+                "memlive does not know yet which program has the memory in this cell"
+            } else {
+                "no program has memory of its own in this cell"
             };
             self.status = Some(said.into());
             return ControlFlow::Continue(());
@@ -324,7 +332,8 @@ fn landing(view: &RamView, board: &Board, colors: &Colors) -> u64 {
 /// Shows the RAM of the computer, which a reader draws on `board`, on a terminal of
 /// its own: the pid of the process that the user wants to watch, or `None` if the user
 /// left. `most_of` says which of some processes has the most memory in some frames.
-pub fn show(board: &Board, most_of: MostOf) -> Result<Option<u32>> {
+/// `sees_all` is false in a container.
+pub fn show(board: &Board, most_of: MostOf, sees_all: bool) -> Result<Option<u32>> {
     let mut screen = Screen::take()?;
     screen.take_mouse();
     let mut ram = Ram {
@@ -334,7 +343,7 @@ pub fn show(board: &Board, most_of: MostOf) -> Result<Option<u32>> {
         colors: Colors::default(),
         truecolor: detect_truecolor(),
         presses: Presses::default(),
-        status: None,
+        status: (!sees_all).then(|| IN_A_CONTAINER.into()),
     };
     match SquareSize::at_start() {
         Ok(size) => ram.view.wanted = size,
@@ -519,6 +528,26 @@ mod tests {
         ram.view.go_to(31 * BLOCK as u64);
         assert_eq!(ram.key(KeyEvent::from(KeyCode::Enter)), ControlFlow::Continue(()));
         assert_eq!(ram.status.as_deref(), Some("memlive does not know yet which program has the memory in this cell"));
+    }
+
+    /// In a container, some memory is of programs that memlive does not see. It says so at the
+    /// start, and where that memory is.
+    #[test]
+    fn in_a_container_some_programs_stay_unknown() {
+        let mut picture = picture(&[program(0, "a", &[10])], &[(0, 2048)]);
+        picture.read(31, &[Use::Unseen; BLOCK], Instant::now());
+        let board = Board::default();
+        board.show(Wanted { shown: (0, 1), memory: Arc::default() });
+        board.begin(picture);
+        let most_of = |_: &[u32], _, _| None;
+        let mut ram = ram(&board, &most_of);
+        let shown = screen(&mut ram, 100, 30);
+        assert!(shown.contains("programs, not known which 2M") && !shown.contains("of this container"), "{shown}");
+        ram.view.go_to(31 * BLOCK as u64);
+        let shown = screen(&mut ram, 100, 30);
+        assert!(shown.contains("memlive only sees") && shown.contains("of this container"), "{shown}");
+        assert_eq!(ram.key(KeyEvent::from(KeyCode::Enter)), ControlFlow::Continue(()));
+        assert_eq!(ram.status.as_deref(), Some("memlive cannot see which program has the memory in this cell"));
     }
 
     /// Enter gives the process that has the most of the square, and says so where there is

@@ -51,6 +51,9 @@ pub enum Use {
     /// The same, where the reader tells the programs apart: taken since it last looked
     /// at their pages, so it does not know yet by which of them.
     Unattributed,
+    /// The same where the reader does not see all programs, as in a container: it can be
+    /// memory of the others too.
+    Unseen,
     /// Mapped by more than one program, where the reader looked at them all.
     Several,
     /// The kernel's own objects and page tables, and what it set aside for
@@ -86,7 +89,7 @@ pub const OTHER_OWNER: u8 = OWNERS as u8 - 1;
 
 impl Use {
     /// All but the owners, by their bytes.
-    const ALL: [Use; 13] = [
+    const ALL: [Use; 14] = [
         Use::NotRead,
         Use::NoRam,
         Use::Free,
@@ -100,6 +103,7 @@ impl Use {
         Use::Other,
         Use::Unattributed,
         Use::Several,
+        Use::Unseen,
     ];
 
     fn code(self) -> u8 {
@@ -117,6 +121,7 @@ impl Use {
             Use::Other => 10,
             Use::Unattributed => 11,
             Use::Several => 12,
+            Use::Unseen => 13,
             Use::Owned(n) => OWNED + n.min(OWNERS as u8 - 1),
         }
     }

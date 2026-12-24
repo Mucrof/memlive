@@ -28,7 +28,8 @@ pub(super) fn process() -> Result<Option<u32>> {
     target::check_page_size()?;
     let board = Arc::new(Board::default());
     let _reader = ComputerReader::spawn(Whose::All, board.clone());
-    let picked = mlv_tui::computer::show(&board, &|processes, first, end| most_of(processes, first, end, LOOK))?;
+    let most_of = |processes: &[u32], first, end| most_of(processes, first, end, LOOK);
+    let picked = mlv_tui::computer::show(&board, &most_of, !target::in_a_container())?;
     if let Some(info) = picked.map(target::inspect).transpose()? {
         say!("watching process {} ({})", info.pid, printable(&info.name));
     }

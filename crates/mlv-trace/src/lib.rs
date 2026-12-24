@@ -151,22 +151,14 @@ pub fn built_in() -> bool {
 pub fn unusable() -> Option<&'static str> {
     if !built_in() {
         Some("this memlive was built without eBPF")
-    } else if in_a_container() {
-        Some("memlive runs in a container, and eBPF only knows the process IDs outside of it")
+    } else if mlv_proc::target::in_a_container() {
+        // The eBPF programs are told the program's number as memlive knows it, and compare
+        // it with the numbers of the first namespace: they would find nothing, or take the
+        // events of another process for the program's.
+        Some("memlive runs in a container or in WSL 2, and eBPF only knows the process IDs outside of it")
     } else {
         None
     }
-}
-
-/// Whether memlive runs in another PID namespace than the machine's first one.
-/// The eBPF programs are told the program's number as memlive knows it, and
-/// compare it with the numbers of the first namespace: they would find nothing,
-/// or take the events of another process for the program's.
-fn in_a_container() -> bool {
-    use std::os::unix::fs::MetadataExt;
-    /// The inode that the kernel gives the first PID namespace.
-    const FIRST: u64 = 0xEFFF_FFFC;
-    std::fs::metadata("/proc/self/ns/pid").is_ok_and(|namespace| namespace.ino() != FIRST)
 }
 
 /// Why root's uprobes would not trace the allocations of process `pid`, if so.

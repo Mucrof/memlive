@@ -42,7 +42,7 @@ use crate::clock::thread_time;
 use crate::idle::{KPAGEFLAGS, KPF_COMPOUND_TAIL, KPF_LRU};
 use crate::pagemap::{PM_EXCLUSIVE, PM_PFN, PM_PRESENT, PageScanner, end_of_scans, read_words};
 use crate::programs::{Numbers, processes};
-use crate::target::{MapsRead, Pin, has_memory, read_maps};
+use crate::target::{MapsRead, Pin, has_memory, in_a_container, read_maps};
 
 /// How much of one processor the thread takes.
 #[derive(Clone, Copy)]
@@ -205,6 +205,8 @@ trait Source {
     /// Begins a look. Gives the programs whose pages it finds, by their numbers, if
     /// they are all of the computer's.
     fn begin(&mut self) -> Vec<Program>;
+    /// Whether it finds all programs of the computer.
+    fn sees_all(&self) -> bool;
     /// Turns to the memory that the next process has now, `watched` if it is the
     /// watched program, and gives the parts of it to look through. `None` if there
     /// is no other process.
@@ -308,6 +310,10 @@ impl Source for Files<'_> {
         };
         self.next = vec![(*pid, 0)];
         Vec::new()
+    }
+
+    fn sees_all(&self) -> bool {
+        !in_a_container()
     }
 
     fn next(&mut self, watched: &Arc<[Memory]>) -> Result<Option<Arc<[Memory]>>, String> {
@@ -577,7 +583,8 @@ impl<S: Source> Reader<S> {
         uses_of(&self.words[..count], &mut uses[..count]);
         if self.tells_programs {
             // Only a look at the programs' pages can say whose they are.
-            uses.iter_mut().filter(|what| **what == Use::Programs).for_each(|what| *what = Use::Unattributed);
+            let unknown = if self.source.sees_all() { Use::Unattributed } else { Use::Unseen };
+            uses.iter_mut().filter(|what| **what == Use::Programs).for_each(|what| *what = unknown);
         }
         uses
     }
@@ -863,6 +870,8 @@ fee00000-fee00fff : Local APIC
         /// the look has turned to.
         programs: Vec<(Program, BTreeMap<u64, u64>)>,
         turned: usize,
+        /// There are programs that the look does not find.
+        in_a_container: bool,
         /// The first frame of each stretch that was read, and how many it has.
         read: Vec<(u64, usize)>,
     }
@@ -894,6 +903,10 @@ fee00000-fee00fff : Local APIC
             }
             let next = computer.programs.get(computer.turned - 1);
             Ok(next.map(|(program, _)| Arc::from([Memory { start: 0, end: USER_END, owner: program.owner }])))
+        }
+
+        fn sees_all(&self) -> bool {
+            !self.0.lock().unwrap().in_a_container
         }
 
         fn ended(&self) -> bool {
@@ -932,7 +945,8 @@ fee00000-fee00fff : Local APIC
         let wanted = Wanted { shown: (0, 32_768), memory };
         board.show(wanted.clone());
         board.begin(Picture::new(Ram::new(&[(0, 32 * MIB), (64 * MIB, 96 * MIB)])));
-        let computer = Computer { flags, pages: Some(pages), programs: Vec::new(), turned: 0, read: Vec::new() };
+        let (programs, turned, in_a_container, read) = (Vec::new(), 0, false, Vec::new());
+        let computer = Computer { flags, pages: Some(pages), programs, turned, in_a_container, read };
         (Shared(Arc::new(Mutex::new(computer))), board, wanted)
     }
 
@@ -1032,6 +1046,11 @@ fee00000-fee00fff : Local APIC
         }
         let drawn = go_round(&mut reader, &wanted, &board);
         assert_eq!(drawn, [(Use::Free, free + 100), rest, (Use::Owned(0), 400)]);
+
+        // In a container, the rest can be of programs that no look finds.
+        computer.0.lock().unwrap().in_a_container = true;
+        let drawn = go_round(&mut reader, &wanted, &board);
+        assert_eq!(drawn, [(Use::Free, free + 100), (Use::Unseen, 100), (Use::Owned(0), 400)]);
     }
 
     /// A look goes through the programs one after the other, and does not show a library

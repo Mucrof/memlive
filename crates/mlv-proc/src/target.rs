@@ -394,6 +394,16 @@ pub fn read_children(pid: u32, threads: impl IntoIterator<Item = u32>) -> Vec<(u
     children.into_iter().map(|c| (c, read_name(c))).collect()
 }
 
+/// Whether memlive runs in another PID namespace than the machine's first one, as in a
+/// container and in WSL 2. It then sees only the processes there, under other numbers
+/// than the kernel's.
+pub fn in_a_container() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    /// The inode that the kernel gives the first PID namespace.
+    const FIRST: u64 = 0xEFFF_FFFC;
+    fs::metadata("/proc/self/ns/pid").is_ok_and(|namespace| namespace.ino() != FIRST)
+}
+
 /// The processor time process `pid` has used, all its threads together,
 /// those that have exited included, in nanoseconds; `None` if it has gone.
 /// The kernel counts it to the nanosecond as each thread runs, so that it
