@@ -43,8 +43,11 @@ pub(super) fn summary(info: &target::TargetInfo, launched: bool) -> TargetSummar
 }
 
 /// `app`, which offers to color the map by recent writes and by recent accesses only
-/// as far as this machine's kernel tells memlive of them.
-pub(crate) fn with_heat_of_this_kernel(app: App) -> App {
+/// as far as this machine's kernel tells memlive of them, and says in Help what else it
+/// does not tell.
+pub(crate) fn with_heat_of_this_kernel(mut app: App) -> App {
+    // SAFETY: geteuid has no preconditions.
+    app.untold_skips = unsafe { libc::geteuid() } == 0 && !mlv_trace::skips::are_counted();
     app.with_heat(mlv_proc::pagemap::soft_dirty_supported(), mlv_proc::idle::supported())
 }
 

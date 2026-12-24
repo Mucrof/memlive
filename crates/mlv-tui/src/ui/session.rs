@@ -90,7 +90,12 @@ fn what_is_wrong(app: &App) -> Vec<Piece> {
 
     let none = || vec![("none".to_string(), None)];
     let messages = if messages.is_empty() { none() } else { messages };
-    let losses = if losses.is_empty() { none() } else { losses };
+    let mut losses = if losses.is_empty() { none() } else { losses };
+    if app.untold_skips && app.view().is_traced() {
+        let text = "This kernel does not say when it skips one of memlive's eBPF programs. Changes to mappings and \
+                    threads can then be missing without a message here";
+        losses.push((text.into(), None));
+    }
     let mut lines = Vec::new();
     for (name, words, all) in [(MESSAGES, WARNINGS, messages), ("affected", "", affected), ("losses", "", losses)] {
         for (i, (what, color)) in all.into_iter().enumerate() {

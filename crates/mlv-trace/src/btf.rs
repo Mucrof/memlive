@@ -281,6 +281,9 @@ pub struct KernelOffsets {
     pub return_stack: u32,
     pub return_address: u32,
     pub return_next: u32,
+    /// `kprobe_multi.missed` in `struct bpf_link_info`, which the eBPF programs do not
+    /// read: it says what the kernel counts (see [`crate::skips::are_counted`]).
+    pub link_missed: u32,
 }
 
 impl KernelOffsets {
@@ -298,11 +301,12 @@ impl KernelOffsets {
         return_stack: u32::MAX,
         return_address: u32::MAX,
         return_next: u32::MAX,
+        link_missed: u32::MAX,
     };
 
     /// The offsets `btf` gives.
     pub fn of(btf: &Btf) -> KernelOffsets {
-        let [task, mm, file, inode, vma, utask, ret] = btf.named_structs([
+        let [task, mm, file, inode, vma, utask, ret, link] = btf.named_structs([
             "task_struct",
             "mm_struct",
             "file",
@@ -310,6 +314,7 @@ impl KernelOffsets {
             "vm_area_struct",
             "uprobe_task",
             "return_instance",
+            "bpf_link_info",
         ]);
         let get = |id: Option<u32>, path: &[&str]| id.and_then(|id| btf.field(id, path)).unwrap_or(u32::MAX);
         KernelOffsets {
@@ -325,6 +330,7 @@ impl KernelOffsets {
             return_stack: get(ret, &["stack"]),
             return_address: get(ret, &["orig_ret_vaddr"]),
             return_next: get(ret, &["next"]),
+            link_missed: get(link, &["kprobe_multi", "missed"]),
         }
     }
 

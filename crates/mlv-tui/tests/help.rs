@@ -7,12 +7,12 @@ use std::collections::BTreeSet;
 use std::sync::mpsc::channel;
 use std::time::Instant;
 
-use mlv_core::{Collector, Event, Message};
+use mlv_core::{Collector, Event, Message, Source};
 use mlv_tui::app::Tab;
 use mlv_tui::{App, Processes, TargetSummary};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 
-use common::{S, Screen, Session, click, codes, draw, events, hints, press_at};
+use common::{ARENA, S, Screen, Session, click, codes, draw, events, hints, map, press_at};
 
 /// Each view with keys of its own: the title of its part of the help, and what to
 /// press to get there, to one row and to another, so that every key that moves
@@ -525,6 +525,22 @@ fn the_badge_leads_to_the_messages() {
         assert!(lines(&draw(&mut s.app, 80, height))[0].selected);
         s.press("⎋");
         assert!(!s.screen().contains('⚠'));
+    }
+}
+
+/// An old kernel does not say what it skipped of memlive's eBPF programs. The losses
+/// then say that they may not be all, if there are such programs.
+#[test]
+fn losses_that_the_kernel_does_not_tell_are_named_as_possible() {
+    let said = "This kernel does not say when it skips one of memlive's eBPF programs.";
+    let told = |s: &mut Session| whole(s).contains(said);
+    for untold in [false, true] {
+        let mut s = at("1?⇱");
+        s.app.untold_skips = untold;
+        assert!(!told(&mut s), "no such program runs");
+        let change = map(13 * S, ARENA, 0x1_0000, "rw-p", "");
+        s.happens(vec![Event { src: Source::Ebpf, ..change }]);
+        assert_eq!(told(&mut s), untold);
     }
 }
 

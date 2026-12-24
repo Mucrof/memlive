@@ -532,6 +532,8 @@ pub struct App {
     /// The session is shown through `memlive serve`, whose process runs the
     /// collectors: memlive's footprint shown here is the viewer's.
     pub served: bool,
+    /// This kernel does not say when it skips one of memlive's eBPF programs.
+    pub untold_skips: bool,
     pub mappings: MappingsTab,
     pub threads: ThreadsTab,
     pub sites: SitesTab,
@@ -687,6 +689,7 @@ impl App {
             kept_body: Default::default(),
             footprint: Default::default(),
             served: false,
+            untold_skips: false,
             mappings: MappingsTab { selected: 0, chosen: Chosen::default(), sort: SortKey::Address },
             threads: ThreadsTab {
                 selected: 0,

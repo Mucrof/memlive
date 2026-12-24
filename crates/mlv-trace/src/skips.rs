@@ -8,8 +8,8 @@
 //! run it skips in the program's statistics, which
 //! `/proc/<pid>/fdinfo/<fd>` shows as `recursion_misses`. The line exists
 //! from Linux 5.12, but tracepoint and kprobe programs count their skips
-//! there only from 6.7: before, nothing tells them. Uprobes are not skipped
-//! so, and the heap's calls are never lost this way.
+//! there only from 6.7: before, nothing tells them ([`are_counted`]), which Help
+//! says. Uprobes are not skipped so, and the heap's calls are never lost this way.
 //!
 //! # What a skipped run loses
 //!
@@ -43,6 +43,8 @@ use std::time::Duration;
 use aya::Ebpf;
 use aya::programs::Program;
 
+use crate::btf::KernelOffsets;
+
 /// How often the counts are read, and once more as the reader ends.
 pub(crate) const EVERY: Duration = Duration::from_secs(5);
 
@@ -64,6 +66,13 @@ pub const SKIPPED_STATE: &str = "the kernel sometimes did not run memlive's eBPF
                                  program was running or a system call was using an eBPF map on the same processor \
                                  (with --alloc state, memlive itself does that every second). Changes to mappings \
                                  and threads can be missing until the next comparison with /proc";
+
+/// Whether the kernel counts the runs that it skips of tracepoint and kprobe programs. The
+/// change that made it do so also put such a count into what it says of a probe. Some
+/// distributions have both in older kernels, so the version alone does not tell.
+pub fn are_counted() -> bool {
+    KernelOffsets::kernel().link_missed != u32::MAX
+}
 
 /// The runs the kernel skipped of the programs whose runs report changes.
 pub(crate) struct Skips {
