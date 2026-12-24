@@ -101,12 +101,13 @@ impl Player {
         let chunks = reader.chunks();
         let playhead = chunks.first().map_or(0, |c| c.t_first);
         let (events, keyframes) = (places(&chunks, ChunkKind::Events), places(&chunks, ChunkKind::Keyframe));
+        let model = kept_in(&reader, Model::default());
         Player {
             reader,
             chunks,
             events,
             keyframes,
-            model: Model::default(),
+            model,
             cached: None,
             stepping: None,
             playhead,
@@ -142,18 +143,19 @@ impl Player {
         self.model.name_stacks_from(later);
     }
 
-    /// `model`, one that a replay starts from, with the names of the end.
-    fn with_names(&self, mut model: Model) -> Model {
+    /// `model`, one that a replay starts from, with the names of the end, and with what
+    /// the recording's header says of its blocks.
+    fn completed(&self, mut model: Model) -> Model {
         if let Some(names) = &self.names {
             model.name_stacks_from(names);
         }
-        model
+        kept_in(&self.reader, model)
     }
 
     /// The model of keyframe `k`.
     fn read_keyframe(&mut self, k: &ChunkMeta) -> Result<Model> {
         let model = self.reader.read_keyframe(k)?;
-        Ok(self.with_names(model))
+        Ok(self.completed(model))
     }
 
     pub fn reader(&self) -> &Reader {
@@ -326,7 +328,7 @@ impl Player {
                     self.base = Some(k.offset);
                 }
                 None => {
-                    self.model = self.with_names(Model::default());
+                    self.model = self.completed(Model::default());
                     self.playhead = self.time_range().map_or(0, |(t, _)| t);
                     self.base = None;
                 }
@@ -710,6 +712,15 @@ impl Player {
         }
         Ok(())
     }
+}
+
+/// `model`, told which blocks the recording keeps, unless it keeps all: only the
+/// header says it.
+fn kept_in(reader: &Reader, mut model: Model) -> Model {
+    if let Some(kept) = &reader.header().filter {
+        model.keep_only(kept.as_str().into());
+    }
+    model
 }
 
 /// Where the chunks of `kind` are among `chunks`.

@@ -51,7 +51,10 @@ fn session_lines(app: &App) -> Vec<Line<'static>> {
             (_, Some((at, name))) => {
                 format!("not traced since the program executed {name} at {} (see the messages above)", rel(*at))
             }
-            (Some(since), None) => format!("traced since {}", rel(since)),
+            (Some(since), None) => match heap.omitted() {
+                Some(left_out) => format!("traced since {}, but not all of them: {left_out}", rel(since)),
+                None => format!("traced since {}", rel(since)),
+            },
             (None, None) if ledger.notes().is_empty() => {
                 "not traced. memlive can trace them only if it starts the program, or as root".to_string()
             }
@@ -138,8 +141,8 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
              in the inspector describes the cell under the cursor in words.",
         ),
         text(
-            "?? means that memlive has not scanned these pages yet. ╱╱ is heap memory from before tracing started: \
-             memlive does not know what is in it.",
+            "?? means that memlive has not scanned these pages yet. ╱╱ is heap memory that may be in use. memlive \
+             does not know: the memory is from before tracing started, or some blocks are left out (--min-alloc).",
         ),
         text(
             "When you color by site, thread, arena, age or size, only live blocks have a color. Gray memory has no \

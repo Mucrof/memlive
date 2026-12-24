@@ -266,8 +266,8 @@ pub enum Hue {
     /// Heap modes: memory the allocator has free but that is still in RAM,
     /// the reason RSS does not drop after free.
     Bloat,
-    /// Heap modes: allocator memory from before tracing started, about
-    /// which nothing is known yet. Drawn hatched.
+    /// Heap modes: allocator memory that may be in use, for all that memlive knows. It
+    /// is from before tracing started, or some blocks are left out. Drawn hatched.
     UnknownHeap,
     /// Site and thread modes: blocks tracing did not see allocated, which a
     /// heap walk found: allocated before tracing started (from an unknown

@@ -286,6 +286,21 @@ fn the_processes_that_a_program_starts_are_said_to_be_left_out() {
     assert!(!said.contains("not counted") && !said.contains("only records one process"), "{said}");
 }
 
+/// A filtered recording leaves blocks out. The report names them beside those that it
+/// counts.
+#[test]
+fn the_report_of_a_filtered_recording_says_which_blocks_it_has() {
+    if !mlv_trace::agent::built_in() {
+        return skip(Need::Agent, "memlive was built without the preload agent");
+    }
+    let dir = Dir::new("filtered");
+    let args = ["--level", "filtered", "--min-alloc", "4K"];
+    let program = ["sh", "-c", "x=$(printf %20000d 1); exit 0"];
+    let (done, said) = ended(record(&args, &dir.0.join("filtered.mlvr"), &program));
+    let left_out = "\n  not counted: other blocks, because the recording only keeps blocks of at least 4 KiB\n";
+    assert!(done && said.contains(left_out), "{said}");
+}
+
 /// The summary that `record` prints and the report of its recording tell the
 /// moment of the peak alike: both count from the first event.
 #[test]

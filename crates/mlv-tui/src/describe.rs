@@ -2,7 +2,7 @@
 //! the watched cell, and of the moment a history goes to. And which events
 //! say what the program did, rather than what memlive measured.
 
-use mlv_core::heap::StackId;
+use mlv_core::heap::{Omitted, StackId};
 use mlv_core::units::{counted, format_size};
 use mlv_core::{Body, Event, Gap, Model, Source};
 
@@ -49,6 +49,7 @@ pub fn is_programs(e: &Event) -> bool {
         | Body::VmaSync(_)
         | Body::Synced { .. }
         | Body::HeapTraced { .. }
+        | Body::SmallBlocksLeftOut { .. }
         | Body::Stack { .. }
         | Body::StackNames { .. }
         | Body::TracerCost { .. }
@@ -182,6 +183,7 @@ pub fn describe(e: &Event, model: &Model, site: SiteOf) -> String {
         Body::Collection { method } => format!("the data now comes from: {method}"),
         Body::VmaSync(_) | Body::Synced { .. } => "memlive compared the mappings with /proc".to_string(),
         Body::HeapTraced { .. } => "memlive started to trace allocations".to_string(),
+        Body::SmallBlocksLeftOut { min_size } => Omitted::SmallerThan(*min_size).to_string(),
         Body::Stack { .. } | Body::StackNames { .. } => "memlive looked up a call stack".to_string(),
         Body::TracerCost { .. } => "memlive measured what tracing costs the program".to_string(),
         Body::HeapWalk(_) => "memlive walked the heap".to_string(),

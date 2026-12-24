@@ -290,7 +290,8 @@ pub struct TraceConfig {
     /// How often the memory counters are read from the kernel side.
     pub rss_interval: Duration,
     pub alloc: AllocMode,
-    /// Allocations smaller than this are not traced.
+    /// Allocations smaller than this are not traced, which the events say
+    /// ([`Body::SmallBlocksLeftOut`]). 0: all are.
     pub min_alloc: u64,
     /// Most live blocks state mode can hold.
     pub live_capacity: u32,
@@ -1674,8 +1675,8 @@ impl Tracer {
         translator.headers = headers;
         if allocator.is_ok() {
             // From here on every allocation is seen; older blocks are unknown.
-            let body = Body::HeapTraced { from_start: cfg.from_start };
-            let _ = tx.send(Message::Events(vec![Event::new(mlv_core_clock(), Source::Ebpf, body)]));
+            let traced = heap_traced(mlv_core_clock(), cfg.from_start, cfg.min_alloc);
+            let _ = tx.send(Message::Events(traced.collect()));
         }
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -1812,6 +1813,14 @@ struct Proc {
     symbols: Option<Symbols>,
 }
 
+/// That a program's allocations are traced from `ts` on, `from_start` if that is from
+/// its first one; and which of its blocks are left out ([`TraceConfig::min_alloc`]).
+fn heap_traced(ts: u64, from_start: bool, min_alloc: u64) -> impl Iterator<Item = Event> {
+    let left_out = (min_alloc > 0).then_some(Body::SmallBlocksLeftOut { min_size: min_alloc });
+    let said = std::iter::once(Body::HeapTraced { from_start }).chain(left_out);
+    said.map(move |body| Event::new(ts, Source::Ebpf, body))
+}
+
 /// The processes a reader follows: the target, and when children are
 /// followed, the child processes created since.
 struct Followed {
@@ -1913,11 +1922,11 @@ impl Followed {
                 // A followed child executed a program: a new epoch, whose
                 // allocations are traced from its first one, and whose
                 // addresses hold other code.
-                let traced = self.heap_traced;
+                let (traced, min_alloc) = (self.heap_traced, self.min_alloc);
                 if let Some(p) = self.procs.get_mut(&owner) {
                     p.started(owner, r);
                     if traced {
-                        p.batch.push(Event::new(r.ts_ns, Source::Ebpf, Body::HeapTraced { from_start: true }));
+                        p.batch.extend(heap_traced(r.ts_ns, true, min_alloc));
                     }
                 }
             }
@@ -1962,7 +1971,7 @@ impl Followed {
         };
         let mut batch = Vec::new();
         if !copy && self.heap_traced {
-            batch.push(Event::new(ts, Source::Ebpf, Body::HeapTraced { from_start: true }));
+            batch.extend(heap_traced(ts, true, self.min_alloc));
         }
         let (calls, symbols) = (CallCounts::default(), Some(symbols));
         self.procs.insert(child, Proc { tx, pin, translator, calls, batch, symbols });
@@ -2485,7 +2494,8 @@ impl Reader {
         if self.probed.is_none() {
             return;
         }
-        self.target().batch.push(Event::new(ts, Source::Ebpf, Body::HeapTraced { from_start: true }));
+        let traced = heap_traced(ts, true, self.cfg.min_alloc);
+        self.target().batch.extend(traced);
         // Not once the program has ended: what it maps is read by its pid.
         self.verify_until = (!self.ended).then(|| Instant::now() + VERIFY_FOR);
         self.program_probed = false;

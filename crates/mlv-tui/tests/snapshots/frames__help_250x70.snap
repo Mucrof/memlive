@@ -107,10 +107,10 @@ styles, 256 colors:
 26|│  inspector describes the cell under the cursor in words.                                                                                                                                                                                               │
   24  50a4×1 d245×248 50a4×1
   256 50a4×1 d245×248 50a4×1
-27|│  ?? means that memlive has not scanned these pages yet. ╱╱ is heap memory from before tracing started: memlive does                                                                                                                                    │
+27|│  ?? means that memlive has not scanned these pages yet. ╱╱ is heap memory that may be in use. memlive does not know:                                                                                                                                   │
   24  50a4×1 d245×248 50a4×1
   256 50a4×1 d245×248 50a4×1
-28|│  not know what is in it.                                                                                                                                                                                                                               │
+28|│  the memory is from before tracing started, or some blocks are left out (--min-alloc).                                                                                                                                                                 │
   24  50a4×1 d245×248 50a4×1
   256 50a4×1 d245×248 50a4×1
 29|│  When you color by site, thread, arena, age or size, only live blocks have a color. Gray memory has no live blocks.                                                                                                                                    │

@@ -1,5 +1,6 @@
 //! The Events tab: the event log through its filter.
 
+use mlv_core::heap::Omitted;
 use mlv_core::units::format_size_short;
 use mlv_core::{Body, Event, Gap};
 use ratatui::Frame;
@@ -149,6 +150,7 @@ pub(super) fn event_line(app: &App, e: &Event, places: Places) -> Line<'static> 
         Body::HeapTraced { from_start: true } => {
             ("heap  ", Color::Yellow, "allocation tracing started with the program".into())
         }
+        Body::SmallBlocksLeftOut { min_size } => ("heap  ", Color::Yellow, Omitted::SmallerThan(*min_size).to_string()),
         Body::ExitScan(scan) => ("heap  ", Color::Yellow, scan.describe()),
     };
     // While tracing, a change found only by comparing with /proc is either

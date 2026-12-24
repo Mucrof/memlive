@@ -90,19 +90,12 @@ impl App {
             timeline.end_at(t, info);
         }
         let scan = player.model().exit_scan().map(Arc::as_ref);
-        let kept = player.reader().header().filter.as_deref();
-        self.exit_heap = HeapEnd::once_ended(player.model(), scan, timeline.start.unwrap_or(0), kept);
+        self.exit_heap = HeapEnd::once_ended(player.model(), scan, timeline.start.unwrap_or(0));
         self.timeline = timeline;
         self.player = Some(player);
         self.replay = true;
         self.mode = Mode::History { playing: false, speed: 1.0 };
         self
-    }
-
-    /// Which blocks the recording shown has, in words, if it left others out on
-    /// request.
-    pub(crate) fn kept_blocks(&self) -> Option<&str> {
-        self.player.as_ref()?.reader().header().filter.as_deref()
     }
 
     /// Says in the status line that the recording could not be read, and

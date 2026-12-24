@@ -463,7 +463,10 @@ fn block_lines(app: &App, start: u64, end: u64, width: usize, room: usize, limit
     let count = if end - start <= BLOCK_LIST_MAX_CELL { heap.overlapping(start, end).count() as u64 } else { s.count };
     let blocks = if count == 1 { "1 block".to_string() } else { format!("{count} blocks") };
     let live = format!("{} in {blocks}", format_size_short(s.allocated));
-    let free = format!("{} free", format_size_short(free));
+    let free = match heap.omitted() {
+        Some(_) if s.allocated + overhead < end - start => "rest unknown".to_string(),
+        _ => format!("{} free", format_size_short(free)),
+    };
     let rest = format!("{} overhead, {free}", format_size_short(overhead));
     match (s.allocated, overhead) {
         (_, 0) => lines.push(kv("heap", format!("{live}, {free}"))),

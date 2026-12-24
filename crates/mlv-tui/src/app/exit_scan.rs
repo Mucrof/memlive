@@ -91,7 +91,7 @@ impl App {
     /// `None` while it runs, or if its allocations were not traced.
     pub(super) fn heap_at_end(&self) -> Option<HeapEnd> {
         let scan = self.judged.as_deref().or(self.live.exit_scan().map(Arc::as_ref));
-        HeapEnd::once_ended(&self.live, scan, self.timeline.start.unwrap_or(0), None)
+        HeapEnd::once_ended(&self.live, scan, self.timeline.start.unwrap_or(0))
     }
 
     /// What leaked by the latest leak scan the view knows of, and which that

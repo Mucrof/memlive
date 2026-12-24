@@ -12,6 +12,7 @@
 //! heap walk found them. The rest is as it is now.
 
 use mlv_core::arena::ArenaId;
+use mlv_core::heap::Omitted;
 use mlv_core::units::{counted, format_size_short};
 use mlv_core::walk::{BinTally, MallocReport, WalkedArena, WalkedCache};
 use mlv_core::{Collector, Layer};
@@ -25,6 +26,7 @@ use crate::app::App;
 use crate::arenas::{ArenaRow, Arenas, InRam, left_out};
 use crate::heapview::{malloc_report, sees_calls, untraced_program};
 use crate::lists::List;
+use crate::ram_list::sentence;
 use crate::ui::fit::{flowed, indented, joined};
 use crate::ui::sites::HOW_TO_TRACE;
 use crate::ui::table::{Column, ListRow, Listing, draw_listing};
@@ -165,6 +167,11 @@ fn knows_blocks(app: &App, arenas: &Arenas) -> bool {
     app.knows_blocks() && (arenas.chunks || sees_calls(app.view()))
 }
 
+/// Whether this is a filtered recording. It has no heap walks.
+fn is_filtered(app: &App) -> bool {
+    matches!(app.view().heap().omitted(), Some(Omitted::AllBut(_)))
+}
+
 /// Whether `W` walks the heap now.
 pub(super) fn can_walk(app: &App) -> bool {
     app.walker.is_some() && app.following() && app.view().exited().is_none() && app.arenas().chunks
@@ -199,7 +206,10 @@ fn summary(app: &App, arenas: &Arenas, report: Option<&MallocReport>) -> Line<'s
     if !arenas.chunks {
         said.text("The program does not use glibc's malloc. Its allocator has ").size(sum.used.usable);
         said.text(" from the system, and ").size(sum.used.live).text(" of that is in use.");
-        said.text(" The rest is free, or holds the allocator's own records, which memlive cannot read.");
+        said.text(match app.view().heap().omitted() {
+            None => " The rest is free, or holds the allocator's own records, which memlive cannot read.".into(),
+            Some(left_out) => format!(" The rest may be in use as well, because {left_out}."),
+        });
         return said.line();
     }
     let unsure = why_unsure(app, arenas);
@@ -210,7 +220,7 @@ fn summary(app: &App, arenas: &Arenas, report: Option<&MallocReport>) -> Line<'s
         }
         said.text(". memlive does not know how much of it is in use");
         said.text(match (report, unsure) {
-            (None, _) if app.kept_blocks().is_none() => {
+            (None, _) if app.view().heap().omitted().is_none() => {
                 let walk = if can_walk(app) { " A heap walk (W) finds the blocks from before." } else { "" };
                 format!(", because tracing started after the program did.{walk}")
             }
@@ -254,8 +264,7 @@ fn summary(app: &App, arenas: &Arenas, report: Option<&MallocReport>) -> Line<'s
             (Some(_), None) if unsure.is_none() => {
                 said.text(" memlive could not tell how much of that malloc_trim(0) would give back.");
             }
-            // A recording that leaves blocks out leaves the walks out too.
-            (None, _) if app.kept_blocks().is_none() => {
+            (None, _) if !is_filtered(app) => {
                 said.text(" Only a heap walk tells how much of that malloc_trim(0) would give back.");
             }
             _ => {}
@@ -275,7 +284,7 @@ fn no_heap(app: &App) -> String {
             false => not_read(app),
         };
     }
-    if app.view().heap().all_known() && app.knows_blocks() {
+    if app.view().heap().traced_from_start() && app.knows_blocks() {
         return "The program has not allocated any memory with malloc yet.".into();
     }
     "memlive found no memory that belongs to malloc in this program. It may not have called malloc yet, or it manages \
@@ -317,6 +326,13 @@ fn why_not_known(app: &App, arenas: &Arenas) -> String {
 
 /// Why the figures may be wrong, or do not say of all memory what it is used for.
 fn why_unsure(app: &App, arenas: &Arenas) -> Option<String> {
+    let left_out = app.view().heap().omitted().map(|left_out| sentence(&left_out.to_string()));
+    let whys: Vec<String> = left_out.into_iter().chain(why_else_unsure(app, arenas)).collect();
+    (!whys.is_empty()).then(|| whys.join(" "))
+}
+
+/// Why they may be, besides the blocks that memlive was asked to leave out.
+fn why_else_unsure(app: &App, arenas: &Arenas) -> Option<String> {
     let ledger = app.view().ledger();
     let can_walk = can_walk(app);
     if ledger.in_gap().is_some() || ledger.layer(Layer::Heap).is_some_and(|state| state.is_marked()) {
@@ -325,9 +341,6 @@ fn why_unsure(app: &App, arenas: &Arenas) -> Option<String> {
             "memlive missed some of the program's calls, so these figures may be wrong (see Help).{walk}"
         ));
     }
-    if let Some(kept) = app.kept_blocks() {
-        return Some(format!("The recording only keeps {kept}."));
-    }
     if !sees_calls(app.view()) && app.core.is_none() {
         let walk = if can_walk { " Press W to bring them up to date." } else { "" };
         return Some(format!(
@@ -335,13 +348,16 @@ fn why_unsure(app: &App, arenas: &Arenas) -> Option<String> {
              walk.{walk}"
         ));
     }
-    if !arenas.sum.partly_unknown {
+    if !arenas.sum.partly_unknown || is_filtered(app) {
         return None;
     }
     if app.core.is_some() {
         return Some("memlive could not read all of the heap (see Help), so more of it may be in use.".into());
     }
     let Some(report) = malloc_report(app.view()) else {
+        if app.view().heap().traced_from_start() {
+            return None;
+        }
         let walk = if can_walk { " Press W to walk the heap and find them." } else { "" };
         return Some(format!("memlive does not know all blocks from before tracing started.{walk}"));
     };
@@ -386,7 +402,7 @@ fn without_a_walk(app: &App, arenas: &Arenas) -> String {
                 allocator."
             .into();
     }
-    if app.kept_blocks().is_some() {
+    if is_filtered(app) {
         return format!("The recording has no heap walks, because it leaves blocks out. {UNKNOWN}");
     }
     if app.replay || !app.following() {

@@ -25,14 +25,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let start = player.time_range().map_or(0, |(start, _)| start);
         player.seek_time(start + (at * 1e9) as u64)?;
     }
-    let kept = player.reader().header().filter.clone();
     let model = player.model();
 
     let started = Instant::now();
-    let ram = Ram::of(model, kept.is_some());
+    let ram = Ram::of(model);
     let took = started.elapsed();
     let started = Instant::now();
-    let mut count = RamCount::new(model, kept.is_some());
+    let mut count = RamCount::new(model);
     let (mut steps, mut longest, mut done) = (0, started.elapsed(), false);
     while !done {
         let started = Instant::now();
@@ -42,7 +41,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     assert_eq!(count.finish(), ram, "in steps and at once");
     let started = Instant::now();
-    let list = RamList::of(&ram, model, kept.as_deref());
+    let list = RamList::of(&ram, model);
     let named = started.elapsed();
 
     for line in list.lines(width) {

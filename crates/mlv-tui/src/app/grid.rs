@@ -1572,7 +1572,7 @@ impl App {
         };
         let Some((a, al)) = next.map(|(a, al)| (a, *al)) else {
             self.set_status(match self.unknown_blocks() {
-                Some(why) if !self.knows_blocks() => why.to_string(),
+                Some(why) if !self.knows_blocks() => why.into_owned(),
                 Some(why) => format!("there are no more known blocks in this direction. {why}"),
                 None => "there are no more blocks in this direction".to_string(),
             });

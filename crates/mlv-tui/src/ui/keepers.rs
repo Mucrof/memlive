@@ -112,14 +112,19 @@ fn doubts(app: &App, r: &Reachability) -> Vec<String> {
         );
     }
     if !keepers.all_known {
-        // Only glibc's heap can be walked, and that of a core file has been.
+        // Only glibc's heap can be walked, and that of a core file has been. A walk adds
+        // none of the blocks that are left out.
+        let left_out = heap.omitted();
         let walk = match heap.last_walk {
             _ if app.core.is_some() || !keepers.glibcs => "",
+            _ if left_out.is_some() && heap.knows_older_blocks() => "",
             Some(walk) if walk.skipped > 0 => " Walk the whole heap (A), then press R again.",
             _ => " Walk the heap (W), then press R again.",
         };
+        let why = left_out.map_or(String::new(), |left_out| format!(" ({left_out})"));
         out.push(format!(
-            "memlive does not know every block of the heap, so a variable can keep more than this list says.{walk}"
+            "memlive does not know every block of the heap{why}, so a variable can keep more than this list \
+             says.{walk}"
         ));
     }
     let unknown = if app.core.is_some() { NOT_IN_THE_CORE_FILE } else { "in an unknown state" };

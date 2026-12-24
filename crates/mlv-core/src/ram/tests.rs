@@ -83,18 +83,18 @@ impl Program {
             let runs = self.runs.values().filter(|r| r.start < end && r.end > start).copied().collect();
             self.event(Source::PageScan, Body::PageRuns { start, end, runs });
         }
-        self.check(false)
+        self.check()
     }
 
     /// Counts what the model has, in steps of all sizes, and asks for each part's
     /// addresses: everything adds up.
-    fn check(&self, blocks_left_out: bool) -> Ram {
+    fn check(&self) -> Ram {
         let m = &self.model;
-        let ram = Ram::of(m, blocks_left_out);
+        let ram = Ram::of(m);
         let in_ram: u64 = m.vmas().map(|v| m.residency().resident_bytes(v.start, v.end)).sum();
         assert_eq!(ram.total() + ram.huge_pool, in_ram, "the parts and the pages in RAM");
         for pages in [1, 64, 100, 1000] {
-            let mut count = RamCount::new(m, blocks_left_out);
+            let mut count = RamCount::new(m);
             while !count.step(m, pages) {}
             assert_eq!(count.finish(), ram, "in steps of {pages} pages");
         }
@@ -102,6 +102,17 @@ impl Program {
         for part in Part::ALL {
             assert_eq!(ram.bytes_in(m, part, 0, u64::MAX), ram.bytes(part), "all addresses, {part:?}");
         }
+        ram
+    }
+}
+
+impl Program {
+    /// As [`Program::check`], had memlive been told to leave out small blocks.
+    fn check_with_blocks_left_out(&mut self) -> Ram {
+        self.agent(Body::SmallBlocksLeftOut { min_size: 4096 });
+        let ram = self.check();
+        assert_eq!(ram.bytes(Part::Free), 0, "a small block may lie there");
+        self.agent(Body::SmallBlocksLeftOut { min_size: 0 });
         ram
     }
 }
@@ -208,11 +219,11 @@ fn pages_that_no_scan_has_read_are_told_apart() {
     let mut p = Program::traced();
     p.map(ANONYMOUS, 100, "rw-p", None);
     p.map(HEAP, 200, "rw-p", Some("[heap]"));
-    let ram = p.check(false);
+    let ram = p.check();
     assert_eq!((ram.total(), ram.unread), (0, 300 * PAGE));
     let runs = vec![PageRun { start: HEAP, end: HEAP + 3 * PAGE, flags: PageFlags(TOUCHED) }];
     p.event(Source::PageScan, Body::PageRuns { start: HEAP, end: HEAP + 50 * PAGE, runs });
-    let ram = p.check(false);
+    let ram = p.check();
     assert_eq!((ram.total(), ram.unread), (3 * PAGE, 250 * PAGE));
 }
 
@@ -395,7 +406,7 @@ fn everything_adds_up_whatever_is_in_ram() {
             }
         }
         let ram = p.count();
-        p.check(true);
+        p.check_with_blocks_left_out();
         for part in Part::ALL {
             for (start, end) in
                 [(HEAP, HEAP + 700 * PAGE), (arena, arena + 700 * PAGE), (ANONYMOUS, ANONYMOUS + 700 * PAGE)]
@@ -430,7 +441,7 @@ fn a_count_goes_on_while_the_program_does() {
             p.pages(start, 500, TOUCHED);
         }
         p.count();
-        let mut count = RamCount::new(&p.model, false);
+        let mut count = RamCount::new(&p.model);
         while !count.step(&p.model, 1 + next(100) as usize) {
             for _ in 0..next(8) {
                 let at = [HEAP, ANONYMOUS][next(2) as usize] + next(490) * PAGE;
@@ -451,7 +462,7 @@ fn a_count_goes_on_while_the_program_does() {
             }
         }
         adds_up(&count.finish());
-        p.check(false);
+        p.check();
     }
 }
 
@@ -555,7 +566,7 @@ fn what_no_call_tells_is_unknown() {
     // The block shares the page with memory that may hold blocks.
     assert_eq!((ram.kept_by.as_slice(), ram.kept_by_other), (&[(1, 16)][..], 16));
     // Blocks were left out: one may lie where another was freed.
-    assert_eq!(bytes(&p.check(true)), [chunk_for(1000), 0, 80 * PAGE - chunk_for(1000)]);
+    assert_eq!(bytes(&p.check_with_blocks_left_out()), [chunk_for(1000), 0, 80 * PAGE - chunk_for(1000)]);
     // The program executed another, which the agent is not in.
     let mut p = Program::traced();
     p.map(HEAP, 100, "rw-p", Some("[heap]"));

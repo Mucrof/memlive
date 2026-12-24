@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use mlv_core::event::signal_name;
-use mlv_core::heap::{StackId, Tally};
+use mlv_core::heap::{Omitted, StackId, Tally};
 use mlv_core::leaks::{ExitScan, Held, Leaks, Lost, LostFrom, Outcome};
 use mlv_core::ledger::{STORED_POINTERS, UNSEEN_CHILDREN, UNSEEN_EXEC};
 use mlv_core::text::printable;
@@ -63,22 +63,20 @@ enum Known<'a> {
     All,
     /// Those memlive traced or found. There may be others.
     Some,
-    /// Those a filtered recording keeps, in words.
-    Kept(&'a str),
+    /// Those that memlive was not asked to leave out.
+    But(Omitted<'a>),
 }
 
 impl HeapEnd {
     /// What `model`, as a run left it, says of the program's heap; times
     /// count from `start_ns`. `None` if its allocations were not traced.
-    /// `kept` says in words which blocks the recording keeps, unless it keeps
-    /// all (see `mlv_format::Header::filter`).
-    pub fn of(model: &Model, start_ns: u64, kept: Option<&str>) -> Option<HeapEnd> {
-        HeapEnd::with_scan(model, model.exit_scan().map(Arc::as_ref), start_ns, kept)
+    pub fn of(model: &Model, start_ns: u64) -> Option<HeapEnd> {
+        HeapEnd::with_scan(model, model.exit_scan().map(Arc::as_ref), start_ns)
     }
 
     /// As [`HeapEnd::of`], with `scan` for the leak scan at the exit, which
     /// the model may not have applied.
-    pub fn with_scan(model: &Model, scan: Option<&ExitScan>, start_ns: u64, kept: Option<&str>) -> Option<HeapEnd> {
+    pub fn with_scan(model: &Model, scan: Option<&ExitScan>, start_ns: u64) -> Option<HeapEnd> {
         let heap = model.heap();
         let since = heap.since_ns?;
         let at = |ts: u64| from_start(ts, start_ns);
@@ -96,15 +94,16 @@ impl HeapEnd {
             .filter(|(ts, _)| *ts > since && !model.vmas().any(mlv_core::Vma::is_the_agents))
             .map(|(ts, name)| (*ts, name.clone()));
         let total = if untraced.is_some() { heap.total_before_unmaps() } else { *heap.total() };
+        let left_out = heap.omitted();
         // A filter leaves the heap walks out with the blocks that they found.
-        let from_before = unknown_from_before(model).filter(|_| kept.is_none());
+        let from_before = unknown_from_before(model).filter(|_| !matches!(left_out, Some(Omitted::AllBut(_))));
         // Calls through these are not traced.
         let stored = model.ledger().warned(Collector::Agent, STORED_POINTERS).is_some();
         let lossy = stored
             || model.ledger().in_gap().is_some()
             || model.ledger().layer(Layer::Heap).is_some_and(|state| state.is_marked());
-        let known = match kept {
-            Some(kept) => Known::Kept(kept),
+        let known = match left_out {
+            Some(left_out) => Known::But(left_out),
             None if from_before.is_some() || lossy => Known::Some,
             None => Known::All,
         };
@@ -134,13 +133,14 @@ impl HeapEnd {
                     let words = found.inherited.words();
                     end.lines.push(format!("not counted: {words} that its parent had already leaked before the fork"));
                 }
-                if !found.complete || from_before.is_some() {
+                if from_before.is_some() || !found.complete && left_out.is_none() {
                     let why = from_before.as_ref().map(|why| format!(": {why}")).unwrap_or_default();
                     end.lines.push(format!(
                         "more blocks may have leaked, because memlive does not know all blocks from before tracing \
                          started{why}"
                     ));
                 }
+                end.left_out(left_out.filter(|_| traced));
                 if let Some(lost) = lost {
                     end.lost(model, lost, found.leaked.blocks);
                 }
@@ -149,6 +149,7 @@ impl HeapEnd {
             (None, Err(why)) => {
                 end.lines.push(format!("{}; no leak scan: {why}", still_live(&total, known)));
                 end.unknown_from_before(from_before);
+                end.left_out(left_out.filter(|_| traced));
                 end.sites(model, &[]);
             }
             (Some((ts, name)), _) => {
@@ -160,6 +161,7 @@ impl HeapEnd {
                     at(*ts)
                 ));
                 end.unknown_from_before(from_before);
+                end.left_out(left_out.filter(|_| traced));
             }
         }
         let peak = heap.peak();
@@ -226,9 +228,9 @@ impl HeapEnd {
 
     /// As [`HeapEnd::with_scan`], once the program has ended: `None` while it
     /// runs, when a session with the interface has nothing to report.
-    pub fn once_ended(model: &Model, scan: Option<&ExitScan>, start_ns: u64, kept: Option<&str>) -> Option<HeapEnd> {
+    pub fn once_ended(model: &Model, scan: Option<&ExitScan>, start_ns: u64) -> Option<HeapEnd> {
         let found = scan.is_some_and(|s| matches!(s.outcome, Outcome::Found(_)));
-        (model.exited().is_some() || found).then(|| HeapEnd::with_scan(model, scan, start_ns, kept))?
+        (model.exited().is_some() || found).then(|| HeapEnd::with_scan(model, scan, start_ns))?
     }
 
     /// The lines of the report that are sentences: without the rows of its
@@ -267,6 +269,16 @@ impl HeapEnd {
         if let Some(why) = why {
             self.lines.push(format!("memlive does not know all blocks from before tracing started: {why}"));
         }
+    }
+
+    /// The blocks that memlive was asked to leave out: no figure has them.
+    fn left_out(&mut self, left_out: Option<Omitted>) {
+        self.lines.extend(left_out.map(|left_out| match left_out {
+            Omitted::AllBut(_) => format!("not counted: other blocks, because {left_out}"),
+            Omitted::SmallerThan(size) => {
+                format!("not counted: blocks smaller than {} (--min-alloc)", format_size(size))
+            }
+        }));
     }
 
     /// The processes it started, which have heaps of their own.
@@ -455,12 +467,13 @@ fn still_live(t: &Tally, known: Known) -> String {
     if t.allocs > 0 || t.frees > 0 {
         return match known {
             Known::All => "every block was freed".into(),
-            Known::Some => "every block that memlive traced was freed".into(),
-            Known::Kept(_) => "every recorded block was freed".into(),
+            Known::But(Omitted::AllBut(_)) => "every recorded block was freed".into(),
+            Known::Some | Known::But(_) => "every block that memlive traced was freed".into(),
         };
     }
     match known {
-        Known::Kept(kept) => format!("no allocations were recorded (the recording only keeps {kept})"),
+        Known::But(left_out @ Omitted::AllBut(_)) => format!("no allocations were recorded ({left_out})"),
+        Known::But(left_out) => format!("no allocations were traced ({left_out})"),
         _ => "no allocations were traced (the program made none, or it uses an allocator that memlive does not see)"
             .into(),
     }
@@ -471,7 +484,7 @@ fn still_live(t: &Tally, known: Known) -> String {
 /// started with the program, or a walk of the whole heap found them.
 pub(crate) fn unknown_from_before(model: &Model) -> Option<String> {
     let heap = model.heap();
-    if heap.all_known() {
+    if heap.traced_from_start() {
         return None;
     }
     let said = || model.ledger().warned(Collector::Walker, "").map(|n| n.text.to_string());
@@ -569,7 +582,7 @@ mod tests {
             bodies.push(alloc(0x10_0000 * u64::from(id), 1000 * u64::from(id), id));
         }
         bodies.extend([alloc(0x1000, 24, 3), found(&[(3, 24, 1), (5, 5000, 1)]), exit(0)]);
-        let end = HeapEnd::of(&model(bodies), S, None).expect("the heap was traced");
+        let end = HeapEnd::of(&model(bodies), S).expect("the heap was traced");
         assert_eq!(end.ended, "exited with code 0");
         assert_eq!(end.leaks, Some((Held { bytes: 5024, blocks: 2 }, Held { bytes: 78_024, blocks: 13 })));
         let expected = "\
@@ -595,7 +608,7 @@ peak: 76.2 KiB live at +3.700s; 13 allocations, 0 frees";
         assert_eq!([from_start(S, S), from_start(S + 9_999_000_000, S)], ["+0.000s", "+9.999s"]);
         assert_eq!([from_start(13 * S, S), from_start(S, 3 * S + S / 2)], ["+12.0s", "-2.500s"]);
         let m = model(vec![Body::HeapTraced { from_start: true }, alloc(0x1000, 10, 1), exit(0)]);
-        let end = HeapEnd::of(&m, 3 * S, None).expect("the heap was traced");
+        let end = HeapEnd::of(&m, 3 * S).expect("the heap was traced");
         assert!(end.lines.iter().any(|l| l.starts_with("peak: 10 B live at -1.900s;")), "{end:?}");
     }
 
@@ -606,7 +619,7 @@ peak: 76.2 KiB live at +3.700s; 13 allocations, 0 frees";
         let live = |end: Body| {
             let [s, n] = stack(1, "keep");
             let m = model(vec![Body::HeapTraced { from_start: true }, s, n, alloc(0x1000, 10, 1), end]);
-            HeapEnd::of(&m, S, None).expect("the heap was traced")
+            HeapEnd::of(&m, S).expect("the heap was traced")
         };
         let killed = live(Body::Exit(ExitInfo { signal: Some(11), ..ExitInfo::default() }));
         assert_eq!(killed.ended, "was killed by SIGSEGV (11)");
@@ -626,13 +639,17 @@ peak: 76.2 KiB live at +3.700s; 13 allocations, 0 frees";
         );
         assert_eq!(refused.ended, "was still running when the recording stopped");
         // Nothing to report where allocations were not traced.
-        assert_eq!(HeapEnd::of(&model(vec![exit(0)]), S, None), None);
+        assert_eq!(HeapEnd::of(&model(vec![exit(0)]), S), None);
     }
 
     /// The first lines of the report on a program that ended with every
     /// block freed that `bodies` tell of, and whether it knew them all.
     fn all_freed(bodies: Vec<Body>, kept: Option<&str>) -> (Vec<String>, bool) {
-        let end = HeapEnd::of(&model(bodies), S, kept).expect("the heap was traced");
+        let mut m = model(bodies);
+        if let Some(kept) = kept {
+            m.keep_only(kept.into());
+        }
+        let end = HeapEnd::of(&m, S).expect("the heap was traced");
         assert!(end.lines.iter().all(|l| !l.contains("every block was freed") || end.all_known), "{end:?}");
         (end.lines.into_iter().filter(|l| !l.starts_with("peak: ")).collect(), end.all_known)
     }
@@ -650,6 +667,9 @@ peak: 76.2 KiB live at +3.700s; 13 allocations, 0 frees";
         let of = "blocks of at least 1.0 MiB";
         let recorded = format!("no allocations were recorded (the recording only keeps {of}){left}");
         assert_eq!(all_freed(vec![started(), exit(0)], Some(of)), (vec![recorded], false));
+        let small = Body::SmallBlocksLeftOut { min_size: 1 << 20 };
+        let traced = format!("no allocations were traced (--min-alloc leaves out blocks smaller than 1 MiB){left}");
+        assert_eq!(all_freed(vec![started(), small, exit(0)], None), (vec![traced], false));
     }
 
     /// That every block was freed is said where a trace from the start or a
@@ -710,7 +730,33 @@ peak: 76.2 KiB live at +3.700s; 13 allocations, 0 frees";
         assert_eq!(after(true, vec![stored], None), (vec![TRACED.to_string(), doubt.to_string()], false));
         // Nor does a recording of some of the blocks.
         let recorded = "every recorded block was freed; no leak scan: SIGTERM ended it".to_string();
-        assert_eq!(after(false, vec![], Some("blocks of at least 1.0 MiB")), (vec![recorded], false));
+        let others = "not counted: other blocks, because the recording only keeps blocks of at least 1.0 MiB";
+        let filtered = after(false, vec![], Some("blocks of at least 1.0 MiB"));
+        assert_eq!(filtered, (vec![recorded, others.to_string()], false));
+        // Nor does memlive where it was told to leave out small blocks.
+        let small = "not counted: blocks smaller than 4 KiB (--min-alloc)".to_string();
+        let min_alloc = || Body::SmallBlocksLeftOut { min_size: 4096 };
+        assert_eq!(after(true, vec![min_alloc()], None), (vec![TRACED.to_string(), small.clone()], false));
+        let older = unknown("it did not walk the heap");
+        assert_eq!(after(false, vec![min_alloc()], None), (vec![TRACED.to_string(), older, small], false));
+    }
+
+    /// A leak scan does not know what the blocks point to that memlive was told to
+    /// leave out. It counts none as leaked that they may keep, so more cannot have
+    /// leaked than it says, but for those blocks themselves.
+    #[test]
+    fn blocks_that_were_left_out_are_named_beside_the_leaks() {
+        let start = vec![Body::HeapTraced { from_start: true }, Body::SmallBlocksLeftOut { min_size: 1000 }];
+        let mut leaks = Leaks { leaked: Held { bytes: 1000, blocks: 1 }, ..Leaks::default() };
+        leaks.stacks = vec![(1, leaks.leaked)];
+        let scan = Body::ExitScan(Arc::new(ExitScan::copied(Default::default(), 1).with(leaks)));
+        let bodies = start.into_iter().chain(stack(1, "keep")).chain([alloc(0x1000, 1000, 1), scan, exit(0)]);
+        let end = HeapEnd::of(&model(bodies.collect()), S).expect("the heap was traced");
+        let expected = [
+            "leaked: 1000 B in 1 block that nothing points to any more, out of 1000 B in 1 block still live",
+            "not counted: blocks smaller than 1000 B (--min-alloc)",
+        ];
+        assert_eq!(end.lines[..2], expected);
     }
 
     /// The report is of one process: it says so where the program started
@@ -721,7 +767,7 @@ peak: 76.2 KiB live at +3.700s; 13 allocations, 0 frees";
             let mut all = vec![Body::HeapTraced { from_start: true }, Body::ThreadStart { tid: 7, name: "sh".into() }];
             all.extend(bodies);
             all.push(exit(0));
-            let end = HeapEnd::of(&model(all), S, None).expect("the heap was traced");
+            let end = HeapEnd::of(&model(all), S).expect("the heap was traced");
             let mut lines = end.lines.into_iter().filter(|l| l.starts_with("not counted: "));
             let line = lines.next();
             assert_eq!((line.is_some(), lines.next()), (end.started_others, None));
@@ -753,7 +799,7 @@ peak: 76.2 KiB live at +3.700s; 13 allocations, 0 frees";
             text: format!("when the program ended, its name was b, not a, so {UNSEEN_EXEC}").into(),
         };
         let m = model(vec![Body::HeapTraced { from_start: true }, alloc(0x1000, 10, 1), said, exit(0)]);
-        let end = HeapEnd::of(&m, S, None).expect("the heap was traced");
+        let end = HeapEnd::of(&m, S).expect("the heap was traced");
         assert_eq!(
             end.lines[0],
             "10 B in 1 block still live; no leak scan: it ended with _exit or quick_exit, which skip the exit \
@@ -780,7 +826,7 @@ peak: 76.2 KiB live at +3.700s; 13 allocations, 0 frees";
         let report = |leaks: &Leaks| {
             let scan = Arc::new(ExitScan::copied(Default::default(), 1).with(leaks.clone()));
             let bodies = bodies.iter().cloned().chain([Body::ExitScan(scan), exit(0)]);
-            HeapEnd::of(&model(bodies.collect()), S, None).expect("the heap was traced").lines
+            HeapEnd::of(&model(bodies.collect()), S).expect("the heap was traced").lines
         };
         let expected = "\
 leaked: 1.2 KiB in 6 blocks, out of 1.2 KiB in 7 blocks still live
@@ -815,7 +861,7 @@ the program lost 2 of these blocks (116 B); only they still lead to the 4 other 
         for body in [Body::ExitScan(scan), exit(0)] {
             child.apply(Event { ts_ns: 3 * S, tid: 8, src: Source::Agent, body });
         }
-        let end = HeapEnd::of(&child, S, None).expect("the heap was traced");
+        let end = HeapEnd::of(&child, S).expect("the heap was traced");
         assert_eq!(end.lines[0], "nothing leaked: 30 B in 2 blocks still live");
         assert_eq!(end.lines[1], "not counted: 10 B in 1 block that its parent had already leaked before the fork");
         assert!(end.lines.iter().any(|l| l.ends_with("live at +1.000s; 0 allocations, 0 frees")), "{end:?}");
@@ -841,7 +887,7 @@ the program lost 2 of these blocks (116 B); only they still lead to the 4 other 
             found(&[]),
             exit(0),
         ]);
-        let end = HeapEnd::of(&m, S, None).expect("the heap was traced");
+        let end = HeapEnd::of(&m, S).expect("the heap was traced");
         let expected = [
             "no leaks found: every block that memlive traced was freed",
             "peak: 20 B live at +0.600s; 1 allocation, 1 free; memlive could not check for bad frees",

@@ -896,6 +896,23 @@ mod tests {
         assert!(!r.keepers.glibcs);
     }
 
+    /// A block that memlive was told to leave out can be the one that points to
+    /// another. That one did not leak.
+    #[test]
+    fn what_a_block_that_was_left_out_points_to_did_not_leak() {
+        let mut p = Program::new(true);
+        let small = p.chunk(48);
+        let large = p.malloc(20_000, 1);
+        p.write(DATA, small);
+        p.write(small, large);
+        let table = || names(&[("table", 0, 8)]);
+        assert_eq!(p.reach_with(Elsewhere::default(), table()).keepers.leaked, held(20_000, 1), "nothing says so");
+        p.apply(Body::SmallBlocksLeftOut { min_size: 4096 });
+        let r = p.reach_with(Elsewhere::default(), table());
+        assert_eq!(figures(&r), [("Unknown".to_string(), held(20_000, 1), held(20_000, 1))]);
+        assert!(r.keepers.leaked.blocks == 0 && !r.keepers.all_known && adds_up(&r));
+    }
+
     /// A program that was linked with glibc statically has malloc's records in its
     /// own data. Their pointers to free chunks lie in the blocks before those. A
     /// variable of the program's own can have the same name.

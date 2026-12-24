@@ -11,7 +11,8 @@
 //! ```
 //!
 //! Every chunk header starts with a magic number and carries a CRC-32 of
-//! itself and its payload, so a whole chunk is known wherever it is found. A
+//! the version, itself and its payload, so a whole chunk is known wherever it
+//! is found, and none is read in the form of another version. A
 //! file whose writer crashed or was killed has no index and no footer. The
 //! reader then finds the chunks by walking them from the start, past those that
 //! are damaged (see `crate::damage`): what it lists says where events are
@@ -125,11 +126,13 @@ pub(crate) const FOOTER_MAGIC: &[u8; 8] = b"MLVINDEX";
 /// - 34: in what the leak scan at the exit found, the blocks that the program
 ///   lost and what leaked with them; and a checksum of the opening, which is all
 ///   that comes before the first chunk.
+/// - 35: below which size memlive was told to leave blocks out, as an event and
+///   in the model's heap; and chunk checksums that cover the version.
 ///
 /// The versions from [`OLDEST`] on are read. A build that cannot read a file
 /// still reads its prefix, and its refusal names the build that wrote the
 /// file.
-pub const VERSION: u32 = 34;
+pub const VERSION: u32 = 35;
 /// The oldest version this build reads. The types stored say at each field
 /// which version it came with, and are told which one they read (see
 /// `mlv_core::stored`, which says how a stored type may change). From this
@@ -141,6 +144,8 @@ pub const OLDEST: u32 = 32;
 const HEADERS_CHECKED: u32 = 33;
 /// The first version whose opening ends with a checksum of it.
 const OPENING_CHECKED: u32 = 34;
+/// The first version whose chunks' checksums cover the version.
+const VERSION_CHECKED: u32 = 35;
 pub(crate) const CHUNK_HEADER_LEN: u64 = 48;
 /// Refuse chunks claiming to be larger than this: a damaged length field
 /// must not make the reader allocate gigabytes.
@@ -237,12 +242,17 @@ impl ChunkMeta {
         ChunkMeta { offset, kind, first_index: 0, count: 0, t_first: 0, t_last: 0, raw_len: 0, comp_len: 0, crc: 0 }
     }
 
-    /// The CRC-32 of this chunk in a file of `version`: of its header up to the
-    /// checksum, then of its `payload`. Before version 33 it was of the
-    /// payload alone, and a header damaged in a file without an index went
+    /// The CRC-32 of this chunk in a file of `version`: of the version, of the
+    /// chunk's header up to the checksum, then of its `payload`. Before version 35 it
+    /// was not of the version: where that is damaged into another one, no chunk may
+    /// seem whole, or it would be read in the wrong form. Before version 33 it was of
+    /// the payload alone, and a header damaged in a file without an index went
     /// unseen until the chunk was read.
     pub fn checksum(&self, version: u32, payload: &[u8]) -> u32 {
         let mut crc = crc32fast::Hasher::new();
+        if version >= VERSION_CHECKED {
+            crc.update(&version.to_le_bytes());
+        }
         if version >= HEADERS_CHECKED {
             let header = self.encode_header();
             crc.update(&header[..header.len() - size_of::<u32>()]);

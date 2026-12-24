@@ -445,7 +445,7 @@ pub(super) fn record(
     }
     lines.drain(..).for_each(|line| say!("{line}"));
     let mut all_saved = true;
-    let (kept, at_end) = match &rolling {
+    let (kept, mut at_end) = match &rolling {
         // The flight recorder's saves are made, and its rolling file goes,
         // unless it holds what could not be saved.
         Some(rolling) => {
@@ -473,8 +473,10 @@ pub(super) fn record(
     // Times count from where a replay's do, so that the summary, the report and
     // an export tell one moment alike.
     let start = Some(load(&stats.first_ns)).filter(|&t| t > 0).unwrap_or(header.monotonic_at_creation_ns);
-    let only = header.filter.as_deref();
-    if let Some(heap) = at_end.as_ref().and_then(|m| mlv_tui::heap_end::HeapEnd::of(m, start, only)) {
+    if let (Some(model), Some(kept)) = (&mut at_end, &header.filter) {
+        model.keep_only(kept.as_str().into());
+    }
+    if let Some(heap) = at_end.as_ref().and_then(|m| mlv_tui::heap_end::HeapEnd::of(m, start)) {
         let report = mlv_tui::messages::heap_report([(pid, &*what, &heap)]);
         say!("{}", report.trim_end());
         if heap.started_others {

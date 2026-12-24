@@ -537,6 +537,13 @@ pub enum Body {
         until_ns: u64,
         events: u64,
     },
+    /// From here on, memlive leaves out blocks smaller than `min_size` bytes, as it
+    /// was asked to (`--min-alloc`). The program has more blocks than are told then,
+    /// and one of them may lie wherever no block is known. It comes right after the
+    /// [`Body::HeapTraced`] that it belongs to.
+    SmallBlocksLeftOut {
+        min_size: u64,
+    },
 }
 
 impl Body {

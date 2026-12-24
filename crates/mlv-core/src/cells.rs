@@ -47,8 +47,9 @@ pub struct CellSummary {
     /// the allocator made, or memory holding traced blocks (see
     /// [`Model::arena_of`]).
     pub heap_like: bool,
-    /// Part of a heap that existed before allocation tracing started, about
-    /// which nothing is known yet: no traced block, nothing known free.
+    /// Part of a heap that may be in use, for all that is known: it has no known
+    /// block and nothing known to be free. It is from before allocation tracing
+    /// started, or some blocks are left out.
     pub unknown: bool,
     /// When a page of the cell was last found written, while write heat
     /// was collected.
@@ -219,6 +220,27 @@ mod tests {
         // The anonymous mapping owns the first cell (12 of its 16 KiB).
         assert_eq!(out[0].owner, Some(0x0000));
         assert_eq!(out[2].owner, Some(0x9000));
+    }
+
+    /// Memory without a block may be in use once memlive leaves out small blocks, also
+    /// where a large one was freed.
+    #[test]
+    fn heap_cells_without_a_block_are_unknown_where_small_blocks_are_left_out() {
+        let mut m = Model::default();
+        let agent = |ts, body| Event::new(ts, Source::Ebpf, body);
+        m.apply(agent(1, Body::HeapTraced { from_start: true }));
+        add(&mut m, 0x10_0000, 0x10_4000, "rw-p");
+        m.apply(agent(2, Body::Alloc { addr: 0x10_0010, size: 0x800, stack: 0 }));
+        m.apply(agent(2, Body::Alloc { addr: 0x10_2010, size: 0x800, stack: 0 }));
+        m.apply(agent(3, Body::Free { addr: 0x10_2010, size: None, stack: 0 }));
+        let unknown = |m: &Model| {
+            let mut out = Vec::new();
+            summarize_row(m, 0x10_0000, Geometry::new(0x1000, 4), |v| v.kind as u64, |_| true, &mut out);
+            out.iter().map(|cell| (cell.unknown, cell.heap.known_free)).collect::<Vec<_>>()
+        };
+        assert_eq!(unknown(&m), [(false, 0), (false, 0), (false, 0x800), (false, 0)]);
+        m.apply(agent(4, Body::SmallBlocksLeftOut { min_size: 1024 }));
+        assert_eq!(unknown(&m), [(false, 0), (true, 0), (true, 0), (true, 0)]);
     }
 
     /// An arena in use for 132 KiB of its 64 MiB: whatever the size of the

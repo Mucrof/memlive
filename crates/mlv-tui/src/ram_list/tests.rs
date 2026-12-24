@@ -73,7 +73,11 @@ fn kernel_says(m: &mut Model, rss: u64) {
 }
 
 fn list(m: &Model, kept: Option<&str>) -> RamList {
-    RamList::of(&Ram::of(m, kept.is_some()), m, kept)
+    let mut m = m.clone();
+    if let Some(kept) = kept {
+        m.keep_only(kept.into());
+    }
+    RamList::of(&Ram::of(&m), &m)
 }
 
 fn text(list: &RamList, width: usize) -> String {
@@ -288,10 +292,23 @@ fn what_is_not_known_is_said_with_the_reason() {
     blocks(&mut m, HEAP, 10, 1000, 1008, 1, 1);
     let why = "The recording only keeps blocks of at least 1.0 KiB.";
     assert_eq!(notes(&m, Some("blocks of at least 1.0 KiB")), format!("{heap} {why}"));
+    apply(&mut m, Source::Ebpf, Body::SmallBlocksLeftOut { min_size: 512 });
+    let why = "--min-alloc leaves out blocks smaller than 512 B.";
+    assert_eq!(notes(&m, None), format!("{heap} {why}"));
+    // glibc maps no block of that size on its own, so the program mapped this.
+    map(&mut m, MAPPED, 75, "rw-p", None, None);
+    assert_eq!(notes(&m, None), format!("{heap} {why}"));
+    // It does map larger ones.
+    apply(&mut m, Source::Ebpf, Body::SmallBlocksLeftOut { min_size: 1 << 20 });
+    let what = "memlive does not know whether 390K of the heap is in use or free, nor which code mapped the other \
+                memory.";
+    let why = "--min-alloc leaves out blocks smaller than 1 MiB.";
+    assert_eq!(notes(&m, None), format!("{what} {why}"));
 
     // The program executed another.
     apply(&mut m, Source::ProcPoll, Body::Exec { name: "static".into() });
     apply(&mut m, Source::ProcPoll, Body::unmap(HEAP, 100 * PAGE));
+    apply(&mut m, Source::ProcPoll, Body::unmap(MAPPED, 75 * PAGE));
     map(&mut m, HEAP, 100, "rw-p", Some("[heap]"), None);
     let what = "memlive does not know whether 400K of the heap is in use or free.";
     assert_eq!(notes(&m, None), format!("{what} It does not trace the allocations of static."));

@@ -124,6 +124,11 @@ fn shop() -> App {
 /// The same with `scans`. Unless tracing began `from_start`, the program can have
 /// blocks that memlive does not know; where that is `None`, no allocation is traced.
 fn shop_with(scans: Scans, from_start: Option<bool>) -> App {
+    shop_of(scans, events(from_start))
+}
+
+/// What memlive sees of the program in that time.
+fn events(from_start: Option<bool>) -> Vec<Event> {
     let map = |start: u64, len: u64, perms: &str, name: &str| {
         let (perms, inode) = (Perms::parse(perms).unwrap(), u64::from(name == SHOP));
         let kind = classify(perms, inode, Some(name));
@@ -151,6 +156,10 @@ fn shop_with(scans: Scans, from_start: Option<bool>) -> App {
         events.extend((0..3).map(|i| alloc(3 * S, lost(i), 700, 5)));
     }
     events.push(Event::new(11 * S, Source::ProcPoll, Body::Mark { label: "now".into() }));
+    events
+}
+
+fn shop_of(scans: Scans, events: Vec<Event>) -> App {
     let target = TargetSummary { pid: 1, name: "shop".into(), launched: true, ..TargetSummary::default() };
     let mut app = App::new(target).with_pointer_scanner(Arc::new(scans));
     app.ingest(Message::Events(events));
@@ -242,6 +251,24 @@ fn the_list_says_what_is_missing_from_it() {
     ];
     assert!(missing.iter().all(|note| text.contains(note)), "{screen}");
     assert_eq!(rows(&screen)[0], "44.9K 42.9K 41 sessions shop");
+}
+
+/// memlive was told to leave out small blocks, such as the nodes of the table. Only
+/// they point to the sessions, which are in use all the same. A heap walk finds the
+/// nodes, but leaves them out as well, so the list does not ask for one.
+#[test]
+fn what_small_blocks_keep_does_not_count_as_leaked() {
+    let mut events = events(Some(true));
+    events.retain(|e| !matches!(e.body, Body::Alloc { size: ..64, .. }));
+    let traced = events.iter().position(|e| matches!(e.body, Body::HeapTraced { .. })).unwrap();
+    events.insert(traced + 1, Event { body: Body::SmallBlocksLeftOut { min_size: 64 }, ..events[traced].clone() });
+    let mut app = shop_of(Scans { left_out: LeftOut::default(), glibcs: true }, events);
+    let screen = scanned(&mut app, 120, 40);
+    assert!(screen.contains("in 26 blocks, 3 leaked"), "{screen}");
+    let text = screen.replace(['│', '\n'], " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    let note = "memlive does not know every block of the heap (--min-alloc leaves out blocks smaller than 64 B), so a \
+                variable can keep more than this list says.";
+    assert!(text.contains(note) && !text.contains("Walk the heap"), "{screen}");
 }
 
 /// The records of another allocator look like pointers of the program: that no block

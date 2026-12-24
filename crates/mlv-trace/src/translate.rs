@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::mpsc::Sender;
 
-use mlv_core::heap::StackId;
+use mlv_core::heap::{CHUNK_SPARE, StackId};
 use mlv_core::vma::classify;
 use mlv_core::{Body, Event, Loss, PendingChange, Perms, Source, Vma, VmaKind};
 use mlv_ebpf_common::arch::native;
@@ -224,12 +224,6 @@ pub fn glibc_usable_size(header: u64) -> Option<u64> {
     let overhead = if header & 2 != 0 { 16 } else { 8 };
     (32..1 << 40).contains(&chunk).then(|| chunk - overhead)
 }
-
-/// The most bytes that a chunk in one of glibc's arenas holds beyond the size
-/// asked for: 15 to round it up, and a rest too small for a chunk of its own,
-/// which memalign leaves up to 32 bytes of. A chunk with a mapping of its own
-/// can hold much more.
-const CHUNK_SPARE: u64 = 15 + 32;
 
 /// The most bytes that a block in the cache of a thread holds (glibc's tcache),
 /// unless the program raises that with the tunable `glibc.malloc.tcache_max`.

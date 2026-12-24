@@ -607,6 +607,10 @@ impl Model {
                 }
                 true
             }
+            Body::SmallBlocksLeftOut { min_size } => {
+                self.heap.leave_out_smaller(*min_size);
+                true
+            }
             Body::TracerCost { calls, sampled, sampled_ns, blocked_ns } => {
                 let now = CostSample {
                     ts_ns: ts,
@@ -1349,6 +1353,12 @@ impl Model {
     /// The allocator layer: blocks, stacks, sites, per-thread figures.
     pub fn heap(&self) -> &Heap {
         &self.heap
+    }
+
+    /// This is the model of a filtered recording, which only keeps the blocks that
+    /// `kept` says in words. The events and the snapshots do not tell it.
+    pub fn keep_only(&mut self, kept: Arc<str>) {
+        self.heap.keep_only(kept);
     }
 
     /// The tracer's cost over the last reporting interval, once two

@@ -177,11 +177,9 @@ pub struct Ram {
 }
 
 impl Ram {
-    /// Counts all of it at once. `blocks_left_out` says that memlive was asked to
-    /// leave out some of the program's blocks: memory without a block may then be
-    /// in use.
-    pub fn of(model: &Model, blocks_left_out: bool) -> Ram {
-        let mut count = RamCount::new(model, blocks_left_out);
+    /// Counts all of it at once.
+    pub fn of(model: &Model) -> Ram {
+        let mut count = RamCount::new(model);
         while !count.step(model, usize::MAX) {}
         count.finish()
     }
@@ -251,24 +249,21 @@ const _: () = assert!(Part::Blocks as usize == 0 && Part::Free as usize == 1 && 
 struct Rules {
     /// Its blocks lie in glibc's chunks ([`Heap::in_glibc_chunks`]).
     chunks: bool,
-    /// The program that runs now is traced, and every block seen is told: what
-    /// no block takes is free, where everything is known.
-    whole: bool,
-    /// Memory seen freed is free. It is not where blocks were left out: one of
-    /// them may lie there now.
-    frees: bool,
+    /// The program that runs now is traced: what no block takes is free, where
+    /// everything is known.
+    traced: bool,
 }
 
 impl Rules {
-    fn of(model: &Model, blocks_left_out: bool) -> Rules {
+    fn of(model: &Model) -> Rules {
         let heap = model.heap();
         let traced = heap.since_ns.is_some() && model.untraced_program().is_none();
-        Rules { chunks: heap.in_glibc_chunks(), whole: traced && !blocks_left_out, frees: !blocks_left_out }
+        Rules { chunks: heap.in_glibc_chunks(), traced }
     }
 
     /// The pages of group `n` of which everything is known, a bit each.
     fn known_pages(&self, heap: &Heap, n: u64) -> u64 {
-        if self.whole && self.chunks { heap.fresh_pages_of_group(n) } else { 0 }
+        if self.traced && self.chunks { heap.fresh_pages_of_group(n) } else { 0 }
     }
 
     /// Splits `[start, end)`, a part of a page of the allocator's memory, if it is in
@@ -283,11 +278,7 @@ impl Rules {
         let used = (records_end.clamp(start, end) - start + taken).min(end - start);
         let rest = end - start - used;
         let known = self.known_pages(heap, start / GROUP_BYTES) >> (start / PAGE_SIZE % GROUP_PAGES) & 1 == 1;
-        let free = match known {
-            true => rest,
-            false if self.frees => sum.known_free.min(rest),
-            false => 0,
-        };
+        let free = if known { rest } else { sum.known_free.min(rest) };
         [used, free, rest - free]
     }
 }
@@ -401,7 +392,7 @@ struct Facts {
 }
 
 impl Facts {
-    fn of(model: &Model, blocks_left_out: bool) -> Facts {
+    fn of(model: &Model) -> Facts {
         let code = model.vmas().filter(|v| v.perms.exec && v.is_file_backed());
         // A runtime that is not the C library, as Go's, tells only where a thread
         // begins to use its stack. The rest of that mapping can be anything.
@@ -410,7 +401,7 @@ impl Facts {
         let mut pointers: Vec<u64> = model.threads().values().filter_map(|t| t.sp).collect();
         pointers.sort_unstable();
         Facts {
-            rules: Rules::of(model, blocks_left_out),
+            rules: Rules::of(model),
             programs: code.map(|v| (v.dev, v.inode)).collect(),
             stacks: made.map(whole_pages).collect(),
             pointers,
@@ -623,7 +614,7 @@ impl<'a> Seen<'a> {
 
     fn bounds(&self, start: u64, end: u64) -> Bounds {
         let rules = self.facts.rules;
-        let records_end = if rules.chunks && rules.whole {
+        let records_end = if rules.chunks && rules.traced {
             let first_live = self.model.heap().overlapping(start, end).next().map_or(end, |(addr, _)| addr);
             self.model.first_given_out(start, end, first_live).unwrap_or(start)
         } else {
@@ -637,7 +628,7 @@ impl<'a> Seen<'a> {
 /// a mapping, a piece of it from its start to its end, and the use, or `None` for the
 /// pool of huge pages, which is not in the RSS.
 pub(crate) fn each_piece(model: &Model, mut each: impl FnMut(&Vma, u64, u64, Option<Use>)) {
-    let facts = Facts::of(model, false);
+    let facts = Facts::of(model);
     let seen = Seen { model, facts: &facts, arenas: model.arenas() };
     for v in model.vmas() {
         let mut at = v.start;
@@ -764,9 +755,9 @@ struct Counted {
 }
 
 impl RamCount {
-    /// Begins to count. For `blocks_left_out`, see [`Ram::of`].
-    pub fn new(model: &Model, blocks_left_out: bool) -> RamCount {
-        let facts = Facts::of(model, blocks_left_out);
+    /// Begins to count.
+    pub fn new(model: &Model) -> RamCount {
+        let facts = Facts::of(model);
         let ram = Ram { rules: facts.rules, ..Ram::default() };
         RamCount { facts, counted: Counted { ram, keepers: Keepers::of(model.heap()), ..Counted::default() } }
     }
@@ -982,7 +973,7 @@ impl Counted {
 /// everything is known: what is free there needs no look.
 fn holds_of_group(heap: &Heap, n: u64, rules: Rules, known: u64) -> [PageHolds<'_>; GROUP_PAGES as usize] {
     let mut holds = [PageHolds::default(); GROUP_PAGES as usize];
-    let look = rules.frees && known != u64::MAX;
+    let look = known != u64::MAX;
     if look {
         let mut left = heap.free_pages_of_group(n);
         while left != 0 {

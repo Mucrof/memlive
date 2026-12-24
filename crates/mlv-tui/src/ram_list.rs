@@ -10,7 +10,8 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 
-use mlv_core::heap::{NO_STACK, StackId, TCACHE_STRUCT, WALKED};
+use mlv_core::chunks::MAPPED_FROM;
+use mlv_core::heap::{NO_STACK, Omitted, StackId, TCACHE_STRUCT, WALKED};
 use mlv_core::ledger::STORED_POINTERS;
 use mlv_core::ram::{Mapper, Part, Ram};
 use mlv_core::text::printable;
@@ -127,9 +128,8 @@ pub struct ListLine {
 }
 
 impl RamList {
-    /// `ram`, counted from `model`. `kept` says in words which blocks the
-    /// recording keeps, unless it keeps all (see `mlv_format::Header::filter`).
-    pub fn of(ram: &Ram, model: &Model, kept: Option<&str>) -> RamList {
+    /// `ram`, counted from `model`.
+    pub fn of(ram: &Ram, model: &Model) -> RamList {
         let kernel = Some(model.counters().rss).filter(|&rss| rss > 0);
         let total = ram.total();
         if total == 0 {
@@ -137,9 +137,9 @@ impl RamList {
             return RamList { kernel, notes: vec![nothing.into()], ..RamList::default() };
         }
         let mut notes = Vec::new();
-        notes.extend(unknown(ram, model, kept));
+        notes.extend(unknown(ram, model));
         notes.extend(left_out(ram, model, kernel));
-        RamList { meaning: meaning(ram, model, kept), rows: rows(ram, model), total, kernel, notes }
+        RamList { meaning: meaning(ram, model), rows: rows(ram, model), total, kernel, notes }
     }
 
     /// The list in `width` columns. Text that is longer goes on in the next line.
@@ -248,9 +248,9 @@ fn how_much(part: u64, whole: u64) -> Option<&'static str> {
 
 /// What the figures mean, if one part makes up about half of them or more. That
 /// most of the memory is in use needs no words.
-fn meaning(ram: &Ram, model: &Model, kept: Option<&str>) -> Vec<String> {
+fn meaning(ram: &Ram, model: &Model) -> Vec<String> {
     let bytes = |part| match part {
-        Part::Mapped => ram.bytes(part) - perhaps_malloc(ram, model, kept),
+        Part::Mapped => ram.bytes(part) - perhaps_malloc(ram, model),
         _ => ram.bytes(part),
     };
     let parts = [Part::Free, Part::Mapped, Part::Shared, Part::Program, Part::Memlive];
@@ -302,9 +302,13 @@ fn meaning(ram: &Ram, model: &Model, kept: Option<&str>) -> Vec<String> {
 
 /// How much of [`Part::Mapped`] can be large blocks, which malloc maps on their
 /// own: what unknown code mapped, unless memlive knows all blocks.
-fn perhaps_malloc(ram: &Ram, model: &Model, kept: Option<&str>) -> u64 {
+fn perhaps_malloc(ram: &Ram, model: &Model) -> u64 {
     let traced = model.heap().since_ns.is_some() && model.untraced_program().is_none();
-    if kept.is_none() && traced && unknown_from_before(model).is_none() {
+    let left_out = match model.heap().omitted() {
+        Some(Omitted::SmallerThan(size)) => size > MAPPED_FROM,
+        left_out => left_out.is_some(),
+    };
+    if !left_out && traced && unknown_from_before(model).is_none() {
         return 0;
     }
     ram.mapped.iter().filter(|(by, _)| *by == Mapper::Unknown).map(|(_, bytes)| bytes).sum()
@@ -484,28 +488,28 @@ fn file_name(name: &str) -> String {
 }
 
 /// What memlive does not know of the memory in the list, and why.
-fn unknown(ram: &Ram, model: &Model, kept: Option<&str>) -> Option<String> {
+fn unknown(ram: &Ram, model: &Model) -> Option<String> {
     let much = |bytes: u64| Some(bytes).filter(|&bytes| bytes > 0 && !is_small(bytes, ram));
     let heap = much(ram.bytes(Part::Unknown)).map(|bytes| {
         let size = Unit::of(ram.total()).write(bytes);
         format!("whether {size} of the heap is in use or free")
     });
-    let mapped = much(perhaps_malloc(ram, model, kept)).map(|_| "which code mapped the other memory".to_string());
+    let mapped = much(perhaps_malloc(ram, model)).map(|_| "which code mapped the other memory".to_string());
     let what: Vec<String> = heap.into_iter().chain(mapped).collect();
     if what.is_empty() {
         return None;
     }
-    Some(format!("memlive does not know {}. {}", what.join(", nor "), sentence(&why_unknown(model, kept))))
+    Some(format!("memlive does not know {}. {}", what.join(", nor "), sentence(&why_unknown(model))))
 }
 
 /// Why memlive does not know every block of the program.
-fn why_unknown(model: &Model, kept: Option<&str>) -> String {
+fn why_unknown(model: &Model) -> String {
     let heap = model.heap();
-    if let Some(kept) = kept {
-        return format!("the recording only keeps {kept}");
-    }
     if let Some((_, name)) = model.untraced_program() {
         return format!("it does not trace the allocations of {}", printable(name));
+    }
+    if let Some(left_out) = heap.omitted() {
+        return left_out.to_string();
     }
     if heap.since_ns.is_none() {
         return match model.ledger().warned(Collector::Setup, "not traced") {
@@ -528,7 +532,7 @@ fn why_unknown(model: &Model, kept: Option<&str>) -> String {
 }
 
 /// `text` as a sentence that stands for itself.
-fn sentence(text: &str) -> String {
+pub(crate) fn sentence(text: &str) -> String {
     let mut chars = text.chars();
     let first = chars.next().map(|c| if text.starts_with("memlive") { c } else { c.to_ascii_uppercase() });
     format!("{}{}.", first.map(String::from).unwrap_or_default(), chars.as_str().trim_end_matches('.'))

@@ -833,10 +833,13 @@ pub(super) struct PollArgs {
     pub(super) alloc: Alloc,
     /// Don't trace allocations smaller than this, for example 4K.
     ///
-    /// This makes tracing cheaper for programs with many small allocations. It only
-    /// works with uprobes, because the agent reports every call. memlive tells you
-    /// if it uses the agent. `memlive record --level filtered` then leaves the
-    /// small allocations out of the recording.
+    /// This makes tracing cheaper for programs with many small allocations. memlive
+    /// then cannot tell whether the memory between the larger blocks is in use or
+    /// free, and says so.
+    ///
+    /// The option only works with uprobes, because the agent reports every call.
+    /// memlive tells you if it uses the agent. `memlive record --level filtered` then
+    /// leaves the small allocations out of the recording.
     #[arg(long, value_name = "SIZE", value_parser = parse_size_arg)]
     pub(super) min_alloc: Option<u64>,
     /// How many callers to record for each allocation (1-64).

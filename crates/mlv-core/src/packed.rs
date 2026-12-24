@@ -616,7 +616,7 @@ mod tests {
             let residency = model.residency();
             let rss = residency.counts(0, at).resident() * K4;
             assert_eq!(memory.total(), rss, "round {round}");
-            assert_eq!(memory.total(), ram::Ram::of(&model, false).total(), "round {round}");
+            assert_eq!(memory.total(), ram::Ram::of(&model).total(), "round {round}");
             let bytes_per_cell = 1 << (10 + below(&mut state, 9));
             let packed = Packed::new(&memory, bytes_per_cell, 1 + below(&mut state, 30), below(&mut state, 2) == 0);
             assert_eq!(packed.groups().iter().map(|g| g.bytes).sum::<u64>(), rss, "round {round}");

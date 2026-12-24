@@ -102,7 +102,7 @@ fn ids(arenas: &Arenas) -> Vec<ArenaId> {
 #[test]
 fn the_arenas_add_up() {
     let m = program(true);
-    let arenas = Arenas::of(&m, false);
+    let arenas = Arenas::of(&m);
     assert_eq!(ids(&arenas), [ArenaId::Main, ArenaId::At(ARENA), ArenaId::At(SECOND), ArenaId::OnTheirOwn]);
     let of = |f: fn(&Figures) -> u64| arenas.rows.iter().map(|row| f(&row.figures)).collect::<Vec<_>>();
     // Not the memory that is only reserved, nor the library.
@@ -110,7 +110,7 @@ fn the_arenas_add_up() {
     assert_eq!(of(|f| f.used.live), [1000, 5000, 3000, 64 * PAGE - 0x10]);
     assert_eq!(arenas.sum.used.usable, 124 * PAGE);
     assert_eq!(arenas.sum.used.live, 9000 + 64 * PAGE - 0x10);
-    let ram = Ram::of(&m, false);
+    let ram = Ram::of(&m);
     let sum = arenas.sum.in_ram.unwrap();
     let parts = [Part::Blocks, Part::Free, Part::Unknown].map(|part| ram.bytes(part));
     assert_eq!([sum.blocks, sum.free, sum.unknown], parts);
@@ -124,9 +124,9 @@ fn the_arenas_add_up() {
 #[test]
 fn a_walk_joins_the_regions_of_an_arena() {
     let mut m = program(true);
-    let apart = Arenas::of(&m, false);
+    let apart = Arenas::of(&m);
     walk(&mut m, vec![main_arena(), arena(vec![8, 9])]);
-    let arenas = Arenas::of(&m, false);
+    let arenas = Arenas::of(&m);
     assert_eq!(ids(&arenas), [ArenaId::Main, ArenaId::At(ARENA), ArenaId::OnTheirOwn]);
     let row = &arenas.rows[1];
     assert_eq!((row.start, row.walked), (ARENA, Some(1)));
@@ -146,7 +146,7 @@ fn a_walk_tells_the_parts_of_the_main_arena() {
     let mut main = main_arena();
     main.heaps.push((LARGE, LARGE + 64 * PAGE));
     walk(&mut m, vec![main]);
-    let arenas = Arenas::of(&m, false);
+    let arenas = Arenas::of(&m);
     assert_eq!(ids(&arenas), [ArenaId::Main, ArenaId::At(ARENA), ArenaId::At(SECOND)]);
     assert_eq!(arenas.rows[0].figures.used.usable, 74 * PAGE);
     assert_eq!(arenas.rows[1].walked, None, "malloc made it after the walk");
@@ -163,7 +163,7 @@ fn a_walk_tells_arenas_apart_in_one_mapping() {
     map(&mut m, next + 20 * PAGE, ARENA_SIZE - 20 * PAGE, "---p", None);
     alloc(&mut m, 7, ARENA + 0x1000 + 0x10, 5000);
     alloc(&mut m, 7, next + 0x1000 + 0x10, 3000);
-    assert_eq!(ids(&Arenas::of(&m, false)), [ArenaId::OnTheirOwn], "nothing tells better");
+    assert_eq!(ids(&Arenas::of(&m)), [ArenaId::OnTheirOwn], "nothing tells better");
     let of = |base: u64, len: u64| WalkedArena {
         heaps: vec![(base, base + len)],
         system_mem: len,
@@ -171,14 +171,14 @@ fn a_walk_tells_arenas_apart_in_one_mapping() {
         ..WalkedArena::new(base + 0x30, false)
     };
     walk(&mut m, vec![of(ARENA, ARENA_SIZE), of(next, 20 * PAGE)]);
-    let arenas = Arenas::of(&m, false);
+    let arenas = Arenas::of(&m);
     assert_eq!(ids(&arenas), [ArenaId::At(ARENA), ArenaId::At(next)]);
     let used: Vec<_> = arenas.rows.iter().map(|row| (row.figures.used.usable, row.figures.used.live)).collect();
     assert_eq!(used, [(ARENA_SIZE, 5000), (20 * PAGE, 3000)]);
     // What came to be there since is not taken for an arena's.
     apply(&mut m, Source::ProcPoll, 0, Body::Unmap { start: next, len: ARENA_SIZE, stack: 0 });
     map(&mut m, next, 8 * PAGE, "rw-p", None);
-    assert_eq!(ids(&Arenas::of(&m, false)), [ArenaId::At(ARENA)]);
+    assert_eq!(ids(&Arenas::of(&m)), [ArenaId::At(ARENA)]);
 }
 
 /// Of an arena that the walk had to leave out, nobody knows what malloc_trim(0)
@@ -188,20 +188,20 @@ fn what_a_walk_left_out_is_not_called_nothing() {
     let mut m = program(true);
     let locked = WalkedArena { heaps: Vec::new(), trim: Vec::new(), ..arena(Vec::new()) };
     walk(&mut m, vec![main_arena(), locked]);
-    let arenas = Arenas::of(&m, false);
+    let arenas = Arenas::of(&m);
     let trim: Vec<Option<u64>> = arenas.rows.iter().map(|row| row.figures.trim).collect();
     assert_eq!((trim[0], trim[1], arenas.sum.trim), (Some(0), None, None));
     // An arena that has no memory yet was not left out.
     let unused = WalkedArena { trim_known: true, ..WalkedArena::new(SECOND + ARENA_SIZE, true) };
     walk(&mut m, vec![unused, arena(vec![8])]);
-    assert_eq!(Arenas::of(&m, false).sum.trim, Some(2 * PAGE));
+    assert_eq!(Arenas::of(&m).sum.trim, Some(2 * PAGE));
 }
 
 /// The threads that use an arena are those that the walk found there, or else
 /// those with blocks in it. A thread that has ended uses none.
 #[test]
 fn an_arena_says_whose_it_is() {
-    let threads = |m: &Model| Arenas::of(m, false).rows.into_iter().map(|row| row.threads).collect::<Vec<_>>();
+    let threads = |m: &Model| Arenas::of(m).rows.into_iter().map(|row| row.threads).collect::<Vec<_>>();
     let mut m = program(true);
     let by_blocks = [Some(vec![7]), Some(vec![8]), Some(vec![9]), Some(vec![8])];
     assert_eq!(threads(&m), by_blocks);
@@ -219,7 +219,7 @@ fn an_arena_says_whose_it_is() {
 #[test]
 fn memory_from_before_tracing_is_not_called_free() {
     let mut m = program(false);
-    let arenas = Arenas::of(&m, false);
+    let arenas = Arenas::of(&m);
     let main = arenas.rows[0].figures;
     let ram = main.in_ram.unwrap();
     assert!(main.partly_unknown && arenas.sum.partly_unknown);
@@ -229,21 +229,25 @@ fn memory_from_before_tracing_is_not_called_free() {
     let regions = vec![(HEAP, HEAP + 10 * PAGE), (ARENA, ARENA + ARENA_SIZE), (SECOND, SECOND + ARENA_SIZE)];
     let walk = HeapWalk { regions, chunks: vec![block], arenas: vec![main_arena()], ..HeapWalk::default() };
     apply(&mut m, Source::Walker, 0, Body::HeapWalk(Arc::new(walk)));
-    let main = Arenas::of(&m, false).rows[0].figures;
+    let main = Arenas::of(&m).rows[0].figures;
     assert!(!main.partly_unknown);
     assert_eq!((main.used.blocks, main.in_ram.unwrap().unknown), (2, 0));
 }
 
-/// A recording can leave out small blocks, say. What is not in a block may then be
-/// in one of those.
+/// memlive can be told to leave out small blocks, and a recording to keep some blocks
+/// alone. What is not in a block may then be in one of the others.
 #[test]
 fn memory_is_not_called_free_where_blocks_were_left_out() {
-    let m = program(true);
-    let arenas = Arenas::of(&m, true);
-    let [main, sum] = [arenas.rows[0].figures, arenas.sum];
-    assert!(main.partly_unknown && sum.partly_unknown);
-    let ram = main.in_ram.unwrap();
-    assert_eq!((ram.blocks, ram.free, ram.unknown), (1008, 0, 10 * PAGE - 1008));
+    let (mut live, mut replayed) = (program(true), program(true));
+    apply(&mut live, Source::Ebpf, 7, Body::SmallBlocksLeftOut { min_size: 64 });
+    replayed.keep_only("blocks allocated by thread 7".into());
+    for m in [live, replayed] {
+        let arenas = Arenas::of(&m);
+        let [main, sum] = [arenas.rows[0].figures, arenas.sum];
+        assert!(main.partly_unknown && sum.partly_unknown);
+        let ram = main.in_ram.unwrap();
+        assert_eq!((ram.blocks, ram.free, ram.unknown), (1008, 0, 10 * PAGE - 1008));
+    }
 }
 
 /// A walk reads glibc's records. If glibc's malloc has no memory, the heap that is
@@ -254,14 +258,14 @@ fn a_walk_tells_that_the_heap_is_not_of_glibc() {
     let mut m = Model::default();
     walk(&mut m, empty());
     map(&mut m, HEAP, 10 * PAGE, "rw-p", Some("[heap]"));
-    assert!(Arenas::of(&m, false).chunks, "malloc can have begun after the walk");
+    assert!(Arenas::of(&m).chunks, "malloc can have begun after the walk");
     walk(&mut m, empty());
-    let arenas = Arenas::of(&m, false);
+    let arenas = Arenas::of(&m);
     assert!(!arenas.chunks);
     let row = &arenas.rows[0];
     assert_eq!((row.id, row.walked, row.figures.trim, arenas.sum.trim), (ArenaId::Main, None, None, None));
     walk(&mut m, vec![main_arena()]);
-    assert!(Arenas::of(&m, false).chunks);
+    assert!(Arenas::of(&m).chunks);
 }
 
 /// Of memory whose pages no scan has read, nobody knows how much is in RAM.
@@ -273,7 +277,7 @@ fn pages_that_are_not_scanned_are_not_called_missing() {
     let (kind, name) = (classify(perms, 0, Some("[heap]")), Some("[heap]".into()));
     let vma = Vma { start: HEAP, end: HEAP + PAGE, perms, offset: 0, dev: (0, 0), inode: 0, name, kind };
     apply(&mut m, Source::ProcPoll, 0, Body::map(vma));
-    let arenas = Arenas::of(&m, false);
+    let arenas = Arenas::of(&m);
     assert_eq!((arenas.rows[0].figures.in_ram, arenas.sum.in_ram), (None, None));
     assert_eq!(arenas.sum.used.free, PAGE);
 }
@@ -284,7 +288,7 @@ fn pages_that_are_not_scanned_are_not_called_missing() {
 fn a_program_without_large_blocks_has_no_row_for_them() {
     let mut m = program(true);
     apply(&mut m, Source::Agent, 8, Body::Free { addr: LARGE + 0x10, size: None, stack: 1 });
-    assert!(!Arenas::of(&m, false).rows.iter().any(ArenaRow::standalone));
+    assert!(!Arenas::of(&m).rows.iter().any(ArenaRow::standalone));
 }
 
 /// Many blocks take long to count. While the program runs on, they are not counted

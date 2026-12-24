@@ -1434,7 +1434,8 @@ You can write durations as a number of seconds, or with `ms`, `s`, `m` or `h` (`
   goes from one snapshot to the next.
 - **Filtered** (`--level filtered`) only keeps some of the heap blocks: those allocated by a
   function (`--site`), by a thread (`--thread`), or from a minimum size on (`--min-alloc`). Frees
-  and everything else are kept.
+  and everything else are kept. A replay cannot tell whether the rest of the heap was in use or
+  free.
 
 **The flight recorder** (`--keep-last`) only keeps the last minutes in a temporary file, and
 saves them when something happens. `--save-on` says what, and you can use it several times:
@@ -1743,7 +1744,7 @@ You can use these with `attach`, `top`, `run`, `record` and `serve`:
 | `--via auto\|ebpf\|poll` | how memlive follows mappings and threads: with eBPF, or by reading `/proc` |
 | `--alloc-via auto\|agent\|uprobes` | how memlive traces allocations: with its agent or with eBPF uprobes |
 | `--alloc state` | only keep the blocks that are live now, and read them once a second, without any history. This is for programs with millions of allocations per second, and needs eBPF. `--alloc off` doesn't trace allocations at all |
-| `--min-alloc 4K` | ignore smaller allocations. This only works with uprobes, and with `record --level filtered`. The agent always reports every call, and memlive tells you so |
+| `--min-alloc 4K` | ignore smaller allocations. memlive then cannot tell whether the rest of the heap is in use or free. This only works with uprobes, and with `record --level filtered`. The agent always reports every call, and memlive tells you so |
 | `--frames N` | how many frames of each call stack the agent keeps (16 by default, 1 to 64). See [Call stacks](#call-stacks) |
 | `--hz N` | how many times per second memlive reads the list of mappings (10 by default, 1 to 100) |
 | `--smaps-every N` | how often memlive reads the RSS, PSS and swap of each mapping, in seconds (2 by default) |

@@ -114,9 +114,11 @@ impl App {
         (self.solo, self.selection) = (None, None);
         // On a narrow terminal it covers the map.
         self.inspector.open = false;
+        let left_out = self.model_read().heap().omitted();
+        let why = left_out.map_or(String::new(), |left_out| format!(" ({left_out})"));
         match self.find_unknown_blocks(self.every_block_known()) {
             Some(keys) => self.set_status(format!(
-                "memlive does not know every block of the heap, so the ripples can miss some{keys}"
+                "memlive does not know every block of the heap{why}, so the ripples can miss some{keys}"
             )),
             None => self.clear_status(),
         }
@@ -134,10 +136,13 @@ impl App {
     /// walk has found them, to go after a sentence, or nothing if there is none.
     pub(crate) fn find_unknown_blocks(&self, all_known: bool) -> Option<&'static str> {
         let can_walk = self.walker.is_some() && !matches!(self.mode, Mode::History { .. });
-        let keys = match self.model_read().heap().last_walk {
+        let heap = self.model_read().heap();
+        let keys = match heap.last_walk {
             _ if self.core.is_some() => " (see Help)",
             _ if self.every_block_known() => " (O twice: follow them too)",
             _ if !can_walk => "",
+            // A walk adds none of those that are left out.
+            _ if heap.omitted().is_some() && heap.knows_older_blocks() => "",
             Some(walk) if walk.skipped > 0 && self.walk_whole => " (A: walk the whole heap)",
             _ => " (W: walk the heap)",
         };
@@ -151,7 +156,7 @@ impl App {
     fn ripple_start(&self) -> Result<Start, String> {
         if !self.knows_blocks() || self.view().heap().is_empty() {
             let none = "the program has no live blocks now, so no pointer leads to one";
-            return Err(self.unknown_blocks().unwrap_or(none).into());
+            return Err(self.unknown_blocks().unwrap_or(none.into()).into_owned());
         }
         let view = self.view();
         let heap = view.heap();

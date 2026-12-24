@@ -136,7 +136,7 @@ pub struct Look {
     pub in_ram: Option<InRam>,
     /// The cell's bar, when bars are drawn (`f`, and not in dense mode).
     pub fill: Option<Fill>,
-    /// Allocator memory from before tracing started: drawn hatched.
+    /// Allocator memory that may be in use, for all that memlive knows: drawn hatched.
     pub unknown: bool,
     /// Nothing of its contents is in the core file shown: drawn `??`.
     pub lacking: bool,
@@ -189,7 +189,7 @@ pub struct Seen {
     /// Bars drawn that show the share of a cell in live blocks (in the
     /// allocator's memory) rather than its mapped share.
     pub heap_glyphs: bool,
-    /// `╱╱`: allocator memory from before tracing.
+    /// `╱╱`: allocator memory that may be in use.
     pub hatched: bool,
     /// `??`: not scanned yet.
     pub unscanned: bool,

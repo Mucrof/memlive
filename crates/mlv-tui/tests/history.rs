@@ -96,6 +96,52 @@ fn a_recording_without_some_blocks_calls_no_memory_free() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// So it is where memlive was told to leave out small blocks. The recording says it at
+/// each moment, and has the heap walks.
+#[test]
+fn without_the_small_blocks_no_memory_is_called_free() {
+    let path = temp("min-alloc");
+    let perms = Perms::parse("rw-p").unwrap();
+    let (kind, name) = (classify(perms, 0, Some("[heap]")), Some("[heap]".into()));
+    let heap = Vma { start: 0x10000, end: 0x20000, perms, offset: 0, dev: (0, 0), inode: 0, name, kind };
+    let by = |ts_ns, body| Event { ts_ns, tid: 7, src: Source::Ebpf, body };
+    record(
+        &path,
+        &[
+            by(SEC, Body::HeapTraced { from_start: true }),
+            by(SEC, Body::SmallBlocksLeftOut { min_size: 4096 }),
+            by(SEC, Body::map(heap)),
+            by(2 * SEC, Body::Alloc { addr: 0x10010, size: 0x2000, stack: 1 }),
+            by(3 * SEC, Body::Free { addr: 0x10010, size: None, stack: 1 }),
+        ],
+    );
+    let mut app = App::new(TargetSummary::default()).replaying(Player::new(Reader::open(&path).unwrap()));
+    let words = |app: &mut App| screen(app).split_whitespace().collect::<Vec<_>>().join(" ");
+    let left_out = "--min-alloc leaves out blocks smaller than 4 KiB";
+    app.tab = Tab::Heap;
+    let end = words(&mut app);
+    let start = "malloc has 64K from the system. memlive does not know how much of it is in use. ";
+    assert!(end.contains(&format!("{start}{left_out}.")), "{end}");
+    app.tab = Tab::Help;
+    let help = words(&mut app);
+    assert!(help.contains(&format!("but not all of them: {left_out}")), "{help}");
+    app.tab = Tab::Events;
+    let events = words(&mut app);
+    assert!(events.contains(&format!("heap {left_out}")), "{events}");
+    (app.grid.fit, app.grid.bytes_per_cell) = (false, 4096);
+    app.jump_to(0x10000);
+    let map = words(&mut app);
+    assert!(map.contains("╱╱ heap that may be in use") && !map.contains("before tracing"), "{map}");
+    app.tab = Tab::Heap;
+    app.handle_key(key('^'));
+    app.handle_key(key('>'));
+    let then = words(&mut app);
+    let start = "malloc has 64K from the system: 8K in use, and 56.0K that may be in use or free. Only a heap walk \
+                 tells how much of that malloc_trim(0) would give back. ";
+    assert!(then.contains(&format!("{start}{left_out}.")), "{then}");
+    std::fs::remove_file(&path).unwrap();
+}
+
 #[test]
 fn replay_starts_at_the_end_and_moves_through_time() {
     let path = temp("replay");

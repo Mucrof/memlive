@@ -22,7 +22,7 @@ use std::collections::HashMap;
 
 use anyhow::Result;
 use mlv_core::Model;
-use mlv_core::heap::{Heap, HeapError, HeapErrorKind, StackId};
+use mlv_core::heap::{Heap, HeapError, HeapErrorKind, Omitted, StackId};
 use mlv_core::leaks::{Held, Outcome};
 use mlv_core::units::{counted, format_size};
 use mlv_format::{ChunkKind, Header};
@@ -89,7 +89,7 @@ pub fn html(app: &mut App, about: &About, at: Option<u64>) -> Result<String> {
     let mut page = Page::default();
     page.raw("<main>\n");
     // A replay starts at the recording's end, which says how it all went.
-    let end = HeapEnd::of(app.view(), start, about.header.filter.as_deref());
+    let end = HeapEnd::of(app.view(), start);
     heading(&mut page, app, about, end.as_ref());
     missing(&mut page, app, about);
     if let Some(end) = &end {
@@ -245,8 +245,17 @@ fn missing(page: &mut Page, app: &App, about: &About) {
     if about.header.origin.doubtful {
         lines.insert(0, DOUBTFUL.into());
     }
-    if let Some(kept) = &about.header.filter {
-        lines.push(format!("the recording only has some of the heap's blocks: {kept}"));
+    match app.view().heap().omitted() {
+        Some(Omitted::AllBut(kept)) => {
+            lines.push(format!("the recording only has some of the heap's blocks: {kept}"));
+        }
+        Some(Omitted::SmallerThan(size)) => {
+            lines.push(format!(
+                "the recording has no heap blocks smaller than {}, because of --min-alloc",
+                format_size(size)
+            ));
+        }
+        None => {}
     }
     if let Some(p) = app.player.as_ref().filter(|p| p.snapshots_only()) {
         let n = p.reader().chunks().iter().filter(|c| c.kind == ChunkKind::Keyframe).count() as u64;

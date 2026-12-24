@@ -5,6 +5,7 @@
 use std::sync::atomic::Ordering;
 
 use mlv_core::Gap;
+use mlv_core::heap::Omitted;
 use mlv_core::ledger::{Heal, LayerState};
 use mlv_core::units::{counted, format_size_short};
 use ratatui::style::{Color, Style};
@@ -152,10 +153,10 @@ fn calls(app: &App) -> Option<String> {
 pub(super) fn walk(app: &App) -> String {
     let heap = app.view().heap();
     let Some(w) = heap.last_walk else {
-        if app.kept_blocks().is_some() {
+        if let Some(Omitted::AllBut(_)) = heap.omitted() {
             return "none. The recording leaves blocks out, so it has no heap walks".into();
         }
-        return match (heap.all_known(), is_traced(app.view())) {
+        return match (heap.traced_from_start(), is_traced(app.view())) {
             (true, _) => "none. None is needed, because memlive traced the program from its start".into(),
             (false, true) => "none yet, so memlive does not know the blocks from before tracing started".into(),
             (false, false) => "none yet".into(),

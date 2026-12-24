@@ -24,6 +24,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use common::{Pipeline, memlive};
+use mlv_core::heap::Omitted;
+use mlv_core::ram::{Part, Ram};
 use mlv_core::{Event, Message, Model};
 use mlv_testkit::{Need, built, built_part, skip};
 use mlv_trace::agent::{Agent, AgentConfig};
@@ -343,6 +345,10 @@ fn a_minimum_size_follows_blocks_whole() {
             let live: Vec<(u64, u64)> =
                 heap.allocations().map(|(a, al)| (a, al.size)).filter(|&(_, size)| size <= 9000).collect();
             assert_eq!(live, kept, "{name}, {alloc:?}: the live blocks (address, bytes)");
+            // The memory around them can hold smaller ones.
+            assert_eq!(heap.omitted(), Some(Omitted::SmallerThan(4096)), "{name}, {alloc:?}");
+            let free = Ram::of(&p.model).bytes(Part::Free);
+            assert!(free == 0 && !heap.every_block_known(), "{name}, {alloc:?}: {free} bytes are said to be free");
             assert_eq!(heap.frees_of_unknown, 0, "{name}, {alloc:?}: {:?}", heap.errors());
             if alloc == AllocMode::Events {
                 let calls = heap.total();

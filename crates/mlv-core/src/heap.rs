@@ -22,6 +22,7 @@
 //! because a free must have been missed (overlap healing).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fmt;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -31,6 +32,8 @@ use crate::pages::{PAGE_SIZE, RangeSet, USER_END, user_end};
 use crate::pools::PoolBlocks;
 use crate::site::SiteRule;
 use crate::stacks::{FrameName, Names, StackRef, StackTable};
+use crate::stored;
+use crate::units::format_size;
 use crate::walk::{CHUNK_HEADER, ChunkState, HeapWalk, MallocReport, WalkSummary};
 
 /// Identifies a call stack. Stacks are interned by the collector; events
@@ -1754,6 +1757,34 @@ pub struct HeapSummary {
     pub known_free: u64,
 }
 
+/// The most bytes that a chunk in one of glibc's arenas holds beyond the size
+/// asked for: 15 to round it up, and a rest too small for a chunk of its own,
+/// which memalign leaves up to 32 bytes of. A chunk with a mapping of its own
+/// can hold much more.
+pub const CHUNK_SPARE: u64 = 15 + 32;
+
+/// The program's blocks that memlive was asked to leave out. Nobody knows where they
+/// are, so memory without a block may be in use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Omitted<'a> {
+    /// All but those that a filtered recording keeps, which it says in words.
+    AllBut(&'a str),
+    /// Those smaller than this many bytes (`--min-alloc`).
+    SmallerThan(u64),
+}
+
+impl fmt::Display for Omitted<'_> {
+    /// Why memlive does not know every block, as words that follow "because".
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Omitted::AllBut(kept) => write!(f, "the recording only keeps {kept}"),
+            Omitted::SmallerThan(size) => {
+                write!(f, "--min-alloc leaves out blocks smaller than {}", format_size(*size))
+            }
+        }
+    }
+}
+
 /// How long frees are remembered for guarded apply.
 const FREE_TOMBSTONES: usize = 4096;
 
@@ -1961,8 +1992,17 @@ pub struct Heap {
     pub inferred_frees: u64,
     /// Frees of blocks allocated before tracing started.
     pub frees_of_unknown: u64,
-    /// Tracing started with the program itself: no block is unknown.
+    /// Tracing started with the program itself: it had no blocks before.
     all_known: bool,
+    /// Blocks smaller than this are left out, as asked: they are never told. What is
+    /// kept of memory seen freed still tells a block freed twice, but one of them
+    /// may lie there now, so nobody is told that it is free. 0: none are left out.
+    #[serde(deserialize_with = "stored::since::<35, _, _>")]
+    min_size: u64,
+    /// Which blocks a filtered recording keeps, in words, unless it keeps all. Not
+    /// stored: its header says it, to those who replay it.
+    #[serde(skip)]
+    kept: Option<Arc<str>>,
     /// Every free is checked: tracing started with the program and nothing was
     /// lost since.
     checking: bool,
@@ -2022,9 +2062,37 @@ impl Heap {
             }
             replaced.push_back(Replaced { ts_ns: ts, total });
         }
-        let stacks = std::mem::take(&mut self.stacks);
+        let (stacks, kept) = (std::mem::take(&mut self.stacks), self.kept.take());
         let since_ns = Some(ts);
-        *self = Heap { stacks, replaced, since_ns, traced: true, all_known: true, checking: true, ..Heap::default() };
+        *self =
+            Heap { stacks, replaced, since_ns, kept, traced: true, all_known: true, checking: true, ..Heap::default() };
+    }
+
+    /// Blocks smaller than `min_size` are not told from here on.
+    pub fn leave_out_smaller(&mut self, min_size: u64) {
+        self.min_size = min_size;
+    }
+
+    /// This heap is one of a filtered recording, which only keeps the blocks that
+    /// `kept` says.
+    pub fn keep_only(&mut self, kept: Arc<str>) {
+        self.kept = Some(kept);
+    }
+
+    /// The blocks that memlive was asked to leave out, if it was. No memory is then
+    /// known to be free, or known whole.
+    pub fn omitted(&self) -> Option<Omitted<'_>> {
+        let kept = self.kept.as_deref().map(Omitted::AllBut);
+        kept.or_else(|| Some(self.min_size).filter(|&size| size > 0).map(Omitted::SmallerThan))
+    }
+
+    /// Whether a block that a heap walk finds is left out for its size: one that can
+    /// hold `usable` bytes. It must be one whose free is not told, so this goes by what
+    /// the tracer goes by. Of a block from before tracing started, that is what it can
+    /// hold. Of the others, it knows the size asked for.
+    fn is_too_small(&self, usable: u64) -> bool {
+        let spare = if self.all_known { CHUNK_SPARE } else { 0 };
+        self.min_size > 0 && usable < self.min_size.saturating_add(spare)
     }
 
     /// Drops the blocks allocated after `ts`, as if they had never been: this heap is
@@ -2110,14 +2178,25 @@ impl Heap {
         self.traced || self.total.allocs > 0 || self.frees_of_unknown > 0
     }
 
-    /// Whether tracing started with the program, so that nothing is unknown.
-    pub fn all_known(&self) -> bool {
+    /// Whether tracing started with the program, which has no blocks from before then.
+    pub fn traced_from_start(&self) -> bool {
         self.all_known
     }
 
-    /// Whether every block is known: tracing started with the program, or the latest
-    /// walk found all that were there before.
+    /// Whether everything the allocator did is known, wherever it was: tracing started
+    /// with the program, and no block is left out.
+    pub fn all_known(&self) -> bool {
+        self.all_known && self.omitted().is_none()
+    }
+
+    /// Whether every block is known.
     pub fn every_block_known(&self) -> bool {
+        self.omitted().is_none() && self.knows_older_blocks()
+    }
+
+    /// Whether the blocks from before tracing started are known, but for those that are
+    /// left out: tracing started with the program, or the latest walk found them all.
+    pub fn knows_older_blocks(&self) -> bool {
         self.all_known || self.last_walk.is_some_and(|walk| walk.skipped == 0 && walk.unguarded == 0)
     }
 
@@ -2431,25 +2510,30 @@ impl Heap {
     /// [`Heap::across_pages`], and the pages that are free from end to end by
     /// [`Heap::free_pages_of_group`].
     pub(crate) fn pages_of_group(&self, n: u64) -> impl Iterator<Item = PageUse<'_>> {
-        self.pages.groups_in(n..=n).flat_map(|(_, group)| &group.pages).map(|page| PageUse {
+        let knows_free = self.omitted().is_none();
+        self.pages.groups_in(n..=n).flat_map(|(_, group)| &group.pages).map(move |page| PageUse {
             slot: usize::from(page.meta().slot),
             blocks: page.blocks(),
             bytes: page.bytes(),
             taken: page.taken(),
-            free: page.free(),
+            free: if knows_free { page.free() } else { &[] },
         })
     }
 
     /// The pages of group `n` known to be free from end to end: a bit each, the
     /// lowest for the first page.
     pub(crate) fn free_pages_of_group(&self, n: u64) -> u64 {
-        whole_pages(&self.free_pages, n)
+        if self.omitted().is_some() { 0 } else { whole_pages(&self.free_pages, n) }
     }
 
     /// The pages of group `n` of which everything is known, as
     /// [`Heap::is_fresh`] tells it: a bit each, the lowest for the first page.
     pub(crate) fn fresh_pages_of_group(&self, n: u64) -> u64 {
-        if self.all_known { u64::MAX } else { whole_pages(&self.fresh, n) }
+        match self.omitted() {
+            Some(_) => 0,
+            None if self.all_known => u64::MAX,
+            None => whole_pages(&self.fresh, n),
+        }
     }
 
     /// The live blocks that cross from one page into another and intersect
@@ -2707,11 +2791,18 @@ impl Heap {
             let base = p * PAGE_SIZE;
             page.free().iter().map(move |&(s, e)| (base + u64::from(s), base + u64::from(e)))
         });
-        self.free_pages.iter().chain(in_pages)
+        self.free_pages.iter().chain(in_pages).filter(|_| self.omitted().is_none())
     }
 
-    /// Bytes of `[start, end)` known to be free in the allocator.
+    /// Bytes of `[start, end)` known to be free in the allocator: none where blocks are
+    /// left out.
     pub fn known_free_in(&self, start: u64, end: u64) -> u64 {
+        if self.omitted().is_some() { 0 } else { self.freed_in(start, end) }
+    }
+
+    /// Bytes of `[start, end)` that were free when a block there was last told of. A
+    /// block that is left out may lie there now.
+    fn freed_in(&self, start: u64, end: u64) -> u64 {
         if start >= end {
             return 0;
         }
@@ -2738,7 +2829,7 @@ impl Heap {
 
     /// The first address in `[start, end)` known to be free in the allocator.
     pub fn first_known_free(&self, start: u64, end: u64) -> Option<u64> {
-        if start >= end {
+        if start >= end || self.omitted().is_some() {
             return None;
         }
         let whole = self.free_pages.within(start, end).next().map(|(s, _)| s);
@@ -2857,12 +2948,13 @@ impl Heap {
     /// Where everything the allocator did is known, in address order, when
     /// that is not everywhere (see [`Heap::all_known`]).
     pub fn known_ranges(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
-        self.fresh.iter()
+        self.fresh.iter().filter(|_| self.omitted().is_none())
     }
 
-    /// Whether everything in `[start, end)` was mapped while tracing.
+    /// Whether everything the allocator did in `[start, end)` is known: it was mapped
+    /// while tracing, or a walk read it, and no block is left out.
     pub fn is_fresh(&self, start: u64, end: u64) -> bool {
-        self.all_known || self.fresh.covered(start, end) >= end - start
+        self.omitted().is_none() && (self.all_known || self.fresh.covered(start, end) >= end - start)
     }
 
     /// Records a live block at `addr`, which nothing overlaps: in its page,
@@ -3140,7 +3232,7 @@ impl Heap {
     fn check_free(&mut self, addr: u64, tid: u32, ts: u64, stack: StackId, realloc: bool) {
         let kind = if let Some((block, al)) = self.at(addr) {
             HeapErrorKind::Inside { block, size: al.size, born_ns: al.born_ns, tid: al.tid, stack: al.stack }
-        } else if self.known_free_in(addr, addr.saturating_add(1)) == 1 {
+        } else if self.freed_in(addr, addr.saturating_add(1)) == 1 {
             let first = self
                 .recent_frees
                 .iter()
@@ -3328,14 +3420,14 @@ impl Heap {
     }
 
     /// The state the latest walk found the free chunk containing `addr`
-    /// in, with the chunk's block range, if nothing was allocated in that
-    /// chunk since.
+    /// in, with the chunk's block range, if no allocation in that chunk was
+    /// told since.
     pub fn walked_free_at(&self, addr: u64) -> Option<(u64, u64, ChunkState)> {
         self.walked_free.range(..=addr).next_back().filter(|(_, (end, _))| addr < *end).map(|(&s, &(e, st))| (s, e, st))
     }
 
-    /// The free chunks of the latest walks that overlap `[start, end)` and
-    /// nothing was allocated in since: `(block start, end, state)`.
+    /// The free chunks of the latest walks that overlap `[start, end)`, but for
+    /// those in which an allocation was told since: `(block start, end, state)`.
     pub fn walked_free_in(&self, start: u64, end: u64) -> impl Iterator<Item = (u64, u64, ChunkState)> + '_ {
         let before = self.walked_free.range(..start).next_back().filter(|(_, (e, _))| *e > start);
         before.into_iter().chain(self.walked_free.range(start..end.max(start))).map(|(&s, &(e, st))| (s, e, st))
@@ -3372,6 +3464,9 @@ impl Heap {
     /// may have been freed since: it is not added, and unless tracing knew its
     /// memory whole, the memory is left unknown and the walk counts it
     /// (`unguarded`).
+    ///
+    /// Blocks that are left out for their size stay out of the heap: no free would
+    /// take them away again. Only the walk's count of chunks in use has them.
     ///
     /// Returns how many chunks it passed over because a program cannot have
     /// them: smaller than a chunk's header, or where it can have no memory. The
@@ -3433,6 +3528,9 @@ impl Heap {
                 continue;
             }
             summary.stale += self.evict_for_walk(block, end, ts);
+            if self.is_too_small(c.usable()) {
+                continue;
+            }
             if freed_since.contains_key(&block) {
                 // Freed after the walk, the free applied first: gone.
                 self.insert_free_under_newer(block, end);
@@ -3582,10 +3680,10 @@ mod tests {
         // a block since then that the child still has.
         h.restart(40);
         h.fork(50);
-        assert!(h.checks_frees() && h.all_known());
+        assert!(h.checks_frees() && h.traced_from_start());
         h.start_late(50);
         h.free_with(0x6000, None, 1, 60, 5, false);
-        assert!(h.error_count() == 0 && !h.all_known());
+        assert!(h.error_count() == 0 && !h.traced_from_start());
     }
 
     /// The first walk makes a heap known that nobody traces.
@@ -3946,6 +4044,66 @@ mod tests {
         // The size of a chunk can be an impossible one.
         let end = chunks.last().map_or(0, |c| c.addr.wrapping_add(c.size));
         HeapWalk { regions: vec![(chunks[0].addr, end)], chunks, ..HeapWalk::default() }
+    }
+
+    /// Where small blocks are left out, one may lie in any memory without a block: none
+    /// of it is known, or known to be free. A block freed twice is found all the same.
+    #[test]
+    fn where_small_blocks_are_left_out_no_memory_is_known_to_be_free() {
+        let mut h = Heap::default();
+        h.restart(1);
+        h.alloc(0x1_0010, 0x3000, 3, 5, 2);
+        h.free_with(0x1_0010, None, 3, 3, 5, false);
+        let free = |h: &Heap| (h.known_free_in(0, 0x2_0000), h.summary(0x1_0000, 0x1_4000).known_free);
+        let known = |h: &Heap| (h.is_fresh(0x1_0000, 0x1_4000), h.all_known(), h.every_block_known());
+        assert_eq!((free(&h), known(&h)), ((0x3000, 0x3000), (true, true, true)));
+        h.leave_out_smaller(4096);
+        assert_eq!(h.omitted(), Some(Omitted::SmallerThan(4096)));
+        assert_eq!((free(&h), known(&h)), ((0, 0), (false, false, false)));
+        assert!(h.free_ranges().next().is_none() && h.first_known_free(0, 0x2_0000).is_none());
+        assert!((0..3).all(|n| h.fresh_pages_of_group(n) == 0 && h.free_pages_of_group(n) == 0));
+        assert!((0..3).flat_map(|n| h.pages_of_group(n)).all(|page| page.free.is_empty()));
+        assert!(h.traced_from_start(), "there are no blocks from before tracing");
+        h.free_with(0x1_0010, None, 3, 4, 5, false);
+        assert!(matches!(h.errors()[0].kind, HeapErrorKind::DoubleFree { first: Some(_) }), "{:?}", h.errors());
+        // The tracer says it again of the next program.
+        h.restart(5);
+        assert_eq!((h.omitted(), h.all_known()), (None, true));
+        // A filtered recording leaves out blocks of all programs.
+        h.keep_only("blocks allocated by thread 7".into());
+        h.restart(6);
+        assert_eq!(h.omitted(), Some(Omitted::AllBut("blocks allocated by thread 7")));
+        assert!(!h.all_known() && !h.every_block_known());
+    }
+
+    /// A walk finds small blocks whose frees nobody would tell: they stay out of the
+    /// heap. What the walk says of them holds for that moment alone.
+    #[test]
+    fn a_walk_adds_no_block_that_is_left_out_for_its_size() {
+        let found = |h: &Heap| h.allocations().map(|(at, _)| at).collect::<Vec<_>>();
+        let mut h = Heap::default();
+        h.start_late(1);
+        h.leave_out_smaller(0x100);
+        // Its free was missed, and a small block lies there now.
+        h.alloc(0x1810, 0x200, 3, 5, 2);
+        let w = walk(&[
+            (0x1000, 0x100, ChunkState::InUse), // room for 0xf8 bytes
+            (0x1100, 0x110, ChunkState::InUse), // for 0x108
+            (0x1210, 0x5f0, ChunkState::InUse),
+            (0x1800, 0x40, ChunkState::InUse),
+            (0x1840, 0x7c0, ChunkState::Top),
+        ]);
+        h.apply_walk(&w, 20);
+        assert_eq!(found(&h), [0x1110, 0x1220]);
+        assert_eq!(h.last_walk.map(|walk| (walk.in_use, walk.found, walk.stale)), Some((4, 2, 1)));
+        assert_eq!((h.known_free_in(0x1000, 0x2000), h.is_fresh(0x1000, 0x2000)), (0, false));
+        // From the start, every size asked for was seen: a block that has just room
+        // enough was asked for as a smaller one.
+        let mut h = Heap::default();
+        h.restart(1);
+        h.leave_out_smaller(0x100);
+        h.apply_walk(&w, 20);
+        assert_eq!(found(&h), [0x1220]);
     }
 
     #[test]
@@ -4619,7 +4777,8 @@ mod tests {
         h.free(base + 0x10, None, 1, 10);
         h.free(base + 0x4000, None, 1, 11);
         h.check().unwrap();
-        let back: Heap = postcard::from_bytes(&postcard::to_stdvec(&h).unwrap()).unwrap();
+        let bytes = postcard::to_stdvec(&h).unwrap();
+        let back: Heap = stored::reading(stored::NEWEST, || postcard::from_bytes(&bytes)).unwrap();
         back.check().unwrap();
         back.check_sums().unwrap();
         // Records and blocks as they are read.

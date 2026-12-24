@@ -168,16 +168,15 @@ fn id_of(arena: &WalkedArena) -> ArenaId {
 }
 
 impl Arenas {
-    /// Those of `model`. `blocks_left_out` says that some of the program's blocks
-    /// were left out on request, as a recording can (see [`Ram::of`]).
-    pub fn of(model: &Model, blocks_left_out: bool) -> Arenas {
+    /// Those of `model`.
+    pub fn of(model: &Model) -> Arenas {
         let heap = model.heap();
         let report = malloc_report(model).map(|report| &**report);
         let chunks = heap.in_glibc_chunks() && !report.is_some_and(|report| of_another(model, report));
         // What glibc's records say is nothing of another allocator's memory.
         let report = report.filter(|_| chunks);
         let walked = Walked::of(model, report);
-        let ram = Ram::of(model, blocks_left_out);
+        let ram = Ram::of(model);
         let arenas = model.arenas();
         let mut rows: HashMap<ArenaId, Counted> = HashMap::new();
         let mut count = |id: ArenaId, part: &Vma| {
@@ -193,7 +192,7 @@ impl Arenas {
                     unknown: in_ram(Part::Unknown),
                 }),
                 trim: None,
-                partly_unknown: !reserved && (blocks_left_out || !heap.is_fresh(start, end)),
+                partly_unknown: !reserved && !heap.is_fresh(start, end),
             });
             row.read += if reserved { 0 } else { model.residency().read_in(start, end) };
             for (_, block) in heap.overlapping(start, end) {
@@ -359,7 +358,7 @@ impl App {
             }
         }
         let began = thread_time();
-        let arenas = Rc::new(Arenas::of(view, self.kept_blocks().is_some()));
+        let arenas = Rc::new(Arenas::of(view));
         *kept = Some(Kept { arenas: arenas.clone(), of, at: now, took: thread_time().saturating_sub(began) });
         arenas
     }

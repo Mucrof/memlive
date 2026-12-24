@@ -43,7 +43,7 @@ pub const MIN_CHUNK: u64 = 32;
 pub const ALIGNMENT: u64 = 16;
 /// The smallest block that glibc maps on its own, unless the program sets
 /// another limit (`M_MMAP_THRESHOLD`).
-pub(crate) const MAPPED_FROM: u64 = 128 << 10;
+pub const MAPPED_FROM: u64 = 128 << 10;
 /// The most mappings that [`Model::overhead_and_free`] looks at one by one.
 const MANY_MAPPINGS: usize = 64;
 
@@ -214,8 +214,8 @@ impl Model {
     /// How much of `[start, end)` malloc takes besides the bytes of live
     /// blocks, and how much of it malloc could give out. They are those of
     /// [`Model::arena_use`] in an arena of glibc's that tracing knows whole.
-    /// Elsewhere, only blocks seen freed count as free, and another
-    /// allocator's overhead as 0.
+    /// Elsewhere, only blocks seen freed count as free, or nothing where blocks
+    /// are left out, and another allocator's overhead as 0.
     ///
     /// Reads sums, so it takes as long for a range of any size. Of a range with
     /// very many mappings, it does not ask which are arenas.

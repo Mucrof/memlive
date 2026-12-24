@@ -390,6 +390,9 @@ pub fn events(version: u32) -> Vec<Event> {
         (Walker, Body::HeapWalk(Arc::new(walk(false)))),
     ]);
     all.extend(Collector::ALL.map(|from| (from.source(), Body::Warning { from, text: text(from.name()) })));
+    if version >= 35 {
+        all.push((Ebpf, Body::SmallBlocksLeftOut { min_size: 501 }));
+    }
     if version >= 33 {
         // Events missing from a recording that was damaged, with enough after
         // them for a snapshot that knows of them.

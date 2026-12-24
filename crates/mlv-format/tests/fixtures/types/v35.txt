@@ -1,0 +1,659 @@
+header: Header
+keyframe: Model
+events: StoredEvents
+contents: Capture
+touches: [(u64, Touches)]
+index: [ChunkMeta]
+
+struct AccessRound
+  start: u64
+  end: u64
+  tracked: [(u64, u64)]
+  accessed: [(u64, u64)]
+
+struct Allocation
+  size: u64
+  born_ns: u64
+  tid: u32
+  stack: u32
+
+struct AtFork
+  ts_ns: u64
+  total: heap::Tally
+  errors: u64
+
+struct BinTally
+  index: u16
+  count: u32
+  bytes: u64
+  min: u64
+  max: u64
+
+enum BlocksRead
+  0 None
+  1 One(u64, Allocation)
+  2 Many([(u64, Allocation)])
+
+enum Body
+  0 Map { vma: Vma, stack: u32 }
+  1 Unmap { start: u64, len: u64, stack: u32 }
+  3 Usage([VmaUsage])
+  4 Counters(Counters)
+  5 ThreadStart { tid: u32, name: string }
+  6 ThreadExit { tid: u32 }
+  7 ThreadRename { tid: u32, name: string }
+  8 Exit(ExitInfo)
+  9 Mark { label: string }
+  10 Protect { start: u64, len: u64, perms: Perms, stack: u32 }
+  11 Remap { old_start: u64, old_len: u64, new_start: u64, new_len: u64, begin_ns: u64, stack: u32 }
+  12 Discard { start: u64, len: u64, stack: u32 }
+  13 ThreadStack { tid: u32, start: u64, end: u64, tls: u64 }
+  14 StackPointer { tid: u32, sp: u64 }
+  15 Rss { file: u64, anon: u64, swap: u64, shmem: u64 }
+  16 Lost { loss: Loss, count: u64 }
+  17 Warning { from: Collector, text: string }
+  18 Fault { from: Collector, stops: Layers, text: string }
+  19 Collection { method: string }
+  21 Synced { drift_bytes: u64, started_ns: u64 }
+  22 HeapTraced { from_start: bool }
+  23 Alloc { addr: u64, size: u64, stack: u32 }
+  24 Free { addr: u64, size: option u64, stack: u32 }
+  25 Realloc { old: u64, new: u64, size: u64, begin_ns: u64, stack: u32 }
+  26 Stack { id: u32, frames: [u64], cut: bool }
+  28 TracerCost { calls: u64, sampled: u64, sampled_ns: u64, blocked_ns: u64 }
+  29 HeapWalk(HeapWalk)
+  30 PoolAlloc { pool: string, addr: u64, size: u64, stack: u32 }
+  31 PoolFree { pool: string, addr: u64 }
+  32 Accesses(AccessRound)
+  33 Sharing { start: u64, end: u64, runs: [(u64, u64, u8)] }
+  34 Fork { child: u32, name: string }
+  35 Exec { name: string }
+  36 Contents(Capture)
+  37 ExitScan(ExitScan)
+  38 Gap { until_ns: u64, events: u64 }
+  39 SmallBlocksLeftOut { min_size: u64 }
+
+struct Capture
+  start: u64
+  end: u64
+  label: string
+  runs: [CaptureRun]
+  bytes: bytes
+  stopped_ns: u64
+
+struct CaptureRun
+  start: u64
+  end: u64
+  state: PageCopy
+  offset: u64
+
+struct ChildProcess
+  pid: u32
+  name: string
+  seen_ns: u64
+
+enum ChunkKind
+  0 Events
+  1 Keyframe
+  3 Contents
+  4 Summary
+  5 Touches
+
+struct ChunkMeta
+  offset: u64
+  kind: ChunkKind
+  first_index: u64
+  count: u32
+  t_first: u64
+  t_last: u64
+  raw_len: u32
+  comp_len: u32
+  crc: u32
+
+enum ChunkState
+  0 InUse
+  1 Mapped
+  2 Binned
+  3 Tcache { tid: u32 }
+  4 Top
+  5 TcacheStruct { tid: u32 }
+
+enum Collector
+  0 Setup
+  1 Poller
+  2 Pages
+  3 Access
+  4 Sharing
+  5 Ebpf
+  6 Agent
+  7 Symbols
+  8 Walker
+  9 Capture
+  10 Sequencer
+  11 Recorder
+  12 Interface
+
+struct CostSample
+  ts_ns: u64
+  calls: u64
+  sampled: u64
+  sampled_ns: u64
+  blocked_ns: u64
+  estimated: bool
+
+struct Counters
+  rss: u64
+  rss_anon: u64
+  rss_file: u64
+  rss_shmem: u64
+  swap: u64
+  rss_peak: u64
+  threads: u32
+
+struct Displaced
+  vma: Vma
+  born_ns: u64
+  ts_ns: u64
+
+struct Event
+  ts_ns: u64
+  tid: u32
+  src: Source
+  body: Body
+
+struct ExitInfo
+  code: option i32
+  signal: option i32
+  core_dumped: bool
+  oom_killed: bool
+
+struct ExitScan
+  stopped_ns: u64
+  copied_bytes: u64
+  outcome: Outcome
+
+struct FirstFree
+  ts_ns: u64
+  tid: u32
+  stack: u32
+
+struct Gap
+  from_ns: u64
+  until_ns: u64
+  events: u64
+  right_ns: option u64
+
+struct Header
+  version: u32
+  created_unix_ms: u64
+  monotonic_at_creation_ns: u64
+  host: string
+  target_pid: u32
+  target_name: string
+  target_cmdline: string
+  launched: bool
+  residency: string
+  parent_pid: option u32
+  filter: option string
+
+enum Heal
+  0 Synced
+  1 Walked
+
+struct Heap
+  pages: {u64 => PageRead}
+  large: {u64 => Allocation}
+  free_pages: RangeSet
+  count: u64
+  stacks: StoredTable
+  sites: {u32 => heap::Tally}
+  lifetimes: {u32 => Lifetimes}
+  last_blocks: {u32 => u64}
+  threads: {u32 => ThreadHeap}
+  fresh: RangeSet
+  recent_frees: [RecentFree]
+  evictions: [(u64, Allocation, u64)]
+  unmapped: [(u64, Allocation, u64)]
+  newest_free_ns: u64
+  total: heap::Tally
+  peak: Peak
+  unmaps: (heap::Tally, heap::Tally)
+  replaced: [Replaced]
+  at_fork: option AtFork
+  since_ns: option u64
+  inferred_frees: u64
+  frees_of_unknown: u64
+  all_known: bool
+  min_size: u64
+  checking: bool
+  errors: [HeapError]
+  error_count: u64
+  walked_free: {u64 => (u64, ChunkState)}
+  pool_blocks: {u64 => PoolBlock}
+  pools: {string => heap::Tally}
+  last_walk: option WalkSummary
+  malloc: option MallocReport
+
+struct HeapError
+  ts_ns: u64
+  tid: u32
+  addr: u64
+  stack: u32
+  realloc: bool
+  kind: HeapErrorKind
+
+enum HeapErrorKind
+  0 DoubleFree { first: option FirstFree }
+  1 Inside { block: u64, size: u64, born_ns: u64, tid: u32, stack: u32 }
+  2 NotABlock
+
+struct HeapWalk
+  regions: [(u64, u64)]
+  chunks: [walk::Chunk]
+  arenas: [WalkedArena]
+  skipped: [string]
+  stopped_ns: u64
+  retries: u32
+  glibc: string
+  params: option MallocParams
+  caches: [WalkedCache]
+
+struct Heat({u64 => Stamps})
+
+struct Held
+  bytes: u64
+  blocks: u64
+
+enum Layer
+  0 Mappings
+  1 Threads
+  2 Heap
+  3 Pages
+  4 Access
+  5 Sharing
+  6 Names
+  7 Contents
+
+struct LayerState
+  degraded_since: option u64
+  lost: u64
+  last_loss_ns: u64
+  healed: option (u64, Heal)
+  stopped: option (u64, Collector)
+
+struct Layers(u16)
+
+struct Leaks
+  leaked: Held
+  live: Held
+  inherited: Held
+  stacks: [(u32, Held)]
+  complete: bool
+  lost: option Lost
+
+struct Ledger
+  losses: [(Loss, ledger::Tally)]
+  layers: [(Layer, LayerState)]
+  notes: [Note]
+  more: u64
+  more_last_ns: u64
+  method: option (u64, string)
+  gaps: [Gap]
+
+struct Lifetimes
+  buckets: [u32; 32]
+  temporary: u64
+
+enum Loss
+  0 EbpfRing(Layer)
+  1 EbpfState(Layer)
+  2 EbpfInFlight(Layer)
+  3 EbpfLive
+  4 EbpfUnmarked
+  5 AgentRing
+  6 AgentDamaged
+  7 AgentBroken
+  8 AgentUnknown
+  9 RepeatedFree
+  10 FirstFreeTwice
+  11 ChildNotFollowed
+  12 AgentRefused
+  13 AgentStopped
+  14 AgentSealed
+  15 EbpfThreadDetails
+
+struct Lost
+  blocks: Held
+  stacks: [LostFrom]
+
+struct LostFrom
+  stack: u32
+  blocks: Held
+  with_them: Held
+
+struct MallocParams
+  addr: u64
+  mmap_threshold: u64
+  dynamic_threshold: bool
+  trim_threshold: u64
+  top_pad: u64
+  mapped: u32
+  mapped_peak: u32
+  mapped_limit: u32
+  mapped_bytes: u64
+  mapped_bytes_peak: u64
+  arena_test: u64
+  arena_max: u64
+  sbrk_base: u64
+  tcache_bins: u64
+  tcache_max_bytes: u64
+  tcache_count: u64
+  thp_pagesize: u64
+
+struct MallocReport
+  ts_ns: u64
+  glibc: string
+  params: option MallocParams
+  arenas: [WalkedArena]
+  caches: [WalkedCache]
+  mapped: u64
+  mapped_bytes: u64
+  stopped_ns: u64
+  skipped: [string]
+
+enum MapCall
+  0 Mmap
+  1 Mremap
+  2 Brk
+
+struct Model
+  vmas: {u64 => Vma}
+  usage: {u64 => VmaUsage}
+  born: {u64 => u64}
+  tombstones: [Tombstone]
+  newest_removal_ns: u64
+  displaced: [Displaced]
+  stacks: {u64 => ThreadStack}
+  origins: {u64 => Origin}
+  ledger: Ledger
+  traced: bool
+  calls_traced: bool
+  syncs: u64
+  drift_bytes: u64
+  lean: bool
+  heap: Heap
+  residency: Residency
+  last_scan_ns: option u64
+  threads: {u32 => ThreadInfo}
+  children: [ChildProcess]
+  execs: [(u64, string)]
+  captures: [(u64, Capture)]
+  counters: Counters
+  mapped_bytes: u64
+  exited: option ExitInfo
+  exit_scan: option ExitScan
+  log: [Event]
+  last_ts_ns: u64
+  generation: u64
+  applied: u64
+  cost: (option CostSample, option CostSample)
+
+struct Note
+  kind: NoteKind
+  text: string
+  first_ns: u64
+  last_ns: u64
+  count: u64
+
+enum NoteKind
+  0 Warning(Collector)
+  1 Fault(Collector)
+  2 Loss(Loss)
+  3 Collection
+  4 Gap
+
+struct Origin
+  start: u64
+  end: u64
+  call: MapCall
+  stack: u32
+  tid: u32
+  ts_ns: u64
+
+enum Outcome
+  0 Copied
+  1 Found(Leaks)
+  2 Nothing(string)
+
+enum PageCopy
+  0 Copied
+  1 NotInRam
+  2 Swapped
+  3 Unreadable
+
+struct PageCounts
+  known: u64
+  present: u64
+  swapped: u64
+  file: u64
+  zero: u64
+  huge: u64
+  soft_dirty: u64
+  guard: u64
+
+struct PageRead
+  blocks: BlocksRead
+  free: [(u16, u16)]
+  bytes: u32
+  top_stack: u32
+  top_tid: u32
+  top_bytes: u32
+  large: u8
+  whole_free: bool
+
+struct Peak
+  bytes: u64
+  ts_ns: u64
+
+struct Perms
+  read: bool
+  write: bool
+  exec: bool
+  shared: bool
+
+struct PoolBlock
+  pool: string
+  size: u64
+  born_ns: u64
+  tid: u32
+  stack: u32
+
+struct RangeSet
+  ranges: {u64 => u64}
+
+struct RecentFree
+  addr: u64
+  ts: u64
+  tid: u32
+  stack: u32
+  unknown: bool
+
+struct Replaced
+  ts_ns: u64
+  total: heap::Tally
+
+struct Residency
+  known: RangeSet
+  chunks: {u64 => pages::Chunk}
+  written: Heat
+  accessed: Heat
+  access_tracked: RangeSet
+  sharing: {u64 => [u8]}
+
+enum Source
+  0 ProcPoll
+  1 PageScan
+  2 Launcher
+  3 Ebpf
+  4 Reconcile
+  5 Agent
+  6 Walker
+
+struct Spot
+  function: u32
+  file: u32
+  line: u32
+
+struct Stamps
+  at: [u64]
+  latest: u64
+
+enum StoredBody
+  0 Plain(Body)
+  1 Runs { start: u64, end: u64, runs: [(u64, u64, u8)] }
+  2 StackNames { id: u32, names: [u32] }
+
+struct StoredEvent
+  dt: i64
+  tid: u32
+  src: Source
+  body: StoredBody
+
+struct StoredEvents
+  names: [string]
+  sources: [[(u32, u32, u32)]]
+  events: [StoredEvent]
+
+struct StoredStack
+  frames: [u64]
+  names: [u32]
+  cut: bool
+
+struct StoredTable
+  names: [string]
+  sources: [[Spot]]
+  stacks: {u32 => StoredStack}
+
+struct ThreadHeap
+  tally: heap::Tally
+  freed_by_others: u64
+  frees_done: u64
+
+struct ThreadInfo
+  tid: u32
+  name: string
+  first_seen_ns: u64
+  stack: option (u64, u64)
+  sp: option u64
+  sp_lowest: option u64
+
+struct ThreadStack
+  start: u64
+  end: u64
+  tls: u64
+  owner: option u32
+  last_owner: u32
+  exact: bool
+
+struct Tombstone
+  start: u64
+  end: u64
+  ts_ns: u64
+
+struct Touches
+  bits: [u64]
+  wide: [(u64, u64)]
+
+struct TrimRange
+  start: u64
+  end: u64
+  resident: u64
+
+struct Vma
+  start: u64
+  end: u64
+  perms: Perms
+  offset: u64
+  dev: (u32, u32)
+  inode: u64
+  name: option string
+  kind: VmaKind
+
+enum VmaKind
+  0 Code
+  1 ReadOnly
+  2 Data
+  3 Heap
+  4 Stack
+  5 Anon
+  6 Shared
+  7 Jit
+  8 Guard
+  9 Kernel
+  10 Malloc
+
+struct VmaUsage
+  start: u64
+  end: u64
+  rss: u64
+  pss: u64
+  swap: u64
+  anonymous: u64
+  anon_huge: u64
+  private: u64
+  shared: u64
+
+struct WalkSummary
+  ts_ns: u64
+  chunks: u64
+  in_use: u64
+  found: u64
+  stale: u64
+  free_bytes: u64
+  tcache_chunks: u64
+  stopped_ns: u64
+  retries: u32
+  skipped: u32
+  unguarded: u64
+
+struct WalkedArena
+  state: u64
+  main: bool
+  heaps: [(u64, u64)]
+  threads: [u32]
+  top: u64
+  top_size: u64
+  system_mem: u64
+  max_system_mem: u64
+  contiguous: bool
+  bins: [BinTally]
+  fast: [BinTally]
+  trim: [TrimRange]
+  trim_known: bool
+
+struct WalkedCache
+  tid: u32
+  addr: u64
+  bins: [BinTally]
+
+struct heap::Tally
+  live_bytes: u64
+  live_count: u64
+  allocs: u64
+  frees: u64
+  allocated_bytes: u64
+
+struct ledger::Tally
+  count: u64
+  reports: u64
+  first_ns: u64
+  last_ns: u64
+
+struct pages::Chunk
+  flags: [u8]
+  counts: PageCounts
+
+struct walk::Chunk
+  addr: u64
+  size: u64
+  state: ChunkState

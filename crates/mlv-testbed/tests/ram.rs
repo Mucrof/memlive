@@ -156,7 +156,7 @@ fn read_whole(pid: u32, to: &mut [&mut Pipeline]) -> u64 {
 
 /// What the memory of `model` in RAM consists of, which adds up to `rss`.
 fn adding_up_to(rss: u64, model: &Model, program: &str) -> Ram {
-    let ram = Ram::of(model, false);
+    let ram = Ram::of(model);
     assert_eq!(ram.total(), rss, "{program}: the parts, and the kernel's figure");
     assert_eq!(ram.unread, 0, "{program} was read whole");
     let kept: u64 = ram.kept_by.iter().map(|&(_, bytes)| bytes).sum();
@@ -227,7 +227,7 @@ fn the_parts_add_up_to_the_kernels_figure() {
 
         let (replayed, keyframes) = s.p.replayed();
         assert!(keyframes > 0);
-        assert_eq!(Ram::of(&replayed, false), ram, "{program}: replayed");
+        assert_eq!(Ram::of(&replayed), ram, "{program}: replayed");
     }
 }
 

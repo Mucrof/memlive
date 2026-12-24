@@ -3,6 +3,7 @@
 //! biographies of address ranges, and the samples of a replayed
 //! recording's curves.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
@@ -278,18 +279,25 @@ impl App {
 
     /// Which of the program's blocks the model shown does not know, and why, in
     /// a sentence; `None` where it knows them all.
-    pub(super) fn unknown_blocks(&self) -> Option<&'static str> {
+    pub(super) fn unknown_blocks(&self) -> Option<Cow<'static, str>> {
         let heap = self.view().heap();
         if self.core.is_some() {
             return heap.last_walk.is_none().then_some(
-                "memlive does not know any blocks: it is still reading the heap, or could not read it (see Help)",
+                "memlive does not know any blocks: it is still reading the heap, or could not read it (see Help)"
+                    .into(),
             );
         }
         if !self.knows_blocks() {
-            return Some("memlive does not know the program's blocks, because it is not tracing its allocations");
+            return Some(
+                "memlive does not know the program's blocks, because it is not tracing its allocations".into(),
+            );
         }
-        (!heap.all_known() && heap.last_walk.is_none())
-            .then_some("memlive does not know the blocks from before tracing started (W: walk the heap to find them)")
+        if !heap.traced_from_start() && heap.last_walk.is_none() {
+            return Some(
+                "memlive does not know the blocks from before tracing started (W: walk the heap to find them)".into(),
+            );
+        }
+        heap.omitted().map(|left_out| format!("memlive does not know every block: {left_out}").into())
     }
 
     /// Once the program has ended, its pid may name another process, which the
@@ -420,7 +428,7 @@ impl App {
                 );
                 return;
             }
-            if !self.live.heap().all_known() && self.live.heap().last_walk.is_none() {
+            if !self.live.heap().traced_from_start() && self.live.heap().last_walk.is_none() {
                 self.set_status(
                     "memlive does not know the blocks from before tracing started. For a complete scan, \
                                  walk the heap first (W)",
