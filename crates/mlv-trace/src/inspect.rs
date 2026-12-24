@@ -1,6 +1,6 @@
 //! Functions and variables by name, for `g`: the symbol tables of the ELF files
-//! a program maps and of their debug files, read with blazesym, the names
-//! demangled, and each address moved to where the program loaded its file.
+//! a program maps and of their debug files, the names demangled, and each address
+//! moved to where the program loaded its file.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -10,14 +10,13 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use blazesym::SymType;
-use blazesym::inspect::{Inspector, SymInfo};
 use mlv_core::site::is_in_agent;
-use mlv_core::symbols::{FoundSymbol, MappedFile, SymbolFinder, SymbolKind, SymbolSearch, bare_name, named};
+use mlv_core::symbols::{FoundSymbol, MappedFile, SymbolFinder, SymbolSearch, bare_name, named};
 use mlv_proc::corefile::{CoreFile, OnDisk};
 use mlv_proc::debugfile::Places;
 use mlv_proc::elffile::ElfHeaders;
 use mlv_proc::mapped;
+use mlv_proc::symtab::Symbol;
 
 use crate::corestack::places_of_core;
 use crate::demangle::{demangle, without_version};
@@ -44,9 +43,7 @@ fn by_file(files: &[MappedFile]) -> Vec<(&str, Vec<&MappedFile>)> {
     by_file
 }
 
-/// Finds symbols in the files a program maps. blazesym's inspector is
-/// not shared between threads, so each search makes its own and parses
-/// the files again.
+/// Finds symbols in the files a program maps. Each search reads the files again.
 pub struct ElfSymbols {
     /// The live program whose view of the file system (its root in /proc)
     /// the files are opened in; a replay reads the files by their paths.
@@ -70,6 +67,14 @@ impl ElfSymbols {
     /// namespace (a container).
     pub fn of_process(pid: u32) -> ElfSymbols {
         ElfSymbols::new(Some(pid))
+    }
+
+    /// Where the debug files of the program can be.
+    fn places(&self) -> Places {
+        match &self.core {
+            Some(core) => places_of_core(core),
+            None => places(self.pid),
+        }
     }
 
     /// The file of `wanted`, a mapping, as the very file mapped. The live program's
@@ -106,12 +111,8 @@ impl SymbolFinder for ElfSymbols {
         }
         // Each match with the place of its file.
         let (mut exact, mut partial) = (Vec::new(), Vec::new());
-        let inspector = Inspector::new();
         let now = self.pid.and_then(|pid| mapped::read(pid).ok()).unwrap_or_default();
-        let debug_files = match &self.core {
-            Some(core) => places_of_core(core),
-            None => places(self.pid),
-        };
+        let debug_files = self.places();
         for (place, (path, maps)) in by_file(files).into_iter().enumerate() {
             // A core file tells which files are data, with nothing to search.
             let info = self.core.as_ref().and_then(|core| core.file_info(maps[0].inode));
@@ -136,20 +137,16 @@ impl SymbolFinder for ElfSymbols {
             // The program's own file comes first wherever the libraries are mapped,
             // and memlive's agent last.
             let place = (is_in_agent(path), !headers.is_program(), place);
-            let mut each = |sym: &SymInfo<'_>| {
-                if sym.addr == 0 || !sym.name.contains(key.as_str()) {
+            let mut each = |sym: &Symbol<'_>| {
+                if sym.address == 0 || !sym.name.contains(key.as_str()) {
                     return ControlFlow::Continue(());
                 }
                 let demangled = demangle(without_version(&sym.name));
                 let found = FoundSymbol {
                     name: demangled,
-                    addr: bias.wrapping_add(sym.addr),
-                    size: sym.size.unwrap_or(0) as u64,
-                    kind: match sym.sym_type {
-                        SymType::Function => SymbolKind::Function,
-                        SymType::Variable => SymbolKind::Variable,
-                        _ => SymbolKind::Other,
-                    },
+                    addr: bias.wrapping_add(sym.address),
+                    size: sym.size,
+                    kind: sym.kind,
                     path: path.to_string(),
                 };
                 if named(&found.name, name) {
@@ -160,7 +157,7 @@ impl SymbolFinder for ElfSymbols {
                 ControlFlow::Continue(())
             };
             for table in tables(opened, headers, Path::new(path), &debug_files) {
-                let result = table.and_then(|t| t.for_each_symbol(&inspector, &mut each));
+                let result = table.and_then(|t| t.for_each_symbol(&mut each));
                 if let Err(why) = result {
                     search.skipped.push((path.to_string(), why));
                 }
@@ -238,6 +235,7 @@ fn load_bias(file: &Path, maps: &[&MappedFile]) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    use mlv_core::symbols::SymbolKind;
     use mlv_testkit::elf::with_sections;
     use mlv_testkit::programs;
     use object::{Object, ObjectSymbol};

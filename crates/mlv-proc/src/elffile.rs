@@ -262,7 +262,7 @@ impl Read for Contents<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs::File;
     use std::io::Write;
 
@@ -271,13 +271,18 @@ mod tests {
 
     use super::*;
 
-    fn headers_of(contents: &[u8]) -> Option<ElfHeaders> {
+    /// A file with these `contents`.
+    pub(crate) fn file_of(contents: &[u8]) -> MappedFile {
         // SAFETY: a valid name; the descriptor is checked by what follows.
         let fd = unsafe { libc::memfd_create(c"mlv-elffile".as_ptr(), libc::MFD_CLOEXEC) };
         // SAFETY: the descriptor is new, and owned by nobody else.
         let mut file: File = unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) };
         file.write_all(contents).unwrap();
-        ElfHeaders::read(&MappedFile::of(file).unwrap())
+        MappedFile::of(file).unwrap()
+    }
+
+    fn headers_of(contents: &[u8]) -> Option<ElfHeaders> {
+        ElfHeaders::read(&file_of(contents))
     }
 
     /// Stripping takes the symbol table and the debug information out of a

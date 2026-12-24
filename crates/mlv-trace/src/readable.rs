@@ -28,12 +28,13 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use blazesym::helper::ElfResolver;
-use blazesym::inspect::{self, Inspector, SymInfo};
+use blazesym::inspect::{self, Inspector};
 use blazesym::symbolize::{CodeInfo, FindSymOpts, InlinedFn, SrcLang, Symbolize, Symbolizer};
 use blazesym::symbolize::{Input, Symbolized, source};
 use mlv_core::{FrameName, SourceLine};
 use mlv_proc::elffile::{Contents, ElfHeaders, Section};
 use mlv_proc::mapped::{MAX_FILE_BYTES, MappedFile};
+use mlv_proc::symtab::{self, Symbol};
 
 use crate::cut_short::{Failure, reading};
 use crate::demangle::{COPIED, SAME, demangle, without, without_version};
@@ -362,12 +363,10 @@ impl Readable {
     }
 
     /// Gives `each` the symbols of the tables in turn.
-    pub(crate) fn for_each_symbol(
-        &self,
-        inspector: &Inspector,
-        each: &mut dyn FnMut(&SymInfo<'_>) -> ControlFlow<()>,
-    ) -> Result<(), String> {
-        self.read(|| inspector.for_each(&self.to_inspect(), each))?.map_err(|e| e.to_string())
+    pub(crate) fn for_each_symbol(&self, each: &mut dyn FnMut(&Symbol<'_>) -> ControlFlow<()>) -> Result<(), String> {
+        let file = &self.file.file;
+        let headers = ElfHeaders::read(file).unwrap_or_default();
+        self.read(|| symtab::for_each(file, &headers, each))?.map_err(|e| e.to_string())
     }
 }
 

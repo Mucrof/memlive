@@ -11,16 +11,13 @@ use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Arc;
 
-use blazesym::SymType;
-use blazesym::inspect::{Inspector, SymInfo};
-use mlv_core::symbols::{DataNames, MappedFile, Variable, VariableFinder};
+use mlv_core::symbols::{DataNames, MappedFile, SymbolKind, Variable, VariableFinder};
 use mlv_proc::elffile::ElfHeaders;
 use mlv_proc::mapped;
+use mlv_proc::symtab::Symbol;
 
 use super::{ElfSymbols, tables};
-use crate::corestack::places_of_core;
 use crate::demangle::{demangle, without_version};
-use crate::symbols::places;
 
 /// A mapping of a file: where it starts and ends, and at which offset of the file.
 type Part = (u64, u64, u64);
@@ -35,12 +32,8 @@ impl VariableFinder for ElfSymbols {
         for f in files {
             by_file.entry((&f.path, f.inode)).or_default().push(f);
         }
-        let inspector = Inspector::new();
         let now = self.pid.and_then(|pid| mapped::read(pid).ok()).unwrap_or_default();
-        let debug_files = match &self.core {
-            Some(core) => places_of_core(core),
-            None => places(self.pid),
-        };
+        let debug_files = self.places();
         for ((path, _), maps) in by_file {
             let Ok(file) = self.open(maps[0], &now) else { continue };
             // Of a file that is not ELF, the program has no variables.
@@ -54,11 +47,10 @@ impl VariableFinder for ElfSymbols {
             let path: Arc<str> = path.into();
             let data = loaded.iter().flat_map(|l| &l.data);
             names.files.extend(data.map(|&(start, end)| (start, end, path.clone())));
-            let mut each = |sym: &SymInfo<'_>| {
-                let size = sym.size.unwrap_or(0) as u64;
-                for l in loaded.iter().filter(|_| sym.sym_type == SymType::Variable && size > 0) {
-                    let start = l.bias.wrapping_add(sym.addr);
-                    let end = start.saturating_add(size);
+            let mut each = |sym: &Symbol<'_>| {
+                for l in loaded.iter().filter(|_| sym.kind == SymbolKind::Variable && sym.size > 0) {
+                    let start = l.bias.wrapping_add(sym.address);
+                    let end = start.saturating_add(sym.size);
                     // What a damaged table says can be anywhere, and of any size.
                     let is_data = l.data.iter().any(|d| d.0 <= start && end <= d.1);
                     if is_data && asked_about(start, end) {
@@ -70,7 +62,7 @@ impl VariableFinder for ElfSymbols {
             };
             for table in tables(file, headers, Path::new(&*path), &debug_files).into_iter().flatten() {
                 // What it had told by the time it failed is as good as the rest.
-                let _ = table.for_each_symbol(&inspector, &mut each);
+                let _ = table.for_each_symbol(&mut each);
             }
         }
         names

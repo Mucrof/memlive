@@ -41,6 +41,7 @@ pub mod sharing;
 pub mod stand_in;
 pub mod stop;
 pub mod stored;
+pub mod symtab;
 pub mod target;
 pub mod trial;
 #[cfg(target_arch = "x86_64")]
