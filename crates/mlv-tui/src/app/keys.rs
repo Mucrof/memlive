@@ -246,11 +246,16 @@ impl App {
             KeyCode::Char('F') => {
                 self.grid.flashes = !self.grid.flashes;
                 self.flashes.clear();
-                self.set_status(if self.grid.flashes {
-                    "flashes on: cells that changed in the last second are brighter, ▏▕ marks memory that was just \
-                     freed"
-                } else {
-                    "flashes off"
+                self.set_status(match (self.grid.flashes, self.grid.squares().is_large()) {
+                    (true, false) => {
+                        "flashes on: cells that changed in the last second are brighter, ▏▕ marks memory that was \
+                         just freed"
+                    }
+                    (true, true) => {
+                        "flashes on: cells that changed in the last second are brighter, an empty frame marks memory \
+                         that was just freed"
+                    }
+                    (false, _) => "flashes off",
                 });
             }
             KeyCode::Char('b') => {
@@ -281,16 +286,9 @@ impl App {
                     "long unmapped or reserved stretches are now folded into one line each (u: true scale)"
                 });
             }
-            KeyCode::Char('D') => {
-                self.grid.dense = !self.grid.dense;
-                self.set_status(if self.grid.dense {
-                    "dense mode: two cells per character"
-                } else {
-                    "normal mode: \
-                                                                                                     one cell per \
-                                                                                                     character pair"
-                });
-            }
+            KeyCode::Char('D') => self.toggle_dense(),
+            KeyCode::Char('*') => self.resize_squares(true),
+            KeyCode::Char('_') => self.resize_squares(false),
             KeyCode::Char('#') => {
                 self.grid.hilbert = !self.grid.hilbert;
                 self.set_status(if self.grid.hilbert {

@@ -20,6 +20,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::grid::{zoomed_in, zoomed_out};
 use super::*;
+use crate::squares::SquareSize;
 use mlv_core::layout::MAX_BYTES_PER_CELL;
 
 fn key(code: KeyCode) -> KeyEvent {
@@ -686,17 +687,18 @@ fn hilbert_cursor_moves_spatially_and_round_trips() {
 #[test]
 fn dense_mode_pairs_rows_but_not_gaps() {
     let mut app = app_with(&[(0x10000, 0x30000, ""), (0x7f00_0000_0000, 0x7f00_0003_0000, "")]);
-    app.grid.dense = true;
+    app.grid.size = SquareSize::Dense;
     let layout = {
         fixed_grid(&mut app);
         app.layout()
     };
     // Lines: row, row, gap, row, row, row.
-    let rows = screen_rows(&layout, 0, 10, true);
-    assert_eq!(rows[0], ScreenRow { first: 0, second: Some(1) });
-    assert_eq!(rows[1], ScreenRow { first: 2, second: None }, "the gap stands alone");
-    assert_eq!(rows[2], ScreenRow { first: 3, second: Some(4) });
-    assert_eq!(rows[3], ScreenRow { first: 5, second: None });
+    let rows = screen_rows(&layout, 0, 10, SquareSize::Dense);
+    let row = |y, first, second| ScreenRow { first, second, y, rows: 1 };
+    assert_eq!(rows[0], row(0, 0, Some(1)));
+    assert_eq!(rows[1], row(1, 2, None), "the gap stands alone");
+    assert_eq!(rows[2], row(2, 3, Some(4)));
+    assert_eq!(rows[3], row(3, 5, None));
 }
 
 /// The overview's granularity and the layout are kept from one frame to the
@@ -712,7 +714,7 @@ fn the_kept_layout_follows_each_change_it_depends_on() {
             other.apply_live(Event::new(0, Source::ProcPoll, Body::map(v.clone())));
         }
         let g = &app.grid;
-        (other.grid.dense, other.grid.hilbert, other.grid.true_scale) = (g.dense, g.hilbert, g.true_scale);
+        (other.grid.size, other.grid.hilbert, other.grid.true_scale) = (g.size, g.hilbert, g.true_scale);
         let layout = other.prepare_grid(columns, rows);
         (other.grid.bytes_per_cell, layout.total_lines())
     }
@@ -747,7 +749,7 @@ fn the_kept_layout_follows_each_change_it_depends_on() {
     assert!(app.layout().total_lines() < rows, "it folds");
     check(&mut app, 16, 3, "fewer rows");
     check(&mut app, 64, 3, "more columns");
-    app.grid.dense = true;
+    app.grid.size = SquareSize::Dense;
     check(&mut app, 64, 3, "dense mode");
     app.grid.hilbert = true;
     check(&mut app, 64, 3, "the Hilbert layout");
@@ -1038,12 +1040,12 @@ fn keys_in_the_hex_view_leave_the_hidden_map_as_it_is() {
     app.handle_key(key(KeyCode::Char('x')));
     let state = |app: &App| {
         let g = &app.grid;
-        let looks = [g.fit, g.borders, g.bars, g.shading, g.flashes, g.dense, g.hilbert, g.true_scale];
+        let looks = [g.fit, g.borders, g.bars, g.shading, g.flashes, g.hilbert, g.true_scale];
         let (hex, solo) = (app.hex.as_ref().map(|h| h.cursor), app.solo.is_some());
-        (g.bytes_per_cell, g.cursor, looks, g.landing, app.selection, solo, hex)
+        (g.bytes_per_cell, g.cursor, looks, g.size, g.landing, app.selection, solo, hex)
     };
     let before = state(&app);
-    for c in "v+-0zZsiIFboDu#".chars() {
+    for c in "v+-0zZsiIFboD*_u#".chars() {
         app.clear_status();
         app.handle_key(key(KeyCode::Char(c)));
         assert_eq!(app.status(), Some(format!("{c} does nothing here. Press ? for help").as_str()));

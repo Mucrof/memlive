@@ -15,6 +15,7 @@ use mlv_core::vma::file_path;
 use crate::app::{App, Query, Search, Tab};
 use crate::heapview::{self, Baseline, CellBlock, CountBy, Holder, Holders, Solo};
 use crate::palette::ColorMode;
+use crate::squares::SquareSize;
 
 /// Zoom steps multiply or divide the granularity by this factor.
 pub const ZOOM_FACTOR: u64 = 4;
@@ -164,7 +165,7 @@ pub(super) struct FitKey {
     /// The arrangement, at the overview's finest granularity.
     template: Geometry,
     term_rows: u64,
-    dense: bool,
+    size: SquareSize,
     fold: bool,
 }
 
@@ -247,12 +248,23 @@ pub struct GridState {
     /// Terminal rows available to the grid, set by the renderer.
     pub term_rows: u64,
     /// Layout lines that fit on screen from `top_line` (twice the terminal
-    /// rows in dense mode, less one for each fold).
+    /// rows in dense mode, less one for each fold; fewer than them where the
+    /// squares are large).
     pub rows_visible: u64,
     /// Arrange cells along a Hilbert curve instead of left to right.
     pub hilbert: bool,
-    /// Half-block mode: two cells per character, stacked vertically.
-    pub dense: bool,
+    /// How large the user wants the squares (`*`, `_`, `D`). They are drawn as
+    /// large as there is room for ([`GridState::squares`]).
+    pub size: SquareSize,
+    /// The size that `D` goes back to.
+    before_dense: SquareSize,
+    /// The columns and rows of the screen that there are for squares, set by the
+    /// renderer.
+    pub room: Option<(u16, u16)>,
+    /// The size of the squares that the overview fills the screen with, the normal
+    /// one or the dense one. Drawn larger, it is the same overview, of which a part
+    /// is on the screen: two rows of large squares would hold no address space.
+    fit_for: SquareSize,
     /// Draw a dark contour where one mapping ends and the next begins.
     pub borders: bool,
     /// Shade cells darker the less of them is in RAM (`o`).
@@ -285,7 +297,10 @@ impl Default for GridState {
             term_rows: 20,
             rows_visible: 20,
             hilbert: false,
-            dense: false,
+            size: SquareSize::Normal,
+            before_dense: SquareSize::Normal,
+            room: None,
+            fit_for: SquareSize::Normal,
             borders: true,
             shading: true,
             bars: true,
@@ -295,31 +310,76 @@ impl Default for GridState {
     }
 }
 
-/// One terminal row of the grid: one layout line, or in dense mode up to two
-/// row lines stacked with half blocks.
+impl GridState {
+    /// How large the squares are drawn: as large as the user wants them, or as
+    /// there is room for.
+    pub fn squares(&self) -> SquareSize {
+        self.with_room(self.size)
+    }
+
+    fn with_room(&self, size: SquareSize) -> SquareSize {
+        self.room.map_or(size, |(columns, rows)| size.at_most(columns, rows))
+    }
+
+    /// Whether the overview is on the screen, and all of it.
+    pub fn shows_all(&self) -> bool {
+        self.fit && self.squares() <= self.fit_for
+    }
+}
+
+/// One layout line on the screen, or in dense mode up to two row lines stacked
+/// with half blocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScreenRow {
     pub first: u64,
     pub second: Option<u64>,
+    /// The terminal row it begins on, from the grid's first, and how many it
+    /// takes.
+    pub y: u64,
+    pub rows: u64,
 }
 
-/// Which layout lines go on which terminal row, starting at line `top`.
-/// In dense mode two consecutive row lines share a terminal row; a fold
-/// always gets a terminal row of its own, so its label stays readable.
-pub fn screen_rows(layout: &Layout, top: u64, term_rows: u64, dense: bool) -> Vec<ScreenRow> {
+/// Which layout lines go on which terminal rows, starting at line `top`.
+/// In dense mode two consecutive row lines share a terminal row, and large
+/// squares take several, all of which must fit. A fold always gets one of its
+/// own, so its label stays readable.
+pub fn screen_rows(layout: &Layout, top: u64, term_rows: u64, size: SquareSize) -> Vec<ScreenRow> {
     let mut out = Vec::with_capacity(term_rows as usize);
-    let mut line = top;
-    while (out.len() as u64) < term_rows && line < layout.total_lines() {
-        let is_row = |l: u64| matches!(layout.line(l), Some(Line::Row { .. }));
-        if dense && is_row(line) && is_row(line + 1) {
-            out.push(ScreenRow { first: line, second: Some(line + 1) });
-            line += 2;
-        } else {
-            out.push(ScreenRow { first: line, second: None });
-            line += 1;
+    let is_row = |line: u64| matches!(layout.line(line), Some(Line::Row { .. }));
+    let (mut line, mut y) = (top, 0);
+    while line < layout.total_lines() {
+        let rows = if is_row(line) { size.rows().into() } else { 1 };
+        if y + rows > term_rows {
+            break;
         }
+        let second = (size.is_dense() && is_row(line) && is_row(line + 1)).then_some(line + 1);
+        out.push(ScreenRow { first: line, second, y, rows });
+        line = second.unwrap_or(line) + 1;
+        y += rows;
     }
     out
+}
+
+/// The first of the lines that `rows` rows of the terminal have room for right
+/// above line `end`.
+fn first_above(layout: &Layout, end: u64, rows: u64, size: SquareSize) -> u64 {
+    if size == SquareSize::Normal {
+        return end.saturating_sub(rows);
+    }
+    // Of the lines of dense squares, every second one takes no row of its own.
+    let (mut first, mut left, mut shared) = (end, rows, false);
+    while first > 0 {
+        let is_row = matches!(layout.line(first - 1), Some(Line::Row { .. }));
+        let taken = match is_row {
+            true if shared => 0,
+            true => size.rows().into(),
+            false => 1,
+        };
+        let Some(rest) = left.checked_sub(taken) else { break };
+        (first, left) = (first - 1, rest);
+        shared = size.is_dense() && is_row && !shared;
+    }
+    first
 }
 
 /// Where the map drew its cells, for the mouse: the screen position of the
@@ -339,13 +399,17 @@ pub struct GridHits {
 
 /// Number of layout lines visible from `top` (more than fit when the layout
 /// ends early, so that "does everything fit" questions answer yes).
-fn lines_fitting(layout: &Layout, top: u64, term_rows: u64, dense: bool) -> u64 {
-    if !dense {
+fn lines_fitting(layout: &Layout, top: u64, term_rows: u64, size: SquareSize) -> u64 {
+    if size == SquareSize::Normal {
         return term_rows;
     }
-    let rows = screen_rows(layout, top, term_rows, true);
+    let rows = screen_rows(layout, top, term_rows, size);
     let shown = rows.last().map_or(0, |r| r.second.unwrap_or(r.first) + 1 - top);
-    if top + shown >= layout.total_lines() { shown + 2 * (term_rows - rows.len() as u64) } else { shown }
+    if top + shown < layout.total_lines() {
+        return shown;
+    }
+    let left = term_rows - rows.last().map_or(0, |r| r.y + r.rows);
+    shown + if size.is_dense() { 2 * left } else { left / u64::from(size.rows()) }
 }
 
 impl App {
@@ -482,11 +546,18 @@ impl App {
     }
 
     pub fn geometry(&self) -> Geometry {
+        self.geometry_with(self.grid.squares())
+    }
+
+    /// How the cells are arranged if their squares are as large as `size`: a row of
+    /// them takes the same columns of the screen at every size.
+    fn geometry_with(&self, size: SquareSize) -> Geometry {
         let g = &self.grid;
-        if g.hilbert && g.columns >= HILBERT_SIDE {
-            Geometry::hilbert(g.bytes_per_cell, g.columns, HILBERT_SIDE)
+        let columns = (g.columns * u64::from(g.squares().columns()) / u64::from(size.columns())).max(1);
+        if g.hilbert && columns >= HILBERT_SIDE {
+            Geometry::hilbert(g.bytes_per_cell, columns, HILBERT_SIDE)
         } else {
-            Geometry::new(g.bytes_per_cell, g.columns)
+            Geometry::new(g.bytes_per_cell, columns)
         }
     }
 
@@ -511,10 +582,11 @@ impl App {
     /// at which every mapping fits on screen, found again only when the
     /// mappings, the space or the arrangement changed.
     fn overview_granularity(&self) -> u64 {
+        let size = self.grid.fit_for;
         let key = FitKey {
-            template: self.geometry().with_bytes_per_cell(FIT_MIN_BYTES_PER_CELL),
+            template: self.geometry_with(size).with_bytes_per_cell(FIT_MIN_BYTES_PER_CELL),
             term_rows: self.grid.term_rows,
-            dense: self.grid.dense,
+            size,
             fold: !self.grid.true_scale,
         };
         let mut memo = self.layouts.borrow_mut();
@@ -524,24 +596,20 @@ impl App {
         {
             return bytes;
         }
-        let bytes = self.fit_granularity(&memo.spans, FIT_MIN_BYTES_PER_CELL);
+        let bytes = self.fit_granularity(&memo.spans, FIT_MIN_BYTES_PER_CELL, size);
         memo.fit = Some((key, bytes));
         bytes
     }
 
-    /// Whether the whole layout fits on screen.
-    fn fits(&self, layout: &Layout) -> bool {
-        lines_fitting(layout, 0, self.grid.term_rows, self.grid.dense) >= layout.total_lines()
-    }
-
-    /// Finest granularity from `min` at which all of `spans` fits on screen.
-    fn fit_granularity(&self, spans: &[Span], min: u64) -> u64 {
-        let template = self.geometry();
+    /// Finest granularity from `min` at which all of `spans` fits on screen, in
+    /// squares of `size`.
+    fn fit_granularity(&self, spans: &[Span], min: u64, size: SquareSize) -> u64 {
+        let template = self.geometry_with(size);
         let mut b = min;
         while b < MAX_BYTES_PER_CELL {
             let layout =
                 Layout::build_at_scale(spans.iter().copied(), template.with_bytes_per_cell(b), !self.grid.true_scale);
-            if self.fits(&layout) {
+            if lines_fitting(&layout, 0, self.grid.term_rows, size) >= layout.total_lines() {
                 return b;
             }
             b *= 2;
@@ -616,7 +684,7 @@ impl App {
     }
 
     fn fitting(&self, layout: &Layout, top: u64) -> u64 {
-        lines_fitting(layout, top, self.grid.term_rows, self.grid.dense)
+        lines_fitting(layout, top, self.grid.term_rows, self.grid.squares())
     }
 
     /// Shows `line` of `layout` first, and holds the view there by the
@@ -627,8 +695,10 @@ impl App {
     }
 
     fn scroll_to_cursor(&mut self, layout: &Layout) {
-        let capacity = if self.grid.dense { 2 * self.grid.term_rows } else { self.grid.term_rows };
-        let max_top = layout.total_lines().saturating_sub(capacity);
+        // The first line on a screen whose last one is right above `end`.
+        let (rows, size) = (self.grid.term_rows, self.grid.squares());
+        let top_for = |end: u64| first_above(layout, end, rows, size).min(end.saturating_sub(1));
+        let max_top = top_for(layout.total_lines());
         // The line index of the same place changes when mappings appear or go
         // away above it: find the place by its address. An address no longer
         // in the layout snaps to its nearest line.
@@ -638,12 +708,7 @@ impl App {
             if line < top {
                 top = line;
             } else if line >= top + self.fitting(layout, top) {
-                top = line.saturating_sub(capacity.saturating_sub(1));
-            }
-            // In dense mode folds take a whole terminal row, so the exact
-            // number of visible lines depends on where we start.
-            while line >= top + self.fitting(layout, top) {
-                top += 1;
+                top = top_for(line + 1);
             }
         }
         self.place_top(layout, top);
@@ -721,7 +786,7 @@ impl App {
         if bytes == self.grid.bytes_per_cell && !self.grid.fit {
             return;
         }
-        let screen_row = self.cursor_line(&self.layout()).map(|l| l.saturating_sub(self.grid.top_line));
+        let above = self.rows_above_cursor();
         if remember {
             self.grid.history.push(self.grid.bytes_per_cell);
         }
@@ -738,11 +803,7 @@ impl App {
             self.grid.cursor = Some(geom.cell_base(at));
             moved = found.filter(|&(a, _)| geom.cell_base(a) != geom.cell_base(c)).map(|(a, what)| (a - c, a, what));
         }
-        let layout = self.layout();
-        if let (Some(row), Some(line)) = (screen_row, self.cursor_line(&layout)) {
-            self.place_top(&layout, line.saturating_sub(row));
-        }
-        self.scroll_to_cursor(&layout);
+        self.put_cursor_below(above);
         if let Some((into, addr, what)) = moved {
             self.set_status(format!(
                 "the cursor moved to the first {} in the cell, {} further on, at {addr:#x} (z: change this)",
@@ -842,10 +903,94 @@ impl App {
         self.landing_in(start, end, Landing::Mapped)
     }
 
+    /// Draws the cells as large as the user wants them at the start.
+    pub(crate) fn start_size(&mut self) {
+        match SquareSize::at_start() {
+            Ok(size) => self.grid.size = size,
+            Err(text) => self.set_status(text),
+        }
+    }
+
+    /// `*` and `_`: draws the squares in the next size, each for as much memory as
+    /// before. The one under the cursor stays under it.
+    pub(super) fn resize_squares(&mut self, larger: bool) {
+        let size = self.grid.squares();
+        let Some(next) = (if larger { size.larger() } else { size.smaller() }) else {
+            return self.set_status(match larger {
+                true => "the cells can't get any larger (_: smaller)",
+                false => "the cells can't get any smaller (*: larger)",
+            });
+        };
+        if self.grid.room.is_some_and(|(columns, rows)| !next.fits(columns, rows)) {
+            return self.set_status("this terminal is too small for larger cells: 2 rows of 8 must fit (_: smaller)");
+        }
+        self.set_size(next);
+        self.set_status(match next {
+            SquareSize::Dense => "dense mode: cells half as large, which only show colors (*: larger)".to_string(),
+            SquareSize::Normal => "the cells have their normal size (*: larger, _: smaller)".to_string(),
+            _ => {
+                let times = next.columns() / SquareSize::Normal.columns();
+                format!("the cells are now {times} times as wide and high as normal (*: larger, _: smaller)")
+            }
+        });
+    }
+
+    /// `D`: dense squares, or those from before.
+    pub(super) fn toggle_dense(&mut self) {
+        let dense = self.grid.size.is_dense();
+        if !dense {
+            self.grid.before_dense = self.grid.size;
+        }
+        let size = if dense { self.grid.before_dense } else { SquareSize::Dense };
+        self.grid.fit_for = size.min(SquareSize::Normal);
+        self.set_size(size);
+        self.set_status(if dense { "dense mode off" } else { "dense mode: two cells per character" });
+    }
+
+    /// Draws the squares as large as `size`, with the cursor's as high on the screen
+    /// as before.
+    fn set_size(&mut self, size: SquareSize) {
+        let above = self.rows_above_cursor();
+        self.grid.columns = self.geometry_with(self.grid.with_room(size)).columns;
+        self.grid.size = size;
+        self.put_cursor_below(above);
+    }
+
+    /// The rows of the screen above the cursor's.
+    fn rows_above_cursor(&self) -> Option<u64> {
+        let layout = self.layout();
+        let line = self.cursor_line(&layout)?;
+        let shown = screen_rows(&layout, self.grid.top_line, self.grid.term_rows, self.grid.squares());
+        shown.iter().find(|r| r.first == line || r.second == Some(line)).map(|r| r.y)
+    }
+
+    /// Scrolls so that there are `rows` rows of the screen above the cursor's
+    /// again, as far as the layout has lines there.
+    fn put_cursor_below(&mut self, rows: Option<u64>) {
+        let layout = self.layout();
+        if let (Some(rows), Some(line)) = (rows, self.cursor_line(&layout)) {
+            let top = first_above(&layout, line, rows, self.grid.squares());
+            self.place_top(&layout, top);
+        }
+        self.scroll_to_cursor(&layout);
+    }
+
+    /// Draws the squares as large as `other` does, on the same screen.
+    pub(super) fn adopt_size(&mut self, other: &GridState) {
+        (self.grid.room, self.grid.before_dense, self.grid.fit_for) = (other.room, other.before_dense, other.fit_for);
+        if self.grid.size != other.size {
+            self.set_size(other.size);
+        }
+    }
+
     pub(super) fn fit_overview(&mut self) {
-        self.grid.fit = true;
+        let size = self.grid.squares();
+        (self.grid.fit, self.grid.fit_for) = (true, size.min(SquareSize::Normal));
         self.grid.history.clear();
-        self.set_status("the whole address space now fits on the screen");
+        self.set_status(match size.is_large() {
+            false => "the whole address space now fits on the screen",
+            true => "with cells of the normal size (_), the whole address space now fits on the screen",
+        });
     }
 
     /// The selected range, `[start, end)`: from the anchor's cell to the
@@ -895,7 +1040,7 @@ impl App {
         if parts.is_empty() {
             parts.push(Span::drawn(start, end));
         }
-        let b = self.fit_granularity(&parts, MIN_BYTES_PER_CELL);
+        let b = self.fit_granularity(&parts, MIN_BYTES_PER_CELL, self.grid.squares());
         self.set_bytes_per_cell(b, true, Landing::Address);
         // The selection keeps its ends: the anchor at its start, the
         // cursor at its last cell.
@@ -922,7 +1067,7 @@ impl App {
 
     /// Whether the mapping under the cursor fills the map, as `Z` makes it.
     pub fn is_fitted(&self) -> bool {
-        let fitting = |v: &Vma| self.fit_granularity(&[span_of(v)], MIN_BYTES_PER_CELL);
+        let fitting = |v: &Vma| self.fit_granularity(&[span_of(v)], MIN_BYTES_PER_CELL, self.grid.squares());
         !self.grid.fit && self.mapping_in_cell().is_some_and(|v| self.grid.bytes_per_cell == fitting(v))
     }
 
@@ -936,7 +1081,7 @@ impl App {
         if self.fit_is_folded(&[span]) {
             return;
         }
-        let b = self.fit_granularity(&[span], MIN_BYTES_PER_CELL);
+        let b = self.fit_granularity(&[span], MIN_BYTES_PER_CELL, self.grid.squares());
         self.grid.cursor = Some(vma.start);
         self.set_bytes_per_cell(b, true, Landing::Address);
         let layout = self.layout();

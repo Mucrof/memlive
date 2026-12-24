@@ -451,6 +451,34 @@ fn flashes_and_ghosts() {
     insta::assert_snapshot!("flashes_heap", snapshot(&mut app));
 }
 
+/// Cells twice as wide and high (`*`), over the same heap: a gap parts them, in
+/// which a gray line runs where two mappings meet. All that a cell of the normal
+/// size can show follows: bars, flashes and ghosts, `╱╱` and `??`, the frames of the
+/// cursor and of the watched cell, and the ends of a selection.
+#[test]
+fn larger_cells() {
+    let mut app = process();
+    app.handle_key(KeyEvent::from(KeyCode::Char('F')));
+    let block = |k: u64| HEAP + 0x8000 + k * 0x800;
+    // Memory right after the heap, whose pages no scan has read yet.
+    let unread = Event { ts_ns: 30 * S, ..map(HEAP_END, HEAP_END + 0x1800, "rw-p", 0, None) };
+    app.ingest(Message::Events(vec![
+        unread,
+        by(30 * S + S / 5, 4242, Body::Alloc { addr: block(24), size: 0x200, stack: 1 }),
+        by(30 * S + 9 * S / 10, 4243, Body::Free { addr: block(4), size: None, stack: mlv_core::heap::NO_STACK }),
+        by(30 * S + 9 * S / 10, 4242, Body::Alloc { addr: block(25), size: 0x200, stack: 2 }),
+    ]));
+    app.grid.fit = false;
+    app.grid.bytes_per_cell = 1024;
+    app.jump_to(HEAP + 0x8000);
+    draw(&mut app, true);
+    for k in ['*', 'j', 'j', 'l', 'w', 'l', 'l', 'v', 'j', 'l', 'l', 'l'] {
+        app.handle_key(KeyEvent::from(KeyCode::Char(k)));
+    }
+    assert_eq!(app.grid.bytes_per_cell, 1024);
+    insta::assert_snapshot!("larger_cells", snapshot(&mut app));
+}
+
 /// At 16 bytes a cell, malloc's granule, contours outline each block. The
 /// blocks lie as glibc cuts chunks one after another, each block 16 bytes
 /// into its chunk, in an arena traced from the program's start: two blocks

@@ -29,6 +29,7 @@ use crate::palette::{
     ColorMode, HeatAge, Hue, InRam, PageState, ShadeSet, Sharing, SizeClass, kind_rgb, perms_label, perms_letters,
 };
 use crate::spots::Spot;
+use crate::squares::SquareSize;
 use crate::ui::{GHOST, HIT, clip, dim, hit_style, names, thread_label};
 
 /// How long a color stays listed after it was last drawn, while the view
@@ -47,7 +48,7 @@ struct ViewKey {
     top_addr: Option<u64>,
     columns: u64,
     term_rows: u64,
-    dense: bool,
+    size: SquareSize,
     hilbert: bool,
     solo: Option<Solo>,
     diff: Option<u64>,
@@ -63,7 +64,7 @@ impl ViewKey {
             top_addr: g.top_addr,
             columns: g.columns,
             term_rows: g.term_rows,
-            dense: g.dense,
+            size: g.squares(),
             hilbert: g.hilbert,
             solo: app.solo.clone(),
             diff: app.diff.as_ref().map(|b| b.ts_ns),
@@ -347,7 +348,7 @@ fn solo_of(hue: &Hue) -> Option<Solo> {
 pub(crate) fn lines(app: &App, seen: &Seen, width: usize, budget: usize, now: Instant) -> Legend {
     let truecolor = app.truecolor;
     let shading = !seen.hex && residency_shown(app);
-    let dense = app.grid.dense && !seen.hex;
+    let size = if seen.hex { SquareSize::Normal } else { app.grid.squares() };
     let title = format!("color: {}", title(app));
     let header = vec![Line::styled(clip(&title, width), Style::new().fg(Color::White).bold())];
 
@@ -387,7 +388,7 @@ pub(crate) fn lines(app: &App, seen: &Seen, width: usize, budget: usize, now: In
         out
     };
 
-    let footer = footer(app, seen, &hues, width, shading, dense);
+    let footer = footer(app, seen, &hues, width, shading, size);
     let mut footer = footer;
     // Too long: keep at least a few entries, dropping the last notes first,
     // then shorten the list of entries.
@@ -435,7 +436,8 @@ pub(crate) fn lines(app: &App, seen: &Seen, width: usize, budget: usize, now: In
 
 /// The notes under the entries: what shades and bars mean, and the glyphs
 /// on screen.
-fn footer(app: &App, seen: &Seen, hues: &[&Hue], width: usize, shading: bool, dense: bool) -> Vec<Line<'static>> {
+fn footer(app: &App, seen: &Seen, hues: &[&Hue], width: usize, shading: bool, size: SquareSize) -> Vec<Line<'static>> {
+    let dense = size.is_dense();
     let truecolor = app.truecolor;
     let note = |text: &str| Line::styled(clip(text, width), dim());
     let mut footer = Vec::new();
@@ -522,10 +524,11 @@ fn footer(app: &App, seen: &Seen, hues: &[&Hue], width: usize, shading: bool, de
         }
         if app.grid.borders {
             let blocks = app.grid.bytes_per_cell <= BLOCK_EDGE_MAX_BYTES && app.view().heap().since_ns.is_some();
-            footer.push(note(if blocks {
-                "thin dark line: mapping/block edge (b)"
-            } else {
-                "thin dark line: mapping boundary (b)"
+            footer.push(note(match (size.is_large(), blocks) {
+                (false, true) => "thin dark line: mapping/block edge (b)",
+                (false, false) => "thin dark line: mapping boundary (b)",
+                (true, true) => "gray line: mapping/block edge (b)",
+                (true, false) => "gray line: mapping boundary (b)",
             }));
         }
     }
@@ -533,14 +536,21 @@ fn footer(app: &App, seen: &Seen, hues: &[&Hue], width: usize, shading: bool, de
         footer.push(note("▸◂ where a thread's stack pointer is"));
     }
     if seen.watched {
-        footer.push(note("<> the watched cell (w)"));
+        footer.push(note(if size.is_large() {
+            "yellow frame: the watched cell (w)"
+        } else {
+            "<> the watched cell (w)"
+        }));
     }
     if app.grid.flashes {
         if dense {
             footer.push(note("brighter: changed in last second (F)"));
         } else {
             footer.push(note("brighter: changed in the last second"));
-            footer.push(note(&format!("{}{} just freed (F)", GHOST.0, GHOST.1)));
+            footer.push(note(&match size.is_large() {
+                true => "empty frame: just freed (F)".to_string(),
+                false => format!("{}{} just freed (F)", GHOST.0, GHOST.1),
+            }));
         }
     }
     footer

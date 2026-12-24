@@ -1305,9 +1305,10 @@ impl App {
             self.color_mode = mode;
         }
         let g = &other.grid;
-        (self.grid.hilbert, self.grid.dense, self.grid.borders, self.grid.shading, self.grid.bars) =
-            (g.hilbert, g.dense, g.borders, g.shading, g.bars);
+        (self.grid.hilbert, self.grid.borders, self.grid.shading, self.grid.bars) =
+            (g.hilbert, g.borders, g.shading, g.bars);
         self.grid.true_scale = g.true_scale;
+        self.adopt_size(g);
         self.minimap = other.minimap;
         self.inspector.open = other.inspector.open;
         // The processes share one clock: the full-screen timeline stays open on

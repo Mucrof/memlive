@@ -55,6 +55,7 @@ pub mod ram_list;
 pub mod sessions;
 pub mod share;
 pub(crate) mod spots;
+pub mod squares;
 mod terminal;
 pub mod timeview;
 mod tmux;
@@ -145,6 +146,7 @@ pub fn run_holding(mut procs: Processes, follow: Option<&mut dyn Follow>) -> Res
     graphics::detect(screen.output());
     screen.clear();
     screen.take_mouse();
+    procs.list.iter_mut().for_each(|p| p.app.start_size());
     let result = event_loop(&mut screen, &mut procs, follow);
     procs.stopping();
     let _ = screen.draw(|f| procs.draw(f));

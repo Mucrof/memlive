@@ -24,7 +24,6 @@ use crate::paint::{FillOf, Look, Seen};
 use crate::palette::{ColorMode, to_color};
 use crate::ui::corefile;
 use crate::ui::fit::{drop_to_fit, wrapped};
-use crate::ui::map::cell_style;
 use crate::ui::minimap::{MINIMAP_ROWS, draw_minimap_braille, draw_minimap_image};
 use crate::ui::{CURSOR_RGB, clip, dim, faint, keepers, names, thread_label};
 
@@ -394,8 +393,9 @@ fn selection_lines(app: &App, start: u64, end: u64) -> Vec<Line<'static>> {
 
 /// The two characters the map draws for a cell that looks as `look` does.
 pub(super) fn look_swatch(app: &App, look: &Look) -> Span<'static> {
-    let (style, glyph) = cell_style(look, app.truecolor);
-    Span::styled(if app.grid.dense { "█" } else { glyph }.repeat(2), style)
+    let face = look.face(app.truecolor);
+    let glyph = if app.grid.size.is_dense() { "█" } else { face.glyph() };
+    Span::styled(glyph.repeat(2), Style::new().fg(face.color().unwrap_or(look.color)))
 }
 
 /// What a cell's hatching, its shade and its bar say, in words.
@@ -407,9 +407,9 @@ pub(super) fn look_reasons(app: &App, look: &Look) -> [Option<String>; 3] {
             (FillOf::Solo, Some(solo)) => format!("in {}", legend::solo_blocks(solo)),
             (FillOf::Solo, None) => "in the chosen blocks".to_string(),
         };
-        format!("{} {of}", fill.level.phrase())
+        format!("{} {of}", fill.level().phrase())
     });
-    let contents = match (look.lacking, look.unknown && !app.grid.dense) {
+    let contents = match (look.lacking, look.unknown && !app.grid.size.is_dense()) {
         (true, _) => Some("contents not known".to_string()),
         (false, true) => Some("contents unknown".to_string()),
         (false, false) => None,

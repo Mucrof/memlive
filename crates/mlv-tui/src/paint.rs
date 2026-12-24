@@ -17,8 +17,9 @@ use crate::app::App;
 use crate::heapview::{CountBy, Holder, Holders, Solo, call_site_key, untraced};
 use crate::palette::{
     ColorMode, Family, HeatAge, Hue, InRam, PageState, Shades, Sharing, SizeClass, core_perms_key, kind_from_key,
-    object_key,
+    object_key, to_color,
 };
+use crate::squares::Face;
 
 /// How much of a cell its bar fills: the cell's mapped share, or in the
 /// allocator's memory its share in live blocks ([`FillOf`]).
@@ -104,10 +105,17 @@ pub enum FillOf {
     Solo,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Fill {
-    pub level: FillLevel,
+    /// From 0 to 1. A large square shows it finer than in [`FillLevel`]s.
+    pub share: f64,
     pub of: FillOf,
+}
+
+impl Fill {
+    pub fn level(self) -> FillLevel {
+        FillLevel::of(self.share)
+    }
 }
 
 /// The color of one cell.
@@ -138,15 +146,15 @@ impl Look {
         self.lacking || self.in_ram == Some(InRam::Unscanned) || self.hue == Hue::Page(PageState::Unknown)
     }
 
-    /// The glyph the grid draws in both characters of the cell, before
-    /// contours: hatching, `?` or the bar.
-    pub fn glyph(&self) -> &'static str {
+    /// What the map draws in the cell's square, before outlines and marks:
+    /// hatching, `??` in the color itself, or the cell's bar in its shade.
+    pub fn face(&self, truecolor: bool) -> Face {
         if self.unknown {
-            "╱"
+            Face::Hatched(self.color)
         } else if self.unscanned() {
-            "?"
+            Face::Unknown(to_color(self.base, truecolor))
         } else {
-            self.fill.map_or("█", |f| f.level.glyph())
+            Face::Bar { color: self.color, share: self.fill.map_or(1.0, |f| f.share) }
         }
     }
 }
@@ -255,7 +263,7 @@ impl<'a> Painter<'a> {
             app,
             view,
             shading: residency_shown(app),
-            bars: app.grid.bars && !app.grid.dense,
+            bars: app.grid.bars && !app.grid.size.is_dense(),
             chunks: view.heap().in_glibc_chunks(),
             bytes_per_cell,
             shades: Shades::new(app.truecolor),
@@ -401,7 +409,7 @@ impl<'a> Painter<'a> {
             None if heap => (FillOf::LiveBlocks, taken),
             None => (FillOf::Mapped, cell.mapped),
         };
-        Fill { level: FillLevel::of(bytes as f64 / self.bytes_per_cell as f64), of }
+        Fill { share: bytes as f64 / self.bytes_per_cell as f64, of }
     }
 
     /// Whether glibc's malloc took all of the cell for live blocks. It can
@@ -613,13 +621,14 @@ pub fn residency_shown(app: &App) -> bool {
 
 /// Whether bars show the fill of cells in the current view.
 pub fn bars_shown(app: &App) -> bool {
-    app.grid.bars && !app.grid.dense && app.hex.is_none()
+    app.grid.bars && !app.grid.size.is_dense() && app.hex.is_none()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::TargetSummary;
+    use crate::squares::SquareSize;
     use mlv_core::cells::summarize_row;
     use mlv_core::layout::Geometry;
     use mlv_core::pages::{PageFlags, PageRun};
@@ -694,15 +703,15 @@ mod tests {
         half.mapped = 0x2000;
         let mut p = Painter::new(&app);
         let look = p.look(0x10000, &half).unwrap();
-        assert_eq!(look.fill, Some(Fill { level: FillLevel::Half, of: FillOf::Mapped }));
-        assert_eq!(look.glyph(), "▄");
+        assert_eq!(look.fill, Some(Fill { share: 0.5, of: FillOf::Mapped }));
+        assert_eq!(look.face(true).glyph(), "▄");
         assert_eq!(look.in_ram, Some(InRam::All), "both mapped pages are in RAM: the bar is not a shade");
         app.grid.bars = false;
         let mut p = Painter::new(&app);
         let look = p.look(0x10000, &half).unwrap();
-        assert_eq!((look.fill, look.glyph()), (None, "█"));
+        assert_eq!((look.fill, look.face(true).glyph()), (None, "█"));
         app.grid.bars = true;
-        app.grid.dense = true;
+        app.grid.size = SquareSize::Dense;
         let mut p = Painter::new(&app);
         assert_eq!(p.look(0x10000, &half).unwrap().fill, None, "dense mode has no room for glyphs");
     }
@@ -800,8 +809,7 @@ mod tests {
         app.color_mode = ColorMode::Site;
         let look = Painter::new(&app).look(ARENA, &cell).unwrap();
         assert_eq!(site_of(&look.hue), "Small::make()", "its two stacks count together");
-        let of = FillOf::LiveBlocks;
-        assert_eq!(look.fill, Some(Fill { level: FillLevel::ThreeQuarters, of }), "malloc takes 3440 of 4096 bytes");
+        assert_eq!(look.fill, Some(Fill { share: 3440.0 / 4096.0, of: FillOf::LiveBlocks }), "what malloc takes");
         app.color_mode = ColorMode::Thread;
         let look = Painter::new(&app).look(ARENA, &cell).unwrap();
         assert!(matches!(look.hue, Hue::Thread { tid: 1, .. }), "{:?}", look.hue);
@@ -817,10 +825,10 @@ mod tests {
         };
         let look = solo(&mut app, Solo::Site("Small::make()".into()));
         assert_eq!(site_of(&look.hue), "Small::make()");
-        assert_eq!(look.fill, Some(Fill { level: FillLevel::Half, of: FillOf::Solo }), "2243 of 4096 bytes");
+        assert_eq!(look.fill, Some(Fill { share: 2243.0 / 4096.0, of: FillOf::Solo }));
         let look = solo(&mut app, Solo::Site("Big::make()".into()));
         assert_eq!(site_of(&look.hue), "Big::make()", "kept, though another site holds more");
-        assert_eq!(look.fill, Some(Fill { level: FillLevel::Less, of: FillOf::Solo }), "1196 of 4096 bytes");
+        assert_eq!(look.fill, Some(Fill { share: 1196.0 / 4096.0, of: FillOf::Solo }));
         let look = solo(&mut app, Solo::Site("Other::make()".into()));
         assert_eq!((look.hue, look.fill.map(|f| f.of)), (Hue::SoloOther, Some(FillOf::LiveBlocks)));
         // By thread: the cell holds a block of thread 2, colored by its
@@ -871,7 +879,7 @@ mod tests {
     /// the share of those bytes.
     #[test]
     fn what_malloc_adds_to_a_block_is_not_drawn_as_free() {
-        let full = Some(Fill { level: FillLevel::Full, of: FillOf::LiveBlocks });
+        let full = Some(Fill { share: 1.0, of: FillOf::LiveBlocks });
         for bytes in [64, 1024, 4096, 16384] {
             assert_eq!(
                 drawn_among_blocks(24, 32, ARENA + 0x1000, bytes).fill,
@@ -880,7 +888,7 @@ mod tests {
             );
         }
         // With 32 bytes free between two blocks, the page is not full.
-        let half = Some(Fill { level: FillLevel::Half, of: FillOf::LiveBlocks });
+        let half = Some(Fill { share: 0.5, of: FillOf::LiveBlocks });
         assert_eq!(drawn_among_blocks(24, 64, ARENA + 0x1000, 4096).fill, half);
         // Another allocator, which keeps its blocks side by side.
         assert_eq!(drawn_among_blocks(64, 64, ARENA + 0x1000, 4096).fill, full);

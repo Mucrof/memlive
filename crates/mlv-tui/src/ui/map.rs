@@ -1,6 +1,7 @@
-//! The map: the grid of cells, with their colors, bars and glyphs, the
-//! folds between them, the contours along the mappings' boundaries, the
-//! flashes of recent changes and the ghosts of freed memory.
+//! The map: what each cell of the grid shows, with its color, bar and marks, the
+//! folds between the rows, the contours along the mappings' boundaries, the
+//! flashes of recent changes and the ghosts of freed memory. [`crate::squares`]
+//! draws the squares.
 
 use mlv_core::cells::{CellSummary, summarize_row};
 use mlv_core::layout::{Curve, Fold, Geometry, Line as GridLine, cells_per_row_for};
@@ -14,26 +15,31 @@ use ratatui::widgets::Block;
 
 use crate::app::{App, screen_rows};
 use crate::flashes::{Change, Recent};
-use crate::paint::{FillOf, Look, Painter, Seen};
+use crate::paint::{FillOf, Painter, Seen};
 use crate::palette::{mix, to_color};
-use crate::ui::{CURSOR_RGB, KERNEL_HALF, addr_text, address_digits, cursor_style, dim, faint, put};
+use crate::squares::{Edges, Face, Frame as SquareFrame, Square, SquareSize};
+use crate::ui::{CURSOR_RGB, FAINT, KERNEL_HALF, addr_text, address_digits, cursor_style, dim, faint, put};
 
 /// The watched cell's yellow, from which it flashes white when it changes.
 const WATCH_YELLOW: (u8, u8, u8) = (230, 200, 40);
 
+/// The outlines of mappings between large squares: a gray that no cell has.
+const OUTLINE_GRAY: (u8, u8, u8) = (105, 105, 115);
+
 /// How a map `width` columns wide inside its border divides them: the
-/// address gutter left of the grid, and the cells of a row, a power of two.
+/// address gutter left of the grid, and the columns of a row of squares, a power
+/// of two. It is the same for squares of every size.
 ///
 /// The gutter has room for every address, unless that costs the grid half
 /// its cells. The `[vsyscall]` page, which x86-64 kernels map into every
 /// process, takes four digits more than the program's own addresses, and at
 /// some widths those are the columns the larger grid lacks. Its address is
 /// shortened there (see [`addr_text`]).
-pub(super) fn gutter_and_cells(app: &App, width: u16) -> (u16, u64) {
-    let cell_w = if app.grid.dense { 1 } else { 2 };
+pub(super) fn gutter_and_columns(app: &App, width: u16) -> (u16, u16) {
+    let least = if app.grid.size.is_dense() { 1 } else { SquareSize::Normal.columns() };
     let with = |digits: usize| {
         let gutter = digits as u16 + 1;
-        (gutter, cells_per_row_for((width.saturating_sub(gutter) / cell_w) as u64))
+        (gutter, (cells_per_row_for(width.saturating_sub(gutter).into()) as u16).max(least))
     };
     let (own, all) = address_digits(app.view());
     if with(own).1 > with(all).1 { with(own) } else { with(all) }
@@ -46,6 +52,22 @@ fn keep_bg(buf: &mut Buffer, x: u16, y: u16, symbol: &str, style: Style) {
     put(buf, x, y, symbol, style.bg(bg));
 }
 
+/// Draws a bracket as high as a square of `size`, from `(x, y)` down: the
+/// character of `signs` that has its row for itself, or its two ends and what
+/// joins them.
+fn draw_bracket(buf: &mut Buffer, (x, y): (u16, u16), size: SquareSize, signs: [&str; 3], style: Style) {
+    let last = size.rows() - 1;
+    for row in 0..=last {
+        let sign = match row {
+            0 if last == 0 => signs[1],
+            0 => signs[0],
+            _ if row == last => signs[2],
+            _ => "┃",
+        };
+        keep_bg(buf, x, y + row, sign, style);
+    }
+}
+
 /// Summarizing a row once serves all of its screen lines (a Hilbert band
 /// spans several).
 #[derive(Default)]
@@ -53,14 +75,6 @@ struct RowCache {
     base: Option<u64>,
     cells: Vec<CellSummary>,
 }
-
-/// The ghost of freed memory where nothing lives now (`F`): the cell's outline,
-/// its two sides.
-pub const GHOST: (&str, &str) = ("▏", "▕");
-
-/// The mark of a cell that held the contents `/` looked for, in the first of
-/// its two characters: the second still shows the cell's color, shade and bar.
-pub const HIT: &str = "•";
 
 const WHITE: (u8, u8, u8) = (255, 255, 255);
 
@@ -138,29 +152,21 @@ fn owners(cells: &[(u64, CellSummary)]) -> Vec<Edge> {
     cells.iter().map(|(_, c)| edge(c)).collect()
 }
 
-/// The two characters of a full block-mode cell, with a contour along its
-/// top edge and/or its right edge. The contour is the sliver of the
-/// character left empty, so it shows the terminal background: a thin dark
-/// line, about two pixels in common fonts, exactly on the boundary between
-/// two mappings. "▇" leaves the top eighth of a character empty and "▊" the
-/// right quarter; characters are about twice as tall as wide, so both lines
-/// come out equally thin. A character cannot leave both slivers empty, so a
-/// cell with both edges keeps the vertical line in its second character.
-fn contour_glyphs(right: bool, top: bool) -> (&'static str, &'static str) {
-    match (right, top) {
-        (false, false) => ("█", "█"),
-        (false, true) => ("▇", "▇"),
-        (true, false) => ("█", "▊"),
-        (true, true) => ("▇", "▊"),
-    }
-}
-
-/// The style and glyph of a cell in block mode, which the inspector also
-/// shows for the cursor's cell: hatched, `??` in the color itself, or the
-/// cell's bar in its shade.
-pub(super) fn cell_style(look: &Look, truecolor: bool) -> (Style, &'static str) {
-    let color = if look.unscanned() && !look.unknown { to_color(look.base, truecolor) } else { look.color };
-    (Style::new().fg(color), look.glyph())
+/// Where the cells of `line` meet another mapping, `above` being the line before
+/// it. A normal square is parted from unmapped memory too, by the sliver that is
+/// left empty. Large ones have a gap for that, and the outline in it is for two
+/// mappings that meet.
+fn edges_of(above: &[Edge], line: &[Edge], size: SquareSize) -> Vec<Edges> {
+    let parted = |a: Edge, b: Edge| a != b && (!size.is_large() || (a.0.is_some() && b.0.is_some()));
+    let right = |line: &[Edge], col: usize| line.get(col + 1).is_some_and(|&next| parted(line[col], next));
+    let top = |col: usize| line.get(col).is_some_and(|&cell| parted(above[col], cell));
+    let of = |col: usize| {
+        let edges = Edges { top: top(col), right: right(line, col), corner: false };
+        // Four cells meet at the corner, and what parts any two of them goes
+        // through it.
+        Edges { corner: edges.top || edges.right || right(above, col) || top(col + 1), ..edges }
+    };
+    (0..line.len()).map(of).collect()
 }
 
 /// What the line of a fold says, from the fullest to the shortest. How much
@@ -209,20 +215,21 @@ fn draw_fold(buf: &mut Buffer, inner: Rect, sy: u16, labels: &[String; 3], curso
 
 pub(super) fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
     let inner = Block::bordered().inner(area);
-    let (gutter, cells) = gutter_and_cells(app, inner.width);
-    let dense = app.grid.dense;
-    let cell_w: u16 = if dense { 1 } else { 2 };
+    let (gutter, columns) = gutter_and_columns(app, inner.width);
     let term_rows = inner.height.saturating_sub(1); // the first line is the ruler
-    let layout = app.prepare_grid(cells, term_rows as u64);
+    app.grid.room = Some((columns, term_rows));
+    let size = app.grid.squares();
+    let (dense, cell_w) = (size.is_dense(), size.columns());
+    let layout = app.prepare_grid((columns / cell_w).into(), term_rows.into());
     let geom = layout.geometry();
-    let rows = screen_rows(&layout, app.grid.top_line, term_rows as u64, dense);
+    let rows = screen_rows(&layout, app.grid.top_line, term_rows.into(), size);
     app.grid_hits = Some(crate::app::GridHits {
         x: inner.x + gutter,
         y: inner.y + 1,
         right: inner.right(),
         cell_w,
         geom,
-        rows: rows.iter().map(|r| layout.line(r.first)).collect(),
+        rows: rows.iter().flat_map(|r| std::iter::repeat_n(layout.line(r.first), r.rows as usize)).collect(),
     });
     let app: &App = app;
     let hilbert = matches!(geom.curve, Curve::Hilbert { .. });
@@ -255,12 +262,12 @@ pub(super) fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
         return painter.seen;
     }
 
-    // Ruler: byte offset of every few columns (of every tile for Hilbert).
+    // Ruler: byte offset of every few cells (of every tile for Hilbert).
     // Below a page the offsets are in hex. They add straight onto the row's
     // address in the gutter, and stay exact where a size would round (1280
     // bytes reads "1.2K").
     let step = match geom.curve {
-        Curve::Linear => 16 / cell_w as u64,
+        Curve::Linear => 16 / u64::from(cell_w),
         Curve::Hilbert { side } => side * if dense { 2 } else { 1 },
     };
     for col in (0..geom.columns).step_by(step as usize) {
@@ -306,8 +313,9 @@ pub(super) fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
         Some(w) if app.following() => w.changed_ns.map_or(0.0, |ts| Recent { ts, change: Change::Made }.strength(now)),
         _ => 0.0,
     };
-    for (y, srow) in rows.into_iter().enumerate() {
-        let sy = inner.y + 1 + y as u16;
+    let outline = to_color(OUTLINE_GRAY, truecolor);
+    for srow in rows {
+        let sy = inner.y + 1 + srow.y as u16;
         let (base, sub) = match layout.line(srow.first) {
             Some(GridLine::Row { base, sub }) => (base, sub),
             Some(GridLine::Fold { start, end, what }) => {
@@ -322,103 +330,78 @@ pub(super) fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
         if sub == 0 {
             let cursor_row = cursor.is_some_and(|c| geom.row_base(c) == base);
             let addr_style = if cursor_row { Style::new().fg(Color::White).bold() } else { dim() };
-            buf.set_string(inner.x, sy, addr_text(base, gutter as usize - 1), addr_style);
+            buf.set_string(inner.x, sy + size.middle(), addr_text(base, gutter as usize - 1), addr_style);
         }
         let first = line_cells(&painter, app, &mut cache, geom, base, sub);
         let first_flashes = line_flashes(app, &mut flash_cache, geom, base, sub);
         if !dense {
+            let owners = owners(&first);
+            let edges = if borders { edges_of(&above, &owners, size) } else { Vec::new() };
             for (col, (addr, cell)) in first.iter().enumerate() {
-                let x = inner.x + gutter + col as u16 * 2;
-                if x + 1 >= inner.right() {
+                let x = inner.x + gutter + col as u16 * cell_w;
+                if x + cell_w > inner.right() {
                     break;
                 }
                 let look = painter.look(*addr, cell);
                 let hit = look.is_some()
                     && found.is_some_and(|found| found.is_in(*addr, addr.saturating_add(geom.bytes_per_cell)));
                 painter.seen.hits |= hit;
-                if cursor == Some(*addr) {
-                    let style = cursor_style(truecolor);
-                    put(buf, x, sy, "[", style);
-                    put(buf, x + 1, sy, "]", style);
-                    continue;
-                }
-                if watched == Some(*addr) {
+                let face = look.as_ref().map(|look| look.face(truecolor));
+                let framed = |frame| face.map_or(Face::Framed { frame, inside: None }, |face| face.framed(frame));
+                let recent = first_flashes.get(col).copied().flatten().filter(|r| r.strength(now) > 0.0);
+                let (face, hit) = if cursor == Some(*addr) {
+                    let frame =
+                        SquareFrame { color: to_color(CURSOR_RGB, truecolor), sides: ("[", "]"), ink: Color::White };
+                    (framed(frame), false)
+                } else if watched == Some(*addr) {
                     painter.seen.watched = true;
-                    let bg = if watch_flash > 0.0 {
+                    let color = if watch_flash > 0.0 {
                         to_color(mix(WATCH_YELLOW, WHITE, watch_flash), truecolor)
                     } else {
                         Color::Yellow
                     };
-                    let style = Style::new().fg(Color::Black).bg(bg).bold();
-                    put(buf, x, sy, "<", style);
-                    put(buf, x + 1, sy, ">", style);
-                    continue;
-                }
-                let recent = first_flashes.get(col).copied().flatten().filter(|r| r.strength(now) > 0.0);
-                fading |= recent.is_some();
-                let Some(look) = look else {
-                    match recent {
-                        Some(r) if r.change == Change::Freed => {
-                            let style = Style::new().fg(to_color(ghost_rgb(GHOST_GRAY, r.strength(now)), truecolor));
-                            put(buf, x, sy, GHOST.0, style);
-                            put(buf, x + 1, sy, GHOST.1, style);
+                    (framed(SquareFrame { color, sides: ("<", ">"), ink: Color::Black }), false)
+                } else {
+                    fading |= recent.is_some();
+                    let ghost = |rgb, r: Recent| Face::Ghost(to_color(ghost_rgb(rgb, r.strength(now)), truecolor));
+                    let freed = recent.filter(|r| r.change == Change::Freed);
+                    let face = match (&look, face) {
+                        (Some(look), Some(_)) if sp_cells.contains(addr) => {
+                            painter.seen.stack_pointers = true;
+                            Face::Pointer(look.color)
                         }
-                        _ => {
-                            put(buf, x, sy, "·", faint());
-                            put(buf, x + 1, sy, "·", faint());
+                        (Some(look), Some(face)) => {
+                            let rgb = if matches!(face, Face::Unknown(_)) { look.base } else { look.rgb };
+                            match (freed, recent) {
+                                // Heap memory freed where no block lives now: its
+                                // ghost.
+                                (Some(r), _) if cell.heap_like && cell.heap.count == 0 => ghost(rgb, r),
+                                (_, Some(r)) => face.in_color(to_color(flash_rgb(rgb, r.strength(now)), truecolor)),
+                                _ => face,
+                            }
                         }
+                        _ => freed.map_or(Face::Nothing(FAINT), |r| ghost(GHOST_GRAY, r)),
+                    };
+                    match face {
+                        // Allocator memory that predates tracing: contents not
+                        // known yet.
+                        Face::Hatched(_) => painter.seen.hatched = true,
+                        // Whether these pages are in RAM is not known yet: say so
+                        // rather than draw them as if they were not.
+                        Face::Unknown(_) => painter.seen.unscanned = true,
+                        Face::Bar { .. } => {
+                            let of = look.as_ref().and_then(|look| look.fill).map(|fill| fill.of);
+                            painter.seen.heap_glyphs |= of == Some(FillOf::LiveBlocks);
+                            painter.seen.solo_glyphs |= of == Some(FillOf::Solo);
+                        }
+                        _ => {}
                     }
-                    continue;
+                    (face, hit)
                 };
-                if sp_cells.contains(addr) {
-                    painter.seen.stack_pointers = true;
-                    let style = Style::new().fg(Color::White).bg(look.color).bold();
-                    put(buf, x, sy, if hit { HIT } else { "▸" }, style);
-                    put(buf, x + 1, sy, "◂", style);
-                    continue;
-                }
-                let (mut style, glyph) = cell_style(&look, truecolor);
-                if let Some(r) = recent {
-                    let k = r.strength(now);
-                    let rgb = if look.unscanned() && !look.unknown { look.base } else { look.rgb };
-                    // Heap memory freed where no block lives now: its ghost.
-                    if r.change == Change::Freed && cell.heap_like && cell.heap.count == 0 {
-                        let style = Style::new().fg(to_color(ghost_rgb(rgb, k), truecolor));
-                        put(buf, x, sy, if hit { HIT } else { GHOST.0 }, style);
-                        put(buf, x + 1, sy, GHOST.1, style);
-                        continue;
-                    }
-                    style = style.fg(to_color(flash_rgb(rgb, k), truecolor));
-                }
-                if look.unknown {
-                    // Allocator memory that predates tracing: contents not
-                    // known yet.
-                    painter.seen.hatched = true;
-                } else if look.unscanned() {
-                    // Whether these pages are in RAM is not known yet: say
-                    // so rather than draw them as if they were not.
-                    painter.seen.unscanned = true;
-                } else {
-                    painter.seen.heap_glyphs |= look.fill.is_some_and(|f| f.of == FillOf::LiveBlocks);
-                    painter.seen.solo_glyphs |= look.fill.is_some_and(|f| f.of == FillOf::Solo);
-                }
-                let (a, b) = if glyph == "█" && borders {
-                    let right = first.get(col + 1).is_some_and(|(_, next)| edge(next) != edge(cell));
-                    let top_edge = above[col] != edge(cell);
-                    contour_glyphs(right, top_edge)
-                } else {
-                    (glyph, glyph)
-                };
-                if hit {
-                    // On the cell's color where that fills the character.
-                    let behind = style.fg.filter(|_| glyph == "█").unwrap_or(Color::Reset);
-                    put(buf, x, sy, HIT, Style::new().fg(Color::White).bg(behind));
-                } else {
-                    put(buf, x, sy, a, style);
-                }
-                put(buf, x + 1, sy, b, style);
+                let edges = edges.get(col).copied().unwrap_or_default();
+                Square { face, hit, edges, outline }.draw(buf, (x, sy), size);
             }
-            above = owners(&first);
+            above = owners;
         } else {
             let second = srow.second.and_then(|l| match layout.line(l) {
                 Some(GridLine::Row { base, sub }) => Some((
@@ -478,20 +461,21 @@ pub(super) fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
             && row_last.saturating_add(geom.bytes_per_cell) > sel_start
         {
             let mark = Style::new().fg(to_color(CURSOR_RGB, truecolor)).bold();
-            put(buf, inner.x + gutter - 1, sy, "┃", mark);
-            let cell_w = if dense { 1 } else { 2 };
+            for row in 0..size.rows() {
+                put(buf, inner.x + gutter - 1, sy + row, "┃", mark);
+            }
             for (col, (addr, _)) in first.iter().enumerate() {
                 let x = inner.x + gutter + col as u16 * cell_w;
                 if x + cell_w > inner.right() || dense || cursor == Some(*addr) {
                     continue;
                 }
                 if *addr == sel_start {
-                    keep_bg(buf, x, sy, "[", mark);
+                    draw_bracket(buf, (x, sy), size, ["┏", "[", "┗"], mark);
                 }
                 // `selected_range` ends the last cell of the address
                 // space at u64::MAX, as this does.
                 if addr.saturating_add(geom.bytes_per_cell) == sel_end {
-                    keep_bg(buf, x + 1, sy, "]", mark);
+                    draw_bracket(buf, (x + cell_w - 1, sy), size, ["┓", "]", "┛"], mark);
                 }
             }
         }

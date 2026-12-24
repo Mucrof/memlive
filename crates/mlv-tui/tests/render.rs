@@ -7,6 +7,7 @@ use mlv_core::layout::Line;
 use mlv_core::vma::classify;
 use mlv_core::{Body, Counters, Event, Message, Perms, Source, Vma};
 use mlv_tui::app::Tab;
+use mlv_tui::squares::SquareSize;
 use mlv_tui::{App, TargetSummary, ui};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -1036,7 +1037,7 @@ fn dense_mode_leaves_empty_upper_halves_dark() {
     app.ingest(Message::Events(vec![vma(0x7f00_0000_1000, 0x7f00_0020_0000, "rw-p", 0, None)]));
     app.grid.fit = false;
     app.grid.bytes_per_cell = 4096;
-    app.grid.dense = true;
+    app.grid.size = SquareSize::Dense;
     let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
     term.draw(|f| ui::draw(f, &mut app)).unwrap();
     let buf = term.backend().buffer().clone();

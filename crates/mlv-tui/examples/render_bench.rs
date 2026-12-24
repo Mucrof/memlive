@@ -47,6 +47,7 @@ use mlv_core::vma::classify;
 use mlv_core::{Body, Event, Message, Perms, Source, Vma};
 use mlv_format::{Player, Reader};
 use mlv_tui::palette::ColorMode;
+use mlv_tui::squares::SquareSize;
 use mlv_tui::{App, TargetSummary, ui};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -105,7 +106,7 @@ fn main() {
     for (label, bytes, dense, hilbert) in cases {
         app.grid.fit = bytes.is_none();
         app.grid.bytes_per_cell = bytes.unwrap_or(app.grid.bytes_per_cell);
-        app.grid.dense = dense;
+        app.grid.size = if dense { SquareSize::Dense } else { SquareSize::Normal };
         app.grid.hilbert = hilbert;
         (app.grid.top_line, app.grid.top_addr) = (0, None);
         app.grid.cursor = Some(BASE);

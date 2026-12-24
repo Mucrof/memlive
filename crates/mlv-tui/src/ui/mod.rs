@@ -47,7 +47,7 @@ use crate::ui::help::draw_help;
 use crate::ui::hex::draw_hex;
 use crate::ui::inspector::{draw_inspector, draw_whole};
 use crate::ui::malloc::draw_malloc;
-use crate::ui::map::{draw_grid, gutter_and_cells};
+use crate::ui::map::{draw_grid, gutter_and_columns};
 use crate::ui::mappings::draw_mappings;
 use crate::ui::sites::draw_sites;
 use crate::ui::stats::draw_stats;
@@ -77,10 +77,11 @@ mod table;
 mod tabline;
 mod threads;
 
+pub use crate::squares::{GHOST, HIT};
 pub(crate) use hex::hit_style;
 pub(crate) use hints::note_keys;
 pub(crate) use malloc::{in_order, start_of};
-pub use map::{GHOST, HIT, flash_rgb, ghost_rgb};
+pub use map::{flash_rgb, ghost_rgb};
 pub(crate) use minimap::address_at;
 
 /// Narrowest inspector; it also takes the columns the grid cannot use,
@@ -131,8 +132,11 @@ pub(crate) fn dim() -> Style {
     Style::new().fg(Color::Indexed(244))
 }
 
+/// What is drawn to be there and not to be read: borders, and memory that is not.
+pub(crate) const FAINT: Color = Color::Indexed(238);
+
 pub(crate) fn faint() -> Style {
-    Style::new().fg(Color::Indexed(238))
+    Style::new().fg(FAINT)
 }
 
 pub fn draw(f: &mut Frame, app: &mut App) {
@@ -352,9 +356,9 @@ fn draw_map_body(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
 }
 
 /// The columns the map uses of a tab `body_width` columns wide, with room
-/// left for the narrowest inspector. The grid uses a power of two of cells
-/// per row, so it rarely fills its area exactly, and the panels beside it
-/// take what is left over. The hex view's lines have a width of their own,
+/// left for the narrowest inspector. The grid uses a power of two of columns,
+/// so it rarely fills its area exactly, and the panels beside it take what is
+/// left over. The hex view's lines have a width of their own,
 /// closed up where the inspector would otherwise cover their text.
 fn map_width(app: &App, body_width: u16) -> u16 {
     if app.hex.is_some() {
@@ -362,9 +366,8 @@ fn map_width(app: &App, body_width: u16) -> u16 {
         return if roomy { hex::ROOMY_WIDTH } else { hex::CLOSE_WIDTH };
     }
     const BORDERS: u16 = 2;
-    let cell_w: u16 = if app.grid.dense { 1 } else { 2 };
-    let (gutter, cells) = gutter_and_cells(app, body_width.saturating_sub(INSPECTOR_WIDTH + BORDERS));
-    BORDERS + gutter + cells as u16 * cell_w
+    let (gutter, columns) = gutter_and_columns(app, body_width.saturating_sub(INSPECTOR_WIDTH + BORDERS));
+    BORDERS + gutter + columns
 }
 
 pub(crate) fn put(buf: &mut Buffer, x: u16, y: u16, symbol: &str, style: Style) {

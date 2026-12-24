@@ -93,6 +93,7 @@ pub fn write(app: &mut App, options: &CastOptions, recorded_at: u64, out: &mut d
     // reads beside the interface.
     app.finish_samples();
     app.truecolor = true;
+    app.start_size();
     // A replay opens on the map, at the recording's end, and that settles how
     // much memory a cell stands for: the header of every other tab goes on
     // saying so.
