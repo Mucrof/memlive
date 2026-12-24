@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 
+use mlv_core::python::{function_of, without_directory};
 use mlv_core::symbols::short_name;
 
 use crate::ui::clip;
@@ -41,8 +42,13 @@ fn files(name: &str) -> (Vec<usize>, usize) {
 /// Where a function's `name` can begin, and where its parameters do: at its
 /// first namespace, at the next, and so on to the function alone. The `::` in
 /// template arguments and in parameters are no such places, nor is the one that
-/// Rust has before a function's type arguments (`drop_in_place::<Row>`).
+/// Rust has before a function's type arguments (`drop_in_place::<Row>`). A function
+/// of Python has its file in place of parameters.
 fn functions(name: &str) -> (Vec<usize>, usize) {
+    if let Some(function) = function_of(name) {
+        let parts = function.match_indices('.').map(|(at, _)| at + 1);
+        return (std::iter::once(0).chain(parts).collect(), function.len());
+    }
     let end = short_name(name).len();
     let (mut starts, mut depth) = (vec![0], 0usize);
     let mut before = ' ';
@@ -93,6 +99,16 @@ pub(crate) fn apart(names: &[(&str, usize)]) -> Vec<String> {
     shown
 }
 
+/// How a table of the sites `names` shows each of them: one of Python without the
+/// directory of its file, unless another site would look the same then.
+pub(crate) fn of_sites<'a>(names: impl Iterator<Item = &'a str>) -> impl Fn(&'a str) -> &'a str {
+    let mut alike: HashMap<&str, usize> = HashMap::new();
+    for name in names.filter_map(without_directory) {
+        *alike.entry(name).or_default() += 1;
+    }
+    move |name| without_directory(name).filter(|short| alike.get(short) == Some(&1)).unwrap_or(name)
+}
+
 /// How many characters `a` and `b` have in common at their start.
 fn shared(a: &str, b: &str) -> usize {
     a.chars().zip(b.chars()).take_while(|(a, b)| a == b).count()
@@ -114,6 +130,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_site_of_python_has_its_directory_only_where_two_look_the_same() {
+        let sites = [
+            "Cart.total models.py (/srv/shop/cart)",
+            "get models.py (/srv/shop/cart)",
+            "get models.py (/srv/shop/users)",
+            "main <string>",
+            "make_node(int)",
+        ];
+        let shown = of_sites(sites.into_iter());
+        let shown: Vec<&str> = sites.into_iter().map(shown).collect();
+        assert_eq!(shown, ["Cart.total models.py", sites[1], sites[2], "main <string>", "make_node(int)"]);
+    }
+
+    #[test]
     fn a_function_loses_its_namespaces_first() {
         let name = "acme::storage::BufferPool::AllocateBuffer(unsigned long)";
         assert_eq!(short(name, 56), name);
@@ -126,6 +156,18 @@ mod tests {
         assert_eq!(short("xmalloc (inlined) util.c:12", 20), "xmalloc (inlined) u…");
         assert_eq!(short("a::Pool::grow pool.cc:57", 20), "…grow pool.cc:57");
         assert_eq!(short("main", 0), "…");
+    }
+
+    #[test]
+    fn a_function_of_python_loses_its_file_first() {
+        let name = "BufferPool.allocate.<locals>.retry buffers.py:12";
+        assert_eq!(short(name, 48), name);
+        assert_eq!(short(name, 42), "BufferPool.allocate.<locals>.retry buffer…");
+        assert_eq!(short(name, 35), "BufferPool.allocate.<locals>.retry…");
+        assert_eq!(short(name, 34), "…allocate.<locals>.retry buffers.…");
+        assert_eq!(short(name, 12), "…retry buff…");
+        assert_eq!(short(name, 5), "…ret…");
+        assert_eq!(short("note crawler.py", 12), "note crawle…");
     }
 
     /// The `::` inside of brackets belong to what is between them.

@@ -140,7 +140,13 @@ pub trait VariableFinder: Send + Sync {
 /// parentheses that close the name, not the first ones: a name holds others
 /// before it, in its template arguments (`_State_impl<…{lambda()#1}…>::_M_run()`)
 /// and in an operator's own name (`operator()`), which stay.
+///
+/// Of a site in Python, its function and file without the file's directory (see
+/// [`crate::python`]).
 pub fn short_name(name: &str) -> &str {
+    if let Some(site) = crate::python::without_directory(name) {
+        return site;
+    }
     let mut s = name.trim_end();
     loop {
         let before = s.len();

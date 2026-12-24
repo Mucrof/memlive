@@ -1238,8 +1238,14 @@ impl Model {
     /// site (by the site rule, see [`Model::set_site_rule`]). `None` while the
     /// frames have no names yet, or when every frame is a library's: the dynamic
     /// loader mapping the program's libraries as it starts.
+    ///
+    /// In a stack of Python it is the site: the memory is for its functions, also where all
+    /// are a library's.
     pub fn call_site(&self, stack: StackId) -> Option<SourceRef<'_>> {
         let st = self.heap.stack(stack)?;
+        if st.is_of_python() {
+            return st.site_line();
+        }
         st.own_lines().find(|l| {
             let pc = st.frames.get(l.frame).copied().unwrap_or_default();
             let mapped = self.vma_at(pc.saturating_sub(1)).and_then(|v| v.name.as_deref());

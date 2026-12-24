@@ -230,6 +230,7 @@ impl Strings {
 ///   first, each at its line: pprof's own order for functions inlined at an
 ///   address, in which "the last entry represents the caller into which the
 ///   preceding entries were inlined". A frame not named stands as its address.
+///   A function of Python has no address, which is 0 in a profile.
 /// - One function per name and file, with its file's path.
 /// - One mapping per file mapping that holds a frame, as the model has it
 ///   at the profile's moment, marked as having functions, file names, line
@@ -290,6 +291,7 @@ fn profile(
                 if lines.is_empty() {
                     lines.push((ids.function(&format!("{addr:#x}"), None), 0));
                 }
+                let addr = if st.is_python(i) { 0 } else { addr };
                 let mapping = ids.mapping(model, addr);
                 let loc = ids.location(addr, mapping, lines);
                 ids.at.insert(at, loc);
@@ -840,8 +842,8 @@ pub fn csv(model: &Model, out: &mut impl Write) -> Result<()> {
     }
     let heap = model.heap();
     for (a, al) in heap.allocations() {
-        let site = heap.stack(al.stack).map_or_else(|| stackless(al.stack), |s| s.site());
-        let site = site.map_or_else(|| Cow::Owned(format!("(stack #{})", al.stack)), Cow::Borrowed);
+        let site = heap.stack(al.stack).map_or_else(|| stackless(al.stack).map(Cow::Borrowed), |s| s.site_name());
+        let site = site.unwrap_or_else(|| Cow::Owned(format!("(stack #{})", al.stack)));
         writeln!(out, "block,{a:#x},{:#x},{},,,,{},{}", a + al.size, al.size, al.tid, csv_field(&site))?;
     }
     Ok(())

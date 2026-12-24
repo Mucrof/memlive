@@ -67,6 +67,7 @@ use std::cell::Cell;
 use std::sync::{Arc, LazyLock, OnceLock};
 
 use crate::heap::is_system_library;
+use crate::python;
 use crate::stacks::SourceRef;
 use crate::symbols::{Parts, after_bracket, find_outside, parts};
 use crate::vma::file_path;
@@ -125,6 +126,14 @@ fn is_in_library(file: &str) -> bool {
         || file.split('/').any(|part| part.contains(".so") && is_library_file(part))
 }
 
+/// Whether `file`, a source file, is a path in the file of a shared library, or that
+/// file itself. The symbolizer gives such a path to the functions of the libraries above,
+/// and in a Python program to those of every library that was installed
+/// ([`python::is_installed`]).
+fn is_in_shared_object(file: &str) -> bool {
+    file.split('/').any(|part| part.contains(".so"))
+}
+
 /// Whether `file`, the source file of a function or a file that a program maps,
 /// is memlive's preload agent. Loaded into a running program, that is a file in
 /// memory: `/memfd:libmlv_agent.so`.
@@ -153,6 +162,12 @@ pub(crate) enum Fit {
     Unnamed,
     /// A library's by its name, or one that a prefix of the rule takes.
     Library,
+    /// A function of a library that a Python program has loaded and that is no part of
+    /// it, or code that only its address is known of. It is the program's own unless a
+    /// function of Python called it.
+    Installed,
+    /// A function of Python: the program's own, or a library's.
+    Python { library: bool },
     /// One of memlive's agent, which is no function of the stack for the user.
     Agent,
 }
@@ -160,13 +175,19 @@ pub(crate) enum Fit {
 /// The site of a stack whose functions, innermost first and without the agent's,
 /// have these `fits`: its place among them. Where every one is a library's by its
 /// name, it is the outermost. `None` without functions.
-pub(crate) fn site_among(fits: impl IntoIterator<Item = Fit>) -> Option<usize> {
+///
+/// In a stack with functions of Python it is the innermost of those if none is the
+/// program's own.
+pub(crate) fn site_among(fits: impl Iterator<Item = Fit> + Clone) -> Option<usize> {
+    let of_python = fits.clone().any(|fit| matches!(fit, Fit::Python { .. }));
     let (mut unnamed, mut last) = (None, None);
-    for (i, fit) in fits.into_iter().enumerate() {
+    for (i, fit) in fits.enumerate() {
         match fit {
-            Fit::Program => return Some(i),
-            Fit::Unnamed => unnamed = unnamed.or(Some(i)),
-            Fit::Library | Fit::Agent => {}
+            Fit::Program | Fit::Python { library: false } => return Some(i),
+            Fit::Installed if !of_python => return Some(i),
+            Fit::Python { library: true } => unnamed = unnamed.or(Some(i)),
+            Fit::Unnamed if !of_python => unnamed = unnamed.or(Some(i)),
+            _ => {}
         }
         last = Some(i);
     }
@@ -430,7 +451,7 @@ impl SiteRule {
     /// Whether a function of a frame's source is no site, by its name and its
     /// file (see the module's documentation).
     pub fn skips_line(&self, l: &SourceRef<'_>) -> bool {
-        self.fit(l) != Fit::Program
+        !matches!(self.fit(l), Fit::Program | Fit::Installed)
     }
 
     /// What the rule says of a function of a frame's source.
@@ -448,10 +469,17 @@ impl SiteRule {
             Whose::Either { library } => (library, file.map_or(library, is_library_source)),
         };
         match (library, by_name) {
+            (false, _) if file.map_or(l.function.starts_with("0x"), is_in_shared_object) => Fit::Installed,
             (false, _) => Fit::Program,
             (true, false) => Fit::Unnamed,
             (true, true) => Fit::Library,
         }
+    }
+
+    /// What the rule says of a function of Python (see [`crate::python`]).
+    pub(crate) fn fit_python(&self, l: &SourceRef<'_>) -> Fit {
+        let added = self.added.iter().any(|p| l.function.starts_with(&**p));
+        Fit::Python { library: added || l.file.is_some_and(|file| python::is_library(l.function, file)) }
     }
 
     /// Whether the name `f` starts with a prefix the rule adds.
@@ -465,7 +493,8 @@ impl SiteRule {
     /// [`SiteRule::skips`]), or of the outermost when every one is; `None`
     /// without names.
     pub fn site_frame<S: AsRef<str>>(&self, names: impl IntoIterator<Item = S>) -> Option<usize> {
-        site_among(names.into_iter().map(|name| if self.skips(name.as_ref()) { Fit::Library } else { Fit::Program }))
+        let fit = |name: S| if self.skips(name.as_ref()) { Fit::Library } else { Fit::Program };
+        site_among(names.into_iter().map(fit).collect::<Vec<_>>().into_iter())
     }
 }
 
@@ -569,7 +598,6 @@ mod tests {
             "reallocate_table",
             "strdup_lower",
             "xmalloc",
-            "0x7c4bc4ca43c7",
             "alloc::fill_table(int)",
             "core::Engine::start()",
             "stdx::fill_table(int)",
@@ -588,6 +616,10 @@ mod tests {
         ] {
             assert_eq!(fit(name, None, false), Fit::Program, "{name}");
         }
+        // Code that only its address is known of is one too, unless Python called it.
+        let unnamed = fit("0x7c4bc4ca43c7", None, false);
+        assert_eq!(site_among([Fit::Library, unnamed, Fit::Program].into_iter()), Some(1));
+        assert_eq!(site_among([Fit::Library, unnamed, Fit::Python { library: false }].into_iter()), Some(2));
     }
 
     /// The file tells of a function whose name leaves it open, and of every one

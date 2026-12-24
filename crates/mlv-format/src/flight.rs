@@ -288,24 +288,22 @@ pub struct Save {
 }
 
 /// The live bytes of the sites whose name is `want`: exactly, or as the end
-/// of a qualified name; else, if no site has such a name, those whose name
-/// holds it.
+/// of a qualified name (`Cache::grow`, or `Cache.grow` in Python); else, if no site
+/// has such a name, those whose name holds it.
 fn site_bytes(model: &Model, want: &str) -> u64 {
     let heap = model.heap();
     let named = |exact: bool| -> u64 {
         heap.sites()
             .iter()
             .filter(|(id, _)| {
-                heap.stack(**id).and_then(|s| s.site()).is_some_and(|name| {
+                let site = heap.stack(**id).and_then(|s| Some((s.site()?, s.is_of_python())));
+                site.is_some_and(|(name, python)| {
                     let bare = match name.find('(') {
                         Some(i) if i > 0 => &name[..i],
                         _ => name,
                     };
-                    if exact {
-                        bare == want || name == want || bare.ends_with(&format!("::{want}"))
-                    } else {
-                        name.contains(want)
-                    }
+                    let qualified = format!("{}{want}", if python { "." } else { "::" });
+                    if exact { bare == want || name == want || bare.ends_with(&qualified) } else { name.contains(want) }
                 })
             })
             .map(|(_, t)| t.live_bytes)

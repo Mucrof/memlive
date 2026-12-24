@@ -2235,6 +2235,11 @@ impl Heap {
         self.stacks.iter()
     }
 
+    /// Whether memlive knows functions of Python in the program.
+    pub fn is_of_python(&self) -> bool {
+        self.stacks.is_of_python()
+    }
+
     /// The names of the call stacks' frames, each held once.
     pub fn stack_names(&self) -> &Names {
         self.stacks.names()

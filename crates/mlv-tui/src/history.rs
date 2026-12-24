@@ -15,7 +15,7 @@ use std::sync::mpsc::Sender;
 
 use mlv_core::heap::FastMap;
 use mlv_core::site::SiteRule;
-use mlv_core::stacks::NameId;
+use mlv_core::stacks::SiteId;
 use mlv_core::{Body, Event, ExitInfo, Model, Source};
 use mlv_format::{Player, RecordingStats};
 
@@ -275,7 +275,7 @@ impl Sample {
         // and the rest add up by their site's place in the heap's table of
         // names, which the stacks through a site share and no other name
         // has: each site's name is copied once a sample.
-        let mut by_site: FastMap<NameId, u64> = FastMap::default();
+        let mut by_site: FastMap<SiteId, u64> = FastMap::default();
         let mut sites: HashMap<String, u64> = HashMap::new();
         for (&stack, t) in heap.sites() {
             if t.live_bytes == 0 {
@@ -293,7 +293,7 @@ impl Sample {
         }
         let names = heap.stack_names();
         for (site, live) in by_site {
-            if let Some(name) = names.get(site) {
+            if let Some(name) = names.site_name(site) {
                 *sites.entry(name.to_string()).or_default() += live;
             }
         }

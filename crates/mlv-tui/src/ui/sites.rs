@@ -18,7 +18,7 @@ use crate::ui::corefile::draw_nothing;
 use crate::ui::fit::{cuts_a_number, first_parts_of, indented};
 use crate::ui::table::{Column, ListRow, Listing, draw_listing};
 use crate::ui::threads::{SPARK_COLUMNS, SPARK_STEP_NS};
-use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, count_text, dim, signed_size, table_block};
+use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, count_text, dim, names, signed_size, table_block};
 
 /// The trend column of a site: its live bytes over the 32 s ending at
 /// `playhead`, 16 cells of 2 s each, scaled to its own peak there, after `↗`
@@ -199,6 +199,10 @@ pub(super) fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
     };
     let blocks = |n: u64| Line::from(count_text(n, BLOCKS.into()));
     let calls = |n: u64| Line::from(count_text(n, CALLS.into()));
+    let shown = names::of_sites(lines.iter().filter_map(|line| match line {
+        SitesLine::Site(r) => Some(r.name.as_str()),
+        SitesLine::Path { .. } => None,
+    }));
     let rows: Vec<ListRow> = lines
         .iter()
         .map(|line| match line {
@@ -233,7 +237,7 @@ pub(super) fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
                 if extra.leaked {
                     cells.push(Line::from(leaked_sites.get(&r.name).map(|&b| size(b)).unwrap_or_default()));
                 }
-                cells.push(Line::from(vec![Span::styled(open, dim()), Span::raw(r.name.clone())]));
+                cells.push(Line::from(vec![Span::styled(open, dim()), Span::raw(shown(&r.name).to_string())]));
                 ListRow { cells, style }
             }
             SitesLine::Path { path, last, .. } => {

@@ -10,6 +10,7 @@
 #![no_std]
 
 pub mod arch;
+pub mod python;
 
 /// Kinds of [`Record`].
 pub mod kind {

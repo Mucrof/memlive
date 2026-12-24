@@ -458,8 +458,7 @@ pub fn line_text(l: SourceRef<'_>, inlined: bool) -> String {
 /// for a frame that is told by its place, "libc.so.6+0x9cf2", which has the
 /// file already.
 pub fn location(l: SourceRef<'_>) -> Option<String> {
-    let file = l.file?;
-    let file = file.rsplit('/').next().unwrap_or(file);
+    let file = mlv_core::python::file_name(l.file?);
     if l.function.strip_prefix(file).is_some_and(|rest| rest.starts_with("+0x")) {
         return None;
     }
@@ -482,6 +481,9 @@ pub fn site_text(heap: &Heap, stack: StackId) -> String {
 /// address of a function that has no name: its file says more.
 pub fn call_site_key(model: &Model, stack: StackId) -> Option<String> {
     let st = model.heap().stack(stack)?;
+    if st.is_of_python() {
+        return st.site_name().map(String::from);
+    }
     let site = model.call_site(stack)?;
     let name = site.function;
     if !name.starts_with("0x") {
@@ -809,18 +811,24 @@ pub fn cell_blocks(heap: &Heap, start: u64, end: u64) -> Vec<CellBlock> {
 /// The callers of the site in a call stack, innermost first: the functions
 /// of the frames' sources after the site's (a site's call paths), those the
 /// compiler inlined marked so, each at its line when sites are split by
-/// line. A stack whose frames are not named yet has none. A stack cut at the frames kept ends in "…", so that its path stays
-/// apart from one that ends there.
+/// line. One of Python has its file where that is another than its callee's. A
+/// stack whose frames are not named yet has none. A stack cut at the frames kept
+/// ends in "…", so that its path stays apart from one that ends there.
 pub fn callers(heap: &Heap, stack: StackId) -> Vec<String> {
     let Some(st) = heap.stack(stack) else { return Vec::new() };
     let from = st.site_line.map_or(usize::MAX, |i| i + 1);
     let by_line = SiteRule::by_line();
-    let caller = |l: SourceRef<'_>| match (by_line, l.inlined) {
-        (true, _) => line_text(l, true),
-        (false, true) => format!("{} (inlined)", short_name(l.function)),
-        (false, false) => short_name(l.function).to_string(),
-    };
-    let mut callers: Vec<String> = st.lines().skip(from).map(caller).collect();
+    let mut callee = st.site_line().and_then(|site| site.file);
+    let callers = st.lines().skip(from).map(|l| {
+        let in_other_file = std::mem::replace(&mut callee, l.file) != l.file && st.is_python(l.frame);
+        match (by_line, l.inlined, l.file) {
+            (true, ..) => line_text(l, true),
+            (_, _, Some(file)) if in_other_file => format!("{} {}", l.function, mlv_core::python::file_name(file)),
+            (_, true, _) => format!("{} (inlined)", short_name(l.function)),
+            _ => short_name(l.function).to_string(),
+        }
+    });
+    let mut callers: Vec<String> = callers.collect();
     if st.cut {
         callers.push("…".into());
     }

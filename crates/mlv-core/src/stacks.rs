@@ -41,6 +41,7 @@ use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize};
 
 use crate::heap::{FastMap, StackId};
+use crate::python;
 use crate::site::{Fit, SiteRule, site_among};
 use crate::symbols::short_name;
 
@@ -135,6 +136,15 @@ pub(crate) struct Spot {
 
 /// The place of the file of a [`Spot`] whose file is not known.
 const NO_FILE: NameId = NameId::MAX;
+
+/// What tells a site from others in a table of names: the function, and for one of
+/// Python its file (see [`crate::python`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SiteId {
+    function: NameId,
+    /// [`NO_FILE`] for a function that its name alone tells.
+    file: NameId,
+}
 
 /// The strings of a model's stack frames, each held once, in the order they
 /// came, and the sources of the frames, each held once as places among the
@@ -231,6 +241,15 @@ impl Names {
                 line: spot.line,
                 inlined: i + 1 < spots.len(),
             })
+        })
+    }
+
+    /// How the site `site` reads.
+    pub fn site_name(&self, site: SiteId) -> Option<Cow<'_, str>> {
+        let function = self.get(site.function)?;
+        Some(match self.get(site.file) {
+            Some(file) => Cow::Owned(python::site(function, Some(file), 0)),
+            None => Cow::Borrowed(&**function),
         })
     }
 
@@ -391,8 +410,20 @@ impl<'a> StackRef<'a> {
     /// Those of the functions of [`StackRef::lines`] that are the program's own
     /// by the heap's rule (see [`SiteRule::skips_line`]).
     pub fn own_lines(&self) -> impl Iterator<Item = SourceRef<'a>> + 'a {
-        let own = fits_of(self.fits, &self.stack.names).map(|fit| fit == Fit::Program);
+        let own = fits_of(self.fits, &self.stack.names).map(|fit| matches!(fit, Fit::Program | Fit::Installed));
         self.lines().zip(own).filter_map(|(line, own)| own.then_some(line))
+    }
+
+    /// Whether frame `i` is a function of Python, or Python itself (see
+    /// [`crate::python`]).
+    pub fn is_python(&self, i: usize) -> bool {
+        self.stack.frames.get(i).is_some_and(|&frame| python::is_frame(frame))
+    }
+
+    /// Whether the stack says what Python did. Its functions come last, after the C
+    /// functions that they called, and Python itself comes first.
+    pub fn is_of_python(&self) -> bool {
+        are_of_python(&self.stack.frames)
     }
 
     /// Each frame's name as the event that named the stack carried it (see
@@ -417,28 +448,38 @@ impl<'a> StackRef<'a> {
         self.site_line().map(|l| l.frame)
     }
 
+    /// The allocation site's name: its function's, with its file for one of Python.
+    pub fn site_name(&self) -> Option<Cow<'a, str>> {
+        self.table.site_name(self.site_id()?)
+    }
+
     /// The allocation site's name as this thread tells sites apart (see
-    /// [`SiteRule::split_by_line`]): its function's, or, split by line and
-    /// where the line is known, the function's without its arguments with
+    /// [`SiteRule::split_by_line`]): as [`StackRef::site_name`] has it, or, split by
+    /// line and where the line is known, the function's without its arguments with
     /// the last part of its file and its line, "make_node node.h:12".
     pub fn site_label(&self) -> Option<Cow<'a, str>> {
         let site = self.site_line()?;
-        Some(match site.file {
-            Some(file) if site.line > 0 && SiteRule::by_line() => {
+        match site.file {
+            Some(file) if site.line > 0 && SiteRule::by_line() => Some(Cow::Owned(if self.is_python(site.frame) {
+                python::site(site.function, Some(file), site.line)
+            } else {
                 let file = file.rsplit('/').next().unwrap_or(file);
-                Cow::Owned(format!("{} {file}:{}", short_name(site.function), site.line))
-            }
-            _ => Cow::Borrowed(&**site.function),
-        })
+                format!("{} {file}:{}", short_name(site.function), site.line)
+            })),
+            _ => self.site_name(),
+        }
     }
 
-    /// The function of the allocation site as its place in the table: every
-    /// stack through that function has it, and no other name does. Sites
-    /// split by line share it too.
-    pub fn site_id(&self) -> Option<NameId> {
+    /// What tells the allocation site from others in the table: every stack through
+    /// that site has it, and no other does. Sites split by line share it too.
+    pub fn site_id(&self) -> Option<SiteId> {
         let (i, table) = (self.stack.site_line?, self.table);
-        let spots = self.stack.names.iter().filter_map(|&place| table.sources.get(place as usize));
-        self.without_agent(spots.flat_map(|s| s.iter())).nth(i).map(|spot| spot.function)
+        let sources = self.stack.names.iter().map(|&place| table.sources.get(place as usize));
+        let spots = sources
+            .enumerate()
+            .flat_map(|(frame, s)| s.into_iter().flat_map(move |s| s.iter().map(move |s| (frame, s))));
+        let (frame, spot) = self.without_agent(spots).nth(i)?;
+        Some(SiteId { function: spot.function, file: if self.is_python(frame) { spot.file } else { NO_FILE } })
     }
 }
 
@@ -467,6 +508,8 @@ pub struct StackTable {
     frames: u64,
     /// How many stacks have frames and no names.
     unnamed: usize,
+    /// Some stack is one of Python (see [`StackRef::is_of_python`]).
+    of_python: bool,
     /// No names will come any more (see [`StackTable::final_names`]).
     is_final: bool,
     /// The rule that tells each stack's site.
@@ -513,30 +556,49 @@ impl<'de> Deserialize<'de> for StackTable {
         let names = Names::of_lists(stored.names, stored.sources).map_err(D::Error::custom)?;
         let mut table = StackTable { names, rule: SiteRule::default(), ..StackTable::default() };
         table.judge_new_sources();
-        let StackTable { by_id, names, frames, unnamed, fits, .. } = &mut table;
+        let StackTable { by_id, names, frames, unnamed, of_python, rule, fits, .. } = &mut table;
         by_id.reserve(stored.stacks.len());
         for (id, st) in stored.stacks {
             if st.names.iter().any(|&place| place as usize >= names.sources.len()) {
                 return Err(D::Error::custom(format!("call stack {id} names a frame outside the table of names")));
             }
+            judge_python(rule, names, fits, &st.frames, &st.names);
             let site_line = site_among(fits_of(fits, &st.names));
             let stack = Stack { frames: st.frames, names: st.names, site_line, cut: st.cut };
             *frames += stack.frames.len() as u64;
             *unnamed += usize::from(stack.lacks_names());
+            *of_python |= are_of_python(&stack.frames);
             by_id.insert(id, stack);
         }
         Ok(table)
     }
 }
 
+/// Whether `frames` are those of a stack of Python (see [`StackRef::is_of_python`]).
+fn are_of_python(frames: &[u64]) -> bool {
+    [frames.first(), frames.last()].into_iter().flatten().any(|&frame| python::is_frame(frame))
+}
+
+/// Asks `rule` again about the functions of Python in a stack whose frames `frames`
+/// have the sources `sources`: a source does not say that it is one of those, the frame
+/// does.
+fn judge_python(rule: &SiteRule, names: &Names, fits: &mut [Box<[Fit]>], frames: &[u64], sources: &[SourceId]) {
+    for (_, &place) in frames.iter().zip(sources).filter(|(frame, _)| python::is_frame(**frame)) {
+        let fits = &mut fits[place as usize];
+        if !matches!(fits.first(), Some(Fit::Python { .. })) {
+            *fits = names.source(place, 0).map(|l| rule.fit_python(&l)).collect();
+        }
+    }
+}
+
 /// What a table's rule says of the functions of a stack whose frames have the
 /// sources `names`, innermost first.
-fn all_fits<'a>(fits: &'a [Box<[Fit]>], names: &'a [SourceId]) -> impl Iterator<Item = Fit> + 'a {
+fn all_fits<'a>(fits: &'a [Box<[Fit]>], names: &'a [SourceId]) -> impl Iterator<Item = Fit> + Clone + 'a {
     names.iter().filter_map(|&place| fits.get(place as usize)).flat_map(|fits| fits.iter().copied())
 }
 
 /// [`all_fits`] of the functions that [`StackRef::lines`] gives.
-fn fits_of<'a>(fits: &'a [Box<[Fit]>], names: &'a [SourceId]) -> impl Iterator<Item = Fit> + 'a {
+fn fits_of<'a>(fits: &'a [Box<[Fit]>], names: &'a [SourceId]) -> impl Iterator<Item = Fit> + Clone + 'a {
     all_fits(fits, names).filter(|fit| *fit != Fit::Agent)
 }
 
@@ -627,6 +689,11 @@ impl StackTable {
         }
     }
 
+    /// Whether some stack is one of Python (see [`StackRef::is_of_python`]).
+    pub(crate) fn is_of_python(&self) -> bool {
+        self.of_python
+    }
+
     pub(crate) fn names(&self) -> &Names {
         &self.names
     }
@@ -641,6 +708,7 @@ impl StackTable {
         let st = self.by_id.entry(id).or_default();
         self.frames = self.frames - st.frames.len() as u64 + frames.len() as u64;
         self.unnamed -= usize::from(st.lacks_names());
+        self.of_python |= are_of_python(&frames);
         st.frames = frames;
         st.cut = cut;
         self.unnamed += usize::from(st.lacks_names());
@@ -658,6 +726,7 @@ impl StackTable {
         self.judge_new_sources();
         let st = self.by_id.entry(id).or_default();
         self.unnamed -= usize::from(st.lacks_names());
+        judge_python(&self.rule, &self.names, &mut self.fits, &st.frames, &names);
         st.site_line = site_among(fits_of(&self.fits, &names));
         st.names = names;
         self.unnamed += usize::from(st.lacks_names());
@@ -674,6 +743,7 @@ impl StackTable {
         self.fits.clear();
         self.judge_new_sources();
         for st in self.by_id.values_mut() {
+            judge_python(&self.rule, &self.names, &mut self.fits, &st.frames, &st.names);
             st.site_line = site_among(fits_of(&self.fits, &st.names));
         }
     }
@@ -736,7 +806,10 @@ mod tests {
         let mut back = back;
         named(&mut back, 1001, &["malloc", "main"]);
         assert_eq!(back.names().len(), 4);
-        assert_eq!(back.get(1001).unwrap().site_id(), back.names.places.get("main").copied());
+        let id = |table: &StackTable, name: &str| {
+            table.names.places.get(name).map(|&function| SiteId { function, file: NO_FILE })
+        };
+        assert_eq!(back.get(1001).unwrap().site_id(), id(&back, "main"));
     }
 
     /// A frame's source lists the functions inlined at its address before
@@ -797,7 +870,8 @@ mod tests {
         let told: Vec<_> = st.lines().map(|l| (l.frame, &**l.function)).collect();
         assert_eq!(told, [(0, "__GI___pthread_create"), (2, "start_worker"), (4, "start_thread")]);
         assert_eq!((st.site(), st.site_line, st.site_frame()), (Some("start_worker"), Some(1), Some(2)));
-        assert_eq!(st.site_id(), table.names.places.get("start_worker").copied());
+        let start_worker = table.names.places["start_worker"];
+        assert_eq!(st.site_id(), Some(SiteId { function: start_worker, file: NO_FILE }));
         assert_eq!(st.own_lines().map(|l| l.frame).collect::<Vec<_>>(), [2]);
         assert_eq!((0..5).filter(|&i| st.is_in_agent(i)).collect::<Vec<_>>(), [1, 3]);
         // What was recorded has it all.
@@ -908,6 +982,113 @@ mod tests {
         // A source naming a string the table does not hold.
         table.names.sources[1] = Arc::new([Spot { function: 1, file: 9, line: 4 }]);
         assert!(postcard::from_bytes::<StackTable>(&postcard::to_stdvec(&table).unwrap()).is_err());
+    }
+
+    /// The word in a stack that stands for a function of Python with the number `code`.
+    fn python(code: u32) -> u64 {
+        mlv_ebpf_common::python::Frame { code, instruction: None }.word()
+    }
+
+    /// Gives stack `id` the functions `named`, each with a file and a line, of Python if
+    /// its file is not one of C or of a shared library.
+    fn stack(table: &mut StackTable, id: StackId, named: &[(&str, &str, u32)]) {
+        let is_c = |file: &str| file.ends_with(".c") || file.contains(".so");
+        let frame = |(i, &(_, file, _)): (usize, &_)| if is_c(file) { 0x1000 + i as u64 } else { python(i as u32 + 1) };
+        table.add(id, named.iter().enumerate().map(frame).collect(), false);
+        let name = |&(function, file, line): &_| FrameName::new(vec![at(function, file, line)]).unwrap();
+        table.name(id, &named.iter().map(name).collect::<Vec<_>>());
+    }
+
+    /// The site is the innermost function of the program, whatever C function or
+    /// function of a library allocated for it. The table tells it again from a keyframe
+    /// and by a new rule.
+    #[test]
+    fn the_site_in_a_python_program_is_a_function_of_the_program() {
+        const JSON: &str = "/usr/lib/python3.14/json/decoder.py";
+        const ROWS: &str = "/srv/app/rows.py";
+        const MODULE: (&str, &str, u32) = ("<module>", "/srv/app/main.py", 9);
+        type Function = (&'static str, &'static str, u32);
+        let stacks: [(&[Function], &str); 7] = [
+            (&[("raw_decode", JSON, 361), ("load_rows", ROWS, 12), MODULE], "load_rows rows.py (/srv/app)"),
+            // C functions of the C library, of a library that was installed, and of the
+            // program's own extension module.
+            (&[("strdup", "libc.so.6/string/strdup.c", 40), ("load_rows", ROWS, 12)], "load_rows rows.py (/srv/app)"),
+            (
+                &[("sqlite3Malloc", "/usr/lib/libsqlite3.so.0", 0), ("load_rows", ROWS, 13)],
+                "load_rows rows.py (/srv/app)",
+            ),
+            (&[("sqlite3Malloc", "/usr/lib/libsqlite3.so.0", 0), ("make_index", "fast.c", 5), MODULE], "make_index"),
+            // Everything is a library's.
+            (
+                &[("strdup", "libc.so.6/string/strdup.c", 40), ("raw_decode", JSON, 361), ("loads", JSON, 9)],
+                "raw_decode decoder.py (/usr/lib/python3.14/json)",
+            ),
+            (&[("exec_module", "<frozen importlib._bootstrap>", 7)], "exec_module <frozen importlib._bootstrap>"),
+            // A thread of a library without any function of Python.
+            (&[("sqlite3Malloc", "/usr/lib/libsqlite3.so.0", 0), ("run", "server.c", 5)], "sqlite3Malloc"),
+        ];
+        let mut table = StackTable::default();
+        for (id, (functions, _)) in (1..).zip(&stacks) {
+            stack(&mut table, id, functions);
+        }
+        let back: StackTable = postcard::from_bytes(&postcard::to_stdvec(&table).unwrap()).unwrap();
+        let mut again = back.clone();
+        again.set_rule(SiteRule::skipping(["sqlite3"]));
+        again.set_rule(SiteRule::builtin());
+        for table in [&table, &back, &again] {
+            for (id, (functions, site)) in (1..).zip(&stacks) {
+                assert_eq!(table.get(id).unwrap().site_name().as_deref(), Some(*site), "{functions:?}");
+            }
+        }
+        // Code without a name, called by a function of Python and by one of C.
+        const UNNAMED: &str = "0x7315faebf8f7";
+        let callers =
+            [(8, python(1), at("load_rows", ROWS, 12), "load_rows"), (9, 0x2000, at("build", "tree.c", 3), UNNAMED)];
+        for (id, frame, caller, site) in callers {
+            table.add(id, vec![0x1000, frame], false);
+            table.name(id, &[UNNAMED.into(), FrameName::new(vec![caller]).unwrap()]);
+            assert_eq!(table.get(id).unwrap().site(), Some(site));
+        }
+        // A prefix takes functions of Python too.
+        again.set_rule(SiteRule::skipping(["load_"]));
+        assert_eq!(again.get(1).unwrap().site(), Some("<module>"));
+    }
+
+    /// What Python allocates for itself is one site, whichever of its C functions asked for
+    /// it. They stay in the stack.
+    #[test]
+    fn python_itself_is_one_site() {
+        let mut table = StackTable::default();
+        for (id, function) in [(1, "PyMem_Malloc"), (2, "python3.14+0x685b8b")] {
+            table.add(id, vec![python::ITSELF, 0x1000 + u64::from(id), 0x2000], false);
+            table.name(id, &[python::ITSELF_NAME, function, "Py_BytesMain"].map(FrameName::from));
+        }
+        let (one, other) = (table.get(1).unwrap(), table.get(2).unwrap());
+        assert_eq!(one.site_id(), other.site_id());
+        assert_eq!(other.site_label().as_deref(), Some("Python itself"));
+        assert_eq!(names_of(&table, 1), ["Python itself", "PyMem_Malloc", "Py_BytesMain"]);
+        assert!(one.is_of_python() && one.is_python(0) && !one.is_python(1));
+        let back: StackTable = postcard::from_bytes(&postcard::to_stdvec(&table).unwrap()).unwrap();
+        assert!(table.is_of_python() && back.is_of_python() && !StackTable::default().is_of_python());
+    }
+
+    /// Functions of one name in two files are two sites, and one site at each of its
+    /// lines. Of C functions the name alone tells.
+    #[test]
+    fn a_site_in_python_is_a_function_of_a_file() {
+        let mut table = StackTable::default();
+        stack(&mut table, 1, &[("get", "/srv/shop/cart/models.py", 5)]);
+        stack(&mut table, 2, &[("get", "/srv/shop/users/models.py", 5)]);
+        stack(&mut table, 3, &[("get", "/srv/shop/users/models.py", 8)]);
+        stack(&mut table, 4, &[("get", "cart.c", 5)]);
+        stack(&mut table, 5, &[("get", "users.c", 5)]);
+        let id = |id| table.get(id).unwrap().site_id();
+        assert!(id(1) != id(2) && id(2) == id(3) && id(3) != id(4) && id(4) == id(5));
+        let label = |id| table.get(id).unwrap().site_label().unwrap().into_owned();
+        assert_eq!((label(3), label(4)), ("get models.py (/srv/shop/users)".into(), "get".into()));
+        SiteRule::split_by_line(true);
+        assert_eq!((label(3), label(4)), ("get models.py:8 (/srv/shop/users)".into(), "get cart.c:5".into()));
+        SiteRule::split_by_line(false);
     }
 
     /// A new rule tells the sites of stacks named already, from the table.

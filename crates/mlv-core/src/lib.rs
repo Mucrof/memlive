@@ -26,6 +26,7 @@ pub mod packed;
 pub mod pages;
 pub mod pointers;
 mod pools;
+pub mod python;
 pub mod ram;
 pub mod reconcile;
 pub mod ripples;
