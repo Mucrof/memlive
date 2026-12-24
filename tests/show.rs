@@ -192,7 +192,9 @@ fn color_is_a_matter_of_choice() {
     };
     // The interface's colors, each after one that `watch` knows too.
     assert!(printed(&mut show(&["--color", "always", &pid])).contains("\x1b[94;38;2;86;156;214m"));
-    assert!(printed(show(&["--color", "always", &pid]).env_remove("COLORTERM")).contains("\x1b[94;38;5;"));
+    // Empty, and not removed: under sudo, memlive looks for a variable that it lacks in the
+    // processes above it, and this one can have it.
+    assert!(printed(show(&["--color", "always", &pid]).env("COLORTERM", "")).contains("\x1b[94;38;5;"));
     assert!(!in_terminal(&mut show(&["--color", "never", &pid])));
     assert!(!in_terminal(show(&[&pid]).env("NO_COLOR", "1")));
     assert!(!in_terminal(show(&[&pid]).env("TERM", "dumb")));
