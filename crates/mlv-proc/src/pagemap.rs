@@ -313,6 +313,15 @@ impl PageScanner {
         !entry.is_err_and(|e| e.raw_os_error() == Some(libc::ESRCH))
     }
 
+    /// The entries of the pages from `start` on, as pagemap has them. Fails with
+    /// ESRCH once nothing uses the memory any more.
+    pub(crate) fn entries(&self, start: u64, buf: &mut Vec<u8>, out: &mut [u64]) -> io::Result<usize> {
+        match read_words(&self.file, buf, start / PAGE_SIZE * 8, out)? {
+            0 if !out.is_empty() => Err(io::Error::from_raw_os_error(libc::ESRCH)),
+            words => Ok(words),
+        }
+    }
+
     /// Uses a specific method, for tests and benchmarks of the fallback.
     pub fn set_method(&mut self, method: Method) {
         self.method = method;

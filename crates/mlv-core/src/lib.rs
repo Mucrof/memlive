@@ -9,6 +9,7 @@ pub mod arena;
 pub mod cells;
 pub mod children;
 pub mod chunks;
+pub mod computer;
 pub mod contents;
 pub mod event;
 pub mod fault;

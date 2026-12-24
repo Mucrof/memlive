@@ -785,6 +785,7 @@ fn scan_background(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::thread_time;
     use mlv_core::VmaKind;
 
     fn vma(start: u64, name: Option<&str>) -> Vma {
@@ -871,13 +872,6 @@ mod tests {
         }
     }
 
-    fn thread_cpu() -> Duration {
-        let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        // SAFETY: `t` is a valid timespec to fill.
-        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
-        Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
-    }
-
     /// A round of the background ends within a call of its budget, on memory
     /// a single call of `MAX_PAGES_A_CALL` pages would take sixteen calls'
     /// time to scan, and ends where its last call stopped, past the region's
@@ -897,9 +891,9 @@ mod tests {
         let block = region.0.next_multiple_of(BACKGROUND_BLOCK);
         let mut one = Duration::ZERO;
         for _ in 0..5 {
-            let before = thread_cpu();
+            let before = thread_time();
             scanner.scan(block, block + BACKGROUND_BLOCK, 0, &mut Vec::new()).unwrap();
-            one = one.max(thread_cpu() - before);
+            one = one.max(thread_time() - before);
         }
         let (tx, _rx) = std::sync::mpsc::sync_channel(1 << 16);
         let budget = one * 4;
@@ -909,9 +903,9 @@ mod tests {
             let mut st = State::default();
             let mut over = Vec::new();
             for round in 0..10 {
-                let before = thread_cpu();
+                let before = thread_time();
                 scan_background(&mut scanner, &all, &all, None, budget, &tx, &mut st, None);
-                let took = thread_cpu() - before;
+                let took = thread_time() - before;
                 if took >= budget + one * 2 {
                     over.push(format!("round {round} took {took:?}"));
                 }

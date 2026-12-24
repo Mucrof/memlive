@@ -8,6 +8,7 @@
 
 pub mod capture;
 pub mod clock;
+pub mod computer;
 pub mod corefile;
 pub mod debugfile;
 pub mod doctor;

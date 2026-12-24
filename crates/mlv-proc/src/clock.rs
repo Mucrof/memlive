@@ -1,6 +1,8 @@
-//! The single clock every event is stamped with.
+//! The single clock every event is stamped with, and the one that says how long a
+//! thread of memlive's ran.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// CLOCK_MONOTONIC in nanoseconds. eBPF stamps its events with the same
 /// clock (`bpf_ktime_get_ns`), and so does the preload agent
@@ -11,6 +13,15 @@ pub fn monotonic_ns() -> u64 {
     // SAFETY: `ts` is a valid, writable timespec.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+/// The processor time that this thread has had. Time that it waited for a processor
+/// is not in it.
+pub(crate) fn thread_time() -> Duration {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `ts` is a valid, writable timespec.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
 }
 
 /// How many nanoseconds more the monotonic clock of process `pid` shows than

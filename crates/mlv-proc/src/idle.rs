@@ -63,12 +63,12 @@ use crate::residency::SharedMaps;
 use crate::target::Pin;
 
 const BITMAP: &str = "/sys/kernel/mm/page_idle/bitmap";
-const KPAGEFLAGS: &str = "/proc/kpageflags";
+pub(crate) const KPAGEFLAGS: &str = "/proc/kpageflags";
 
 // Bits of /proc/kpageflags (include/uapi/linux/kernel-page-flags.h).
-const KPF_LRU: u64 = 1 << 5;
+pub(crate) const KPF_LRU: u64 = 1 << 5;
 const KPF_COMPOUND_HEAD: u64 = 1 << 15;
-const KPF_COMPOUND_TAIL: u64 = 1 << 16;
+pub(crate) const KPF_COMPOUND_TAIL: u64 = 1 << 16;
 /// The largest folio whose head is looked for: 2 MiB, a huge page of the
 /// page tables' middle level.
 const MAX_FOLIO_ORDER: u32 = 9;

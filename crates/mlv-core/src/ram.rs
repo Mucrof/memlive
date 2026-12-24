@@ -634,7 +634,7 @@ impl<'a> Seen<'a> {
 
 /// Whether scans read the pages of `v`. They leave out the kernel's own, which are
 /// in no program's RSS.
-fn is_read(v: &Vma) -> bool {
+pub(crate) fn is_read(v: &Vma) -> bool {
     v.start < 1 << 63 && !matches!(v.name.as_deref(), Some("[vvar]" | "[vvar_vclock]" | "[vsyscall]"))
 }
 
