@@ -66,6 +66,7 @@ use crate::arena::{ArenaId, Arenas};
 use crate::chunks::{ALIGNMENT, MAPPED_FROM, MIN_CHUNK, WORD, taken};
 use crate::heap::{Allocation, FastMap, GROUP_BYTES, GROUP_PAGES, Heap, NO_STACK, PageUse, StackId, pages_between};
 use crate::model::{Model, ThreadStack};
+use crate::packed::Use;
 use crate::pages::{PAGE_SIZE, USER_END, page_ceil};
 use crate::vma::{Perms, Vma, VmaKind};
 use crate::walk::CHUNK_HEADER;
@@ -629,6 +630,37 @@ impl<'a> Seen<'a> {
             start
         };
         Bounds { records_end, tail: end }
+    }
+}
+
+/// Tells `each` what the mapped memory is used for, in the order of the addresses:
+/// a mapping, a piece of it from its start to its end, and the use, or `None` for the
+/// pool of huge pages, which is not in the RSS.
+pub(crate) fn each_piece(model: &Model, mut each: impl FnMut(&Vma, u64, u64, Option<Use>)) {
+    let facts = Facts::of(model, false);
+    let seen = Seen { model, facts: &facts, arenas: model.arenas() };
+    for v in model.vmas() {
+        let mut at = v.start;
+        while at < v.end {
+            let area = seen.area(v, at);
+            let what = match area.what {
+                What::HugePool => None,
+                What::Heap(_) => Some(match seen.arenas.of(v) {
+                    Some(ArenaId::Main) => Use::Heap,
+                    Some(ArenaId::At(start)) => Use::ThreadHeap(start),
+                    Some(ArenaId::OnTheirOwn) | None => Use::MoreHeap,
+                }),
+                What::Block => Some(Use::MoreHeap),
+                What::Program(..) => Some(Use::Program),
+                What::Stacks => Some(Use::Stacks),
+                What::Shared => Some(Use::Shared),
+                What::Mapped(Mapper::File(_)) => Some(Use::Files),
+                What::Mapped(_) => Some(Use::Other),
+                What::Memlive => Some(Use::Memlive),
+            };
+            each(v, at, area.end, what);
+            at = area.end;
+        }
     }
 }
 

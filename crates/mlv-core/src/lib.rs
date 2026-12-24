@@ -21,6 +21,7 @@ pub mod leaks;
 pub mod ledger;
 pub mod memory;
 pub mod model;
+pub mod packed;
 pub mod pages;
 pub mod pointers;
 mod pools;

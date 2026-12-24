@@ -16,6 +16,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use common::Pipeline;
+use mlv_core::packed::{Packed, Resident};
 use mlv_core::pages::{PAGE_SIZE, USER_END};
 use mlv_core::ram::{Mapper, Part, Ram};
 use mlv_core::walk::{CHUNK_HEADER, WalkBound};
@@ -160,7 +161,25 @@ fn adding_up_to(rss: u64, model: &Model, program: &str) -> Ram {
     assert_eq!(ram.unread, 0, "{program} was read whole");
     let kept: u64 = ram.kept_by.iter().map(|&(_, bytes)| bytes).sum();
     assert_eq!(kept + ram.kept_by_other + ram.free_pages, ram.bytes(Part::Free), "{program}: who keeps free memory");
+    cells_add_up_to(rss, model, program);
     ram
+}
+
+/// The cells of the view that shows only the memory in RAM hold all of it, `rss` bytes,
+/// whatever each stands for, and so do its groups.
+fn cells_add_up_to(rss: u64, model: &Model, program: &str) {
+    let memory = Resident::of(model);
+    assert_eq!((memory.total(), memory.left_out().unread), (rss, 0), "{program}: what is in RAM");
+    for (bytes_per_cell, apart) in [(4096, true), (32 << 10, true), (32 << 10, false), (4 << 20, false)] {
+        let packed = Packed::new(&memory, bytes_per_cell, 28, apart);
+        let cells = (0..packed.total_lines())
+            .flat_map(|line| packed.pieces(line))
+            .flat_map(|piece| (0..piece.cells).map(move |i| piece.start + i * bytes_per_cell));
+        let in_ram = |cell: u64| model.residency().resident_bytes(cell, cell + bytes_per_cell);
+        assert_eq!(cells.map(in_ram).sum::<u64>(), rss, "{program}: cells of {bytes_per_cell} bytes");
+        let groups: u64 = packed.groups().iter().map(|group| group.bytes).sum();
+        assert_eq!(groups, rss, "{program}: the groups");
+    }
 }
 
 /// A program, what it is told first, and what it says once it waits.
