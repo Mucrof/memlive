@@ -33,8 +33,8 @@ top=$(cd "$here/../.." && pwd)
 # and mlv-proc's tests of a live process.
 root_tests="access allocators annotations computer contents doctor drift exceptions forks heap inject launch leaks mappings
 names pointers sharing threads unwind untrusted wakeups walk again attach attach_name capabilities demo environment
-exit_report exits faults find_serve foreground leak_scan loader messages ordinary pages printable record run_as serve
-signals stalled_terminal view mlv_proc mlv_trace live_process residency"
+exit_report exits faults find_serve foreground leak_scan loader messages ordinary pages printable python record run_as
+serve signals stalled_terminal view mlv_proc mlv_trace live_process residency"
 
 # Lists the skip lines of FILE, by need, with their counts.
 skipped() {
