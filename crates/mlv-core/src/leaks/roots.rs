@@ -38,12 +38,12 @@ pub(super) fn chunk_for(size: u64) -> u64 {
 }
 
 /// Where what malloc gave for the block `[start, end)` ends, if it lies in a
-/// chunk of glibc's that fits it: pages of its own; or a chunk at most 16
-/// bytes larger than it needs, where glibc would have had less than a chunk
-/// left; or, from 1 KiB up, one from a thread's cache, which keeps the chunks
-/// between two powers of two in one list (from glibc 2.42).
-pub(super) fn usable_end(image: &MemoryImage, start: u64, end: u64) -> Option<u64> {
-    let field = image.word(start.wrapping_sub(8));
+/// chunk of glibc's that fits it, whose size is in `field`, the word before the
+/// block: pages of its own; or a chunk at most 16 bytes larger than it needs,
+/// where glibc would have had less than a chunk left; or, from 1 KiB up, one
+/// from a thread's cache, which keeps the chunks between two powers of two in
+/// one list (from glibc 2.42).
+pub(super) fn usable_end(field: u64, start: u64, end: u64) -> Option<u64> {
     let (chunk, needed) = (field & !7, chunk_for(end - start));
     if !start.is_multiple_of(16) || chunk % 16 != 0 || chunk < needed {
         return None;

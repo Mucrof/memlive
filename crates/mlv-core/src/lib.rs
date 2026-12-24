@@ -26,6 +26,7 @@ pub mod pointers;
 mod pools;
 pub mod ram;
 pub mod reconcile;
+pub mod ripples;
 pub mod search;
 pub mod sequencer;
 pub mod site;

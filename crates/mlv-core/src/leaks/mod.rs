@@ -48,6 +48,7 @@ use serde::{Deserialize, Serialize};
 use crate::event::{Body, Event};
 use crate::heap::{Allocation, FastMap, Heap, StackId, TCACHE_STRUCT};
 use crate::leaks::image::{AreaKind, MemoryImage};
+use crate::leaks::index::Index;
 use crate::leaks::keepers::Keeper;
 use crate::leaks::roots::Threads;
 use crate::pointers::Reachability;
@@ -57,6 +58,7 @@ use crate::units::format_size;
 
 mod graph;
 pub mod image;
+pub(crate) mod index;
 pub mod keepers;
 mod lost;
 pub mod moment;
@@ -274,6 +276,14 @@ fn programs(heap: &Heap) -> impl Iterator<Item = (u64, &Allocation)> {
     heap.allocations().filter(|(_, al)| al.stack != TCACHE_STRUCT)
 }
 
+/// The same blocks, `[start, end)`, in address order.
+pub(crate) fn blocks_of(heap: &Heap) -> Vec<(u64, u64)> {
+    let mut blocks = Vec::new();
+    blocks.reserve_exact(heap.len());
+    blocks.extend(programs(heap).map(|(at, al)| (at, at.saturating_add(al.size))));
+    blocks
+}
+
 /// Blocks looked at to tell whether malloc is glibc's.
 const LOOKED_AT: usize = 64;
 
@@ -283,9 +293,7 @@ impl KnownHeap {
     }
 
     fn but_for_free(heap: &Heap) -> KnownHeap {
-        let mut blocks = Vec::new();
-        blocks.reserve_exact(heap.len());
-        blocks.extend(programs(heap).map(|(at, al)| (at, at + al.size)));
+        let blocks = blocks_of(heap);
         let mut born = Vec::new();
         born.reserve_exact(blocks.len());
         born.extend(programs(heap).map(|(_, al)| al.born_ns));
@@ -294,14 +302,29 @@ impl KnownHeap {
         KnownHeap { blocks, born, known, free: Vec::new(), complete }
     }
 
-    /// Whether the blocks are glibc's malloc's, by the records in `image`: most
-    /// of them then lie in chunks of glibc's that fit them. The word before a
-    /// block of another allocator is anything.
     fn is_glibcs(&self, image: &MemoryImage) -> bool {
-        let looked = &self.blocks[..self.blocks.len().min(LOOKED_AT)];
-        let fit = looked.iter().filter(|b| roots::usable_end(image, b.0, b.1).is_some()).count();
-        fit * 2 > looked.len()
+        are_glibcs(&self.blocks, |at| image.word(at))
     }
+}
+
+/// Whether `blocks` are glibc's malloc's, by its records, whose words `word`
+/// reads: most of them then lie in chunks of glibc's that fit them. The word
+/// before a block of another allocator is anything.
+pub(crate) fn are_glibcs(blocks: &[(u64, u64)], mut word: impl FnMut(u64) -> u64) -> bool {
+    let looked = &blocks[..blocks.len().min(LOOKED_AT)];
+    let fit = looked.iter().filter(|b| roots::usable_end(word(b.0.wrapping_sub(8)), b.0, b.1).is_some()).count();
+    fit * 2 > looked.len()
+}
+
+/// Where the memory of `blocks[i]` ends. `field` is the word before it if
+/// they are glibc's malloc's. What malloc gave beyond what was asked for is the
+/// program's to use too, once it has asked how much that is: up to the next
+/// block at most, since the program can have written over what says so.
+pub(crate) fn end_of(blocks: &[(u64, u64)], i: usize, field: Option<u64>) -> u64 {
+    let (start, end) = blocks[i];
+    let given = field.and_then(|field| roots::usable_end(field, start, end));
+    let next = blocks.get(i + 1).map_or(u64::MAX, |b| b.0);
+    given.map_or(end, |g| g.min(next).max(end))
 }
 
 /// What a model knew of the heap as it came to the copy made at the exit.
@@ -519,27 +542,15 @@ struct Blocks<'a> {
     image: &'a MemoryImage,
     /// `[start, end)`, in address order.
     ranges: &'a [(u64, u64)],
-    /// Where the first block of each [`GROUP`] starts: a search among a million
-    /// blocks begins with these, which a processor's cache holds.
-    groups: Vec<u64>,
-    /// From the first block to the end of the last.
-    span: (u64, u64),
+    index: Index,
     /// Whether they are glibc's malloc's.
     glibcs: bool,
 }
 
-/// So many blocks make a group to search in.
-const GROUP: usize = 64;
-
 impl<'a> Blocks<'a> {
     fn of(image: &'a MemoryImage, heap: &'a KnownHeap, glibcs: bool) -> Blocks<'a> {
         let ranges = &heap.blocks[..];
-        let span = match (ranges.first(), ranges.last()) {
-            (Some(first), Some(last)) => (first.0, last.1.max(last.0 + 1)),
-            _ => (0, 0),
-        };
-        let groups = ranges.iter().step_by(GROUP).map(|b| b.0).collect();
-        Blocks { image, ranges, groups, span, glibcs }
+        Blocks { image, ranges, index: Index::of(ranges), glibcs }
     }
 
     fn size(&self, i: usize) -> u64 {
@@ -550,26 +561,12 @@ impl<'a> Blocks<'a> {
     /// included.
     #[inline]
     fn at(&self, word: u64) -> Option<usize> {
-        // Most words are far from every block.
-        if word < self.span.0 || word >= self.span.1 {
-            return None;
-        }
-        let first = GROUP * (self.groups.partition_point(|&start| start <= word) - 1);
-        let group = &self.ranges[first..self.ranges.len().min(first + GROUP)];
-        let i = first + group.partition_point(|b| b.0 <= word) - 1;
-        let (start, end) = self.ranges[i];
-        (word < end.max(start + 1)).then_some(i)
+        self.index.at(self.ranges, word)
     }
 
-    /// Where the memory of block `i` ends. What malloc gave beyond what was
-    /// asked for is the program's to use too, once it has asked how much that
-    /// is: up to the next block at most, since the program can have written over
-    /// what says so.
+    /// Where the memory of block `i` ends (see [`end_of`]).
     fn end(&self, i: usize) -> u64 {
-        let (start, end) = self.ranges[i];
-        let given = if self.glibcs { roots::usable_end(self.image, start, end) } else { None };
-        let next = self.ranges.get(i + 1).map_or(u64::MAX, |b| b.0);
-        given.map_or(end, |g| g.min(next).max(end))
+        end_of(self.ranges, i, self.glibcs.then(|| self.image.word(self.ranges[i].0.wrapping_sub(8))))
     }
 
     /// Whether `word` is the address of the chunk after a block, as glibc
