@@ -148,8 +148,8 @@ impl Model {
         let mut used = ArenaUse { usable: vma.len(), resident, ..ArenaUse::default() };
         // Chunks cut from one stretch of memory, as an arena's are, share pages.
         let mut shared = id != ArenaId::OnTheirOwn;
-        // Where what is taken so far ends.
-        let mut end = vma.start;
+        // Where what is taken so far ends, and whether there was a block.
+        let (mut end, mut any) = (vma.start, false);
         for (addr, al) in self.heap().overlapping(vma.start, vma.end) {
             let asked_end = addr.saturating_add(al.size);
             let (from, to) = if chunks {
@@ -158,21 +158,24 @@ impl Model {
             } else {
                 (addr, asked_end)
             };
-            if used.blocks > 0 {
+            if any {
                 shared |= from / PAGE_SIZE == end.saturating_sub(1) / PAGE_SIZE;
             } else if chunks {
                 end = self.first_given_out(vma.start, vma.end, addr).map_or(end, |block| block - WORD);
             }
             used.gap(end, from, chunks);
-            used.blocks += 1;
+            // An arena can lie in several mappings: until the next look at /proc, one that
+            // grew has a piece for each step. A block counts in the one where it begins.
+            used.blocks += u64::from(addr >= vma.start);
+            any = true;
             used.live += asked_end.min(vma.end).saturating_sub(addr.max(vma.start));
             end = end.max(to).min(vma.end);
         }
-        if used.blocks == 0 && chunks {
+        if !any && chunks {
             end = self.first_given_out(vma.start, vma.end, vma.end).map_or(end, |block| block - WORD);
         }
         used.gap(end, vma.end, chunks);
-        if chunks && !shared && used.blocks > 0 {
+        if chunks && !shared && any {
             return self.mapped_on_their_own(vma, used);
         }
         used
@@ -360,6 +363,21 @@ mod tests {
             assert_eq!(u.free, left + chunk_for(size), "one block of {size} bytes freed");
             assert_eq!(u.largest_free, left);
         }
+    }
+
+    /// Each step in which a heap grew can be a mapping of its own. A block that crosses
+    /// from one into the next counts once, and its bytes add up.
+    #[test]
+    fn a_block_that_lies_in_two_mappings_counts_once() {
+        let mut m = program(0x21000);
+        map(&mut m, HEAP + 0x21000, 0x21000, Some("[heap]"));
+        let (_, top) = cut(&mut m, [100; 3]);
+        alloc(&mut m, top + 16, 0x22000);
+        let parts = [used(&m, HEAP), used(&m, HEAP + 0x21000)];
+        assert_eq!(parts.map(|part| part.blocks), [4, 0]);
+        assert_eq!(parts.iter().map(|part| part.live).sum::<u64>(), 300 + 0x22000);
+        let left = HEAP + 0x42000 - (top + chunk_for(0x22000) + WORD);
+        assert_eq!(parts.map(|part| part.free), [0, left]);
     }
 
     /// When the rest of a free chunk is too small to be a chunk, malloc gives
