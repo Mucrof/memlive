@@ -377,3 +377,74 @@ fn a_closed_pipe_is_no_error() {
     let out = show(&[&process.pid()]).stdout(writer).output().unwrap();
     assert!(out.status.success() && out.stderr.is_empty(), "{:?}", out);
 }
+
+/// `cmd` as on a kernel older than 6.7: it does not know the calls that newer ones have
+/// for the pages in RAM and for the mappings (`PAGEMAP_SCAN`, `PROCMAP_QUERY`).
+fn on_an_old_kernel(cmd: &mut Command) -> &mut Command {
+    let step = |code: u32, k: u32, jt, jf| libc::sock_filter { code: code as u16, jt, jf, k };
+    let load = |at| step(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, at, 0, 0);
+    let is = |k, jt, jf| step(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, k, jt, jf);
+    let answer = |k| step(libc::BPF_RET | libc::BPF_K, k, 0, 0);
+    let filter = [
+        // The number of the system call, then the second argument.
+        load(0),
+        is(libc::SYS_ioctl as u32, 0, 4),
+        load(24),
+        is(0xc060_6610, 1, 0),
+        is(0xc068_6611, 0, 1),
+        answer(libc::SECCOMP_RET_ERRNO | libc::ENOTTY as u32),
+        answer(libc::SECCOMP_RET_ALLOW),
+    ];
+    let install = move || {
+        let program = libc::sock_fprog { len: filter.len() as u16, filter: filter.as_ptr().cast_mut() };
+        // SAFETY: two system calls, of which the second reads the filter.
+        let failed = unsafe {
+            libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                || libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program) != 0
+        };
+        if failed { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+    };
+    // SAFETY: it only makes system calls.
+    unsafe { cmd.pre_exec(install) }
+}
+
+/// Memory that a program has only read takes no RAM: the kernel shows its page of zeros
+/// there. An old kernel does not say so when it lists the pages, and memlive asks again.
+/// All of the process's own pages are shared with this test, whose copy it is, which the
+/// list does not tell from the page of zeros either.
+#[test]
+fn memory_only_read_takes_no_ram_on_an_old_kernel_either() {
+    const SIZE: usize = 48 << 20;
+    // SAFETY: the child makes system calls and reads a mapping of its own, until it is
+    // killed.
+    let child = unsafe {
+        let child = libc::fork();
+        if child == 0 {
+            let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+            let memory = libc::mmap(std::ptr::null_mut(), SIZE, libc::PROT_READ, flags, -1, 0).cast::<u8>();
+            (0..SIZE).step_by(4096).for_each(|at| _ = memory.add(at).read_volatile());
+            loop {
+                libc::raise(libc::SIGSTOP);
+            }
+        }
+        // Until it has stopped itself.
+        assert_eq!(libc::waitpid(child, &mut 0, libc::WUNTRACED), child);
+        child
+    };
+    // The sum of the anonymous memory, in the legend: a size and its unit.
+    let in_ram = |cmd: &mut Command| {
+        let map = printed(cmd);
+        let mut words = map.split_whitespace().skip_while(|&word| word != "anonymous").skip(1);
+        let (size, unit) = words.next().zip(words.next()).unwrap_or_else(|| panic!("{map}"));
+        (size.parse::<f64>().unwrap_or_else(|_| panic!("{map}")), unit.to_string())
+    };
+    let pid = child.to_string();
+    let (now, before) = (in_ram(&mut show(&[&pid])), in_ram(on_an_old_kernel(&mut show(&[&pid]))));
+    // SAFETY: ends the child made above.
+    unsafe {
+        libc::kill(child, libc::SIGKILL);
+        libc::waitpid(child, &mut 0, 0);
+    }
+    assert_eq!(now, before);
+    assert!(now.1 != "MiB" || now.0 < 48.0, "{now:?}: the memory that was only read counts");
+}

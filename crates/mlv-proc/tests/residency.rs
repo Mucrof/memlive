@@ -111,15 +111,21 @@ fn max_pages_bounds_one_call() {
     assert_eq!(present_pages(&runs), 5);
 }
 
+/// On a kernel without PAGEMAP_SCAN, the raw page map tells the same, the zero page
+/// included.
 #[test]
-fn raw_read_fallback_agrees_except_for_the_zero_page() {
+fn raw_read_fallback_agrees() {
     let region = Region::new();
     let mut scanner = PageScanner::open(std::process::id()).unwrap();
-    scanner.set_method(Method::Read);
-    let mut runs = Vec::new();
-    scanner.scan(region.addr, region.addr + region.len, 0, &mut runs).unwrap();
-    assert_eq!(present_pages(&runs), 5);
-    assert!(runs.iter().all(|r| !r.flags.has(PageFlags::ZERO)), "the fallback cannot see the zero page");
+    let mut found = || {
+        let mut runs = Vec::new();
+        scanner.scan(region.addr, region.addr + region.len, 0, &mut runs).unwrap();
+        scanner.set_method(Method::Read);
+        runs
+    };
+    let (scanned, read) = (found(), found());
+    assert_eq!(present_pages(&read), 5);
+    assert_eq!(read, scanned);
 }
 
 #[test]

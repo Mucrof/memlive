@@ -12,6 +12,13 @@
 //! root for processes of the same user. Without CAP_SYS_ADMIN the kernel hides
 //! physical frame numbers, which memlive does not need.
 //!
+//! # The page of zeros
+//!
+//! A program that reads memory which it never wrote sees the kernel's page of zeros,
+//! the same one each time. That takes no RAM. The ioctl tells such pages. The file
+//! does not, and memlive asks the kernel about those that may be one (see
+//! [`mark_zeros`]).
+//!
 //! # Memory nothing uses any more
 //!
 //! The kernel ties an open page map to the memory the process has at that
@@ -91,6 +98,11 @@ fn entries_tell_guards() -> bool {
 /// Bits of an entry of pagemap (Documentation/admin-guide/mm/pagemap.rst).
 const ENTRY_SOFT_DIRTY: u64 = 1 << 55;
 const ENTRY_GUARD: u64 = 1 << 58;
+/// The page is a file's, or shared memory's.
+const ENTRY_FILE: u64 = 1 << 61;
+/// The page is the page of zeros: memlive's own mark, in a bit that the kernel leaves
+/// at 0 (see [`mark_zeros`]).
+const ENTRY_ZERO: u64 = 1 << 60;
 pub(crate) const PM_PRESENT: u64 = 1 << 63;
 /// This process alone maps the page's frame.
 pub(crate) const PM_EXCLUSIVE: u64 = 1 << 56;
@@ -177,11 +189,53 @@ fn flags_from_categories(c: u64) -> PageFlags {
     PageFlags::of(f)
 }
 
+/// Marks those of `entries`, of the pages from `start` on, that are the page of zeros
+/// ([`ENTRY_ZERO`]). `tid` is a thread that has the memory. Fails if the kernel does
+/// not tell.
+///
+/// An entry leaves open what the page is if it says neither that it is a file's nor
+/// that this process alone has it. Memory that was shared by a fork is like that too.
+/// `move_pages` moves no page if it is given no place to move it to. It says where
+/// each page is, and that the page of zeros is nowhere (EFAULT). The same goes for a
+/// device's memory, which is no RAM either. It takes 0.3 µs a page.
+fn mark_zeros(tid: u32, start: u64, entries: &mut [[u8; 8]]) -> io::Result<()> {
+    /// Pages asked about at once.
+    const AT_ONCE: usize = 1024;
+    let open = |entry: &[u8; 8]| {
+        u64::from_le_bytes(*entry) & (PM_PRESENT | ENTRY_FILE | PM_EXCLUSIVE | ENTRY_GUARD) == PM_PRESENT
+    };
+    let pages: Vec<usize> = (0..entries.len()).filter(|&i| open(&entries[i])).collect();
+    for pages in pages.chunks(AT_ONCE) {
+        let addrs: Vec<u64> = pages.iter().map(|&i| start + i as u64 * PAGE_SIZE).collect();
+        let mut answers = vec![0i32; pages.len()];
+        let nowhere = std::ptr::null::<i32>();
+        // SAFETY: the kernel reads as many addresses as it is told, and writes as many
+        // answers. It moves nothing.
+        let r = unsafe {
+            libc::syscall(libc::SYS_move_pages, tid, addrs.len(), addrs.as_ptr(), nowhere, answers.as_mut_ptr(), 0)
+        };
+        if r != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        for (&i, _) in pages.iter().zip(&answers).filter(|(_, answer)| **answer == -libc::EFAULT) {
+            entries[i] = (u64::from_le_bytes(entries[i]) | ENTRY_ZERO).to_le_bytes();
+        }
+    }
+    Ok(())
+}
+
+/// Whether memlive can tell the page of zeros from memory that takes RAM on this
+/// kernel, by one method or the other.
+pub fn tells_zeros() -> bool {
+    // The kernel answers for an address without memory too, or not at all.
+    scans_quickly() || mark_zeros(std::process::id(), 0, &mut [PM_PRESENT.to_le_bytes()]).is_ok()
+}
+
 /// Decodes one raw pagemap entry (Documentation/admin-guide/mm/pagemap.rst):
 /// bit 63 present, 62 swapped, 61 file-page or shared-anonymous, 58 guard
-/// region, 55 soft-dirty (kept only if `soft_dirty`). The zero page and huge
-/// pages cannot be recognised this way without root, so the fallback never
-/// reports them.
+/// region, 55 soft-dirty (kept only if `soft_dirty`); and memlive's mark of the page
+/// of zeros. Huge pages cannot be recognised this way without root, so the fallback
+/// never reports them.
 fn flags_from_entry(e: u64, soft_dirty: bool) -> PageFlags {
     let mut f = 0;
     if soft_dirty && e & ENTRY_SOFT_DIRTY != 0 && e & (3 << 62) != 0 {
@@ -193,8 +247,11 @@ fn flags_from_entry(e: u64, soft_dirty: bool) -> PageFlags {
     if e & (1 << 62) != 0 {
         f |= PageFlags::SWAPPED;
     }
-    if e & (1 << 61) != 0 && f != 0 {
+    if e & ENTRY_FILE != 0 && f != 0 {
         f |= PageFlags::FILE;
+    }
+    if e & ENTRY_ZERO != 0 {
+        f |= PageFlags::ZERO;
     }
     if e & ENTRY_GUARD != 0 {
         f |= PageFlags::GUARD;
@@ -328,12 +385,17 @@ pub(crate) fn end_of_scans() -> Option<u64> {
 
 pub struct PageScanner {
     file: File,
+    /// A thread that has the memory.
+    tid: u32,
     method: Method,
     /// The category of guard pages, or 0 where the kernel does not know it.
     guards: u64,
     regions: Vec<PageRegion>,
     entries: Vec<u8>,
     soft_dirty: bool,
+    /// Whether the kernel tells what the page of zeros is, where the file is read: a
+    /// kernel built without NUMA does not, nor do many containers let memlive ask.
+    zeros_told: bool,
 }
 
 impl PageScanner {
@@ -341,15 +403,18 @@ impl PageScanner {
     /// (see [`crate::target::memory_thread`]), and finds out which method
     /// works.
     pub fn open(pid: u32) -> Result<PageScanner> {
-        let path = crate::target::memory_file(pid, "pagemap");
+        let tid = crate::target::memory_thread(pid);
+        let path = crate::target::thread_path(pid, tid, "pagemap");
         let file = File::open(&path).with_context(|| format!("cannot open {}", path.display()))?;
         let mut scanner = PageScanner {
             file,
+            tid,
             method: Method::Scan,
             guards: 0,
             regions: vec![PageRegion::default(); REGIONS_PER_CALL],
             entries: Vec::new(),
             soft_dirty: false,
+            zeros_told: true,
         };
         // Probe with the first page of the address space, which is never
         // mapped: the ioctl succeeds with no runs if the kernel has it.
@@ -474,7 +539,14 @@ impl PageScanner {
             if got == 0 {
                 return Ok(pos);
             }
-            for (i, raw) in self.entries[..got * 8].as_chunks::<8>().0.iter().enumerate() {
+            let entries = self.entries[..got * 8].as_chunks_mut::<8>().0;
+            if self.zeros_told
+                && let Err(e) = mark_zeros(self.tid, pos, entries)
+            {
+                // Once the process has ended, there is nothing to tell.
+                self.zeros_told = e.raw_os_error() == Some(libc::ESRCH);
+            }
+            for (i, raw) in entries.iter().enumerate() {
                 let flags = flags_from_entry(u64::from_le_bytes(*raw), self.soft_dirty);
                 if !flags.is_empty() {
                     let page = pos + i as u64 * PAGE_SIZE;
@@ -531,6 +603,66 @@ mod tests {
         let dirty = (1 << 63) | (1 << 55);
         assert_eq!(flags_from_entry(dirty, false), PageFlags(PageFlags::PRESENT), "only while heat is collected");
         assert_eq!(flags_from_entry(dirty, true), PageFlags(PageFlags::PRESENT | PageFlags::SOFT_DIRTY));
+        let zero = PageFlags(PageFlags::PRESENT | PageFlags::ZERO);
+        assert_eq!(flags_from_entry((1 << 63) | ENTRY_ZERO, false), zero);
+    }
+
+    /// Memory that a program only read is the page of zeros, by both methods, also
+    /// where a fork shares the program's other pages: a page of zeros that it wrote
+    /// itself is its own.
+    #[test]
+    fn memory_only_read_is_the_page_of_zeros_by_both_methods() {
+        const PART: usize = 700;
+        let size = 3 * PART * PAGE_SIZE as usize;
+        let (access, flags) = (libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS);
+        // SAFETY: a new mapping of this test's own, which is unmapped at its end.
+        let mapping = unsafe { libc::mmap(std::ptr::null_mut(), size, access, flags, -1, 0) };
+        assert_ne!(mapping, libc::MAP_FAILED);
+        let page = |i: usize| mapping.cast::<u8>().wrapping_add(i * PAGE_SIZE as usize);
+        for i in 0..PART {
+            // SAFETY: inside that mapping. The third part is not touched.
+            unsafe {
+                page(i).read_volatile();
+                page(PART + i).write_volatile(0);
+            }
+        }
+        let found = |pid: u32, method| {
+            let mut scanner = PageScanner::open(pid).unwrap();
+            scanner.set_method(method);
+            let mut runs = Vec::new();
+            scanner.scan(mapping as u64, mapping as u64 + size as u64, 0, &mut runs).unwrap();
+            assert!(scanner.zeros_told, "the kernel does not tell the page of zeros");
+            let count = |zero| {
+                let of = |r: &&PageRun| r.flags.has(PageFlags::PRESENT) && r.flags.has(PageFlags::ZERO) == zero;
+                runs.iter().filter(of).map(|r| (r.end - r.start) / PAGE_SIZE).sum::<u64>()
+            };
+            (count(true), count(false))
+        };
+        let methods = [Method::Read].into_iter().chain(scans_quickly().then_some(Method::Scan));
+        let all = (PART as u64, PART as u64);
+        for method in methods.clone() {
+            assert_eq!(found(std::process::id(), method), all, "{method:?}");
+        }
+        // SAFETY: the child waits until it is killed.
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            loop {
+                // SAFETY: a plain system call.
+                unsafe { libc::pause() };
+            }
+        }
+        let shared: Vec<_> =
+            methods.map(|method| (method, [std::process::id(), child as u32].map(|p| found(p, method)))).collect();
+        // SAFETY: ends the child made above, then unmaps the mapping made above, which
+        // nothing uses any more.
+        unsafe {
+            libc::kill(child, libc::SIGKILL);
+            libc::waitpid(child, std::ptr::null_mut(), 0);
+            libc::munmap(mapping, size);
+        }
+        for (method, found) in shared {
+            assert_eq!(found, [all, all], "{method:?}, shared by a fork");
+        }
     }
 
     /// The kernel reports a guard page as swapped out and soft-dirty too, by

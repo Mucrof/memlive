@@ -135,7 +135,12 @@ pub fn run(pid: Option<u32>) -> Report {
             check(
                 "PAGEMAP_SCAN ioctl",
                 yes_no(crate::pagemap::scans_quickly()),
-                "to see quickly which pages are in RAM",
+                if crate::pagemap::tells_zeros() {
+                    "to see quickly which pages are in RAM"
+                } else {
+                    "to see quickly which pages are in RAM. Without it, memory that a program only read also counts \
+                     as in RAM on this machine"
+                },
             ),
             check(
                 "PROCMAP_QUERY ioctl",
