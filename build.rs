@@ -5,6 +5,9 @@
 //! "unknown" without git or outside memlive's own repository (a source
 //! archive): such builds still compile, the replay-only one
 //! (`--no-default-features`) included.
+//!
+//! It also keeps the program free of functions that only new systems have (see
+//! [`leave_out_new_functions`]).
 
 use std::path::Path;
 use std::process::Command;
@@ -15,6 +18,21 @@ fn main() {
         println!("cargo::rerun-if-changed=build.rs");
     }
     println!("cargo::rustc-env=MEMLIVE_COMMIT={}", commit.as_deref().unwrap_or("unknown"));
+    leave_out_new_functions();
+}
+
+/// Rust's standard library uses two functions of glibc 2.39 if they are there. memlive
+/// never gets to them: they are for programs that ask for a child's pidfd. But linked on
+/// a system that has them, the program names glibc 2.39, and then every start on an older
+/// system prints a warning of the dynamic loader. Under another name, which no library
+/// has, they are never there, and nothing names the version.
+fn leave_out_new_functions() {
+    let is = |key: &str, value: &str| std::env::var(key).is_ok_and(|v| v == value);
+    if is("CARGO_CFG_TARGET_OS", "linux") && is("CARGO_CFG_TARGET_ENV", "gnu") {
+        for function in ["pidfd_spawnp", "pidfd_getpid"] {
+            println!("cargo::rustc-link-arg-bins=-Wl,--wrap={function}");
+        }
+    }
 }
 
 /// What `git ARGS` prints, run in this package's directory (cargo starts

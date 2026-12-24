@@ -7,7 +7,7 @@
 
 use ratatui::style::Color;
 
-use crate::palette::rgb_to_oklab;
+use crate::palette::{chroma, rgb_to_oklab};
 
 /// A color as red, green and blue.
 pub type Rgb = (u8, u8, u8);
@@ -86,7 +86,7 @@ const HUES: [(f64, u8, f64); 7] = [
 /// terminal's default.
 pub fn basic(color: Color) -> Option<u8> {
     let [lightness, a, b] = rgb_to_oklab(rgb(color)?);
-    if a.hypot(b) < 0.04 {
+    if chroma(a, b) < 0.04 {
         return Some(if lightness > 0.85 {
             15
         } else if lightness > 0.65 {

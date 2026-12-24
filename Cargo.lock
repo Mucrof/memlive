@@ -1139,6 +1139,7 @@ dependencies = [
  "mlv-testkit",
  "mlv-trace",
  "mlv-tui",
+ "object 0.40.0",
  "ratatui",
 ]
 

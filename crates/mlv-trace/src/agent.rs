@@ -3154,15 +3154,17 @@ mod tests {
     use super::*;
 
     /// The agent's library needs the glibc of the machine where it was built, or an
-    /// older one, as every library does.
+    /// older one, as every library does. Built on a new system, it still fits into the
+    /// programs of all systems that memlive itself starts on: those with glibc 2.34 or
+    /// later.
     #[test]
     fn the_glibc_that_the_library_needs() {
         if built_in() {
             // SAFETY: a string that is there for ever.
             let here = unsafe { CStr::from_ptr(libc::gnu_get_libc_version()) }.to_str().unwrap();
-            let here = here.strip_prefix("2.").and_then(|v| v.split(['.', '-']).next()?.parse().ok()).unwrap();
+            let here: u32 = here.strip_prefix("2.").and_then(|v| v.split(['.', '-']).next()?.parse().ok()).unwrap();
             let needed = glibc_needed(LIBRARY).unwrap();
-            assert!((17..=here).contains(&needed), "it needs 2.{needed}, and 2.{here} is here");
+            assert!((17..=here.min(34)).contains(&needed), "it needs 2.{needed}, and 2.{here} is here");
         }
     }
 

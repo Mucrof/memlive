@@ -67,4 +67,5 @@ libc.workspace = true
 
 [dev-dependencies]
 mlv-testkit.workspace = true
+object = { version = "0.40", default-features = false, features = ["elf", "read_core", "std"] }
 ratatui.workspace = true

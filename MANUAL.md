@@ -73,8 +73,7 @@ load the eBPF programs.
 
 - Rust 1.98 or later (stable).
 - A C compiler, gcc or clang. Rust uses it to link, and it builds the zstd and xz
-  libraries that memlive includes. If pkg-config finds xz on your system, memlive
-  uses that one instead.
+  libraries that memlive includes.
 - For the eBPF programs: the nightly toolchain from
   `crates/mlv-ebpf/rust-toolchain.toml` with `rust-src`, and `bpf-linker`.
   [crates/mlv-ebpf/README.md](crates/mlv-ebpf/README.md) explains how to install
@@ -94,8 +93,9 @@ sudo install -m 755 target/release/memlive /usr/local/bin/
 
 The first command builds `target/release/memlive`. The agent and the eBPF
 programs are inside this one file, so you can copy it to other machines with the
-same architecture. Their glibc must be as new as the one on your build machine,
-or newer.
+same architecture, also if their system is older than yours. The file needs glibc
+2.34 or later, as in Ubuntu 22.04, Debian 12, RHEL 9, Amazon Linux 2023, Fedora 35
+or any later version of them. For an older system, build memlive there.
 
 The second command installs it. This is useful for `sudo`, which usually only
 looks in a fixed list of system directories (its `secure_path`). If you don't

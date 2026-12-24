@@ -27,7 +27,9 @@ rustc-demangle = "0.1"
 # src/dwarf.rs): all are in the build already.
 flate2 = "1"
 memmap2 = "0.9"
-xz2 = "0.1"
+# `static`: the xz library is built into memlive, so that it starts on a system
+# that has none.
+xz2 = { version = "0.1", features = ["static"] }
 zstd = "0.13"
 
 [dev-dependencies]

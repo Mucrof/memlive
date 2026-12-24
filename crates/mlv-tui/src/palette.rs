@@ -892,7 +892,14 @@ pub(crate) fn rgb_to_oklab((r, g, b): (u8, u8, u8)) -> [f64; 3] {
 /// as sRGB requires at the lower lightness.
 pub fn darken(rgb: (u8, u8, u8), factor: f64) -> (u8, u8, u8) {
     let [l, a, b] = rgb_to_oklab(rgb);
-    oklch_to_rgb(l * factor, a.hypot(b), b.atan2(a).to_degrees())
+    oklch_to_rgb(l * factor, chroma(a, b), b.atan2(a).to_degrees())
+}
+
+/// The chroma of an OKLab color: how strong it is, 0 for a gray. Not with
+/// `f64::hypot`: its version since glibc 2.35 would keep memlive from starting on
+/// systems with an older one. The parts are far too small to overflow.
+pub(crate) fn chroma(a: f64, b: f64) -> f64 {
+    (a * a + b * b).sqrt()
 }
 
 /// sRGB of an OKLCH color (lightness 0–1, chroma, hue in degrees), with
@@ -1003,22 +1010,22 @@ pub fn nearest_indexed(rgb: (u8, u8, u8)) -> u8 {
 /// shade of a color the same color, the way the map's shades are meant.
 fn nearest_entry(rgb: (u8, u8, u8), below: f64) -> Option<u8> {
     let [l, a, b] = rgb_to_oklab(rgb);
-    let chroma = a.hypot(b);
+    let strength = chroma(a, b);
     let mut best: Option<(f64, u8)> = None;
     for (k, &[pl, pa, pb]) in indexed_oklab().iter().enumerate() {
         if pl >= below {
             continue;
         }
         let mut d = (l - pl).powi(2) + (a - pa).powi(2) + (b - pb).powi(2);
-        if chroma > 0.03 {
+        if strength > 0.03 {
             // An entry without color loses the hue entirely.
-            let turn = if pa.hypot(pb) > 0.02 {
+            let turn = if chroma(pa, pb) > 0.02 {
                 let diff = (b.atan2(a) - pb.atan2(pa)).abs();
                 diff.min(std::f64::consts::TAU - diff)
             } else {
                 std::f64::consts::FRAC_PI_2
             };
-            d += (chroma * turn).powi(2);
+            d += (strength * turn).powi(2);
         }
         if best.is_none_or(|(top, _)| d < top) {
             best = Some((d, k as u8 + 16));
@@ -1183,11 +1190,11 @@ mod tests {
                 assert!((sl - l * step.lightness()).abs() < 0.01, "{rgb:?} {step:?}: lightness {sl} of {l}");
                 assert!(sl < last_l, "{rgb:?}: each step is darker");
                 last_l = sl;
-                if a.hypot(b) > 0.05 {
+                if chroma(a, b) > 0.05 {
                     let turn = (b.atan2(a) - sb.atan2(sa)).abs().to_degrees();
                     assert!(turn.min(360.0 - turn) < 6.0, "{rgb:?} {step:?} changed hue by {turn}°");
                     // Saturation lost only where sRGB has no room for it.
-                    assert!(sa.hypot(sb) > a.hypot(b) * 0.5, "{rgb:?} {step:?} turned gray");
+                    assert!(chroma(sa, sb) > chroma(a, b) * 0.5, "{rgb:?} {step:?} turned gray");
                 }
             }
         }
@@ -1209,7 +1216,7 @@ mod tests {
             });
             assert_eq!(steps[0], nearest_indexed(rgb), "the color itself is the nearest entry");
             let [_, a, b] = rgb_to_oklab(rgb);
-            if a.hypot(b) > 0.05 {
+            if chroma(a, b) > 0.05 {
                 assert!(!steps.iter().any(|i| gray(*i)), "{rgb:?}: a shade became gray: {steps:?}");
             }
             assert!(steps[0] != steps[1] && steps[1] != steps[2], "{rgb:?}: shades merged: {steps:?}");
