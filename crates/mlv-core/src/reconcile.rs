@@ -631,12 +631,13 @@ impl Reconciler {
         if needed {
             self.shadow.apply_ref(event);
         }
-        if self.shadow.execs().len() > programs {
-            // The kernel maps the new program, its loader and its stack without a
-            // system call that events could tell.
+        // The kernel maps a new program, its loader and its stack without a system call
+        // that events could tell. Of the program that memlive starts, no event says that
+        // it is a new one, only that all memory before it is gone.
+        let is_new = matches!(*body, Body::Unmap { start: 0, len: u64::MAX, .. });
+        if is_new || self.shadow.execs().len() > programs {
             self.unknown = vec![(0, u64::MAX)];
-        }
-        if body.changes_vmas() && !self.unknown.is_empty() {
+        } else if body.changes_vmas() && !self.unknown.is_empty() {
             self.learn(body);
         }
     }
@@ -761,6 +762,31 @@ mod reconcile_tests {
         pass(Event::new(40, Source::ProcPoll, Body::Exec { name: "next".into() }));
         now.push(anon(0x3_0000, 0x3_1000, "rw-p"));
         assert_eq!(pass(sync(40, 39, now)), (3, 0x1000), "a mapping that no event told");
+    }
+
+    /// The first snapshot of a program often comes while its loader maps a library. What
+    /// the kernel mapped for the program is not taken for what that call makes.
+    #[test]
+    fn a_new_program_has_its_mappings_while_its_loader_maps_a_library() {
+        let exec = Body::Exec { name: "next".into() };
+        for told in [vec![Body::unmap(0, u64::MAX)], vec![Body::unmap(0, u64::MAX), exec]] {
+            let (mut rec, mut model) = (Reconciler::default(), Model::default());
+            let mut pass = |event: Event| {
+                let mut out = Vec::new();
+                rec.pass(event, &mut out);
+                out.into_iter().for_each(|e| model.apply(e));
+                (ranges(&model), model.drift_bytes())
+            };
+            told.into_iter().for_each(|body| drop(pass(traced(20, body))));
+            let program =
+                vec![anon(0x5000, 0x6000, "r--p"), anon(0x6000, 0x8000, "r-xp"), anon(0x9000, 0xa000, "rw-p")];
+            let all = program.iter().map(|v| (v.start, v.end, v.perms.to_string())).collect::<Vec<_>>();
+            assert_eq!(
+                pass(sync_with(30, 29, program.clone(), 28, &[PendingChange::Somewhere(0x4000)])),
+                (all.clone(), 0)
+            );
+            assert_eq!(pass(sync(40, 39, program)), (all, 0));
+        }
     }
 
     /// The file that a program maps can be moved, deleted or replaced on the disk,
