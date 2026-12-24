@@ -3175,6 +3175,16 @@ impl Heap {
     /// newer block is there (then nothing changes).
     fn evict_overlapping(&mut self, addr: u64, end: u64, ts: u64) {
         let overlapping: Vec<(u64, Allocation)> = self.overlapping(addr, end).map(|(a, al)| (a, *al)).collect();
+        // A walk found this very block before its allocation is told. The list of live
+        // blocks that the eBPF programs can keep is only read once a second.
+        if let [(a, old)] = overlapping[..]
+            && (a, old.stack) == (addr, WALKED)
+            && old.born_ns > ts
+            && old.size >= end - addr
+        {
+            self.take(a);
+            return;
+        }
         if overlapping.iter().any(|(_, al)| al.born_ns > ts) {
             return;
         }
@@ -4203,6 +4213,24 @@ mod tests {
         // A walk that comes later than a newer one changes none of its blocks.
         h.apply_walk(&walk(&then), 15);
         assert_eq!(blocks(&h), blocks(&only_now));
+    }
+
+    /// A walk can find a block whose allocation is told later, as where the live blocks
+    /// are listed once a second. The block has its thread, its call stack and its age
+    /// then. No other block is taken for it.
+    #[test]
+    fn a_block_that_a_walk_found_first_gets_its_allocation() {
+        use ChunkState::{InUse, Top};
+        let mut h = Heap::default();
+        h.apply_walk(&walk(&[(0x1000, 0x40, InUse), (0x1040, 0x40, InUse), (0x1080, 0xf80, Top)]), 10);
+        let block = |h: &Heap, addr| h.block(addr).map(|al| (al.size, al.born_ns, al.tid, al.stack));
+        assert_eq!(block(&h, 0x1010), Some((0x38, 10, 0, WALKED)));
+        h.alloc(0x1010, 0x30, 3, 5, 7);
+        assert_eq!(block(&h, 0x1010), Some((0x30, 7, 3, 5)));
+        assert_eq!((h.total().live_bytes, h.total().live_count, h.inferred_frees), (0x30 + 0x38, 2, 0));
+        // This one was larger than what lies there now, so it was freed before the walk.
+        h.alloc(0x1050, 0x60, 3, 5, 8);
+        assert_eq!(block(&h, 0x1050), Some((0x38, 10, 0, WALKED)));
     }
 
     #[test]

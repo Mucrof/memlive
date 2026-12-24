@@ -2276,6 +2276,12 @@ impl Reader {
                 {
                     let r: NoteRecord = unsafe { std::ptr::read_unaligned(item.as_ptr().cast()) };
                     p.translator.translate_note(&r, &mut p.batch);
+                } else if kind == kind::FREE && self.live.is_some() && item.len() >= size_of::<Record>() {
+                    let r: Record = unsafe { std::ptr::read_unaligned(item.as_ptr().cast()) };
+                    p.calls.frees += 1;
+                    // Told once: the next scan does not find that it is gone.
+                    self.known.remove(&r.args[0]);
+                    p.translator.translate_unlisted_free(&r, &mut p.batch);
                 } else if item.len() >= size_of::<Record>() {
                     let r: Record = unsafe { std::ptr::read_unaligned(item.as_ptr().cast()) };
                     p.calls.frees += (kind == kind::FREE) as u64;
@@ -2646,7 +2652,8 @@ impl Reader {
     /// State mode: compares the kernel's live blocks with the last scan.
     /// New blocks are reported with their allocation time; blocks that are
     /// gone are reported freed at the scan, the latest time they can have
-    /// been freed.
+    /// been freed. Of blocks from before tracing started, which are in no scan,
+    /// the kernel side reports each free.
     fn scan_live(&mut self) {
         let Some(live) = &self.live else { return };
         let target = self.followed.procs.get_mut(&self.pid).expect("the target is always followed");

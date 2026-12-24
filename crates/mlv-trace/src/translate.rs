@@ -579,6 +579,23 @@ impl Translator {
         large || given >= self.min_alloc
     }
 
+    /// The free that the arguments `a` of its record tell of.
+    fn free_of(&self, a: &[u64; 6]) -> Body {
+        let size = match a[2] {
+            0 if self.headers != Headers::None => glibc_usable_size(a[1]),
+            0 => None,
+            size => Some(size),
+        };
+        Body::Free { addr: a[0], size, stack: mlv_core::heap::NO_STACK }
+    }
+
+    /// The free of a block that the kernel side has not in its list of the live ones: one
+    /// from before tracing started. No record tells of the thread's other calls there, so
+    /// two such frees in a row say nothing.
+    pub fn translate_unlisted_free(&mut self, r: &Record, out: &mut Vec<Event>) {
+        out.push(Event { ts_ns: r.entry_ns, tid: r.tid, src: self.source, body: self.free_of(&r.args) });
+    }
+
     /// An annotation from the program's USDT probes: the same events the
     /// preload agent makes of the same calls.
     pub fn translate_note(&mut self, r: &NoteRecord, out: &mut Vec<Event>) {
@@ -784,14 +801,7 @@ impl Translator {
                 }
                 push(r.ts_ns, Body::Map { vma: Box::new(vma), stack });
             }
-            kind::FREE => {
-                let size = match a[2] {
-                    0 if self.headers != Headers::None => glibc_usable_size(a[1]),
-                    0 => None,
-                    size => Some(size),
-                };
-                push(r.entry_ns, Body::Free { addr: a[0], size, stack: mlv_core::heap::NO_STACK });
-            }
+            kind::FREE => push(r.entry_ns, self.free_of(&a)),
             kind::MUNMAP => push(r.entry_ns, Body::Unmap { start: a[0], len: page_up(a[1]), stack }),
             kind::MREMAP => push(
                 r.ts_ns,

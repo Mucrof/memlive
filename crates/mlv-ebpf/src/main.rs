@@ -68,7 +68,7 @@ use aya_ebpf::helpers::{
     bpf_probe_read_user_str_bytes,
 };
 use aya_ebpf::macros::{kprobe, map, tracepoint, uprobe, uretprobe};
-use aya_ebpf::maps::{Array, HashMap, LruHashMap, RingBuf};
+use aya_ebpf::maps::{Array, HashMap, LruHashMap, PerCpuArray, RingBuf};
 use aya_ebpf::programs::{ProbeContext, RetProbeContext, TracePointContext};
 use core::intrinsics::{AtomicOrdering, atomic_xadd};
 use core::ptr::{addr_of, addr_of_mut};
@@ -1051,6 +1051,13 @@ static ALLOC_STATE: HashMap<u32, AllocState> = HashMap::with_max_entries(16384, 
 #[map]
 static LIVE: HashMap<u64, LiveBlock> = HashMap::with_max_entries(1 << 20, 1);
 
+/// State mode: the block that each processor's latest free was of, and the thread that
+/// freed it. The first free of a thread comes twice: glibc sets up a cache for the
+/// thread and then starts `free` over, with its probe. `LIVE` no longer has the block
+/// then, and only this tells it from one that `LIVE` never had.
+#[map]
+static JUST_FREED: PerCpuArray<[u64; 2]> = PerCpuArray::with_max_entries(1, 0);
+
 /// State mode: each thread's new live block, built here and then copied
 /// whole into `LIVE`, which the user side reads at any moment. A map update
 /// links a complete copy, so readers never see a block half written, as
@@ -1714,15 +1721,31 @@ fn frameless_caller(ctx: &RetProbeContext, ip: u64) -> u64 {
     unsafe { bpf_probe_read_user(sp.wrapping_add(above as u64) as *const u64) }.unwrap_or(0)
 }
 
+/// State mode: whether this thread's free of the block at `ptr` is the one that this
+/// processor saw last, come again (see [`JUST_FREED`]).
+#[inline(always)]
+fn comes_twice(ptr: u64) -> bool {
+    let Some(latest) = JUST_FREED.get_ptr_mut(0) else { return false };
+    let thread = bpf_get_current_pid_tgid();
+    // SAFETY: this processor's own entry. Another thread that runs here in between can
+    // only make two frees look different.
+    unsafe {
+        let same = (*latest)[0] == thread && (*latest)[1] == ptr;
+        (*latest)[0] = thread;
+        (*latest)[1] = ptr;
+        same
+    }
+}
+
 /// State mode: forgets the block a realloc replaced and records the new
 /// one, if any, in `LIVE`. A block that cannot be recorded counts as lost.
 #[inline(always)]
 fn live_update(ctx: &RetProbeContext, tid: u32, st: *const AllocState, addr: u64, size: u64, realloc: bool) {
     if realloc {
         // SAFETY: the calling thread's own `ALLOC_STATE` entry.
-        let old = unsafe { (*st).args[0] };
-        if old != 0 {
-            let _ = LIVE.remove(&old);
+        let (old, entry_ns) = unsafe { (&(*st).args[0], (*st).entry_ns) };
+        if *old != 0 && LIVE.remove(old).is_err() {
+            tell_free(*old, 0, 0, entry_ns);
         }
     }
     if addr == 0 {
@@ -1763,8 +1786,12 @@ fn free_enter(ptr: u64, given: u64) {
     }
     let Some(cfg) = config() else { return };
     if cfg.alloc_state_mode != 0 {
-        let _ = LIVE.remove(&ptr);
-        return;
+        // The reader finds in `LIVE` that a block is gone. One from before tracing
+        // started was never there, so its free is told.
+        let again = comes_twice(ptr);
+        if LIVE.remove(&ptr).is_ok() || again {
+            return;
+        }
     }
     // glibc's chunk header: the size of the chunk, with flags in the low
     // three bits. The freeing thread still owns the chunk, so it is stable.
@@ -1776,13 +1803,19 @@ fn free_enter(ptr: u64, given: u64) {
     if size != 0 && size < cfg.min_alloc {
         return;
     }
+    tell_free(ptr, header, given, unsafe { bpf_ktime_get_ns() });
+}
+
+/// Sends the record of a free of `ptr` at `now` by this thread: with the word before the
+/// block, `header`, and the size that the call gave, each 0 if it is not known.
+#[inline(always)]
+fn tell_free(ptr: u64, header: u64, given: u64, now: u64) {
     let Some(mut entry) = EVENTS.reserve::<Record>(0) else {
         count_lost(lost::RING_HEAP);
         return;
     };
     let r = entry.as_mut_ptr();
     let id = bpf_get_current_pid_tgid();
-    let now = unsafe { bpf_ktime_get_ns() };
     // SAFETY: `r` points to a reserved, writable record in the ring.
     unsafe {
         (*r).kind = kind::FREE;

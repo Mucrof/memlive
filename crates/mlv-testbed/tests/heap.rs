@@ -112,6 +112,18 @@ fn host_tid(pid: u32, ns_tid: u32) -> u32 {
 
 #[test]
 fn live_heap_matches_the_programs_own_accounting() {
+    live_heap_matches(mlv_trace::AllocMode::Events);
+}
+
+/// Where the eBPF programs only keep the live blocks, read once a second, that is just as
+/// exact when the program is quiet. Blocks from before tracing started are in no such
+/// list, but their frees are told as they come.
+#[test]
+fn a_list_of_the_live_blocks_matches_the_programs_own_accounting() {
+    live_heap_matches(mlv_trace::AllocMode::State);
+}
+
+fn live_heap_matches(alloc: mlv_trace::AllocMode) {
     let Some(heap_workers) = built!("MLV_HEAP_WORKERS") else { return };
     if !common::is_root() {
         return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
@@ -150,10 +162,7 @@ fn live_heap_matches_the_programs_own_accounting() {
 
     // Attach after the early blocks were allocated: they are the blind spot.
     let (tx, rx) = mpsc::sync_channel(1 << 16);
-    // MLV_HEAP_ALLOC=state checks state mode instead: only the set of live
-    // blocks, read once per second, which must also be exact when quiet.
-    let state = std::env::var("MLV_HEAP_ALLOC").is_ok_and(|v| v == "state");
-    let alloc = if state { mlv_trace::AllocMode::State } else { mlv_trace::AllocMode::Events };
+    let state = alloc == mlv_trace::AllocMode::State;
     let tracer =
         Tracer::start(pid, TraceConfig { alloc, ..TraceConfig::default() }, tx, None).expect("starting eBPF tracing");
     assert!(tracer.allocator.is_ok(), "{:?}", tracer.allocator);
@@ -224,11 +233,9 @@ fn live_heap_matches_the_programs_own_accounting() {
         writeln!(stdin).unwrap();
     }
     // The early blocks were freed after attaching: the free probe read their
-    // sizes from glibc's chunk headers. (State mode has no free events.)
-    if state {
-        return;
-    }
+    // sizes from glibc's chunk headers.
     let heap = p.model.heap();
+    eprintln!("{early} early blocks, {} frees of unknown blocks", heap.frees_of_unknown);
     assert!(heap.frees_of_unknown >= early as u64, "{} frees of unknown blocks", heap.frees_of_unknown);
     let early_bytes: u64 = (0..early as u64).map(|i| 500 + i).sum();
     let known_free: u64 = heap.known_free_in(0, u64::MAX);
