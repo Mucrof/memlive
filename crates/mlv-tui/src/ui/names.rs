@@ -40,7 +40,8 @@ fn files(name: &str) -> (Vec<usize>, usize) {
 
 /// Where a function's `name` can begin, and where its parameters do: at its
 /// first namespace, at the next, and so on to the function alone. The `::` in
-/// template arguments and in parameters are no such places.
+/// template arguments and in parameters are no such places, nor is the one that
+/// Rust has before a function's type arguments (`drop_in_place::<Row>`).
 fn functions(name: &str) -> (Vec<usize>, usize) {
     let end = short_name(name).len();
     let (mut starts, mut depth) = (vec![0], 0usize);
@@ -55,7 +56,7 @@ fn functions(name: &str) -> (Vec<usize>, usize) {
             // The arrow of a function's type.
             '>' if before == '-' => {}
             '>' | ')' | ']' | '}' => depth = depth.saturating_sub(1),
-            ':' if before == ':' && depth == 0 => starts.push(at + 1),
+            ':' if before == ':' && depth == 0 && !name[at + 1..].starts_with('<') => starts.push(at + 1),
             _ => {}
         }
         before = c;
@@ -136,6 +137,7 @@ mod tests {
         assert_eq!(short("acme::Row::operator()(int) const", 21), "…Row::operator()(int…");
         assert_eq!(short("acme::deep::operator<< <std::x>(int)", 26), "…operator<< <std::x>(int)");
         assert_eq!(short("<alloc::vec::Vec<T> as core::iter::Extend<T>>::extend", 20), "…extend");
+        assert_eq!(short("core::ptr::drop_in_place::<alloc::string::String>", 24), "…drop_in_place::<alloc:…");
         assert_eq!(
             short("<fn(a::B) -> c::D as core::ops::FnOnce<X>>::call_once::{{closure}}", 26),
             "…call_once::{{closure}}"
