@@ -1434,7 +1434,7 @@ fn capital_c_goes_back_through_the_colors_and_hash_switches_the_layout() {
 #[test]
 fn a_held_message_stays_until_the_next_key() {
     let mut app = app_with(&[(0x10000, 0x30000, "")]);
-    let age = |app: &mut App| app.status.as_mut().expect("a message").1 -= STATUS_TTL;
+    let age = |app: &mut App| app.status.as_mut().expect("a message").1 -= Duration::from_secs(4);
     app.set_status("not held");
     age(&mut app);
     assert_eq!(app.status(), None);
@@ -1447,6 +1447,15 @@ fn a_held_message_stays_until_the_next_key() {
     app.set_status("new");
     app.release_message();
     assert_eq!(app.status(), Some("new"));
+    // A longer message takes longer to read.
+    app.hold_messages = false;
+    let long = "To see them, run: sudo memlive attach 1234. ".repeat(3);
+    app.set_status(long.as_str());
+    age(&mut app);
+    assert_eq!(app.status(), Some(long.as_str()));
+    age(&mut app);
+    age(&mut app);
+    assert_eq!(app.status(), None);
 }
 
 /// A plain key that does nothing where it is pressed is answered on the

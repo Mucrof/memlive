@@ -95,7 +95,12 @@ pub use tabs::{EventsTab, HeapTab, InspectorView, MappingsTab, SitesTab, SortKey
 pub(crate) use tabs::{Order, SitesThing};
 pub(crate) use trail::{EscDoes, Trail};
 
-const STATUS_TTL: Duration = Duration::from_secs(4);
+/// How long a message stays on the status line: 4 seconds, and one more for every 15
+/// letters beyond 40. So there is time to read it, and to copy a command that it names.
+fn time_to_read(message: &str) -> Duration {
+    let more = message.chars().count().saturating_sub(40) as u32;
+    Duration::from_secs(4) + Duration::from_secs(more.into()) / 15
+}
 
 /// What a frame does with the map tab's body: the map, or the hex view in
 /// its place. Drawing it is most of a frame's work; a frame for what lies
@@ -1145,11 +1150,12 @@ impl App {
     /// for contents is, while one is under way. Asked while drawing, it has the
     /// next frame drawn when the message expires.
     pub fn status(&self) -> Option<&str> {
-        let Some((text, at)) = self.status.as_ref().filter(|(_, t)| self.held || t.elapsed() < STATUS_TTL) else {
+        let stays = |(text, at): &&(String, Instant)| self.held || at.elapsed() < time_to_read(text);
+        let Some((text, at)) = self.status.as_ref().filter(stays) else {
             return self.search_progress();
         };
         if !self.held {
-            self.chrome_by(*at + STATUS_TTL);
+            self.chrome_by(*at + time_to_read(text));
         }
         Some(text.as_str())
     }
