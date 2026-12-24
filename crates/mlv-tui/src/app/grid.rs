@@ -225,6 +225,9 @@ pub struct GridState {
     pub fit: bool,
     /// Cell-aligned address under the cursor; `None` until data arrives.
     pub cursor: Option<u64>,
+    /// The map is printed rather than looked at in the interface: it has no cursor,
+    /// and as many rows as it takes.
+    pub printed: bool,
     /// Where memlive put the cursor itself, on the first mapping. While the
     /// cursor is there, the user has not moved it.
     placed: Option<u64>,
@@ -287,6 +290,7 @@ impl Default for GridState {
             bytes_per_cell: 16 * 1024,
             fit: true,
             cursor: None,
+            printed: false,
             placed: None,
             aim: None,
             top_line: 0,
@@ -318,7 +322,7 @@ impl GridState {
     }
 
     fn with_room(&self, size: SquareSize) -> SquareSize {
-        self.room.map_or(size, |(columns, rows)| size.at_most(columns, rows))
+        self.room.map_or(size, |(columns, rows)| size.at_most(columns, if self.printed { u16::MAX } else { rows }))
     }
 
     /// Whether the overview is on the screen, and all of it.
@@ -641,6 +645,9 @@ impl App {
     /// begins. Cells get smaller as the overview is fitted again, and the one at
     /// the start of a larger cell may lie before every mapping.
     fn place_cursor(&mut self) {
+        if self.grid.printed {
+            return;
+        }
         let chosen = self.picked.is_some() || self.selection.is_some() || self.hex.is_some();
         let unmoved = self.grid.cursor == self.grid.placed && !chosen;
         let first = self.view().first_vma().map(|v| v.start).filter(|_| unmoved);

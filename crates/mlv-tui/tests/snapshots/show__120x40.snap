@@ -1,0 +1,41 @@
+---
+source: crates/mlv-tui/tests/show.rs
+expression: map
+---
+demo --level 3 · pid 4242 · 1.4 MiB in RAM · running for 3 h 12 min
+
+             +0              +32K            +64K            +96K               In RAM, by kind of memory:
+555555540000 ········································RRRRCCCCCCCCCCccccccDDDD   CC code        916 KiB
+555555560000 ································HHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHH   RR read-only   168 KiB
+555555580000 hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh······························   DD data         24 KiB
+ ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄ 41.7 TiB unmapped ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄   HH heap         64 KiB
+7f0008000000 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA   SS stack        12 KiB
+7f0008020000 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA   AA anonymous   256 KiB
+7f0008040000 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa   KK vdso/kernel   4 KiB
+7f0008060000 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+7f0008080000 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa   in RAM CC all Cc some cc none ?? unknown
+7f00080a0000 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa   mapped C· less than half ·· none
+7f00080c0000 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+7f00080e0000 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa   One cell is 4 KiB of memory. The most it
+ ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄ 127 MiB unmapped ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄   has had in RAM is 9 MiB. It has 3
+7f0010000000 RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR   threads and 12 mappings, 3.0 MiB in all.
+7f0010020000 RRRRRRRRRRRRRRRRCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC
+7f0010040000 CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC
+7f0010060000 CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC
+7f0010080000 CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC
+7f00100a0000 CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC
+7f00100c0000 CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC
+7f00100e0000 CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC
+7f0010100000 CCCCCCCCCCCCCCCCcccccccccccccccccccccccccccccccccccccccccccccccc
+7f0010120000 cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+7f0010140000 cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+7f0010160000 cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+7f0010180000 cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+7f00101a0000 ccccccccccccccccccccccccccccccccDDDDDDDD························
+ ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄ 1007.7 GiB unmapped ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
+7ffc00000000 SSSSSSssssssssssssssssssssssssssssssssssssssssssssssssssssssssss
+7ffc00020000 ss······························································
+ ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄ 255.8 MiB unmapped ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
+7ffc10000000 kkkkkkkkKKkk····················································
+ ┄┄┄┄┄┄ 16.0 EiB unmapped (end of user space, then the kernel's half) ┄┄┄┄┄┄┄
+…fffff600000 ??······························································

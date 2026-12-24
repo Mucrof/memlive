@@ -1,0 +1,27 @@
+---
+source: crates/mlv-tui/tests/show.rs
+expression: "show(&mut app, &facts(), size, None)"
+---
+demo --level 3 · pid 4242 · 1.4 MiB in RAM · running for 3 h 12 min
+             +0              +512K           +1M             +1.5M
+                                                     C·C HHH hhh
+555555400000  ·   ·   ·   ·   ·   ·   ·   ·   ·   ·  C·C HHH hhh  ·   ·   ·
+ ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄ 41.7 TiB unmapped ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
+             AAA AAA aaa aaa aaa aaa aaa aaa
+7f0008000000 AAA AAA aaa aaa aaa aaa aaa aaa  ·   ·   ·   ·   ·   ·   ·   ·
+ ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄ 126 MiB unmapped ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
+             RRR CCC CCC CCC CCC CCC CCC CCC CcC ccc ccc ccc ccc CcC
+7f0010000000 RRR CCC CCC CCC CCC CCC CCC CCC CcC ccc ccc ccc ccc CcC  ·   ·
+ ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄ 1007.7 GiB unmapped ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
+             SsS s·s
+7ffc00000000 SsS s·s  ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·
+ ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄ 254 MiB unmapped ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
+             K·K
+7ffc10000000 K·K  ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·
+ ┄┄┄┄┄┄ 16.0 EiB unmapped (end of user space, then the kernel's half) ┄┄┄┄┄┄┄
+             ???
+…fffff600000 ???  ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·   ·
+In RAM, by kind of memory:
+CC code      916 KiB   HH heap  64 KiB   AA anonymous   256 KiB
+RR read-only 168 KiB   SS stack 12 KiB   KK vdso/kernel   4 KiB
+in RAM CC all Cc some cc none ?? unknown     mapped C· less than half · none

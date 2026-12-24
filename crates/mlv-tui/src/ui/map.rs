@@ -24,7 +24,7 @@ use crate::ui::{CURSOR_RGB, FAINT, KERNEL_HALF, addr_text, address_digits, curso
 const WATCH_YELLOW: (u8, u8, u8) = (230, 200, 40);
 
 /// The outlines of mappings between large squares: a gray that no cell has.
-const OUTLINE_GRAY: (u8, u8, u8) = (105, 105, 115);
+pub(super) const OUTLINE_GRAY: (u8, u8, u8) = (105, 105, 115);
 
 /// How a map `width` columns wide inside its border divides them: the
 /// address gutter left of the grid, and the columns of a row of squares, a power

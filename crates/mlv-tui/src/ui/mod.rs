@@ -19,6 +19,7 @@
 //! - `mappings`, `threads`, `sites`, `stats`, `malloc`, `events` and
 //!   `help`: the other tabs, with `findings` for the pointer scans and the
 //!   biographies the Events tab shows.
+//! - `show`: no panel, but the map and its figures as `memlive show` prints them.
 //! - `fit` and `table`: what a line, and what a table, leaves out where it
 //!   has no room for all of it.
 
@@ -70,6 +71,7 @@ mod map;
 mod mappings;
 mod minimap;
 pub(crate) mod names;
+pub mod show;
 mod sites;
 mod stats;
 mod strip;
