@@ -144,9 +144,9 @@ only this build works.
 | `serve PID`, `serve CMD ARGS` | Collects data for a viewer in another terminal (see [serve and view](#serve-and-view)). |
 | `view` | Shows what `serve` collects. If several `serve` are running, use `view SOCKET`. |
 | `view -- COMMAND` | Shows a program on another machine or in a container, for example through ssh (see [A program on another machine](#a-program-on-another-machine)). |
-| `replay FILE...` | Opens recordings and plays them. |
-| `repair FILE` | Repairs a damaged recording (see [A damaged recording](#a-damaged-recording)). |
-| `export FILE --format FORMAT` | Turns a recording into a report or a terminal video, or exports it for other tools (see [Export](#export)). |
+| `replay RECORDING...` | Opens recordings and plays them. |
+| `repair RECORDING` | Repairs a damaged recording (see [A damaged recording](#a-damaged-recording)). |
+| `export RECORDING --format FORMAT` | Turns a recording into a report or a terminal video, or exports it for other tools (see [Export](#export)). |
 | `core FILE` | Opens a core file, the memory of a program that crashed (see [Core files](#core-files)). |
 | `doctor [PID]` | Checks what memlive can do on this machine. With a PID, it checks whether memlive can watch that process, and how it would trace its allocations as root, or why it can't. As root, it also loads the eBPF programs and measures what it costs to trace an allocation. |
 | `completions SHELL` | Prints what bash, zsh or fish needs to complete memlive's commands with the Tab key (see [The Tab key](#the-tab-key)). |

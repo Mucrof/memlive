@@ -211,7 +211,7 @@ Examples:
   memlive record -o s.mlvr -- ./prog | less        the pipe only gets the program's output
   sudo memlive record -p 1234 -o s.mlvr --duration 10m
                                                    record a running process for ten minutes
-  memlive record -o s.mlvr --keep-last 5m --save-on rss>2G -- ./prog
+  memlive record -o s.mlvr --keep-last 5m --save-on 'rss>2G' -- ./prog
                                                    save the last five minutes once the program
                                                    uses more than 2 GiB of RAM")]
     Record {
