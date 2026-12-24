@@ -179,6 +179,7 @@ are: unmapped memory, reserved memory, or memory that memlive uses itself.
 | arrows or `h` `j` `k` `l` | move the cursor (with Shift: 8 cells) |
 | `+` `-`, `0`, `Z` | zoom in and out; show everything; fit the mapping under the cursor |
 | `*` `_` | make the cells larger or smaller on the screen, each for as much memory as before |
+| `U` | show only the memory that is in RAM, without the gaps between |
 | `g` | go to an address, a mapping, a function or a variable |
 | `c` `C`, `o` | color the map by something else (kind, permissions, page state, writes, site, thread, age…); turn shades on or off |
 | space, `,` `.`, `<` `>` | pause; step by one event of the program; step by one second |

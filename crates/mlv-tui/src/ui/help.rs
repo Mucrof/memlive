@@ -221,6 +221,11 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         ),
         key("D", "Dense mode: four times as many cells, but with colors only."),
         key("u", "True scale: draw unmapped and reserved memory at its real size, instead of folding it into ┄ lines."),
+        key(
+            "U",
+            "Show only the memory that is in RAM, by what it is used for and without the gaps between. U again shows \
+             the whole address space.",
+        ),
         key("#", "Hilbert layout: arrange the cells in tiles of 8×8, so that nearby addresses stay close together."),
         key(
             "e",

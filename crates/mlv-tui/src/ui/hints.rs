@@ -130,8 +130,11 @@ fn hints_of_a_program(app: &App, width: u16) -> Vec<Hint> {
                 (14, "f", "bars"),
                 (15, "b", "outlines"),
                 (16, "D", "dense"),
-                (17, "#", "hilbert"),
             ];
+            v.extend(match app.grid.packed {
+                true => vec![(13, "U", "whole address space")],
+                false => vec![(17, "#", "hilbert"), (13, "U", app.packed_name())],
+            });
             v.extend(inspector);
             v.extend([(5, "x", "hex"), (12, "t", "timeline"), (7, "space", "pause"), (6, "q", "quit")]);
             v

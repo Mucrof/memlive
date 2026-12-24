@@ -289,6 +289,10 @@ fn the_keys_of_the_map_go_on_working() {
         assert_eq!(app.status(), Some("this only makes sense for the whole address space (U: go back to it)"));
         assert_eq!(cells(&app), before);
     }
+    app.clear_status();
+    let screen = text(&draw(&mut app, (250, 70)));
+    let hints = screen.lines().last().unwrap();
+    assert!(hints.contains("U whole address space") && !hints.contains("hilbert"), "{hints}");
 }
 
 /// Keys can come faster than frames. Those right after `U` do what they do once the other

@@ -469,6 +469,33 @@ At some widths, such as 120 columns, the address of the kernel's `[vsyscall]`
 page is shortened to `…fffff600000`. Its 16 digits would otherwise cost half of
 the cells in every row.
 
+### Only what is in RAM
+
+Most of an address space is empty. On the map, the memory that a program really has
+in RAM is often a few cells between long gaps. Press `U` to see only this memory,
+without the gaps. `U` again shows the whole address space.
+
+The cells are in groups by what their memory is used for: the heap, the heap of each
+thread, what the allocator has elsewhere, the program with its libraries, stacks,
+shared memory, files, other memory, and what memlive itself uses in the program. Left
+of the cells is the name of each group, and right of them how much of it is in RAM.
+All groups together are the program's RSS. If there are too many threads for the
+screen, their heaps are one group.
+
+Each cell still stands for one range of addresses, and everything else works as on
+the map: the colors, the inspector, the mouse, search and the recording. So do the
+ripples of `O`. If they reach blocks that are not in RAM, the inspector says how many,
+and `U` shows them. The cursor keeps its address when you press `U`. When a heap
+grows, it gets new rows at its end, and all other cells stay in their columns.
+
+The rows of a group after its first one begin with the address of their first cell. If
+the first row of a group is above the screen, the first row that you see has the name.
+
+The line above the cells says what is not shown: memory that is mapped but not in
+RAM, memory that is swapped out, and memory that memlive has not scanned yet. A group
+that is too small to have a cell of its own is named there too. In a core file, `U`
+shows only the memory whose contents are known.
+
 ### Larger cells
 
 If the cells are too small for your eyes, press `*`: they become 2, 4 and then 8
@@ -512,6 +539,7 @@ and the cells larger together with Ctrl and `+`.
 | `F` | flashes: cells that changed in the last second are brighter, and `▏▕` (in larger cells: an empty frame) marks memory that was just freed |
 | `D` | dense mode: four times as many cells, but with colors only |
 | `u` | true scale: draw unmapped and reserved memory at its real size instead of folding it |
+| `U` | show only the memory that is in RAM, without the gaps between, or the whole address space again (see [Only what is in RAM](#only-what-is-in-ram)) |
 | `#` | Hilbert layout: tiles of 8×8 cells, so that nearby addresses stay close together |
 | `M` | a minimap of the whole address space |
 | `r` | the RAM of the whole computer, and where the program's memory lies in it (see [The RAM of the computer](#the-ram-of-the-computer)). This needs root |
