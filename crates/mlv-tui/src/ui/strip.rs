@@ -124,6 +124,10 @@ fn cell_contents(app: &App, cursor: u64, seen: &Seen, width: usize) -> Vec<Part>
         parts.push(part(4, "", "Z: fit, B: history, p: pointers into it"));
         return parts;
     }
+    if app.shows_no_cell_at(cursor) {
+        let why = format!("{}, so this view has no cell for it (U: whole address space)", app.left_out());
+        return vec![part(0, "", why)];
+    }
     let Some(look) = &seen.cursor else {
         let before = view.prev_vma(cursor).map(|v| (3, name_of(v), "ends", cursor.saturating_sub(v.end), "below"));
         let after = view.next_vma(cursor).map(|v| (2, name_of(v), "starts", v.start - cursor, "above"));

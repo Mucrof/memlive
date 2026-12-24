@@ -8,6 +8,7 @@
 //! - `corefile`: what the keys do in a session opened from a core file.
 //! - `contents`: the search for contents of memory, and its hits.
 //! - `grid`: the map's place and scale, selections, jumps and search.
+//! - `packed`: the same of the map's other view, of the memory in RAM alone.
 //! - `hex`: the hex view.
 //! - `jobs`: work done beside the interface, whose results it polls for.
 //! - `keys`: the keys.
@@ -60,6 +61,7 @@ mod jobs;
 pub(crate) mod keepers;
 mod keys;
 pub(crate) mod mouse;
+mod packed;
 mod place;
 mod playback;
 mod ramview;
@@ -385,6 +387,8 @@ pub struct App {
     /// The map's layout and the overview's granularity, kept while what
     /// they come from stays the same.
     layouts: std::cell::RefCell<grid::LayoutMemo>,
+    /// The same of the view that shows only the memory in RAM (`U`).
+    packed: std::cell::RefCell<packed::PackedMemo>,
     /// Where the screen takes clicks, as drawn last.
     pub(crate) spots: std::cell::RefCell<Spots>,
     /// What the mouse did last.
@@ -595,6 +599,7 @@ impl App {
             grid_hits: None,
             lists: Default::default(),
             layouts: Default::default(),
+            packed: Default::default(),
             spots: Default::default(),
             pointer: Default::default(),
             shown: std::cell::Cell::new(None),
@@ -1329,6 +1334,9 @@ impl App {
             (g.hilbert, g.borders, g.shading, g.bars);
         self.grid.true_scale = g.true_scale;
         self.adopt_size(g);
+        if self.grid.packed != g.packed {
+            self.toggle_packed();
+        }
         // It was not drawn for a while.
         self.fit_anew();
         self.minimap = other.minimap;

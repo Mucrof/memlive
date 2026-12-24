@@ -203,6 +203,9 @@ fn description(app: &App, seen: &Seen, width: usize, height: usize, limits: Limi
             if app.cursor_fold().is_some() {
                 lines.push(kv("folded", "into one line (u: unfold)"));
             }
+            if app.shows_no_cell_at(cursor) {
+                lines.push(kv("hidden", format!("{} (U: show it)", app.left_out())));
+            }
         }
         if let Some((start, end)) = app.selected_range().filter(|_| app.hex.is_none()) {
             lines.extend(selection_lines(app, start, end));

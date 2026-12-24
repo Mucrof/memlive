@@ -281,6 +281,13 @@ impl App {
                     "bars off: every cell is drawn full"
                 });
             }
+            KeyCode::Char('U') => {
+                let shown = self.toggle_packed();
+                self.set_status(shown);
+            }
+            KeyCode::Char('u' | '#') if self.grid.packed => {
+                self.set_status("this only makes sense for the whole address space (U: go back to it)");
+            }
             KeyCode::Char('u') => {
                 self.grid.true_scale = !self.grid.true_scale;
                 self.set_status(if self.grid.true_scale {

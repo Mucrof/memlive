@@ -1,0 +1,144 @@
+---
+source: crates/mlv-tui/tests/frames.rs
+expression: "snapshot_rows_on(&mut app, 0..usize::MAX, size)"
+---
+styles, 24-bit:
+  062e fg=#4ec9b0 bg=-
+  0d9b fg=#ebebeb bg=-
+  0daa fg=#73c35f bg=-
+  2e7b fg=#006656 bg=- bold
+  31a5 fg=- bg=- bold
+  35ba fg=#ff1e1e bg=- bold
+  3e3c fg=white bg=- bold
+  4149 fg=cyan bg=-
+  4953 fg=#bb326e bg=- bold
+  4b59 fg=white bg=#ff1e1e bold
+  50a4 fg=i238 bg=-
+  53f4 fg=#eb5f96 bg=- bold
+  5638 fg=#569cd6 bg=-
+  5890 fg=#1d6500 bg=- bold
+  6271 fg=#45942f bg=- bold
+  69b9 fg=#dcd26e bg=-
+  6d2d fg=#4ec9b0 bg=- bold
+  6f64 fg=#f0b45f bg=-
+  716d fg=#73c35f bg=- bold
+  7247 fg=#569cd6 bg=- bold
+  7341 fg=#9b4db7 bg=-
+  78f9 fg=#2b73aa bg=- bold
+  7a69 fg=i244 bg=-
+  82f8 fg=i244 bg=- bold
+  8625 fg=#c878e6 bg=-
+  8d1c fg=#009882 bg=- bold
+  a118 fg=#880048 bg=- bold
+  abf8 fg=white bg=- bold underlined
+  b6eb fg=green bg=- bold
+  d245 fg=- bg=-
+  dfb9 fg=#004c7c bg=- bold
+  e50c fg=#eb823c bg=-
+  f57c fg=#eb5f96 bg=-
+styles, 256 colors:
+  1b8a fg=i177 bg=-
+  2750 fg=i255 bg=-
+  31a5 fg=- bg=- bold
+  37d0 fg=i125 bg=- bold
+  37da fg=i168 bg=- bold
+  3e3c fg=white bg=- bold
+  3f35 fg=i43 bg=- bold
+  4149 fg=cyan bg=-
+  436a fg=i23 bg=- bold
+  491b fg=i24 bg=- bold
+  4a40 fg=i215 bg=-
+  50a4 fg=i238 bg=-
+  52a3 fg=i64 bg=- bold
+  5539 fg=i185 bg=-
+  5fb4 fg=i97 bg=-
+  691b fg=i43 bg=-
+  7580 fg=i31 bg=- bold
+  7a69 fg=i244 bg=-
+  7bea fg=i77 bg=-
+  82f8 fg=i244 bg=- bold
+  84e3 fg=i89 bg=- bold
+  853a fg=i30 bg=- bold
+  860b fg=white bg=i196 bold
+  8899 fg=i74 bg=- bold
+  a6ba fg=i168 bg=-
+  abf8 fg=white bg=- bold underlined
+  ac16 fg=i77 bg=- bold
+  b551 fg=i74 bg=-
+  b6eb fg=green bg=- bold
+  c948 fg=i173 bg=-
+  d245 fg=- bg=-
+  e121 fg=i22 bg=- bold
+  eb55 fg=i196 bg=- bold
+00| memlive · pid 4242 · attach · ./demo --level 3        ● LIVE cell 16 KiB (fit)
+  24  31a5×8 7a69×23 d245×24 b6eb×7 7a69×18
+  256 31a5×8 7a69×23 d245×24 b6eb×7 7a69×18
+01| heap 71.1K in 45 blocks  RSS 3M  peak 0B  VSZ 76.3M  mappings 17  threads 3
+  24  7a69×6 d245×5 7a69×19 d245×2 7a69×7 d245×2 7a69×6 d245×5 7a69×11 d245×2 7a69×10 d245×5
+  256 7a69×6 d245×5 7a69×19 d245×2 7a69×7 d245×2 7a69×6 d245×5 7a69×11 d245×2 7a69×10 d245×5
+02| 1 Map │ 2 Mappings │ 3 Sites │ 4 Threads │ 5 Events │ 6 Heap │ 7 Help
+  24  7a69×1 abf8×5 7a69×74
+  256 7a69×1 abf8×5 7a69×74
+03|┌ only what is in RAM · 2.0M · 16 KiB per cell · U: whole address space ───────┐
+  24  50a4×80
+  256 50a4×80
+04|│not shown: 2.5M not in RAM, 32K swapped out, 71.8M not scanned yet            │
+  24  50a4×1 7a69×66 d245×12 50a4×1
+  256 50a4×1 7a69×66 d245×12 50a4×1
+05|│heap         ╱╱╱╱▄▄▄▄                                                     64K │
+  24  50a4×1 d245×13 e50c×8 d245×57 50a4×1
+  256 50a4×1 d245×13 c948×8 d245×57 50a4×1
+06|│thread heap  ▂▂▂▂▂▂▂▂▂▂▂▂                                                 96K │
+  24  50a4×1 d245×13 6f64×12 d245×53 50a4×1
+  256 50a4×1 d245×13 4a40×12 d245×53 50a4×1
+07|│program+libs []▆▆▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▊▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇    1.1M │
+  24  50a4×1 3e3c×12 d245×1 4b59×2 69b9×2 062e×20 5638×32 d245×4 3e3c×4 d245×1 50a4×1
+  256 50a4×1 3e3c×12 d245×1 860b×2 5539×2 691b×20 b551×32 d245×4 3e3c×4 d245×1 50a4×1
+08|│7f0010080000 ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇████████████████████████████████         │
+  24  50a4×1 7a69×12 d245×1 5638×56 d245×9 50a4×1
+  256 50a4×1 7a69×12 d245×1 b551×56 d245×9 50a4×1
+09|│7f00100f0000 ███████████████████████▊                                         │
+  24  50a4×1 7a69×12 d245×1 5638×24 d245×41 50a4×1
+  256 50a4×1 7a69×12 d245×1 b551×24 d245×41 50a4×1
+10|│stacks       ▇▇▂▂                                                         16K │
+  24  50a4×1 d245×13 7341×2 8625×2 d245×61 50a4×1
+  256 50a4×1 d245×13 5fb4×2 1b8a×2 d245×61 50a4×1
+11|│shared       ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▊                                            128K │
+  24  50a4×1 d245×13 f57c×16 d245×49 50a4×1
+  256 50a4×1 d245×13 a6ba×16 d245×49 50a4×1
+12|│files        ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▊                            256K │
+  24  50a4×1 d245×13 062e×32 d245×33 50a4×1
+  256 50a4×1 d245×13 691b×32 d245×33 50a4×1
+13|│other memory ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▊▇▇▇▊▇▇▇▇▇▇▇▇▂▂              356K │
+  24  50a4×1 d245×13 0daa×32 0d9b×4 8625×10 d245×19 50a4×1
+  256 50a4×1 d245×13 7bea×32 2750×4 1b8a×10 d245×19 50a4×1
+14|│                                                                              │
+  24  50a4×1 d245×78 50a4×1
+  256 50a4×1 d245×78 50a4×1
+15|│                                                                              │
+  24  50a4×1 d245×78 50a4×1
+  256 50a4×1 d245×78 50a4×1
+16|└ kind (c)  ███ code  ███ read-only  ███ anonymous  ███ shared  +5 (e) ────────┘
+  24  50a4×1 3e3c×11 7247×1 78f9×1 dfb9×1 82f8×7 6d2d×1 8d1c×1 2e7b×1 3e3c×12 716d×1 6271×1 5890×1 82f8×12 53f4×1 4953×1 a118×1 82f8×16 50a4×9
+  256 50a4×1 3e3c×11 8899×1 7580×1 491b×1 82f8×7 3f35×1 853a×1 436a×1 3e3c×12 ac16×1 52a3×1 e121×1 82f8×12 37da×1 37d0×1 84e3×1 82f8×16 50a4×9
+17| 0x555555554000 · demo and 1 more · 8 KiB r--p · 8K in RAM · read-only
+  24  7a69×1 31a5×14 7a69×3 d245×15 7a69×3 d245×10 7a69×3 d245×9 7a69×3 d245×19
+  256 7a69×1 31a5×14 7a69×3 d245×15 7a69×3 d245×10 7a69×3 d245×9 7a69×3 d245×19
+18| looks ██ read-only · all in RAM · all mapped
+  24  7a69×7 062e×2 d245×10 7a69×3 d245×10 7a69×3 d245×45
+  256 7a69×7 691b×2 d245×10 7a69×3 d245×10 7a69×3 d245×45
+19|┌ timeline · ● LIVE +29.0s · session 29.0s · no recording (rewind off) ────────┐
+  24  50a4×80
+  256 50a4×80
+20|│RSS                                                                          █│
+  24  50a4×1 4149×3 d245×74 4149×1 50a4×1
+  256 50a4×1 4149×3 d245×74 4149×1 50a4×1
+21|│                                                                             ▲│
+  24  50a4×1 d245×77 35ba×1 50a4×1
+  256 50a4×1 d245×77 eb55×1 50a4×1
+22|└ peak RSS 3M ─────────────────────────────────────────────────────────────────┘
+  24  50a4×1 7a69×6 4149×4 7a69×2 50a4×67
+  256 50a4×1 7a69×6 4149×4 7a69×2 50a4×67
+23| hjkl move  + - zoom  g go to  c color  e inspector  x hex  q quit  ? help
+  24  7a69×74 d245×6
+  256 7a69×74 d245×6

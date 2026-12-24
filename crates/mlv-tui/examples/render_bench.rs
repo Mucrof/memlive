@@ -32,6 +32,10 @@
 //! next page: whole frames of 250 × 70 with the heap fitted on screen, in
 //! the kind, age, site and thread modes.
 //!
+//! The first two models and the fourth are drawn once more as a program that runs
+//! is, with an event before each frame: as the map, and as the view that shows only
+//! the memory in RAM (`U`), which then finds out again what is in RAM.
+//!
 //! With a recording, such as a minute of the busy testbed
 //! (`MLV_HEAP_LOOP=1 heap-workers` under `memlive record`), it then opens the
 //! recording as `memlive replay` does and draws whole frames of 250 × 70 in
@@ -39,7 +43,7 @@
 //! end: at 16 B a cell, malloc's granule, and at 4 KiB.
 
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use mlv_core::memory::MemoryReader;
 use mlv_core::pages::{PAGE_SIZE, PageFlags, PageRun};
@@ -119,6 +123,9 @@ fn main() {
         let per = t.elapsed() / FRAMES;
         println!("{label:<32} {per:>10.2?} per frame  (~{:.0} fps possible)", 1.0 / per.as_secs_f64());
     }
+    app.grid.hilbert = false;
+    app.grid.size = SquareSize::Normal;
+    both_views("200x60, 131 072 runs", &mut app, &mut term);
     heap_of_blocks();
     churned_heap();
     large_heap();
@@ -239,6 +246,32 @@ fn time_frames(label: &str, app: &mut App, term: &mut Terminal<TestBackend>) {
     let per = t.elapsed() / FRAMES;
     let cell = mlv_core::units::format_size(app.grid.bytes_per_cell);
     println!("{label:<32} {per:>10.2?} per frame  (~{:.0} fps possible), {cell} a cell", 1.0 / per.as_secs_f64());
+}
+
+/// Draws the map and the view of the memory in RAM, fitted on the screen, with a scan
+/// of one page before each frame, and prints the time that a frame took and the
+/// longest took.
+fn both_views(label: &str, app: &mut App, term: &mut Terminal<TestBackend>) {
+    const FRAMES: u32 = 60;
+    app.color_mode = ColorMode::Kind;
+    app.grid.fit = true;
+    for view in ["the map", "only in RAM"] {
+        term.draw(|f| ui::draw(f, app)).unwrap();
+        let (mut all, mut longest) = (Duration::ZERO, Duration::ZERO);
+        for _ in 0..FRAMES {
+            let (start, end) = (BASE, BASE + PAGE_SIZE);
+            let runs = vec![PageRun { start, end, flags: PageFlags(PageFlags::PRESENT) }];
+            let ts = app.view().last_ts_ns() + 1;
+            app.ingest(Message::Events(vec![Event::new(ts, Source::PageScan, Body::PageRuns { start, end, runs })]));
+            let t = Instant::now();
+            term.draw(|f| ui::draw(f, app)).unwrap();
+            let took = t.elapsed();
+            (all, longest) = (all + took, longest.max(took));
+        }
+        let cell = mlv_core::units::format_size(app.grid.bytes_per_cell);
+        println!("{label}, {view:<11} {:>10.2?} per frame, the longest {longest:.2?}, {cell} a cell", all / FRAMES);
+        app.handle_key(KeyEvent::from(KeyCode::Char('U')));
+    }
 }
 
 /// Frames of the heap that ingest_bench's churn leaves.
@@ -381,6 +414,7 @@ fn large_heap() {
         app.color_mode = mode;
         time_frames(label, &mut app, &mut term);
     }
+    both_views("250x70, 4 GiB", &mut app, &mut term);
 }
 
 /// Memory in which every word points somewhere into `[base, base + span)`.

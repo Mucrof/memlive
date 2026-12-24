@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mlv_core::contents::{Capture, PageCopy};
-use mlv_core::pages::PAGE_SIZE;
+use mlv_core::pages::{PAGE_SIZE, PageFlags, PageRun};
 use mlv_core::ripples::{LiveBlocks, Progress, RippleReader, Ripples, spread};
 use mlv_core::search::{LeftOut, Memory, Refused};
 use mlv_core::symbols::{FoundSymbol, MappedFile, SymbolFinder, SymbolKind, SymbolSearch};
@@ -521,6 +521,56 @@ fn what_lies_outside_the_screen_is_counted() {
     assert!(app.grid.bytes_per_cell < bytes);
     all_read(&mut app);
     assert_eq!((said(&app).as_str(), app.grid.bytes_per_cell), (all_fit, bytes));
+}
+
+/// The view of what is in RAM shows them too. What is outside is counted by the cells on
+/// the screen, as groups that follow each other there can have others between their
+/// addresses. A block that is not in RAM has no cell, so `Z` does not help with it.
+#[test]
+fn they_spread_among_what_is_in_ram_too() {
+    let (mut app, _) = live();
+    let scan = |start: u64, pages: u64, in_ram: &[u64]| {
+        let page = |&page: &u64| start + page * PAGE_SIZE;
+        let run = |at: u64| PageRun { start: at, end: at + PAGE_SIZE, flags: PageFlags(PageFlags::PRESENT) };
+        let runs = in_ram.iter().map(page).map(run).collect();
+        Event::new(3 * S, Source::PageScan, Body::PageRuns { start, end: page(&pages), runs })
+    };
+    // The nodes are in RAM, and the last page of the large block.
+    let in_ram =
+        [scan(EXE, 5, &[0, 1, 2, 3, 4]), scan(DATA, 1, &[0]), scan(ARENA, 33, &[1, 32]), scan(STACK, 33, &[32])];
+    app.ingest(Message::Events(in_ram.to_vec()));
+    press(&mut app, "U");
+    (app.grid.fit, app.grid.bytes_per_cell) = (false, CELL);
+    app.jump_to(node(0));
+    draw(&mut app, 140, 44);
+    start(&mut app);
+    press(&mut app, "...");
+    app.jump_to(DATA);
+    let screen = draw(&mut app, 140, 44);
+    let lights = [1, 2, 3].map(|i| light(cell(&app, &screen, node(i)).1));
+    assert!(lights.is_sorted_by(|a, b| a < b), "{lights:?}");
+    let others = [other(0), node(4), other(7)].map(|at| cell(&app, &screen, at).1);
+    assert!(others.iter().all(|color| light(*color) < lights[0]), "{others:?}");
+    assert_eq!(cell(&app, &screen, node(0)).0, "()");
+    assert!(!text(&screen).contains("outside"));
+
+    // The end of the program and the stack are on the screen, and the list lies between.
+    press(&mut app, ".....");
+    app.grid.bytes_per_cell = 16;
+    app.jump_to(SP);
+    let screen = text(&draw(&mut app, 140, 22));
+    assert!(app.shown.get().is_some_and(|(start, end)| start < node(0) && FAR + LARGE < end));
+    assert!(screen.contains("outside 9 blocks (Z: fit)"));
+    press(&mut app, "Z");
+    assert_eq!(said(&app), "what is in RAM of everything that the ripples reach now fits on the screen");
+    assert!(!text(&draw(&mut app, 140, 22)).contains("outside"));
+
+    app.ingest(Message::Events(vec![scan(ARENA, 33, &[1])]));
+    assert!(text(&draw(&mut app, 140, 22)).contains("outside 1 block not in RAM (U: map)"));
+    press(&mut app, "UZ");
+    assert_eq!(said(&app), "everything that the ripples reach now fits on the screen");
+    assert!(!text(&draw(&mut app, 140, 22)).contains("outside"));
+    assert_eq!(spreading(&app).step(), 8);
 }
 
 /// Zooming in goes to what is lit, not to the first of all blocks in the cell.

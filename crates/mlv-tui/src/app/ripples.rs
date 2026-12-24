@@ -339,7 +339,8 @@ impl App {
         let stays = |cursor: &u64| (start..end).contains(cursor) && self.view().vma_at(*cursor).is_some();
         let cursor = self.grid.cursor.filter(stays).unwrap_or(from);
         if self.fit_range(start, end, cursor) {
-            self.set_status("everything that the ripples reach now fits on the screen");
+            let all = self.shown_of("everything that the ripples reach");
+            self.set_status(format!("{all} now fits on the screen"));
         }
     }
 }

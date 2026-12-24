@@ -1114,12 +1114,12 @@ fn keys_in_the_hex_view_leave_the_hidden_map_as_it_is() {
     app.handle_key(key(KeyCode::Char('x')));
     let state = |app: &App| {
         let g = &app.grid;
-        let looks = [g.fit, g.borders, g.bars, g.shading, g.flashes, g.hilbert, g.true_scale];
+        let looks = [g.fit, g.borders, g.bars, g.shading, g.flashes, g.hilbert, g.true_scale, g.packed];
         let (hex, solo) = (app.hex.as_ref().map(|h| h.cursor), app.solo.is_some());
         (g.bytes_per_cell, g.cursor, looks, g.size, g.landing, app.selection, solo, hex)
     };
     let before = state(&app);
-    for c in "v+-0zZsiIFboD*_u#".chars() {
+    for c in "v+-0zZsiIFboD*_uU#".chars() {
         app.clear_status();
         app.handle_key(key(KeyCode::Char(c)));
         assert_eq!(app.status(), Some(format!("{c} does nothing here. Press ? for help").as_str()));
@@ -1400,13 +1400,13 @@ fn keys_that_do_nothing_say_so() {
     for tab in Tab::ALL {
         app.tab = tab;
         app.clear_status();
-        app.handle_key(key(KeyCode::Char('U')));
-        assert_eq!(app.status(), Some("U does nothing here. Press ? for help"), "{tab:?}");
+        app.handle_key(key(KeyCode::Char('Y')));
+        assert_eq!(app.status(), Some("Y does nothing here. Press ? for help"), "{tab:?}");
         app.clear_status();
         app.handle_key(key(KeyCode::Down));
         assert_eq!(app.status(), None, "{tab:?}: Down moves");
-        app.handle_key(KeyEvent::new(KeyCode::Char('U'), KeyModifiers::ALT));
-        assert_eq!(app.status(), None, "{tab:?}: Alt+U may be the terminal's");
+        app.handle_key(KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::ALT));
+        assert_eq!(app.status(), None, "{tab:?}: Alt+Y may be the terminal's");
     }
 }
 

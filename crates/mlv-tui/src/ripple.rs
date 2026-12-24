@@ -358,12 +358,17 @@ impl Spread {
         Held { bytes: self.upto[step].bytes - before.bytes, blocks: self.upto[step].blocks - before.blocks }
     }
 
-    /// The blocks reached so far of which no byte lies in `[start, end)`.
-    pub fn outside(&self, start: u64, end: u64) -> Held {
-        let mut outside = self.so_far();
-        for (b, _) in self.lit_in(start, end) {
-            outside.blocks -= 1;
-            outside.bytes -= b.end - b.start;
+    /// The blocks reached so far of which no byte lies in one of `ranges`, which are in
+    /// address order.
+    pub fn outside(&self, ranges: impl IntoIterator<Item = (u64, u64)>) -> Held {
+        let (mut outside, mut last) = (self.so_far(), None);
+        for (b, _) in ranges.into_iter().flat_map(|(start, end)| self.lit_in(start, end)) {
+            // One that reaches into several of them counts once.
+            if last < Some(b.start) {
+                last = Some(b.start);
+                outside.blocks -= 1;
+                outside.bytes -= b.end - b.start;
+            }
         }
         outside
     }
@@ -530,8 +535,10 @@ mod tests {
         assert_eq!((s.newest(), s.so_far()), (held(1), held(1)));
         s.go(true);
         assert_eq!((s.newest(), s.so_far()), (held(2), held(3)));
-        assert_eq!(s.outside(0x1000, 0x1020), held(2), "the first block alone lies there");
-        assert_eq!(s.outside(0x0, 0x2000), held(0));
+        assert_eq!(s.outside([(0x1000, 0x1020)]), held(2), "the first block alone lies there");
+        assert_eq!(s.outside([(0x1000, 0x1008), (0x1008, 0x1020)]), held(2), "it lies in both and counts once");
+        assert_eq!(s.outside([(0x0, 0x2000)]), held(0));
+        assert_eq!(s.outside([]), held(3));
         s.go(true);
         assert_eq!((s.newest(), s.so_far(), s.at_end()), (held(1), held(4), true));
         s.go(true);

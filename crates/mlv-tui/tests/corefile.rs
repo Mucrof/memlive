@@ -653,6 +653,30 @@ fn contents_not_known_are_shown_as_such() {
     assert!(s.contains("page    zeros: not in the core file") && s.contains("(never used, or a guard page)"), "{s}");
 }
 
+/// No core file says what was in RAM. `U` shows the memory whose contents it tells
+/// instead, and says so.
+#[test]
+fn only_what_the_file_tells_has_a_cell() {
+    let mut app = session();
+    render(&mut app, 80, 24);
+    press(&mut app, KeyCode::Char('U'));
+    let s = render(&mut app, 80, 24);
+    assert!(s.contains(" only what the core file knows · 73.3M · "), "{s}");
+    assert!(s.contains("│not shown: 9.5M not in the core file"), "{s}");
+    // The stack of the second thread is one by its stack pointer.
+    let stacks = s.lines().find(|line| line.starts_with("│stacks ")).unwrap();
+    assert!(stacks.ends_with(" 8.1M │"), "{s}");
+    let layout = app.layout();
+    for m in &MAPS {
+        let shown = [m.start, m.end - 1].map(|addr| layout.line_of_addr(addr).is_some());
+        assert_eq!(shown, [m.missing.is_none(); 2], "{:#x} {}", m.start, m.name);
+    }
+    assert!(layout.line_of_addr(app.grid.cursor.unwrap()).is_some(), "the crashed thread's stack is known");
+    press(&mut app, KeyCode::Char('U'));
+    let back = "the map shows the whole address space again (U: only what the core file knows)";
+    assert_eq!(app.status(), Some(back));
+}
+
 /// The hex view is too narrow for all of its title, at 80 columns and beside
 /// the inspector at 120: it loses whole parts.
 #[test]

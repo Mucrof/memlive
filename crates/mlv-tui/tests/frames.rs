@@ -265,10 +265,10 @@ fn style_of(c: &Cell) -> String {
     s
 }
 
-/// A short name for a style that depends only on the style (FNV-1a).
-fn name_of(style: &str) -> String {
+/// A hash of a style alone (FNV-1a), whose first four digits are the style's name.
+fn hash_of(style: &str) -> String {
     let h = style.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
-    format!("{:04x}", h >> 48)
+    format!("{h:016x}")
 }
 
 /// One drawn frame: the text of each row, the runs of style names in each
@@ -302,10 +302,12 @@ fn draw_on(app: &mut App, truecolor: bool, (w, h): (u16, u16)) -> Drawn {
             let cell = &buf[(x, y)];
             text.push_str(cell.symbol());
             let style = style_of(cell);
-            let name = name_of(&style);
-            if let Some(other) = names.insert(name.clone(), style.clone()) {
-                assert_eq!(other, style, "two styles hash to the same name: change name_of's seed");
-            }
+            let hash = hash_of(&style);
+            // Another style of the frame can have the name already: this one is then
+            // named by all of its hash.
+            let is_free = |name: &&str| names.get(*name).is_none_or(|other| *other == style);
+            let name = [&hash[..4], &hash].into_iter().find(is_free).expect("no two styles have one hash").to_string();
+            names.insert(name.clone(), style);
             match line.last_mut() {
                 Some((n, count)) if *n == name => *count += 1,
                 _ => line.push((name, 1)),
@@ -477,6 +479,21 @@ fn larger_cells() {
     }
     assert_eq!(app.grid.bytes_per_cell, 1024);
     insta::assert_snapshot!("larger_cells", snapshot(&mut app));
+}
+
+/// Only the memory in RAM (`U`), by what it is used for: names left of the cells,
+/// figures right of them, and above them what they leave out, on a narrow terminal
+/// and on a wider one.
+#[test]
+fn only_what_is_in_ram() {
+    for size in [(80, 24), TERMINAL] {
+        let mut app = process();
+        draw_on(&mut app, true, size);
+        app.handle_key(KeyEvent::from(KeyCode::Char('U')));
+        app.clear_status();
+        let (w, h) = size;
+        insta::assert_snapshot!(format!("only_in_ram_{w}x{h}"), snapshot_rows_on(&mut app, 0..usize::MAX, size));
+    }
 }
 
 /// At 16 bytes a cell, malloc's granule, contours outline each block. The

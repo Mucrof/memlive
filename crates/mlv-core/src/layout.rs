@@ -22,6 +22,13 @@
 //! virtual: it stores one segment per run of rows (or per fold) rather than
 //! one entry per line, because a single large mapping can span millions
 //! of rows at fine granularity.
+//!
+//! The lines can also show the memory in RAM alone, without the stretches that
+//! hold nothing (see [`crate::packed`]). There a cell's address does not follow from
+//! its line and its column, so whoever draws or moves asks for it
+//! ([`Layout::cell`], [`Layout::column_of`]).
+
+use crate::packed::Packed;
 
 /// Smallest and largest granularity the grid offers: a byte a cell, and
 /// 64 GiB. Below a page a cell shows the blocks of the allocator in it, and
@@ -225,6 +232,15 @@ pub enum Line {
     Row { base: u64, sub: u64 },
     /// The whole rows `[start, end)`, which hold only `what`.
     Fold { start: u64, end: u64, what: Fold },
+    /// A line of the memory in RAM ([`Layout::packed`]), whose cells begin at `start`.
+    Packed { start: u64 },
+}
+
+impl Line {
+    /// Whether it has cells: it is no fold.
+    pub fn has_cells(&self) -> bool {
+        !matches!(self, Line::Fold { .. })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -236,6 +252,8 @@ enum Segment {
 #[derive(Clone, Debug)]
 pub struct Layout {
     geom: Geometry,
+    /// The lines, if they show only the memory in RAM. There are no segments then.
+    packed: Option<Packed>,
     segments: Vec<Segment>,
     /// Index of the first line of each segment.
     line_starts: Vec<u64>,
@@ -245,6 +263,29 @@ pub struct Layout {
 }
 
 impl Layout {
+    fn without_lines(geom: Geometry) -> Layout {
+        Layout {
+            geom,
+            packed: None,
+            segments: Vec::new(),
+            line_starts: Vec::new(),
+            addr_starts: Vec::new(),
+            total_lines: 0,
+        }
+    }
+
+    /// The layout whose lines are those of `packed`.
+    pub fn of_packed(packed: Packed) -> Layout {
+        let geom =
+            Geometry { bytes_per_cell: packed.bytes_per_cell(), columns: packed.columns(), curve: Curve::Linear };
+        Layout { total_lines: packed.total_lines(), packed: Some(packed), ..Layout::without_lines(geom) }
+    }
+
+    /// The memory in RAM that the lines show, if they show nothing else.
+    pub fn packed(&self) -> Option<&Packed> {
+        self.packed.as_ref()
+    }
+
     /// Builds the layout for the mapped ranges `spans`, given in ascending,
     /// non-overlapping order, with long stretches that hold nothing of the
     /// program's folded, unmapped ones included.
@@ -257,8 +298,7 @@ impl Layout {
     /// on screen are distances in memory.
     pub fn build_at_scale(spans: impl IntoIterator<Item = Span>, geom: Geometry, fold: bool) -> Layout {
         let rb = geom.row_bytes();
-        let mut layout =
-            Layout { geom, segments: Vec::new(), line_starts: Vec::new(), addr_starts: Vec::new(), total_lines: 0 };
+        let mut layout = Layout::without_lines(geom);
         let mut spans = spans.into_iter().filter(|s| s.start < s.end);
         let Some(first) = spans.next() else { return layout };
         // The first row not in the layout yet, and where the spans so far end.
@@ -342,6 +382,9 @@ impl Layout {
     }
 
     pub fn line(&self, index: u64) -> Option<Line> {
+        if let Some(packed) = &self.packed {
+            return packed.pieces(index).next().map(|first| Line::Packed { start: first.start });
+        }
         let seg_idx = self.segment_of_line(index)?;
         Some(match self.segments[seg_idx] {
             Segment::Rows { first_row, .. } => {
@@ -356,6 +399,9 @@ impl Layout {
     /// Line showing the cell that contains `addr`, or `None` if `addr` lies
     /// in a fold or outside every segment.
     pub fn line_of_addr(&self, addr: u64) -> Option<u64> {
+        if let Some(packed) = &self.packed {
+            return packed.position(addr).map(|(line, _)| line);
+        }
         let idx = self.addr_starts.partition_point(|&a| a <= addr).checked_sub(1)?;
         match self.segments[idx] {
             Segment::Rows { first_row, count } => {
@@ -368,13 +414,59 @@ impl Layout {
         }
     }
 
+    /// The column of the cell that contains `addr`, or `None` as in
+    /// [`line_of_addr`](Self::line_of_addr).
+    pub fn column_of(&self, addr: u64) -> Option<u64> {
+        match &self.packed {
+            Some(packed) => packed.position(addr).map(|(_, column)| column),
+            None => self.line_of_addr(addr).map(|_| self.geom.position(addr).0),
+        }
+    }
+
+    /// The address of the cell at `column` of line `line`. `None` for a fold, and
+    /// where a line of the memory in RAM has no cell.
+    pub fn cell(&self, line: u64, column: u64) -> Option<u64> {
+        if let Some(packed) = &self.packed {
+            return packed.cell(line, column);
+        }
+        match self.line(line)? {
+            Line::Row { base, sub } if column < self.geom.columns => Some(self.geom.cell_at(base, column, sub)),
+            _ => None,
+        }
+    }
+
+    /// Whether line `line` goes on with what the line before it shows: rows of cells
+    /// both, and among the memory in RAM, of one group.
+    pub fn goes_on(&self, line: u64) -> bool {
+        if let Some(packed) = &self.packed {
+            return line < self.total_lines && !packed.begins_group(line);
+        }
+        let has_cells = |line: u64| self.line(line).is_some_and(|line| line.has_cells());
+        has_cells(line) && line.checked_sub(1).is_some_and(has_cells)
+    }
+
+    /// The addresses that the cells of line `line` lie between, `[start, end)`, for a
+    /// row those of the whole row. `None` for a fold.
+    pub fn range(&self, line: u64) -> Option<(u64, u64)> {
+        if let Some(packed) = &self.packed {
+            let mut pieces = packed.pieces(line);
+            let first = pieces.next()?;
+            let last = pieces.last().unwrap_or(first);
+            return Some((first.start, last.start.saturating_add(last.cells * self.geom.bytes_per_cell)));
+        }
+        match self.line(line)? {
+            Line::Row { base, .. } => Some((base, base.saturating_add(self.geom.row_bytes()))),
+            _ => None,
+        }
+    }
+
     /// The address `line` starts at: the first cell of a row line (in a
     /// Hilbert layout, the cell in its first column), or the start of a
     /// fold. `None` past the last line.
     pub fn line_start(&self, line: u64) -> Option<u64> {
         Some(match self.line(line)? {
             Line::Row { base, sub } => self.geom.cell_at(base, 0, sub),
-            Line::Fold { start, .. } => start,
+            Line::Fold { start, .. } | Line::Packed { start } => start,
         })
     }
 
@@ -382,6 +474,9 @@ impl Layout {
     /// in. `None` before the first line or past the last. The inverse of
     /// [`line_start`](Self::line_start).
     pub fn line_showing(&self, addr: u64) -> Option<u64> {
+        if self.packed.is_some() {
+            return self.line_of_addr(addr);
+        }
         let idx = self.addr_starts.partition_point(|&a| a <= addr).checked_sub(1)?;
         match self.segments[idx] {
             Segment::Rows { .. } => self.line_of_addr(addr),
@@ -390,9 +485,13 @@ impl Layout {
     }
 
     /// Like [`line_showing`](Self::line_showing), but an address before the
-    /// first line or past the last gives the nearest of the two. Returns
-    /// `None` only for an empty layout.
+    /// first line or past the last gives the nearest of the two. Among the memory
+    /// in RAM, it is the line of the cell nearest in memory. Returns `None` only for
+    /// an empty layout.
     pub fn nearest_line(&self, addr: u64) -> Option<u64> {
+        if let Some(packed) = &self.packed {
+            return packed.nearest(addr).map(|(line, _)| line);
+        }
         let last = self.total_lines.checked_sub(1)?;
         self.line_showing(addr).or(Some(if addr < self.addr_starts[0] { 0 } else { last }))
     }
@@ -400,6 +499,9 @@ impl Layout {
     /// The row line nearest to `line` from it on, in the direction `dir`
     /// (-1 or 1), `line` itself included: the first that is no fold.
     pub fn row_line_from(&self, line: u64, dir: i64) -> Option<u64> {
+        if self.packed.is_some() {
+            return (line < self.total_lines).then_some(line);
+        }
         let mut seg = self.segment_of_line(line)?;
         if let Segment::Rows { .. } = self.segments[seg] {
             return Some(line);
@@ -622,6 +724,7 @@ mod tests {
                 let (start, end) = match *line {
                     Line::Row { base, .. } => (base, base + ROW),
                     Line::Fold { start, end, .. } => (start, end),
+                    Line::Packed { .. } => unreachable!("rows of the address space"),
                 };
                 for addr in [start, end - 1] {
                     assert_eq!(l.line_showing(addr), Some(i as u64), "{addr:#x} in {spans:x?}");

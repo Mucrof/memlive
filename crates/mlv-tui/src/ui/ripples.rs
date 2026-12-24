@@ -81,11 +81,16 @@ fn step(ripple: &Ripple, spread: &Spread) -> String {
     format!("{} of {}: {what}", spread.step(), spread.last())
 }
 
-/// The blocks reached that the map does not show, and how to see them.
+/// The blocks reached that the map does not show, and how to see them. The view of
+/// what is in RAM has no cell for some, and nothing else brings those on the screen.
 fn outside(app: &App, spread: &Spread) -> Option<String> {
-    let (start, end) = app.shown.get()?;
-    let outside = spread.outside(start, end);
-    (outside.blocks > 0).then(|| format!("{} (Z: fit)", counted(outside.blocks, "block")))
+    let outside = spread.outside(app.on_screen());
+    let blocks = (outside.blocks > 0).then(|| counted(outside.blocks, "block"))?;
+    let no_cell = spread.range().is_some_and(|(start, end)| app.shows_all_in_ram(start, end));
+    Some(match no_cell {
+        true => format!("{blocks} {} (U: map)", app.left_out()),
+        false => format!("{blocks} (Z: fit)"),
+    })
 }
 
 /// How much of the blocks reached was not read, so that where it points is not known.

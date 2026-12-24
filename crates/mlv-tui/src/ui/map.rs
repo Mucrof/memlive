@@ -4,7 +4,7 @@
 //! draws the squares.
 
 use mlv_core::cells::{CellSummary, summarize_row};
-use mlv_core::layout::{Curve, Fold, Geometry, Line as GridLine, cells_per_row_for};
+use mlv_core::layout::{Curve, Fold, Geometry, Layout, Line as GridLine, cells_per_row_for};
 use mlv_core::pages::PAGE_SIZE;
 use mlv_core::units::{format_size, format_size_short};
 use ratatui::Frame;
@@ -18,7 +18,7 @@ use crate::flashes::{Change, Recent};
 use crate::paint::{FillOf, Painter, Seen};
 use crate::palette::{mix, to_color};
 use crate::squares::{Edges, Face, Frame as SquareFrame, Square, SquareSize};
-use crate::ui::{CURSOR_RGB, FAINT, KERNEL_HALF, addr_text, address_digits, cursor_style, dim, faint, put};
+use crate::ui::{CURSOR_RGB, FAINT, KERNEL_HALF, addr_text, address_digits, cursor_style, dim, faint, packed, put};
 
 /// The watched cell's yellow, from which it flashes white when it changes.
 const WATCH_YELLOW: (u8, u8, u8) = (230, 200, 40);
@@ -68,12 +68,95 @@ fn draw_bracket(buf: &mut Buffer, (x, y): (u16, u16), size: SquareSize, signs: [
     }
 }
 
-/// Summarizing a row once serves all of its screen lines (a Hilbert band
-/// spans several).
-#[derive(Default)]
-struct RowCache {
-    base: Option<u64>,
+/// Reads the lines of the layout: their cells, and when those changed last.
+struct Lines<'a> {
+    app: &'a App,
+    layout: &'a Layout,
+    /// The row read last. Reading it once serves all of its screen lines (a Hilbert
+    /// band spans several).
+    row: Option<u64>,
     cells: Vec<CellSummary>,
+    /// The same of the flashes.
+    flashing: Option<u64>,
+    changes: Vec<Option<Recent>>,
+}
+
+/// A cell of a line: its address, and what is in it. The memory in RAM alone leaves
+/// places empty.
+type Slot = Option<(u64, CellSummary)>;
+
+/// What line `line` of the memory in RAM shows, in pieces that are one in memory: for
+/// each, its first column, its first address, and a geometry in which it is a row.
+fn pieces(layout: &Layout, line: u64) -> impl Iterator<Item = (usize, u64, Geometry)> + '_ {
+    let geom = layout.geometry();
+    let pieces = layout.packed().into_iter().flat_map(move |packed| packed.pieces(line));
+    pieces.map(move |piece| (piece.column as usize, piece.start, Geometry { columns: piece.cells, ..geom }))
+}
+
+impl<'a> Lines<'a> {
+    fn new(app: &'a App, layout: &'a Layout) -> Lines<'a> {
+        Lines { app, layout, row: None, cells: Vec::new(), flashing: None, changes: Vec::new() }
+    }
+
+    /// The cells of line `line`, by column. None for a fold.
+    fn cells(&mut self, painter: &Painter, line: u64) -> Option<Vec<Slot>> {
+        let geom = self.layout.geometry();
+        let read = |base: u64, geom: Geometry, out: &mut Vec<CellSummary>| {
+            summarize_row(self.app.view(), base, geom, |v| painter.class_of(v), |v| painter.is_allocator(v), out)
+        };
+        match self.layout.line(line)? {
+            GridLine::Fold { .. } => None,
+            GridLine::Row { base, sub } => {
+                if self.row != Some(base) {
+                    read(base, geom, &mut self.cells);
+                    self.row = Some(base);
+                }
+                let cell = |col| {
+                    let index = geom.index_at(col, sub);
+                    Some((base + index * geom.bytes_per_cell, self.cells.get(index as usize).copied()?))
+                };
+                Some((0..geom.columns).map(cell).collect())
+            }
+            GridLine::Packed { .. } => {
+                let mut cells = vec![None; geom.columns as usize];
+                for (column, start, piece) in pieces(self.layout, line) {
+                    read(start, piece, &mut self.cells);
+                    for (i, cell) in self.cells.iter().enumerate() {
+                        cells[column + i] = Some((start + i as u64 * geom.bytes_per_cell, *cell));
+                    }
+                }
+                Some(cells)
+            }
+        }
+    }
+
+    /// The latest change of each cell of line `line`, by column, while flashes are on.
+    fn changes(&mut self, line: u64) -> Vec<Option<Recent>> {
+        if !self.app.flashes_shown() {
+            return Vec::new();
+        }
+        let geom = self.layout.geometry();
+        let now = self.app.playhead();
+        match self.layout.line(line) {
+            Some(GridLine::Row { base, sub }) => {
+                if self.flashing != Some(base) {
+                    self.app.flashes.row(base, geom, now, &mut self.changes);
+                    self.flashing = Some(base);
+                }
+                let change = |col| self.changes.get(geom.index_at(col, sub) as usize).copied().flatten();
+                (0..geom.columns).map(change).collect()
+            }
+            Some(GridLine::Packed { .. }) => {
+                let mut changes = vec![None; geom.columns as usize];
+                for (column, start, piece) in pieces(self.layout, line) {
+                    self.app.flashes.row(start, piece, now, &mut self.changes);
+                    changes[column..][..self.changes.len()].copy_from_slice(&self.changes);
+                }
+                changes
+            }
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// The two sides of the cell where the ripples started (`O`), on its own color.
@@ -103,45 +186,6 @@ pub fn ghost_rgb(rgb: (u8, u8, u8), strength: f64) -> (u8, u8, u8) {
     mix(rgb, WHITE, 0.2 + 0.5 * strength)
 }
 
-/// The latest change of each cell of one screen line, while flashes are on.
-fn line_flashes(app: &App, cache: &mut FlashCache, geom: Geometry, base: u64, sub: u64) -> Vec<Option<Recent>> {
-    if !app.flashes_shown() {
-        return Vec::new();
-    }
-    if cache.base != Some(base) {
-        app.flashes.row(base, geom, app.playhead(), &mut cache.cells);
-        cache.base = Some(base);
-    }
-    (0..geom.columns).map(|col| cache.cells.get(geom.index_at(col, sub) as usize).copied().flatten()).collect()
-}
-
-#[derive(Default)]
-struct FlashCache {
-    base: Option<u64>,
-    cells: Vec<Option<Recent>>,
-}
-
-/// The cells of one screen line, as `(address, summary)` per column.
-fn line_cells(
-    painter: &Painter,
-    app: &App,
-    cache: &mut RowCache,
-    geom: Geometry,
-    base: u64,
-    sub: u64,
-) -> Vec<(u64, CellSummary)> {
-    if cache.base != Some(base) {
-        summarize_row(app.view(), base, geom, |v| painter.class_of(v), |v| painter.is_allocator(v), &mut cache.cells);
-        cache.base = Some(base);
-    }
-    (0..geom.columns)
-        .map(|col| {
-            let idx = geom.index_at(col, sub);
-            (base + idx * geom.bytes_per_cell, cache.cells.get(idx as usize).copied().unwrap_or_default())
-        })
-        .collect()
-}
-
 /// What a contour separates: mappings and, in cells of 16 bytes or less,
 /// the blocks in them ([`CellSummary::block`]). There a contour outlines
 /// each block, so that two blocks of one site stay apart where no chunk
@@ -152,8 +196,8 @@ fn edge(c: &CellSummary) -> Edge {
     (c.owner, c.block)
 }
 
-fn owners(cells: &[(u64, CellSummary)]) -> Vec<Edge> {
-    cells.iter().map(|(_, c)| edge(c)).collect()
+fn owners(cells: &[Slot]) -> Vec<Edge> {
+    cells.iter().map(|slot| slot.as_ref().map_or((None, None), |(_, cell)| edge(cell))).collect()
 }
 
 /// Where the cells of `line` meet another mapping, `above` being the line before
@@ -222,12 +266,16 @@ pub(super) fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
     let (gutter, columns) = gutter_and_columns(app, inner.width);
     let term_rows = inner.height.saturating_sub(1); // the first line is the ruler
     app.grid.room = Some((columns, term_rows));
+    let in_ram = packed::gutter_and_columns(app, inner.width);
+    app.grid.widths = [columns, in_ram.1];
+    let (gutter, columns) = if app.grid.packed { in_ram } else { (gutter, columns) };
     let size = app.grid.squares();
     let (dense, cell_w) = (size.is_dense(), size.columns());
     let layout = app.prepare_grid((columns / cell_w).into(), term_rows.into());
     let geom = layout.geometry();
     let rows = screen_rows(&layout, app.grid.top_line, term_rows.into(), size);
     app.grid_hits = Some(crate::app::GridHits {
+        layout: layout.clone(),
         x: inner.x + gutter,
         y: inner.y + 1,
         right: inner.right(),
@@ -238,14 +286,17 @@ pub(super) fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
     let app: &App = app;
     let hilbert = matches!(geom.curve, Curve::Hilbert { .. });
 
-    let title = format!(
-        " map · {} per cell · {} per row{}{}{} ",
-        format_size(geom.bytes_per_cell),
-        format_size(geom.row_bytes()),
-        if hilbert { " · Hilbert 8×8 tiles" } else { "" },
-        if dense { " · dense" } else { "" },
-        if app.grid.true_scale { " · true scale (u)" } else { "" },
-    );
+    let title = match app.grid.packed {
+        true => packed::title(app, inner.width.into()),
+        false => format!(
+            " map · {} per cell · {} per row{}{}{} ",
+            format_size(geom.bytes_per_cell),
+            format_size(geom.row_bytes()),
+            if hilbert { " · Hilbert 8×8 tiles" } else { "" },
+            if dense { " · dense" } else { "" },
+            if app.grid.true_scale { " · true scale (u)" } else { "" },
+        ),
+    };
     f.render_widget(Block::bordered().title(title).border_style(faint()), area);
     let buf = f.buffer_mut();
     let mut painter = Painter::new(app);
@@ -256,7 +307,9 @@ pub(super) fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
     }
 
     if layout.is_empty() {
-        let msg = if app.view().exited().is_some() {
+        let msg = if app.grid.packed && app.view().first_vma().is_some() {
+            packed::why_empty(app)
+        } else if app.view().exited().is_some() {
             "the process exited before memlive could read its memory"
         } else {
             "reading the memory of the process…"
@@ -274,7 +327,12 @@ pub(super) fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
         Curve::Linear => 16 / u64::from(cell_w),
         Curve::Hilbert { side } => side * if dense { 2 } else { 1 },
     };
-    for col in (0..geom.columns).step_by(step as usize) {
+    // Without the gaps, a column stands for no offset.
+    let ruled = if app.grid.packed { 0 } else { geom.columns };
+    if app.grid.packed {
+        packed::draw_left_out(buf, inner, app, &layout);
+    }
+    for col in (0..ruled).step_by(step as usize) {
         let x = inner.x + gutter + (col as u16) * cell_w;
         if x < inner.right() {
             let offset = geom.index_at(col, 0) * geom.bytes_per_cell;
@@ -298,21 +356,17 @@ pub(super) fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
     let borders = app.grid.borders;
     let truecolor = app.truecolor;
     let top = app.grid.top_line;
-    let mut cache = RowCache::default();
+    let mut lines = Lines::new(app, &layout);
     // Owners of the line just above the first one drawn, so that contours
     // do not depend on where the screen happens to start.
-    let mut above: Vec<Edge> = match top.checked_sub(1).and_then(|l| layout.line(l)) {
-        Some(GridLine::Row { base, sub }) => owners(&line_cells(&painter, app, &mut cache, geom, base, sub)),
-        _ => vec![(None, None); geom.columns as usize],
-    };
+    let before = top.checked_sub(1).and_then(|line| lines.cells(&painter, line));
+    let mut above: Vec<Edge> = before.map_or_else(Vec::new, |cells| owners(&cells));
 
     let selection = app.selected_range();
-    let hilbert = app.grid.hilbert;
     let now = app.playhead();
     // Flashes fade with time only while the moment shown follows the present.
     let fades = app.following() && app.time_moves();
     let mut fading = false;
-    let mut flash_cache = FlashCache::default();
     // The watched cell flashes for a second when it changes live.
     let watch_flash = match &app.watch {
         Some(w) if app.following() => w.changed_ns.map_or(0.0, |ts| Recent { ts, change: Change::Made }.strength(now)),
@@ -321,32 +375,42 @@ pub(super) fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
     let outline = to_color(OUTLINE_GRAY, truecolor);
     for srow in rows {
         let sy = inner.y + 1 + srow.y as u16;
-        let (base, sub) = match layout.line(srow.first) {
-            Some(GridLine::Row { base, sub }) => (base, sub),
+        match layout.line(srow.first) {
+            Some(GridLine::Row { base, sub: 0 }) => {
+                let cursor_row = cursor.is_some_and(|c| geom.row_base(c) == base);
+                let addr_style = if cursor_row { Style::new().fg(Color::White).bold() } else { dim() };
+                buf.set_string(inner.x, sy + size.middle(), addr_text(base, gutter as usize - 1), addr_style);
+            }
+            Some(GridLine::Row { .. }) => {}
             Some(GridLine::Fold { start, end, what }) => {
                 let on_it = cursor.is_some_and(|c| start <= c && c < end);
                 let style = on_it.then(|| cursor_style(truecolor));
                 draw_fold(buf, inner, sy, &fold_labels(app, start, end, what), style);
-                above = vec![(None, None); geom.columns as usize];
                 continue;
             }
+            Some(GridLine::Packed { start }) => {
+                let beside = Rect { y: sy + size.middle(), height: 1, ..inner };
+                let line = cursor.and_then(|c| layout.line_of_addr(c));
+                let here = line.is_some_and(|line| srow.first == line || srow.second == Some(line));
+                packed::draw_names(buf, beside, &layout, (srow.first, start), srow.y == 0, here);
+            }
             None => break,
-        };
-        if sub == 0 {
-            let cursor_row = cursor.is_some_and(|c| geom.row_base(c) == base);
-            let addr_style = if cursor_row { Style::new().fg(Color::White).bold() } else { dim() };
-            buf.set_string(inner.x, sy + size.middle(), addr_text(base, gutter as usize - 1), addr_style);
         }
-        let first = line_cells(&painter, app, &mut cache, geom, base, sub);
-        let first_flashes = line_flashes(app, &mut flash_cache, geom, base, sub);
+        // Below a fold, and where a group begins, the cells meet no other.
+        if !layout.goes_on(srow.first) {
+            above = vec![(None, None); geom.columns as usize];
+        }
+        let first = lines.cells(&painter, srow.first).unwrap_or_default();
+        let first_flashes = lines.changes(srow.first);
         if !dense {
             let owners = owners(&first);
             let edges = if borders { edges_of(&above, &owners, size) } else { Vec::new() };
-            for (col, (addr, cell)) in first.iter().enumerate() {
+            for (col, slot) in first.iter().enumerate() {
                 let x = inner.x + gutter + col as u16 * cell_w;
                 if x + cell_w > inner.right() {
                     break;
                 }
+                let Some((addr, cell)) = slot else { continue };
                 let look = painter.look(*addr, cell);
                 let hit = look.is_some()
                     && found.is_some_and(|found| found.is_in(*addr, addr.saturating_add(geom.bytes_per_cell)));
@@ -413,19 +477,13 @@ pub(super) fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
             }
             above = owners;
         } else {
-            let second = srow.second.and_then(|l| match layout.line(l) {
-                Some(GridLine::Row { base, sub }) => Some((
-                    line_cells(&painter, app, &mut cache, geom, base, sub),
-                    line_flashes(app, &mut flash_cache, geom, base, sub),
-                )),
-                _ => None,
-            });
+            let second = srow.second.and_then(|line| Some((lines.cells(&painter, line)?, lines.changes(line))));
             // In dense mode a cell is only a color, its shade residency as
             // everywhere. A character has no room for a contour, and
             // drawing boundary cells lighter or darker would read as more
             // or less in RAM: mapping boundaries are not drawn.
-            let mut dense_color = |cells: &[(u64, CellSummary)], flashes: &[Option<Recent>], col: usize| {
-                let (addr, cell) = &cells[col];
+            let mut dense_color = |cells: &[Slot], flashes: &[Option<Recent>], col: usize| {
+                let (addr, cell) = cells[col].as_ref()?;
                 let look = painter.look(*addr, cell);
                 if cursor == Some(*addr) {
                     return Some(to_color(CURSOR_RGB, truecolor));
@@ -465,17 +523,17 @@ pub(super) fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
         // cells keep their look, whose colors, shades and bars all mean
         // something already. Cells of a Hilbert tile are not in address
         // order along a row: there the inspector alone tells.
-        if let Some((sel_start, sel_end)) = selection.filter(|_| !hilbert)
-            && let (Some((row_first, _)), Some((row_last, _))) = (first.first(), first.last())
-            && *row_first < sel_end
-            && row_last.saturating_add(geom.bytes_per_cell) > sel_start
-        {
+        let covers = |&(start, end): &(u64, u64)| {
+            first.iter().flatten().any(|(addr, _)| *addr < end && addr.saturating_add(geom.bytes_per_cell) > start)
+        };
+        if let Some((sel_start, sel_end)) = selection.filter(|_| !hilbert).filter(covers) {
             let mark = Style::new().fg(to_color(CURSOR_RGB, truecolor)).bold();
             for row in 0..size.rows() {
                 put(buf, inner.x + gutter - 1, sy + row, "┃", mark);
             }
-            for (col, (addr, _)) in first.iter().enumerate() {
+            for (col, slot) in first.iter().enumerate() {
                 let x = inner.x + gutter + col as u16 * cell_w;
+                let Some((addr, _)) = slot else { continue };
                 if x + cell_w > inner.right() || dense || cursor == Some(*addr) {
                     continue;
                 }

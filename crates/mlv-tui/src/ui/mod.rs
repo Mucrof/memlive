@@ -71,6 +71,7 @@ mod map;
 mod mappings;
 mod minimap;
 pub(crate) mod names;
+mod packed;
 pub(crate) mod ramview;
 mod ripples;
 mod session;

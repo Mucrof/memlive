@@ -688,10 +688,13 @@ fn help_says_the_same_at_every_width() {
 fn no_size_of_the_terminal_panics() {
     let press = |app: &mut App, keys: &str| keys.chars().for_each(|c| app.handle_key(KeyEvent::from(KeyCode::Char(c))));
     let map = || with_blocks().with_memory(Box::new(Text));
-    let views: [(&str, &dyn Fn() -> App); 20] = [
+    let views: [(&str, &dyn Fn() -> App); 23] = [
         ("map", &map),
         ("dense Hilbert map with the minimap", &|| with(map(), |app| press(app, "D#M"))),
         ("map at true scale", &|| with(map(), |app| press(app, "u0"))),
+        ("only what is in RAM", &|| with(map(), |app| press(app, "U"))),
+        ("the same in large cells", &|| with(map(), |app| press(app, "U**+"))),
+        ("the same in dense mode", &|| with(map(), |app| press(app, "UDj"))),
         ("selection", &|| with(map(), |app| press(app, "vlljj"))),
         ("colors by site, against a baseline", &|| with(map(), |app| press(app, "d"))),
         ("hex view", &|| with(map(), |app| press(app, "x"))),
