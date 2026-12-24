@@ -67,13 +67,24 @@ pub(super) fn cut_marked(mut line: Line<'static>, width: usize) -> Line<'static>
     let mut left = Some(width.saturating_sub(1));
     line.spans.retain_mut(|span| {
         let Some(room) = left else { return false };
-        left = room.checked_sub(span.content.chars().count());
+        left = room.checked_sub(span.width());
         if left.is_none() {
-            span.content = span.content.chars().take(room).chain(['…']).collect::<String>().into();
+            span.content = format!("{}…", first_columns(&span.content, room)).into();
         }
         true
     });
     line
+}
+
+/// As much of the beginning of `text` as fits in `width` columns. Some characters take
+/// two, as those of Chinese do.
+fn first_columns(text: &str, width: usize) -> &str {
+    let mut taken = 0;
+    let end = text.char_indices().find(|&(at, c)| {
+        taken += Span::raw(&text[at..at + c.len_utf8()]).width();
+        taken > width
+    });
+    end.map_or(text, |(at, _)| &text[..at])
 }
 
 /// [`first_parts`] of a line of spans.
@@ -287,6 +298,8 @@ mod tests {
         assert_eq!(text(12), "free a.c:57…");
         assert_eq!(text(9), "free a.c…");
         assert_eq!(text(1), "…");
+        let text = |width| cut_marked(Line::raw("名前: Ana"), width).to_string();
+        assert_eq!([9, 8, 5, 4, 3, 2].map(text), ["名前: Ana", "名前: A…", "名前…", "名…", "名…", "…"]);
     }
 
     #[test]

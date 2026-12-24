@@ -11,13 +11,16 @@
 //!
 //! `rebuilds.c` frees a part of its data and builds more when it is told to. With
 //! `--alloc off` nobody sees that: what an earlier heap walk found is old by then.
+//!
+//! `loses.c` loses a few blocks, most of them with text.
 #![cfg(feature = "collect")]
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use mlv_format::{ChunkKind, Reader, codec};
 use mlv_testkit::terminal::Terminal;
 use mlv_testkit::{Need, is_root, programs, skip};
 
@@ -174,6 +177,66 @@ fn finds_what_was_lost(name: &str, args: &[&str], walked: bool) {
     let rows = text.lines().map(|row| row.trim_start_matches(['│', ' ']));
     let listed = rows.filter_map(|row| hex(row.split_once(' ')?.0)).filter(|&at| at > u64::from(u32::MAX));
     assert_eq!((lost.len(), listed.collect::<BTreeSet<_>>()), (3, lost), "{text}");
+}
+
+/// Has memlive, run with `args`, list the blocks that `loses.c` lost, with the text in
+/// each. Returns what memlive said once its interface was closed.
+fn shows_the_text_in_lost_blocks(args: &[&str]) -> String {
+    let mut memlive = started(args);
+    memlive.until_text("in 4 blocks");
+    std::thread::sleep(Duration::from_secs(1));
+    memlive.write(b"R");
+    memlive.until_text("what keeps the memory");
+    // The program keeps no block, so there is one row.
+    memlive.write(b"\r");
+    memlive.until_text("nothing points to 4 of 4 blocks");
+    let screen = memlive.screen.text();
+    let text = |function: &str| {
+        let row =
+            screen.lines().find(|row| row.contains(function)).unwrap_or_else(|| panic!("{function} in\n{screen}"));
+        // After the address, the size, the function and the age.
+        row.trim_matches(['│', ' ']).split_whitespace().skip(4).collect::<Vec<_>>().join(" ")
+    };
+    let texts = ["read_request", "add_customer", "log_payment", "make_table"].map(text);
+    let expected = ["\"GET /orders/206 HTTP/1.1\"", "+0x8 \"Ana Kovač\"", "\"payment failed\"", ""];
+    assert_eq!(texts, expected, "{screen}");
+    memlive.write(b"q");
+    memlive.ends();
+    let written = String::from_utf8_lossy(&memlive.written).into_owned();
+    assert!(!written.contains("a title of its own"), "the terminal got an escape sequence of the program's");
+    written.rsplit_once("\x1b[?1049l").expect("the interface closes").1.to_string()
+}
+
+/// Whether any event or snapshot of the recording at `path` has `text`.
+fn is_recorded(path: &Path, text: &str) -> bool {
+    let mut reader = Reader::open(path).unwrap_or_else(|e| panic!("{e:#}"));
+    let holds = |bytes: Vec<u8>| bytes.windows(text.len()).any(|part| part == text.as_bytes());
+    reader.chunks().iter().any(|chunk| match chunk.kind {
+        ChunkKind::Events => holds(codec::encode_events(&reader.read_events(chunk).unwrap(), chunk.t_first).unwrap()),
+        ChunkKind::Keyframe => holds(codec::encode_model(&reader.read_keyframe(chunk).unwrap()).unwrap()),
+        ChunkKind::Contents => panic!("nobody asked for contents"),
+        _ => false,
+    })
+}
+
+/// The texts are for the screen: neither the recording has them, nor what memlive says at
+/// the end.
+#[test]
+fn a_lost_block_shows_its_text_and_no_recording_has_it() {
+    let Some(program) = can_trace().then(programs::loses).flatten() else { return };
+    let path = std::env::temp_dir().join(format!("memlive-loses-{}.mlvr", std::process::id()));
+    let said = shows_the_text_in_lost_blocks(&["run", "--record", path.to_str().unwrap(), "--", program]);
+    let texts = ["GET /orders", "Kova", "payment failed"].map(|text| said.contains(text) || is_recorded(&path, text));
+    let has_functions = is_recorded(&path, "read_request");
+    let _ = std::fs::remove_file(&path);
+    assert!(has_functions, "the recording was read");
+    assert_eq!(texts, [false; 3], "{said}");
+}
+
+#[test]
+fn a_lost_block_shows_its_text_through_serve() {
+    let Some(program) = can_trace().then(programs::loses).flatten() else { return };
+    shows_the_text_in_lost_blocks(&["view", "--", MEMLIVE, "serve", "--stdio", "--", program]);
 }
 
 #[test]

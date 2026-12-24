@@ -647,8 +647,9 @@ that has only one.
 `S` saves the screen exactly as you see it, and asks for a file name. A `.svg`
 file is a picture. A `.html` file is a page with the picture and its text, which
 you can copy. Any browser can open both. memlive never overwrites a file. If the
-hex view is open, the picture shows its bytes, and the question warns you about
-that. It does not show contents that were saved with `X`.
+hex view is open, the picture shows its bytes. If the screen lists leaked blocks
+with the text in them, the picture shows that text. In both cases, the question
+warns you about it. The picture does not show contents that were saved with `X`.
 
 ### Going back (Esc)
 
@@ -1169,6 +1170,14 @@ keeps alive only it  blocks   held by
   Those that the program lost come first, with the memory that leaked with each. After them
   come the blocks that leaked with another block, because only leaked blocks point to them.
   Esc goes back.
+- **The text in a leaked block** often tells you what the block was for. If it starts with text,
+  the list shows the first line, for example `"GET /orders/206 HTTP/1.1"`. If there is other
+  data before the text, the list also says where the text begins: `+0x8 "customer-12"` is 8
+  bytes into the block. You see what was there when you pressed `R`. If the program never
+  wrote to the block, the text can be left over from an earlier block in the same place.
+  memlive leaves out short texts that could also be numbers, and only looks at the first
+  10,000 blocks of the list. The texts are on your screen, and in a picture that you save
+  with `S`. They are not in a recording or a report.
 - **`s`** shows only the blocks of the selected row on the map. Press `s` again on the map to
   see all blocks.
 - **The inspector** shows what keeps a block alive, and the blocks on the way to it, for every

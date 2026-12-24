@@ -5,7 +5,7 @@
 //! The program is a small shop. Its variable `sessions` has a table of 20 nodes,
 //! each with a session, and `latest` points to one of those. A buffer of a request
 //! is on the main thread's stack, and a worker has one in a register. Three blocks
-//! leaked.
+//! leaked, two of them with text.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,7 +21,8 @@ use mlv_core::vma::classify;
 use mlv_core::walk::{Chunk, ChunkState, HeapWalk};
 use mlv_core::{Body, Event, Message, Perms, Source, Vma};
 use mlv_tui::app::Tab;
-use mlv_tui::{App, TargetSummary, ui};
+use mlv_tui::share::screen::{Screen, off_screen};
+use mlv_tui::{App, Processes, TargetSummary, ui};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
@@ -82,6 +83,8 @@ fn memory() -> MemoryImage {
     };
     let room = image.room();
     words.iter().for_each(|&(place, to)| room[at(place)..][..8].copy_from_slice(&to.to_le_bytes()));
+    let texts = [(lost(0), "GET /orders/206 HTTP/1.1\r\nHost: shop\r\n"), (lost(2) + 8, "customer-12\0")];
+    texts.iter().for_each(|&(place, text)| room[at(place)..][..text.len()].copy_from_slice(text.as_bytes()));
     image
 }
 
@@ -386,7 +389,7 @@ fn enter_goes_to_what_a_row_stands_for() {
 }
 
 /// Nobody knows how old a block is that only a heap walk found. A list with no other
-/// blocks has no column for that.
+/// blocks has no column for that, and none for the text if no block has any.
 #[test]
 fn a_lost_block_has_an_age_if_it_was_seen_allocated() {
     let listed = |freed: u64| {
@@ -404,8 +407,8 @@ fn a_lost_block_has_an_age_if_it_was_seen_allocated() {
         (rows, app)
     };
     let walked = "55555558a900 712B (allocated before tracing)";
-    let seen = "55555558a600 700B audit 8.0s";
-    assert_eq!(listed(2).0, ["address size site age", walked, seen]);
+    let seen = "55555558a600 700B audit 8.0s +0x8 \"customer-12\"";
+    assert_eq!(listed(2).0, ["address size site age text", walked, seen]);
     let (rows, mut app) = listed(3);
     assert_eq!(rows, ["address size site", walked]);
     // The copy gives it none either, and the inspector says what is known.
@@ -414,6 +417,50 @@ fn a_lost_block_has_an_age_if_it_was_seen_allocated() {
     press(&mut app, "⏎");
     let screen = render(&mut app, 120, 40);
     assert!(screen.contains("712B from the heap walk") && screen.contains(" at +8.0s"), "{screen}");
+}
+
+/// The blocks that leaked are listed with the text in each.
+#[test]
+fn a_lost_block_shows_its_text() {
+    for (width, height, site_width) in [(80, 24, 16), (120, 40, 28)] {
+        let mut app = shop();
+        scanned(&mut app, width, height);
+        press(&mut app, "j⏎");
+        let screen = render(&mut app, width, height);
+        let expected = [
+            ["address", "size", "site", "age", "text"],
+            ["55555558a000", "700B", "audit", "8.0s", "\"GET /orders/206 HTTP/1.1\""],
+            ["55555558a300", "700B", "audit", "8.0s", ""],
+            ["55555558a600", "700B", "audit", "8.0s", "+0x8 \"customer-12\""],
+        ];
+        let expected = expected.map(|[address, size, site, age, text]| {
+            let row = format!("{address:<12} {size:<7} {site:<site_width$} {age:<8} {text}");
+            row.trim_end().to_string()
+        });
+        assert_eq!(table(&screen), expected, "{screen}");
+    }
+}
+
+/// The texts are contents of the program's memory. The question for the name of a picture
+/// says that they are on it.
+#[test]
+fn a_picture_with_the_text_in_lost_blocks_is_no_surprise() {
+    let mut app = shop();
+    scanned(&mut app, 120, 40);
+    let mut procs = Processes::new(vec![(app, std::sync::mpsc::channel().1)]);
+    let mut asked = |keys: &str| {
+        press(&mut procs.list[0].app, keys);
+        let draw = |procs: &mut Processes| Screen { cells: off_screen((120, 40), |f| procs.draw(f)), title: "".into() };
+        draw(&mut procs);
+        procs.handle_key(KeyEvent::from(KeyCode::Char('S')));
+        let screen = draw(&mut procs).text();
+        procs.handle_key(KeyEvent::from(KeyCode::Esc));
+        screen.lines().last().unwrap().to_string()
+    };
+    let of_keepers = asked("");
+    assert!(of_keepers.starts_with("save this screen as"), "{of_keepers}");
+    let of_texts = asked("j⏎");
+    assert!(of_texts.starts_with("save this screen and the memory contents on it as"), "{of_texts}");
 }
 
 /// The inspector tells what keeps a block, and the blocks on the way there. That

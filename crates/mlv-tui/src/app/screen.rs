@@ -9,11 +9,11 @@
 //!
 //! # Memory contents
 //!
-//! The hex view shows bytes of the program's memory, which can hold what
-//! nobody means to send around. The question for the file's name says so
-//! while there is still a choice. Bytes a recording kept with `X` are left
-//! out: the one who looks at a recording may not be the one whose program
-//! it was.
+//! The hex view shows bytes of the program's memory, and the list of the
+//! blocks that leaked the text in them. Both can hold what nobody means to
+//! send around. The question for the file's name says so while there is
+//! still a choice. Bytes a recording kept with `X` are left out: the one who
+//! looks at a recording may not be the one whose program it was.
 
 use std::io::Write as _;
 use std::path::Path;
@@ -25,7 +25,7 @@ use mlv_format::output::{self, Existing};
 use ratatui::buffer::Buffer;
 
 use crate::app::save::{free_name, home_expanded};
-use crate::app::{App, HexSource, Prompt, PromptKind, Tab};
+use crate::app::{App, FindingsView, HexSource, Prompt, PromptKind, Tab};
 use crate::share::screen::Screen;
 
 /// A screen taken with `S`, until its file has a name.
@@ -42,7 +42,7 @@ pub struct TakenScreen {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Contents {
     None,
-    /// The bytes the hex view shows.
+    /// The bytes the hex view shows, or the text in the blocks that leaked.
     Shown,
     /// The hex view showed bytes a recording kept, which were left out.
     LeftOut,
@@ -83,9 +83,11 @@ impl App {
     pub(crate) fn ask_where_to_save_screen(&mut self, cells: Buffer) {
         let covered = self.time_view.is_some() || self.ram_view.is_some();
         let hex = self.hex.is_some() && self.tab == Tab::Map && !covered;
+        let texts = self.tab == Tab::Events && !covered && self.findings.as_ref().is_some_and(FindingsView::has_texts);
         let contents = match self.hex_source() {
             HexSource::Present if hex => Contents::Shown,
             HexSource::Captured { .. } if hex => Contents::LeftOut,
+            _ if texts => Contents::Shown,
             _ => Contents::None,
         };
         let t = &self.target;

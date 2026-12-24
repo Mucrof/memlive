@@ -603,6 +603,12 @@ fn pieces(app: &App) -> Vec<Piece> {
         key("Enter", "Go to the variable or the pointer. On the row of the blocks that leaked, list them."),
         key("s", "Show only the blocks of a row on the map.").on(On::Only(&[Where::Keepers])),
         text(
+            "The text in quotes is what a leaked block starts with. +0x8 in front of it means that the text begins 8 \
+             bytes into the block. If the program never wrote to the block, the text can be left over from an earlier \
+             block.",
+        )
+        .on(On::Only(&[Where::Found])),
+        text(
             "\"keeps alive\" is all that the program can reach from a variable, and \"only it\" is the part that \
              nothing else leads to.",
         ),

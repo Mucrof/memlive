@@ -1,12 +1,14 @@
 //! The blocks that leaked, as a leak scan found them, one to a row: first those that the
-//! program lost, then those that leaked with them.
+//! program lost, then those that leaked with them. The text that a block begins with
+//! often tells what the program had it for.
 
+use mlv_core::leaks::text::BlockText;
 use mlv_core::pointers::Reachability;
 use mlv_core::units::{counted, format_size_short};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 
 use crate::app::{App, FindingsView, NOT_IN_THE_CORE_FILE, not_searched};
 use crate::heapview::{sees_calls, short_name, site_name, untraced};
@@ -21,6 +23,8 @@ struct Leaked<'a> {
     found: &'a Reachability,
     /// Digits of an address.
     digits: usize,
+    /// Whether there is text in any of the blocks.
+    has_texts: bool,
 }
 
 impl Leaked<'_> {
@@ -30,9 +34,9 @@ impl Leaked<'_> {
     }
 
     /// Which of the columns tell something in this list.
-    fn told(&self) -> [bool; 5] {
+    fn told(&self) -> [bool; 6] {
         let is_traced = self.app.core.is_none() && sees_calls(self.app.live());
-        [true, true, self.has_others(), is_traced, self.view.ages]
+        [true, true, self.has_others(), is_traced, self.view.ages, self.has_texts]
     }
 
     fn columns(&self, site: u16) -> Vec<Column> {
@@ -40,9 +44,10 @@ impl Leaked<'_> {
         let columns = [
             Column::new(0, "address", digits, digits),
             Column::new(0, "size", 7, 7),
-            Column::new(3, "leaked", 15, 15),
+            Column::new(3, "leaked with", 13, 13),
             Column::new(1, "site", site, 12).marked(),
             Column::new(2, "age", 8, 8),
+            Column::rest(4, "text", 14).marked(),
         ];
         columns.into_iter().zip(self.told()).filter_map(|(column, told)| told.then_some(column)).collect()
     }
@@ -51,10 +56,8 @@ impl Leaked<'_> {
     fn row(&self, i: usize) -> ListRow {
         let (start, end) = self.found.unreachable[i];
         let also = match self.found.with_them.get(i) {
-            None => Line::styled("with another", dim()),
-            Some(with_it) if with_it.blocks > 0 => {
-                Line::from(format!("+ {} with it", format_size_short(with_it.bytes)))
-            }
+            None => Line::styled("another block", dim()),
+            Some(with_it) if with_it.blocks > 0 => Line::from(format!("{} more", format_size_short(with_it.bytes))),
             Some(_) => Line::default(),
         };
         let (site, age) = self.origin(start);
@@ -64,6 +67,7 @@ impl Leaked<'_> {
             also,
             Line::from(site),
             Line::styled(age, dim()),
+            self.found.texts.get(i).and_then(Option::as_ref).map(quoted).unwrap_or_default(),
         ];
         let cells = cells.into_iter().zip(self.told()).filter_map(|(cell, told)| told.then_some(cell)).collect();
         ListRow { cells, style: Style::new() }
@@ -84,18 +88,24 @@ impl Leaked<'_> {
         (short_name(&site).to_string(), format!("{age:.digits$}s"))
     }
 
-    /// What can be wrong in the list.
+    /// What can be wrong in the list, and what is missing from it.
     fn notes(&self) -> Vec<Line<'static>> {
-        let Reachability { unreachable, left_out, .. } = self.found;
+        let Reachability { unreachable, texts, left_out, .. } = self.found;
         let unknown = if self.app.core.is_some() { NOT_IN_THE_CORE_FILE } else { "in an unknown state" };
+        let mut notes = Vec::new();
         // Where every block is pointed to, more pointers change nothing.
-        let missing = not_searched(*left_out, unknown).filter(|_| !unreachable.is_empty());
-        let note = missing.map(|text| {
+        if !unreachable.is_empty()
+            && let Some(text) = not_searched(*left_out, unknown)
+        {
             let text =
                 format!(" {text}. If only that memory points to a block, the block is in this list but still in use.");
-            Line::styled(text, Style::new().fg(Color::Yellow))
-        });
-        note.into_iter().collect()
+            notes.push(Line::styled(text, Style::new().fg(Color::Yellow)));
+        }
+        if unreachable.len() > texts.len() && !texts.is_empty() {
+            let first = counted(texts.len() as u64, "block");
+            notes.push(Line::raw(format!(" memlive only looked for text in the first {first} of this list.")));
+        }
+        notes
     }
 
     fn title(&self, keys: &str) -> String {
@@ -125,10 +135,17 @@ impl Leaked<'_> {
     }
 }
 
+/// `text` as the list shows it: `"GET /orders/206 HTTP/1.1"`, or, where it begins behind
+/// other data of the block, `+0x8 "customer-12"`.
+fn quoted(text: &BlockText) -> Line<'static> {
+    let place = if text.at == 0 { String::new() } else { format!("{:+#x} ", text.at) };
+    Line::from(vec![Span::styled(place, dim()), Span::raw(format!("\"{}\"", text.text))])
+}
+
 pub(super) fn draw(f: &mut Frame, area: Rect, app: &App, view: &FindingsView, found: &Reachability) {
     let is_narrow = area.width < MIN_WIDTH_FOR_INSPECTOR;
     let (own, all) = address_digits(app.live());
-    let list = Leaked { app, view, found, digits: if is_narrow { own } else { all } };
+    let list = Leaked { app, view, found, digits: if is_narrow { own } else { all }, has_texts: view.has_texts() };
     let mut notes = fit::indented(list.notes(), area.width.saturating_sub(2));
     // The list keeps a few rows on the smallest screen.
     notes.truncate(rows_shown(area.height, 0).saturating_sub(3));
@@ -174,14 +191,17 @@ mod tests {
 
     /// The program lost two blocks, and two others leaked with the first of them.
     fn found() -> Reachability {
+        let text = |at, text: &str| Some(BlockText { at, text: text.into() });
         Reachability {
             unreachable: vec![(0x7000, 0x7010), (0x9000, 0x9b54), (0x5000, 0x5a00), (0x6000, 0x6d70)],
             with_them: vec![Held { bytes: 6000, blocks: 2 }, Held::default()],
+            texts: vec![None, text(0, "GET /orders/206 HTTP/1.1"), text(8, "customer-12"), None],
             blocks: 9,
             ..Reachability::default()
         }
     }
 
+    /// The text is what gives way on a narrow screen.
     #[test]
     fn the_blocks_that_were_lost_come_with_what_leaked_with_them() {
         let (rows, app) = drawn(found(), 100);
@@ -190,22 +210,45 @@ mod tests {
             let row = |row: &String| row.trim().trim_start_matches('0').to_string();
             rows[2..6].iter().map(row).collect()
         };
-        let expected =
-            ["7000 16B     + 5.9K with it", "9000 2.8K", "5000 2.5K    with another", "6000 3.4K    with another"];
+        let expected = [
+            "7000 16B     5.9K more",
+            "9000 2.8K                  \"GET /orders/206 HTTP/1.1\"",
+            "5000 2.5K    another block +0x8 \"customer-12\"",
+            "6000 3.4K    another block",
+        ];
         assert_eq!(table(&rows), expected);
         let row_at = |y| app.spots.borrow().at(5, y).map(|(_, spot)| spot);
         assert_eq!([2, 5].map(row_at), [0, 3].map(|i| Some(Spot::Row(List::Findings, i))));
+        let mut large = found();
+        large.with_them[0].bytes = 1_048_473;
+        let (rows, _) = drawn(large, 60);
+        assert_eq!(
+            table(&rows)[..2],
+            ["7000 16B     1023.9K more", "9000 2.8K                  \"GET /orders/206 HTTP/…"]
+        );
         assert!(!rows.iter().any(|row| row.contains("site")), "nobody saw where: {rows:#?}");
     }
 
-    /// Why a block in the list may be in use is said under the list.
+    /// Why a block in the list may be in use, and which blocks memlive did not read, is
+    /// said under the list.
     #[test]
     fn what_the_list_lacks_is_said_below_it() {
         let left_out = LeftOut { swapped: 3 << 20, ..LeftOut::default() };
         let said = |found| drawn(found, 80).0[1..].iter().map(|r| r.trim()).collect::<Vec<_>>().join(" ");
         let text = said(Reachability { left_out, ..found() });
         assert!(text.contains("swapped out. If only that memory points to a block, the block is in this"), "{text}");
+        assert!(!text.contains("looked for text"), "{text}");
         let nothing = said(Reachability { left_out, ..Reachability::default() });
         assert!(!nothing.contains("did not search"), "{nothing}");
+        // Also where the first blocks have none, and so the list has no column for it.
+        for (looked_at, column) in [(1, false), (2, true)] {
+            let mut some = found();
+            some.texts.truncate(looked_at);
+            let first = counted(looked_at as u64, "block");
+            let note = format!("memlive only looked for text in the first {first} of this list.");
+            let text = said(some);
+            assert!(text.contains(&note), "{text}");
+            assert_eq!(text.contains("leaked with   text"), column, "{text}");
+        }
     }
 }

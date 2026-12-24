@@ -339,6 +339,12 @@ pub mod programs {
         crate::built!("MLV_REBUILDS_STATIC")
     }
 
+    /// `loses.c`: a program that loses a few blocks, most of them with text, for the
+    /// tests of what memlive shows of a lost block.
+    pub fn loses() -> Option<&'static str> {
+        crate::built!("MLV_LOSES")
+    }
+
     /// `changes_heap.c`: a program with one thread that is in the middle of malloc most
     /// of the time, for the tests of a heap walk that stops it there, in mlv-testbed.
     pub fn changes_heap() -> Option<&'static str> {

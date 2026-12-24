@@ -94,6 +94,17 @@ impl FindingsView {
         self.len() == 0
     }
 
+    /// Whether it lists blocks with the text in them, which is a part of the program's
+    /// memory.
+    pub(crate) fn has_texts(&self) -> bool {
+        match &self.state {
+            FindingsState::Done(Found::Leaks(r)) if self.what == FindingsKind::Leaks => {
+                r.texts.iter().any(Option::is_some)
+            }
+            _ => false,
+        }
+    }
+
     /// The address the selected line is about.
     pub fn selected_address(&self) -> Option<u64> {
         match &self.state {
