@@ -347,7 +347,8 @@ pub(super) fn draw_grid(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
                     && found.is_some_and(|found| found.is_in(*addr, addr.saturating_add(geom.bytes_per_cell)));
                 painter.seen.hits |= hit;
                 let face = look.as_ref().map(|look| look.face(truecolor));
-                let framed = |frame| face.map_or(Face::Framed { frame, inside: None }, |face| face.framed(frame));
+                let framed =
+                    |frame| face.map_or(Face::Framed { frame, inside: None, rest: None }, |face| face.framed(frame));
                 let recent = first_flashes.get(col).copied().flatten().filter(|r| r.strength(now) > 0.0);
                 let (face, hit) = if cursor == Some(*addr) {
                     let frame =

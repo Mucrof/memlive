@@ -90,6 +90,31 @@ impl SquareSize {
         SquareSize::ALL.get((self as usize).checked_sub(1)?).copied()
     }
 
+    /// The next size, if there is one that fits in `room`, the columns and rows of the
+    /// screen, and what to tell the user of the key for it (`*` or `_`).
+    pub(crate) fn next(self, larger: bool, room: Option<(u16, u16)>) -> (Option<SquareSize>, String) {
+        let Some(next) = (if larger { self.larger() } else { self.smaller() }) else {
+            let said = match larger {
+                true => "the cells can't get any larger (_: smaller)",
+                false => "the cells can't get any smaller (*: larger)",
+            };
+            return (None, said.into());
+        };
+        if room.is_some_and(|(columns, rows)| !next.fits(columns, rows)) {
+            let said = "this terminal is too small for larger cells: 2 rows of 8 must fit (_: smaller)";
+            return (None, said.into());
+        }
+        let said = match next {
+            SquareSize::Dense => "dense mode: cells half as large, which only show colors (*: larger)".into(),
+            SquareSize::Normal => "the cells have their normal size (*: larger, _: smaller)".into(),
+            _ => {
+                let times = next.columns() / SquareSize::Normal.columns();
+                format!("the cells are now {times} times as wide and high as normal (*: larger, _: smaller)")
+            }
+        };
+        (Some(next), said)
+    }
+
     /// Whether enough squares of this size fit in `columns` and `rows` of the
     /// screen. The two smallest are used wherever there is room for any.
     pub fn fits(self, columns: u16, rows: u16) -> bool {
@@ -128,6 +153,11 @@ impl SquareSize {
     pub fn middle(self) -> u16 {
         self.rows() / 2
     }
+
+    /// The column and row of a square that its mark stands in.
+    pub fn mark(self) -> (u16, u16) {
+        if self.is_large() { ((self.columns() - 1) / 2, self.middle()) } else { (0, 0) }
+    }
 }
 
 /// What a square shows.
@@ -138,6 +168,8 @@ pub enum Face {
     /// A bar that takes `share` of the square from below: from 0, drawn as a dot,
     /// to 1, all of it.
     Bar { color: Color, share: f64 },
+    /// The same bar on another color, which fills the rest of the square.
+    Over { color: Color, share: f64, rest: Color },
     /// `╱╱`: memory in use, of which is not known what it holds.
     Hatched(Color),
     /// `??`: nothing is known of it yet.
@@ -147,8 +179,9 @@ pub enum Face {
     /// Only its outline: something was here a moment ago.
     Ghost(Color),
     /// A frame, as the cursor's, around the color of what is there, if anything
-    /// is, and the share of the square that it fills.
-    Framed { frame: Frame, inside: Option<(Color, f64)> },
+    /// is, and the share of the square that it fills, and around the color of the
+    /// rest, if that has one.
+    Framed { frame: Frame, inside: Option<(Color, f64)>, rest: Option<Color> },
 }
 
 /// A frame that singles out one square.
@@ -215,6 +248,16 @@ impl Square {
                 ((first("▸"), style), ("◂", style))
             }
             Face::Ghost(color) => ((first(GHOST.0), ink(color)), (GHOST.1, ink(color))),
+            Face::Over { color, share, rest } => {
+                let level = FillLevel::of(share);
+                // An empty bar is a dot, for which the rest leaves no room.
+                let (glyph, style) = match level {
+                    FillLevel::Empty => (FillLevel::Full.glyph(), ink(rest)),
+                    _ => (level.glyph(), ink(color).bg(rest)),
+                };
+                let mark = (HIT, white.bg(if level == FillLevel::Full { color } else { rest }));
+                (if self.hit { mark } else { (glyph, style) }, (glyph, style))
+            }
             Face::Bar { color, .. } | Face::Hatched(color) | Face::Unknown(color) => {
                 let glyph = self.face.glyph();
                 let full = glyph == FillLevel::Full.glyph();
@@ -238,7 +281,7 @@ impl Face {
             Face::Nothing(_) => "·",
             Face::Hatched(_) => "╱",
             Face::Unknown(_) => "?",
-            Face::Bar { share, .. } => FillLevel::of(share).glyph(),
+            Face::Bar { share, .. } | Face::Over { share, .. } => FillLevel::of(share).glyph(),
             Face::Pointer(_) | Face::Ghost(_) | Face::Framed { .. } => FillLevel::Full.glyph(),
         }
     }
@@ -249,6 +292,7 @@ impl Face {
             Face::Framed { inside, .. } => inside.map(|(color, _)| color),
             Face::Nothing(color)
             | Face::Bar { color, .. }
+            | Face::Over { color, .. }
             | Face::Hatched(color)
             | Face::Unknown(color)
             | Face::Pointer(color)
@@ -261,10 +305,11 @@ impl Face {
     pub fn framed(self, frame: Frame) -> Face {
         let inside = match self {
             Face::Nothing(_) => None,
-            Face::Bar { color, share } => Some((color, share)),
+            Face::Bar { color, share } | Face::Over { color, share, .. } => Some((color, share)),
             _ => self.color().map(|color| (color, 1.0)),
         };
-        Face::Framed { frame, inside }
+        let rest = if let Face::Over { rest, .. } = self { Some(rest) } else { None };
+        Face::Framed { frame, inside, rest }
     }
 
     /// The same in another color, as while a cell flashes.
@@ -272,11 +317,14 @@ impl Face {
         match self {
             Face::Nothing(_) => Face::Nothing(color),
             Face::Bar { share, .. } => Face::Bar { color, share },
+            Face::Over { share, rest, .. } => Face::Over { color, share, rest },
             Face::Hatched(_) => Face::Hatched(color),
             Face::Unknown(_) => Face::Unknown(color),
             Face::Pointer(_) => Face::Pointer(color),
             Face::Ghost(_) => Face::Ghost(color),
-            Face::Framed { frame, inside } => Face::Framed { frame, inside: inside.map(|(_, share)| (color, share)) },
+            Face::Framed { frame, inside, rest } => {
+                Face::Framed { frame, inside: inside.map(|(_, share)| (color, share)), rest }
+            }
         }
     }
 }
@@ -314,18 +362,24 @@ struct Large<'b> {
 impl Large<'_> {
     fn draw(&mut self, square: &Square) {
         // A frame takes the gap, and the outlines in it.
-        if let Face::Framed { frame, inside } = square.face {
-            return self.frame(frame.color, inside);
+        if let Face::Framed { frame, inside, rest } = square.face {
+            return self.frame(frame.color, inside, rest);
         }
         self.outline(square.edges, square.outline);
         match square.face {
-            Face::Bar { color, share } if share > 0.0 => self.bar(color, share, square),
+            Face::Over { color, share, rest } => {
+                self.bar(rest, 1.0, None, square);
+                if share > 0.0 {
+                    self.bar(color, share, Some(rest), square);
+                }
+            }
+            Face::Bar { color, share } if share > 0.0 => self.bar(color, share, None, square),
             Face::Bar { color, .. } | Face::Nothing(color) => self.mark("·", 0, color),
             Face::Hatched(color) => self.hatch(color),
             // Two of them side by side are off the middle by half a column.
             Face::Unknown(color) => (0..2).for_each(|column| self.mark("?", column, color)),
             Face::Pointer(color) => {
-                self.bar(color, 1.0, square);
+                self.bar(color, 1.0, None, square);
                 self.mark("▸", -1, Color::White);
                 self.mark("◂", 1, Color::White);
             }
@@ -346,9 +400,9 @@ impl Large<'_> {
         put(self.buf, self.x + column, self.y + row, symbol, style);
     }
 
-    /// The bar, in steps of an eighth of a row. One that is not full never looks
-    /// so, nor empty.
-    fn bar(&mut self, color: Color, share: f64, square: &Square) {
+    /// The bar, in steps of an eighth of a row, over what fills the square `behind`
+    /// it. One that is not full never looks so, nor empty.
+    fn bar(&mut self, color: Color, share: f64, behind: Option<Color>, square: &Square) {
         let (columns, rows) = self.body();
         let full = rows * 8 - 4;
         let eighths = if share >= 1.0 { full } else { ((share * f64::from(full)) as u16).clamp(1, full - 1) };
@@ -356,13 +410,14 @@ impl Large<'_> {
             let above = (rows - 1 - row) * 8;
             let mut part = eighths.saturating_sub(above).min(8);
             let mut style = Style::new().fg(color);
-            if row == 0 && square.edges.top {
-                match part {
-                    // The outline takes the half above the body.
-                    4 => style = style.bg(square.outline),
-                    // It has no character with room for the end of a bar.
-                    _ => part = 0,
-                }
+            match (row, part) {
+                // Above the body is half a row of the gap. Between two colors there and
+                // in the body, no character has room for the end of a bar.
+                (0, 0..4) if square.edges.top || behind.is_some() => part = 0,
+                // The outline takes the half above the body.
+                (0, _) if square.edges.top => style = style.bg(square.outline),
+                (0, _) => {}
+                _ => style = behind.map_or(style, |behind| style.bg(behind)),
             }
             if part > 0 {
                 (0..columns).for_each(|column| self.put(column, row, EIGHTHS[part as usize], style));
@@ -421,7 +476,7 @@ impl Large<'_> {
     /// is there. The frame has characters in common with the bar, whose steps are
     /// half a row therefore. As without a frame, one that is not full never looks
     /// so, nor empty.
-    fn frame(&mut self, color: Color, inside: Option<(Color, f64)>) {
+    fn frame(&mut self, color: Color, inside: Option<(Color, f64)>, rest: Option<Color>) {
         let (last, bottom) = (self.size.columns() - 1, self.size.rows() - 1);
         let halves = 2 * bottom;
         let (ink, filled) = match inside {
@@ -429,17 +484,18 @@ impl Large<'_> {
             Some((ink, share)) if share > 0.0 => (ink, ((share * f64::from(halves)) as u16).clamp(1, halves - 1)),
             _ => (Color::Reset, 0),
         };
+        let rest = rest.unwrap_or(Color::Reset);
         for row in 0..=bottom {
             // The halves of the bar below this row's upper half, which is the
             // frame's in the first row, as the lower half is in the last.
             let below = 2 * (bottom - row);
-            let behind = |filled: bool| Style::new().fg(color).bg(if filled { ink } else { Color::Reset });
+            let behind = |filled: bool| Style::new().fg(color).bg(if filled { ink } else { rest });
             let (symbol, style) = match row {
                 0 => ("▀", behind(filled == halves)),
                 r if r == bottom => ("▄", behind(filled > 0)),
                 _ if filled > below => ("█", Style::new().fg(ink)),
-                _ if filled == below => ("▄", Style::new().fg(ink)),
-                _ => (" ", Style::new()),
+                _ if filled == below => ("▄", Style::new().fg(ink).bg(rest)),
+                _ => (" ", Style::new().bg(rest)),
             };
             for column in 0..=last {
                 let side = column == 0 || column == last;
@@ -456,10 +512,10 @@ impl Large<'_> {
     /// A character in the middle of the body, or `columns` beside it, on the color
     /// that fills its place, if one does.
     fn mark(&mut self, symbol: &str, columns: i16, color: Color) {
-        let column = (self.body().0 / 2).saturating_add_signed(columns);
-        let at = (self.x + column, self.y + self.size.middle());
+        let (column, row) = self.size.mark();
+        let at = (self.x + column.saturating_add_signed(columns), self.y + row);
         let Some(cell) = self.buf.cell(at) else { return };
-        let behind = if cell.symbol() == FillLevel::Full.glyph() { cell.fg } else { Color::Reset };
+        let behind = if cell.symbol() == FillLevel::Full.glyph() { cell.fg } else { cell.bg };
         put(self.buf, at.0, at.1, symbol, Style::new().fg(color).bg(behind));
     }
 }
@@ -604,6 +660,51 @@ mod tests {
         }
         let buf = drawn(Square::of(bar(1.0).face.framed(frame)), SquareSize::Normal);
         assert_eq!(row(&buf, 0), "[] ");
+    }
+
+    /// A bar that stands on the color of the rest is as high as it is alone, and the
+    /// rest fills the square's body above it, within the cursor's frame too.
+    #[test]
+    fn a_bar_stands_on_the_color_of_the_rest() {
+        let rest = Color::Rgb(70, 70, 88);
+        let over = |share| Face::Over { color: INK, share, rest };
+        // The eighths of a row that are in the bar's color, and in the rest's.
+        let eighths = |buf: &Buffer, x: u16, rows: u16| {
+            let mut sums = (0, 0);
+            for y in 0..rows {
+                let cell = &buf[(x, y)];
+                let part = EIGHTHS.iter().position(|e| *e == cell.symbol()).expect("a part of a bar");
+                for (color, part) in [(cell.fg, part), (cell.bg, 8 - part)] {
+                    sums.0 += if color == INK { part } else { 0 };
+                    sums.1 += if color == rest { part } else { 0 };
+                }
+            }
+            sums
+        };
+        for size in LARGE {
+            let full = usize::from(size.rows()) * 8 - 4;
+            for (share, least, most) in [(1.0, full, full), (0.999, full - 4, full - 1), (0.0, 0, 0), (0.001, 1, 1)] {
+                let buf = drawn(Square::of(over(share)), size);
+                for x in 0..size.columns() - 1 {
+                    let (bar, others) = eighths(&buf, x, size.rows());
+                    assert!((least..=most).contains(&bar), "{size:?} {share}: {bar}");
+                    assert_eq!(bar + others, full, "{size:?} {share}");
+                }
+                assert!((0..size.rows()).all(|y| buf[(size.columns() - 1, y)].bg == Color::Reset), "the gap");
+            }
+            let buf = drawn(Square { hit: true, ..Square::of(over(0.001)) }, size);
+            assert_eq!((buf[size.mark()].symbol(), buf[size.mark()].bg), (HIT, rest));
+            let frame = Frame { color: Color::Red, sides: ("[", "]"), ink: Color::White };
+            let buf = drawn(Square::of(over(0.001).framed(frame)), size);
+            let (top, bottom) = (&buf[(1, 0)], &buf[(1, size.rows() - 1)]);
+            assert_eq!((top.symbol(), top.fg, top.bg), ("▀", Color::Red, rest));
+            assert_eq!((bottom.symbol(), bottom.fg, bottom.bg), ("▄", Color::Red, INK));
+            assert!((1..size.rows() - 1).all(|y| buf[(1, y)].bg == rest), "{size:?}");
+        }
+        let buf = drawn(Square::of(over(0.5)), SquareSize::Normal);
+        assert_eq!((row(&buf, 0).as_str(), buf[(1, 0)].fg, buf[(1, 0)].bg), ("▄▄ ", INK, rest));
+        let buf = drawn(Square { hit: true, ..Square::of(over(0.0)) }, SquareSize::Normal);
+        assert_eq!((row(&buf, 0).as_str(), buf[(0, 0)].bg, buf[(1, 0)].fg), ("•█ ", rest, rest));
     }
 
     /// An outline goes all along its edge, whatever the square shows, and only

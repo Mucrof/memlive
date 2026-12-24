@@ -921,25 +921,9 @@ impl App {
     /// `*` and `_`: draws the squares in the next size, each for as much memory as
     /// before. The one under the cursor stays under it.
     pub(super) fn resize_squares(&mut self, larger: bool) {
-        let size = self.grid.squares();
-        let Some(next) = (if larger { size.larger() } else { size.smaller() }) else {
-            return self.set_status(match larger {
-                true => "the cells can't get any larger (_: smaller)",
-                false => "the cells can't get any smaller (*: larger)",
-            });
-        };
-        if self.grid.room.is_some_and(|(columns, rows)| !next.fits(columns, rows)) {
-            return self.set_status("this terminal is too small for larger cells: 2 rows of 8 must fit (_: smaller)");
-        }
-        self.set_size(next);
-        self.set_status(match next {
-            SquareSize::Dense => "dense mode: cells half as large, which only show colors (*: larger)".to_string(),
-            SquareSize::Normal => "the cells have their normal size (*: larger, _: smaller)".to_string(),
-            _ => {
-                let times = next.columns() / SquareSize::Normal.columns();
-                format!("the cells are now {times} times as wide and high as normal (*: larger, _: smaller)")
-            }
-        });
+        let (next, said) = self.grid.squares().next(larger, self.grid.room);
+        next.into_iter().for_each(|size| self.set_size(size));
+        self.set_status(said);
     }
 
     /// `D`: dense squares, or those from before.
@@ -956,7 +940,7 @@ impl App {
 
     /// Draws the squares as large as `size`, with the cursor's as high on the screen
     /// as before.
-    fn set_size(&mut self, size: SquareSize) {
+    pub(super) fn set_size(&mut self, size: SquareSize) {
         let above = self.rows_above_cursor();
         self.grid.columns = self.geometry_with(self.grid.with_room(size)).columns;
         self.grid.size = size;
