@@ -54,6 +54,7 @@ mod exit;
 mod got;
 mod next;
 mod object;
+mod python;
 mod reach;
 mod rings;
 mod unwind;
@@ -331,7 +332,10 @@ extern "C" fn on_load() {
         find_real_functions();
         exec::look_up();
     }
-    active();
+    if active() {
+        // SAFETY: the program has no other thread yet.
+        unsafe { python::look_up(false) };
+    }
 }
 
 /// Whether stacks are walked with the call frame information (FLAG_UNWIND,
@@ -733,6 +737,8 @@ fn go_on_in_child(pid: u32) {
         return;
     }
     PID.store(pid, Ordering::Relaxed);
+    // A program can have memory that a child does not get (`MADV_DONTFORK`).
+    python::unmapped();
     let parent = COPIED_PID.swap(pid, Ordering::Relaxed);
     for slot in &START_USED {
         slot.store(0, Ordering::Relaxed);
@@ -875,7 +881,7 @@ const _: () = assert!(size_of::<Local>() == 648);
 
 /// Copies `rec` into ring `r` of session `session`, whose data is the `size`
 /// bytes at `data`, waiting for room or dropping it according to the policy.
-/// Returns how long it waited.
+/// Returns how long it waited, and whether it was written.
 ///
 /// A record that waited is stamped again when it is written. What it
 /// reports reaches other threads only when the call returns: a block
@@ -898,7 +904,7 @@ unsafe fn write(
     session: u32,
     rec: &mut Local,
     tail_seen: Option<&Cell<u64>>,
-) -> u64 {
+) -> (u64, bool) {
     let len = rec.h.len as u64;
     let size = size as u64;
     let head = r.head.load(Ordering::Relaxed);
@@ -911,7 +917,7 @@ unsafe fn write(
             wake_reader();
         }
         publish(r, data, size, head, len, rec);
-        return 0;
+        return (0, true);
     }
     loop {
         let tail = r.tail.load(Ordering::Acquire);
@@ -939,7 +945,7 @@ unsafe fn write(
         // memlive left and attached again meanwhile: this ring is another
         // thread's by now, and never has room for a head of the old one.
         if RINGS.session() != session {
-            return if waited_since != 0 { t - waited_since } else { 0 };
+            return (if waited_since != 0 { t - waited_since } else { 0 }, false);
         }
         if DROP_WHEN_FULL.load(Ordering::Relaxed) != 0
             || still >= MEMLIVE_THERE_NS
@@ -951,7 +957,7 @@ unsafe fn write(
             if still > SILENT_NS {
                 stop(true);
             }
-            return waited;
+            return (waited, false);
         }
         if waited_since == 0 {
             wake_reader();
@@ -961,16 +967,7 @@ unsafe fn write(
     }
     let waited = if waited_since != 0 {
         let t = now();
-        let realloc = rec.h.kind == kind::ALLOC as u8 && rec.h.func == func::REALLOC as u8;
-        // A change of the address space is written after the system call:
-        // memory it released may already be another thread's, so it keeps
-        // the times it happened at.
-        if !changes_mappings(rec.h.kind as u32) {
-            rec.h.ts_ns = t;
-            if !realloc {
-                rec.h.entry_ns = t;
-            }
-        }
+        stamp_again(rec, t);
         t - waited_since
     } else {
         0
@@ -979,7 +976,21 @@ unsafe fn write(
         r.blocked_ns.fetch_add(waited, Ordering::Relaxed);
     }
     publish(r, data, size, head, len, rec);
-    waited
+    (waited, true)
+}
+
+/// Stamps a record that waited for room until `t` (see [`write`]).
+fn stamp_again(rec: &mut Local, t: u64) {
+    // A change of the address space is written after the system call:
+    // memory it released may already be another thread's, so it keeps
+    // the times it happened at.
+    if changes_mappings(rec.h.kind as u32) {
+        return;
+    }
+    rec.h.ts_ns = t;
+    if rec.h.kind != kind::ALLOC as u8 || rec.h.func != func::REALLOC as u8 {
+        rec.h.entry_ns = t;
+    }
 }
 
 /// Copies the record into the ring at `head`, where there is room for it,
@@ -1063,20 +1074,20 @@ unsafe fn thread_gone(tid: u32) -> bool {
 /// thread executes a program (which ends every other thread of the
 /// process), or when a child is killed. A thread that has waited a while
 /// checks whether the holder still exists, and takes the lock over if not.
-unsafe fn write_fallback(rec: &mut Local, wait_for_lock: bool) -> u64 {
+unsafe fn write_fallback(rec: &mut Local, wait_for_lock: bool) -> (u64, bool) {
     let lock = &header().fallback_lock;
     let session = RINGS.session();
     let r = RINGS.ring(RINGS.slots());
     let Some(data) = RINGS.data(RINGS.slots()) else {
         r.lost.fetch_add(1, Ordering::Relaxed);
-        return 0;
+        return (0, false);
     };
     let me = rec.h.tid.max(1);
     let mut spins = 0u32;
     while let Err(holder) = lock.compare_exchange_weak(0, me, Ordering::Acquire, Ordering::Relaxed) {
         if !wait_for_lock {
             r.lost.fetch_add(1, Ordering::Relaxed);
-            return 0;
+            return (0, false);
         }
         spins = spins.wrapping_add(1);
         if spins > 100 {
@@ -1093,9 +1104,9 @@ unsafe fn write_fallback(rec: &mut Local, wait_for_lock: bool) -> u64 {
             core::hint::spin_loop();
         }
     }
-    let waited = write(r, data, RINGS.size(RINGS.slots()), session, rec, None);
+    let written = write(r, data, RINGS.size(RINGS.slots()), session, rec, None);
     lock.store(0, Ordering::Release);
-    waited
+    written
 }
 
 // ----- stacks ----------------------------------------------------------------
@@ -1185,23 +1196,32 @@ unsafe fn walk(mut fp: usize, own: &reach::OwnStack, out: &mut [u64; MAX_FRAMES]
     n as u32
 }
 
-/// The stack of the hook whose frame is at `fp`: with the call frame
-/// information when asked to (FLAG_UNWIND, module `unwind`), which also
-/// finds the frames of code built without frame pointers, from the hook's
-/// return address on; by frame pointers otherwise, or when that walk could
-/// not reach the hook.
+/// The stack of the hook whose frame is at `fp`, called by thread `t`, into the
+/// frames of `rec`, at most `max`. Returns how many.
+///
+/// With the call frame information when asked to (FLAG_UNWIND, module `unwind`),
+/// which also finds the frames of code built without frame pointers, from the
+/// hook's return address on; by frame pointers otherwise, or when that walk could
+/// not reach the hook. In a Python program, the program's own functions take the place
+/// of the interpreter's, where they are known (module `python`).
 #[inline(always)]
-unsafe fn stack(fp: usize, own: &reach::OwnStack, out: &mut [u64; MAX_FRAMES], max: usize) -> u32 {
+unsafe fn stack(fp: usize, t: &ThreadState, rec: &mut Local, max: usize) -> u32 {
     if max == 0 {
         return 0;
     }
+    if python::found() {
+        let n = python::stack(fp, t, rec, max);
+        if n != 0 {
+            return n;
+        }
+    }
     if UNWIND.load(Ordering::Relaxed) != 0 {
-        let n = unwind::walk(fp, own, out, max);
+        let n = unwind::walk(fp, &t.own_stack, &mut rec.frames, max);
         if n != 0 {
             return n as u32;
         }
     }
-    walk(fp, own, out, max)
+    walk(fp, &t.own_stack, &mut rec.frames, max)
 }
 
 // ----- recording ---------------------------------------------------------------
@@ -1234,6 +1254,50 @@ fn begin(t: &ThreadState) -> Option<Call<'_>> {
     Some(Call { t, sample_start, first: c == 0 })
 }
 
+/// What became of a record (see [`put`]).
+struct Put {
+    /// The ring that it was for.
+    ring: &'static RingHeader,
+    /// How long it waited for room there.
+    waited: u64,
+    /// Whether it is there. It is not if it was dropped for want of room.
+    written: bool,
+}
+
+/// Writes a record of thread `t`, which is inside the agent, into the thread's ring.
+/// None if the thread is not recorded any more.
+#[inline(always)]
+unsafe fn put(t: &ThreadState, rec: &mut Local) -> Option<Put> {
+    rec.h.tid = t.tid.get();
+    rec.h.pid = PID.load(Ordering::Relaxed);
+    let ring = t.ring.get();
+    let session = RINGS.session();
+    if ring == NO_RING_YET || t.session.get() != session {
+        claim(t);
+    } else if ring != FALLBACK {
+        let r = RINGS.ring(ring - 1);
+        if r.head.load(Ordering::Relaxed) != t.head_seen.get() || r.state.load(Ordering::Relaxed) != RING_OWNED {
+            if !another_writer(t, ring - 1) {
+                return None;
+            }
+            rec.h.tid = t.tid.get();
+            rec.h.pid = PID.load(Ordering::Relaxed);
+        }
+    }
+    if t.ring.get() == FALLBACK {
+        let r = RINGS.ring(RINGS.slots());
+        let (waited, written) = write_fallback(rec, true);
+        r.calls.fetch_add(1, Ordering::Relaxed);
+        return Some(Put { ring: r, waited, written });
+    }
+    let r = RINGS.ring(t.ring.get() - 1);
+    let (waited, written) = write(r, t.data.get(), t.size.get(), session, rec, Some(&t.tail_seen));
+    // Only this thread writes its ring's counter: no locked add.
+    r.calls.store(r.calls.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+    t.head_seen.set(r.head.load(Ordering::Relaxed));
+    Some(Put { ring: r, waited, written })
+}
+
 impl Call<'_> {
     /// Writes the record. `before`/`after` bracket the real call (0 when
     /// not taken), `clocks` is how many clock readings the call needs
@@ -1241,36 +1305,10 @@ impl Call<'_> {
     #[inline(always)]
     unsafe fn finish(self, rec: &mut Local, before: u64, after: u64, clocks: u64) {
         let t = self.t;
-        rec.h.tid = t.tid.get();
-        rec.h.pid = PID.load(Ordering::Relaxed);
-        let ring = t.ring.get();
-        let session = RINGS.session();
-        if ring == NO_RING_YET || t.session.get() != session {
-            claim(t);
-        } else if ring != FALLBACK {
-            let r = RINGS.ring(ring - 1);
-            if r.head.load(Ordering::Relaxed) != t.head_seen.get() || r.state.load(Ordering::Relaxed) != RING_OWNED {
-                if !another_writer(t, ring - 1) {
-                    t.busy.set(false);
-                    after_writing();
-                    return;
-                }
-                rec.h.tid = t.tid.get();
-                rec.h.pid = PID.load(Ordering::Relaxed);
-            }
-        }
-        let (r, waited) = if t.ring.get() == FALLBACK {
-            let r = RINGS.ring(RINGS.slots());
-            let waited = write_fallback(rec, true);
-            r.calls.fetch_add(1, Ordering::Relaxed);
-            (r, waited)
-        } else {
-            let r = RINGS.ring(t.ring.get() - 1);
-            let waited = write(r, t.data.get(), t.size.get(), session, rec, Some(&t.tail_seen));
-            // Only this thread writes its ring's counter: no locked add.
-            r.calls.store(r.calls.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
-            t.head_seen.set(r.head.load(Ordering::Relaxed));
-            (r, waited)
+        let Some(Put { ring: r, waited, .. }) = put(t, rec) else {
+            t.busy.set(false);
+            after_writing();
+            return;
         };
         if self.sample_start != 0 {
             // memlive's heartbeat is looked at as calls are measured (one in
@@ -1452,7 +1490,7 @@ unsafe fn allocation(fp: usize, f: u32, args: [u64; 3], real: impl FnOnce() -> *
         rec.h.ret = ret as u64;
         know_thread(t);
         let max = MAX_FRAMES_NOW.load(Ordering::Relaxed) as usize;
-        rec.h.nframes = stack(fp, &t.own_stack, &mut rec.frames, max) as u16;
+        rec.h.nframes = stack(fp, t, &mut rec, max) as u16;
         rec.h.len = (RECORD_HEADER_BYTES + rec.h.nframes as usize * 8) as u16;
         call.finish(&mut rec, before, after, if realloc { 2 } else { 1 });
         ret
@@ -1489,7 +1527,15 @@ pub unsafe extern "C" fn calloc(count: usize, size: usize) -> *mut c_void {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn realloc(ptr: *mut c_void, size: usize) -> *mut c_void {
     let fp = frame_pointer();
-    allocation(fp, func::REALLOC, [ptr as u64, size as u64, 0], || next::realloc(ptr, size))
+    allocation(fp, func::REALLOC, [ptr as u64, size as u64, 0], || {
+        let before = if python::found() && !ptr.is_null() { chunk_header(ptr) } else { 0 };
+        let p = next::realloc(ptr, size);
+        // The mapping has moved with the block, or lost its end.
+        if has_own_mapping(before) && (p != ptr || chunk_header(p) < before) {
+            python::unmapped();
+        }
+        p
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -1546,17 +1592,32 @@ unsafe fn free_from(fp: usize, ptr: *mut c_void) {
     if ptr.is_null() || from_loader(fp) || !active() {
         return next::free(ptr);
     }
+    // It must be read before the block is released.
+    let chunk = chunk_header(ptr);
     THREAD.with(|t| {
         if !t.in_operator.get() {
-            // The chunk header before the block holds its size; it must be
-            // read before the block is released, and only the C library's
-            // blocks have one (the word before a malloc library's block
-            // may not even be mapped).
-            let chunk = if next::glibc() { *(ptr as *const u64).sub(1) } else { 0 };
             record_free(t, fp, ptr, chunk);
         }
-        next::free(ptr);
-    })
+    });
+    next::free(ptr);
+    if has_own_mapping(chunk) {
+        python::unmapped();
+    }
+}
+
+/// The word before the block at `ptr`, which holds its size. Only the C library's blocks
+/// have it: 0 for another allocator's, where that word may not even be mapped.
+#[inline(always)]
+unsafe fn chunk_header(ptr: *mut c_void) -> u64 {
+    if next::glibc() { *(ptr as *const u64).sub(1) } else { 0 }
+}
+
+/// Whether the C library made a mapping only for the block with this header, as it does for
+/// large blocks. The mapping goes with the block.
+#[inline(always)]
+fn has_own_mapping(chunk: u64) -> bool {
+    const IS_MMAPPED: u64 = 2;
+    chunk & IS_MMAPPED != 0
 }
 
 /// Records the free of `ptr`, called by the function whose frame pointer is
@@ -1580,7 +1641,7 @@ unsafe fn record_free(t: &ThreadState, fp: usize, ptr: *mut c_void, chunk: u64) 
     let stacks = FREE_STACKS.load(Ordering::Relaxed) != 0;
     if stacks {
         let max = MAX_FRAMES_NOW.load(Ordering::Relaxed) as usize;
-        rec.h.nframes = stack(fp, &t.own_stack, &mut rec.frames, max) as u16;
+        rec.h.nframes = stack(fp, t, &mut rec, max) as u16;
     }
     rec.h.len = (RECORD_HEADER_BYTES + rec.h.nframes as usize * 8) as u16;
     call.finish(&mut rec, at, at, 1);
@@ -1628,7 +1689,7 @@ unsafe fn annotate(fp: usize, k: u32, text: *const c_char, args: [u64; 3], stack
         rec.h.entry_ns = ts;
         rec.h.ts_ns = ts;
         let max = (MAX_FRAMES_NOW.load(Ordering::Relaxed) as usize).min(MAX_FRAMES - MAX_TEXT / 8);
-        rec.h.nframes = if stack { self::stack(fp, &t.own_stack, &mut rec.frames, max) as u16 } else { 0 };
+        rec.h.nframes = if stack { self::stack(fp, t, &mut rec, max) as u16 } else { 0 };
         let mut n = 0;
         if !text.is_null() {
             while n < MAX_TEXT && *text.add(n) != 0 {
@@ -1791,14 +1852,44 @@ unsafe fn sys_mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd:
     sys(libc::SYS_mmap, a) as *mut c_void
 }
 
+/// Memory of the agent's own, all zeros: a private mapping of a memory file named
+/// after the agent, so that memlive counts it as its own, not the program's (as
+/// it does the rings). The kernel would end a program whose limit of the size of
+/// a file is smaller (SIGXFSZ): its memory has no file, and counts as the
+/// program's. Null if there is none.
+unsafe fn own_memory(name: &core::ffi::CStr, len: usize) -> *mut c_void {
+    let mut limit: libc::rlimit = core::mem::zeroed();
+    let fd = if libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) == 0 && limit.rlim_cur >= len as libc::rlim_t {
+        libc::syscall(libc::SYS_memfd_create, name.as_ptr(), libc::MFD_CLOEXEC) as c_int
+    } else {
+        -1
+    };
+    let mut memory = libc::MAP_FAILED;
+    let prot = libc::PROT_READ | libc::PROT_WRITE;
+    if fd >= 0 {
+        if libc::ftruncate(fd, len as libc::off_t) == 0 {
+            memory = sys_mmap(core::ptr::null_mut(), len, prot, libc::MAP_PRIVATE, fd, 0);
+        }
+        libc::close(fd);
+    }
+    if memory == libc::MAP_FAILED {
+        memory = sys_mmap(core::ptr::null_mut(), len, prot, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0);
+    }
+    if memory == libc::MAP_FAILED { core::ptr::null_mut() } else { memory }
+}
+
 unsafe fn sys_munmap(addr: *mut c_void, len: usize) -> c_int {
     sys(libc::SYS_munmap, [addr as u64, len as u64, 0, 0, 0, 0]) as c_int
 }
 
 /// Whether the program's changes of its address space are reported now.
+///
+/// They never are by an agent that was loaded into the running program, which memlive only
+/// does where it traces them itself. A call must not find out there that memlive is gone:
+/// an allocator can hold its locks while it unmaps, and detaching takes the loader's.
 #[inline(always)]
 fn mappings_traced() -> bool {
-    active() && TRACE_MAPPINGS.load(Ordering::Relaxed) != 0
+    !got::attached() && active() && TRACE_MAPPINGS.load(Ordering::Relaxed) != 0
 }
 
 /// Records a change of the address space that succeeded, made by the
@@ -1816,7 +1907,7 @@ unsafe fn mapping_call(fp: usize, k: u32, func_: u8, args: [u64; 3], ret: u64, e
         };
         know_thread(t);
         let max = MAX_FRAMES_NOW.load(Ordering::Relaxed) as usize;
-        rec.h.nframes = stack(fp, &t.own_stack, &mut rec.frames, max) as u16;
+        rec.h.nframes = stack(fp, t, &mut rec, max) as u16;
         rec.h.len = (RECORD_HEADER_BYTES + rec.h.nframes as usize * 8) as u16;
         call.finish(&mut rec, ts, ts, 2);
     });
@@ -1840,10 +1931,17 @@ unsafe fn mmap_impl(
     fd: c_int,
     offset: libc::off_t,
 ) -> *mut c_void {
-    let call = || match real(MMAP) {
-        // SAFETY: the C library's mmap has this signature.
-        Some(f) => core::mem::transmute::<usize, MmapFn>(f)(addr, len, prot, flags, fd, offset),
-        None => sys_mmap(addr, len, prot, flags, fd, offset),
+    let call = || {
+        let p = match real(MMAP) {
+            // SAFETY: the C library's mmap has this signature.
+            Some(f) => core::mem::transmute::<usize, MmapFn>(f)(addr, len, prot, flags, fd, offset),
+            None => sys_mmap(addr, len, prot, flags, fd, offset),
+        };
+        // In the place of what was there.
+        if flags & libc::MAP_FIXED != 0 {
+            python::unmapped();
+        }
+        p
     };
     if !mappings_traced() {
         return call();
@@ -1888,10 +1986,14 @@ pub unsafe extern "C" fn mmap64(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn munmap(addr: *mut c_void, len: usize) -> c_int {
     let fp = frame_pointer();
-    let call = || match real(MUNMAP) {
-        // SAFETY: the C library's munmap has this signature.
-        Some(f) => core::mem::transmute::<usize, RangeFn>(f)(addr, len),
-        None => sys_munmap(addr, len),
+    let call = || {
+        let r = match real(MUNMAP) {
+            // SAFETY: the C library's munmap has this signature.
+            Some(f) => core::mem::transmute::<usize, RangeFn>(f)(addr, len),
+            None => sys_munmap(addr, len),
+        };
+        python::unmapped();
+        r
     };
     if !mappings_traced() {
         return call();
@@ -1907,10 +2009,16 @@ pub unsafe extern "C" fn munmap(addr: *mut c_void, len: usize) -> c_int {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int {
     let fp = frame_pointer();
-    let call = || match real(MPROTECT) {
-        // SAFETY: the C library's mprotect has this signature.
-        Some(f) => core::mem::transmute::<usize, ProtectFn>(f)(addr, len, prot),
-        None => sys(libc::SYS_mprotect, [addr as u64, len as u64, prot as u64, 0, 0, 0]) as c_int,
+    let call = || {
+        let r = match real(MPROTECT) {
+            // SAFETY: the C library's mprotect has this signature.
+            Some(f) => core::mem::transmute::<usize, ProtectFn>(f)(addr, len, prot),
+            None => sys(libc::SYS_mprotect, [addr as u64, len as u64, prot as u64, 0, 0, 0]) as c_int,
+        };
+        if prot & libc::PROT_READ == 0 {
+            python::unmapped();
+        }
+        r
     };
     if !mappings_traced() {
         return call();
@@ -1926,10 +2034,15 @@ pub unsafe extern "C" fn mprotect(addr: *mut c_void, len: usize, prot: c_int) ->
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pkey_mprotect(addr: *mut c_void, len: usize, prot: c_int, pkey: c_int) -> c_int {
     let fp = frame_pointer();
-    let call = || match real(PKEY_MPROTECT) {
-        // SAFETY: the C library's pkey_mprotect has this signature.
-        Some(f) => core::mem::transmute::<usize, PkeyProtectFn>(f)(addr, len, prot, pkey),
-        None => sys(libc::SYS_pkey_mprotect, [addr as u64, len as u64, prot as u64, pkey as u64, 0, 0]) as c_int,
+    let call = || {
+        let r = match real(PKEY_MPROTECT) {
+            // SAFETY: the C library's pkey_mprotect has this signature.
+            Some(f) => core::mem::transmute::<usize, PkeyProtectFn>(f)(addr, len, prot, pkey),
+            None => sys(libc::SYS_pkey_mprotect, [addr as u64, len as u64, prot as u64, pkey as u64, 0, 0]) as c_int,
+        };
+        // The key can forbid what `prot` allows.
+        python::unmapped();
+        r
     };
     if !mappings_traced() {
         return call();
@@ -1958,13 +2071,17 @@ pub unsafe extern "C" fn mremap(
     let fp = frame_pointer();
     let new_addr =
         if flags & (libc::MREMAP_FIXED | libc::MREMAP_DONTUNMAP) != 0 { new_addr } else { core::ptr::null_mut() };
-    let call = || match real(MREMAP) {
-        // SAFETY: the C library's mremap has this signature.
-        Some(f) => core::mem::transmute::<usize, MremapFn>(f)(old, old_len, new_len, flags, new_addr),
-        None => {
-            let a = [old as u64, old_len as u64, new_len as u64, flags as u64, new_addr as u64, 0];
-            sys(libc::SYS_mremap, a) as *mut c_void
-        }
+    let call = || {
+        let p = match real(MREMAP) {
+            // SAFETY: the C library's mremap has this signature.
+            Some(f) => core::mem::transmute::<usize, MremapFn>(f)(old, old_len, new_len, flags, new_addr),
+            None => {
+                let a = [old as u64, old_len as u64, new_len as u64, flags as u64, new_addr as u64, 0];
+                sys(libc::SYS_mremap, a) as *mut c_void
+            }
+        };
+        python::unmapped();
+        p
     };
     if !mappings_traced() {
         return call();
@@ -1980,10 +2097,17 @@ pub unsafe extern "C" fn mremap(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int {
     let fp = frame_pointer();
-    let call = || match real(MADVISE) {
-        // SAFETY: the C library's madvise has this signature.
-        Some(f) => core::mem::transmute::<usize, ProtectFn>(f)(addr, len, advice),
-        None => sys(libc::SYS_madvise, [addr as u64, len as u64, advice as u64, 0, 0, 0]) as c_int,
+    let call = || {
+        let r = match real(MADVISE) {
+            // SAFETY: the C library's madvise has this signature.
+            Some(f) => core::mem::transmute::<usize, ProtectFn>(f)(addr, len, advice),
+            None => sys(libc::SYS_madvise, [addr as u64, len as u64, advice as u64, 0, 0, 0]) as c_int,
+        };
+        // From MADV_GUARD_INSTALL on, the pages cannot be read.
+        if advice == 102 {
+            python::unmapped();
+        }
+        r
     };
     // Only advice that throws pages away changes what memlive shows:
     // MADV_DONTNEED, MADV_REMOVE, MADV_DONTNEED_LOCKED (as in eBPF).
@@ -2082,18 +2206,19 @@ pub unsafe extern "C" fn dlclose(handle: *mut c_void) -> c_int {
     let next: unsafe extern "C" fn(*mut c_void) -> c_int = core::mem::transmute(next);
     let ret = next(handle);
     unwind::forget();
+    python::unmapped();
     ret
 }
 
 /// Loaded into a running program, the agent passes the program's calls of
-/// dlclose and mlockall on to the definitions they were bound to, found as
+/// these functions on to the definitions they were bound to, found as
 /// `next::look_up_in_program` finds the malloc family's. `RTLD_NEXT` from a
 /// library opened late would give the C library's, past a library that
 /// interposes one, whose own bookkeeping would then miss every call the program
 /// made through the agent. Called before the program's calls can reach the
 /// agent, and before it points any symbol at itself.
 unsafe fn look_up_in_program() {
-    for i in [DLCLOSE, MLOCKALL] {
+    for i in [MUNMAP, MPROTECT, DLCLOSE, MLOCKALL] {
         let f = got::definition(REAL_NAMES[i]);
         if f != 0 {
             REAL[i].store(f, Ordering::Release);
@@ -2144,6 +2269,9 @@ pub unsafe extern "C" fn memlive_agent_attach(told: *const c_char, now: u64) -> 
         exec::look_up_in_program();
     }
     let ok = environment::attached(told).is_some_and(|place| setup_fd(place.inherited, true));
+    if ok {
+        python::look_up(!preloaded);
+    }
     STATE.store(if ok { ACTIVE } else { OFF }, Ordering::Release);
     if !ok {
         environment::forget_kept();

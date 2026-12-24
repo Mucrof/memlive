@@ -114,6 +114,13 @@ pub(crate) struct Reach {
 }
 
 impl Reach {
+    /// Whether the `len` bytes at `at` are known to be where the walk may read, without
+    /// asking.
+    #[inline(always)]
+    pub(crate) fn has(&self, at: usize, len: usize) -> bool {
+        at & 7 == 0 && at >= self.low && at < self.known.get() && self.known.get() - at >= len
+    }
+
     /// The word at `at`, if the walk may read it.
     #[inline(always)]
     pub(crate) fn word(&self, at: u64) -> Option<u64> {
@@ -146,7 +153,7 @@ impl Reach {
 /// mask stays as it is. The call fails with EFAULT where nothing can be read, and
 /// with EINVAL otherwise. It succeeds for address 0, which stands for no new mask: no
 /// program has anything there.
-fn readable(page: usize) -> bool {
+pub(crate) fn readable(page: usize) -> bool {
     const UNKNOWN: c_int = -1;
     let _errno = crate::KeepErrno::new();
     // SAFETY: the kernel checks the address; the call has no effect.

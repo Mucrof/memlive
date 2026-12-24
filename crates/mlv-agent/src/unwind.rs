@@ -64,7 +64,6 @@
 //! its rules are read: one of its functions is on the stack, and will be returned
 //! to.
 
-use core::ffi::c_int;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use mlv_ebpf_common::agent::MAX_FRAMES;
@@ -88,9 +87,11 @@ pub(crate) enum Rule {
     /// it (otherwise the register still holds it).
     Frame { from_fp: bool, cfa: i32, ra: i32, fp: Option<i32> },
     /// The outermost frame, whose return address is undefined (`_start`,
-    /// a thread's start), or a signal frame, whose caller's registers lie
-    /// in the signal's context: the walk ends.
+    /// a thread's start): the walk ends.
     End,
+    /// A signal frame, whose caller's registers lie in the signal's context: the
+    /// walk ends.
+    Signal,
     /// An address in no loaded object: code made at run time.
     Outside,
     /// A rule this walk does not follow, or no rule: the walk ends.
@@ -101,6 +102,7 @@ const KIND_FRAME: u64 = 1;
 const KIND_END: u64 = 2;
 const KIND_OUTSIDE: u64 = 3;
 const KIND_UNKNOWN: u64 = 4;
+const KIND_SIGNAL: u64 = 5;
 
 impl Rule {
     /// The rule in one word, for the table: the kind in bits 0 to 2 (0
@@ -124,6 +126,7 @@ impl Rule {
                     | (cfa as u32 as u64) << 32
             }
             Rule::End => KIND_END,
+            Rule::Signal => KIND_SIGNAL,
             Rule::Outside => KIND_OUTSIDE,
             Rule::Unknown => KIND_UNKNOWN,
         }
@@ -139,6 +142,7 @@ impl Rule {
                 fp: (v & 1 << 4 != 0).then(|| signed(v >> 20 & 0xfff)),
             }),
             KIND_END => Some(Rule::End),
+            KIND_SIGNAL => Some(Rule::Signal),
             KIND_OUTSIDE => Some(Rule::Outside),
             KIND_UNKNOWN => Some(Rule::Unknown),
             _ => None,
@@ -176,47 +180,15 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 /// an address, not a rule.
 const OBJECT: u64 = 0xff;
 
-/// Makes the table: a private mapping of a memory file named after the
-/// agent, so that memlive counts it as its own, not the program's (as it
-/// does the rings). The kernel would end a program whose limit of the size of
-/// a file is smaller (SIGXFSZ): its table has no file, and counts as the
-/// program's. After a fork the child has a copy, which holds for its
-/// code, the same until it executes another program. Returns whether the
-/// table is there.
+/// Makes the table, in memory of the agent's own ([`crate::own_memory`]). After a
+/// fork the child has a copy, which holds for its code, the same until it executes
+/// another program. Returns whether the table is there.
 pub(crate) unsafe fn init() -> bool {
-    if TABLE.load(Ordering::Acquire) != 0 {
-        return true;
+    if TABLE.load(Ordering::Acquire) == 0 {
+        let table = crate::own_memory(c"memlive-agent-unwind", ENTRIES * size_of::<Entry>());
+        TABLE.store(table as usize, Ordering::Release);
     }
-    let len = ENTRIES * size_of::<Entry>();
-    let mut limit: libc::rlimit = core::mem::zeroed();
-    let fd = if libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit) == 0 && limit.rlim_cur >= len as libc::rlim_t {
-        libc::syscall(libc::SYS_memfd_create, c"memlive-agent-unwind".as_ptr(), libc::MFD_CLOEXEC) as c_int
-    } else {
-        -1
-    };
-    let mut table = libc::MAP_FAILED;
-    if fd >= 0 {
-        if libc::ftruncate(fd, len as libc::off_t) == 0 {
-            table = crate::sys_mmap(
-                core::ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE,
-                fd,
-                0,
-            );
-        }
-        libc::close(fd);
-    }
-    if table == libc::MAP_FAILED {
-        let anon = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
-        table = crate::sys_mmap(core::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, anon, -1, 0);
-    }
-    if table == libc::MAP_FAILED {
-        return false;
-    }
-    TABLE.store(table as usize, Ordering::Release);
-    true
+    TABLE.load(Ordering::Acquire) != 0
 }
 
 fn entries() -> Option<&'static [Entry]> {
@@ -343,7 +315,7 @@ fn identity(object: &Object) -> u64 {
 unsafe fn rule_in(at: u64, object: &Object) -> Rule {
     let Some(frames) = object.frames else { return Rule::Unknown };
     match cfi::frame_at(at, frames.header, frames.end, &[native::DWARF_RETURN_ADDRESS, FP]) {
-        Some(frame) if frame.signal => Rule::End,
+        Some(frame) if frame.signal => Rule::Signal,
         Some(frame) => rule_of(&frame.row),
         None => Rule::Unknown,
     }
@@ -452,6 +424,52 @@ pub(crate) unsafe fn walk_here(first: u64, own: &OwnStack, out: &mut [u64; MAX_F
     frames(table, (pc, sp, fp), false, &own.from(sp as usize, sp as usize), first, out, max.min(MAX_FRAMES))
 }
 
+/// A frame that a walk has come to: where its code goes on, and its stack pointer
+/// and frame pointer there.
+#[derive(Clone, Copy)]
+struct At {
+    pc: u64,
+    sp: u64,
+    fp: u64,
+    /// `pc` is a return address.
+    returned: bool,
+}
+
+/// The frame above `at`, by the rule of the code there, reading only what `stack`
+/// allows. If there is none, the kind of the rule that ends the walk.
+#[inline(always)]
+unsafe fn above(table: &[Entry], at: At, generation: u64, stack: &Reach) -> Result<At, u64> {
+    let read = |at: u64| stack.word(at).ok_or(KIND_UNKNOWN);
+    // A return address is the instruction after the call, which may
+    // belong to the next function, or to another row: the call itself
+    // is one byte earlier.
+    let v = rule_word(table, if at.returned { at.pc.wrapping_sub(1) } else { at.pc }, generation);
+    let (cfa, ra, fp) = if v & 7 == KIND_FRAME {
+        // The fields of `Rule::pack`, read straight from the word.
+        let cfa = if v & 1 << 3 != 0 { at.fp } else { at.sp }.wrapping_add((v >> 32) as i32 as i64 as u64);
+        let ra = read(cfa.wrapping_add((((v << 44) as i64 >> 52) << 3) as u64))?;
+        let saved = v & 1 << 4 != 0;
+        (cfa, ra, if saved { read(cfa.wrapping_add((((v << 32) as i64 >> 52) << 3) as u64))? } else { at.fp })
+    } else if cfg!(target_arch = "x86_64") && v & 7 == KIND_OUTSIDE {
+        // Code made at run time keeps a frame pointer, or nothing can
+        // walk it: its frame record holds the caller's frame pointer
+        // and the return address, and the caller's stack pointer is
+        // just above it.
+        let saved = read(at.fp)?;
+        (at.fp + 16, read(at.fp + 8)?, saved)
+    } else {
+        return Err(v & 7);
+    };
+    // Each frame lies above the one it called.
+    if cfa <= at.sp {
+        return Err(KIND_UNKNOWN);
+    }
+    match native::strip_signature(ra) {
+        0 => Err(KIND_END),
+        pc => Ok(At { pc, sp: cfa, fp, returned: true }),
+    }
+}
+
 /// The walk itself, from the frame where the program counter, stack
 /// pointer and frame pointer are `regs` (the program counter is a return
 /// address if `returned`), reading only what `stack` allows: return
@@ -462,66 +480,102 @@ pub(crate) unsafe fn walk_here(first: u64, own: &OwnStack, out: &mut [u64; MAX_F
 unsafe fn frames(
     table: &[Entry],
     regs: (u64, u64, u64),
-    mut returned: bool,
+    returned: bool,
     stack: &Reach,
     first: u64,
     out: &mut [u64],
     max: usize,
 ) -> usize {
-    let (mut pc, mut sp, mut fp) = regs;
+    let (pc, sp, fp) = regs;
+    let mut at = At { pc, sp, fp, returned };
     let max = max.min(out.len());
     let generation = GENERATION.load(Ordering::Acquire);
     let mut started = first == 0;
     let mut n = 0;
-    let read = |at: u64| stack.word(at);
     for _ in 0..max + AGENT_FRAMES {
         if n == max {
             break;
         }
-        // A return address is the instruction after the call, which may
-        // belong to the next function, or to another row: the call itself
-        // is one byte earlier.
-        let at = if returned { pc.wrapping_sub(1) } else { pc };
-        let v = rule_word(table, at, generation);
-        let (cfa, ra, caller_fp) = if v & 7 == KIND_FRAME {
-            // The fields of `Rule::pack`, read straight from the word.
-            let cfa = if v & 1 << 3 != 0 { fp } else { sp }.wrapping_add((v >> 32) as i32 as i64 as u64);
-            let Some(ra) = read(cfa.wrapping_add((((v << 44) as i64 >> 52) << 3) as u64)) else { break };
-            let caller_fp = if v & 1 << 4 != 0 {
-                let Some(saved) = read(cfa.wrapping_add((((v << 32) as i64 >> 52) << 3) as u64)) else { break };
-                saved
-            } else {
-                fp
-            };
-            (cfa, ra, caller_fp)
-        } else if cfg!(target_arch = "x86_64") && v & 7 == KIND_OUTSIDE {
-            // Code made at run time keeps a frame pointer, or nothing can
-            // walk it: its frame record holds the caller's frame pointer
-            // and the return address, and the caller's stack pointer is
-            // just above it.
-            let (Some(saved), Some(ra)) = (read(fp), read(fp.wrapping_add(8))) else { break };
-            (fp + 16, ra, saved)
-        } else {
-            break;
-        };
-        // Each frame lies above the one it called.
-        if cfa <= sp {
-            break;
-        }
-        (pc, sp, fp, returned) = (native::strip_signature(ra), cfa, caller_fp, true);
-        if pc == 0 {
-            break;
-        }
+        let Ok(next) = above(table, at, generation, stack) else { break };
+        at = next;
         if !started {
-            if pc != first {
+            if at.pc != first {
                 continue;
             }
             started = true;
         }
-        out[n] = pc;
+        out[n] = at.pc;
         n += 1;
     }
     if started { n } else { 0 }
+}
+
+// ----- up to a frame -------------------------------------------------------------
+
+/// Where a walk that looks for a frame ended (see [`up_to`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Came {
+    /// At the frame, whose stack pointer was this one as it made its call.
+    There(u64),
+    /// At the outermost frame of the stack: it is not there.
+    Through,
+    /// At a frame that the walk cannot go on from, as a signal's.
+    Lost,
+}
+
+/// Walks the stack from the caller of the agent's function whose frame record is at
+/// `fp` to the frame for which `stop` returns true, `most` frames at most. `stop` is
+/// given the return address and the stack pointer of each frame. `own` is the thread's
+/// own stack, and `stack` what may be read of the one that it is on.
+#[inline(always)]
+pub(crate) unsafe fn up_to(
+    fp: usize,
+    own: &OwnStack,
+    stack: &Reach,
+    most: usize,
+    mut stop: impl FnMut(u64, u64) -> bool,
+) -> Came {
+    let Some(table) = entries() else { return Came::Lost };
+    let generation = GENERATION.load(Ordering::Acquire);
+    let Some(mut at) = caller(fp, own, table, generation) else { return Came::Lost };
+    for _ in 0..most {
+        if stop(at.pc, at.sp) {
+            return Came::There(at.sp);
+        }
+        at = match above(table, at, generation, stack) {
+            Ok(next) => next,
+            Err(KIND_END) => return Came::Through,
+            Err(_) => return Came::Lost,
+        };
+    }
+    Came::Lost
+}
+
+/// The frame of the function that called the agent's, whose frame record is at `fp`
+/// (see [`walk`]).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn caller(fp: usize, _: &OwnStack, _: &[Entry], _: u64) -> Option<At> {
+    // SAFETY: the wrapper's own frame record, on this thread's stack.
+    let (caller_fp, pc) = unsafe { (*(fp as *const u64), *((fp + 8) as *const u64)) };
+    Some(At { pc, sp: fp as u64 + 16, fp: caller_fp, returned: true })
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(never)]
+unsafe fn caller(fp: usize, own: &OwnStack, table: &[Entry], generation: u64) -> Option<At> {
+    // SAFETY: the wrapper's own frame record, on this thread's stack.
+    let first = native::strip_signature(unsafe { *((fp + 8) as *const u64) });
+    let (pc, sp, fp) = registers();
+    let stack = own.from(sp as usize, sp as usize);
+    let mut at = At { pc, sp, fp, returned: false };
+    for _ in 0..AGENT_FRAMES {
+        at = above(table, at, generation, &stack).ok()?;
+        if at.pc == first {
+            return Some(at);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -537,6 +591,7 @@ mod tests {
             Rule::Frame { from_fp: true, cfa: -32, ra: 8, fp: Some(0) },
             Rule::Frame { from_fp: false, cfa: 64, ra: -16376, fp: Some(16368) },
             Rule::End,
+            Rule::Signal,
             Rule::Outside,
             Rule::Unknown,
         ];

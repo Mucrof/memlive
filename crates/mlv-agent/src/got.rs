@@ -13,6 +13,8 @@
 //!   opened;
 //! - `dlclose`, whose wrapper forgets the rules of module `unwind`;
 //! - `mlockall`, whose wrapper unlocks the rings;
+//! - `munmap` and `mprotect`, only in a program of Python: their wrappers tell module
+//!   `python` that memory went, for it reads the interpreter's;
 //! - those that execute a program, whose wrappers start it with the agent
 //!   preloaded if it is to be recorded (module `exec`).
 //!
@@ -76,10 +78,10 @@
 use core::ffi::{CStr, c_char, c_int, c_void};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
-use crate::{exec, next, object};
+use crate::{exec, next, object, python};
 
 /// The functions taken over besides the C++ operators, by name.
-const NAMES: [&CStr; 19] = [
+const NAMES: [&CStr; 21] = [
     c"malloc",
     c"free",
     c"calloc",
@@ -93,6 +95,8 @@ const NAMES: [&CStr; 19] = [
     c"dlsym",
     c"dlclose",
     c"mlockall",
+    c"munmap",
+    c"mprotect",
     exec::NAMES[0],
     exec::NAMES[1],
     exec::NAMES[2],
@@ -104,10 +108,12 @@ const DLOPEN: usize = 9;
 const DLSYM: usize = 10;
 const DLCLOSE: usize = 11;
 const MLOCKALL: usize = 12;
-const EXEC: usize = 13;
+const MUNMAP: usize = 13;
+const MPROTECT: usize = 14;
+const EXEC: usize = 15;
 
 /// The program's definition of each of [`NAMES`], from its own lookup
-/// when the agent was attached (0: it has none).
+/// when the agent was attached (0: it has none, or the agent leaves it alone).
 static REAL: [AtomicUsize; NAMES.len()] = [const { AtomicUsize::new(0) }; NAMES.len()];
 
 /// The agent's function for each of [`NAMES`].
@@ -127,6 +133,8 @@ fn ours(i: usize) -> usize {
         DLSYM => dlsym_hook as unsafe extern "C" fn() as usize,
         DLCLOSE => a::dlclose as unsafe extern "C" fn(*mut c_void) -> c_int as usize,
         MLOCKALL => a::mlockall as unsafe extern "C" fn(c_int) -> c_int as usize,
+        MUNMAP => a::munmap as unsafe extern "C" fn(*mut c_void, usize) -> c_int as usize,
+        MPROTECT => a::mprotect as unsafe extern "C" fn(*mut c_void, usize, c_int) -> c_int as usize,
         _ => exec::ours(i - EXEC),
     }
 }
@@ -264,7 +272,8 @@ pub fn attached() -> bool {
 pub unsafe fn attach() -> usize {
     for (i, name) in NAMES.iter().enumerate() {
         let theirs = definition(name);
-        REAL[i].store(if theirs == ours(i) { 0 } else { theirs }, Ordering::Relaxed);
+        let is_left_alone = theirs == ours(i) || matches!(i, MUNMAP | MPROTECT) && !python::found();
+        REAL[i].store(if is_left_alone { 0 } else { theirs }, Ordering::Relaxed);
     }
     ATTACHED.store(1, Ordering::Release);
     SKIPPED_SYMS.store(0, Ordering::Relaxed);
@@ -907,12 +916,31 @@ unsafe fn plt_entry(addr: usize, name: &[u8]) -> bool {
 /// there is none, or if it is an indirect function (`STT_GNU_IFUNC`), whose
 /// address only its resolver knows: the name is then not taken over.
 pub(crate) unsafe fn first_definitions<const N: usize>(names: &[&CStr; N]) -> [usize; N] {
+    first_symbols(names, false).map(|s| s.at)
+}
+
+/// Something that an object defines: its address, 0 if there is none, and how many
+/// bytes it takes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Symbol {
+    pub(crate) at: usize,
+    pub(crate) size: usize,
+}
+
+/// The same with their sizes. With `at_start`, only among the objects that a running
+/// program was started with, as far as that can be told: those that the dynamic
+/// loader lists before itself.
+pub(crate) unsafe fn first_symbols<const N: usize>(names: &[&CStr; N], at_start: bool) -> [Symbol; N] {
     struct Find<'a, const N: usize> {
         names: &'a [&'a CStr; N],
-        found: [Option<usize>; N],
+        found: [Option<Symbol>; N],
+        at_start: bool,
     }
     unsafe extern "C" fn visit<const N: usize>(info: *mut libc::dl_phdr_info, _: usize, data: *mut c_void) -> c_int {
         let find = &mut *(data as *mut Find<N>);
+        if find.at_start && is_loader((*info).dlpi_name) {
+            return 1;
+        }
         let Some(d) = dynamic(&*info) else { return 0 };
         if d.gnu_hash == 0 {
             return 0;
@@ -926,15 +954,16 @@ pub(crate) unsafe fn first_definitions<const N: usize>(names: &[&CStr; N]) -> [u
                 // STB_GLOBAL (1) or STB_WEAK (2); STT_GNU_IFUNC is type 10.
                 let binding = s.st_info >> 4;
                 if found.is_none() && s.st_shndx != SHN_UNDEF && s.st_value != 0 && (binding == 1 || binding == 2) {
-                    *found = Some(if (s.st_info & 0xf) == 10 { 0 } else { d.base + s.st_value as usize });
+                    let at = if (s.st_info & 0xf) == 10 { 0 } else { d.base + s.st_value as usize };
+                    *found = Some(Symbol { at, size: s.st_size as usize });
                 }
             });
         }
         find.found.iter().all(Option::is_some) as c_int
     }
-    let mut find = Find { names, found: [None; N] };
+    let mut find = Find { names, found: [None; N], at_start };
     object::each(visit::<N>, &mut find as *mut Find<N> as *mut c_void);
-    find.found.map(|f| f.unwrap_or(0))
+    find.found.map(Option::unwrap_or_default)
 }
 
 /// Takes those of the agent's own functions `names` that `which` picks out

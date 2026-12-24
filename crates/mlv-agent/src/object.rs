@@ -151,6 +151,26 @@ unsafe fn listed(at: u64) -> Option<Object> {
     search.found
 }
 
+/// The path of the loaded object that holds the address `at`, as the loader has it: empty
+/// for the program itself. Null if there is no such object. Takes the loader's lock.
+pub(crate) unsafe fn path(at: u64) -> *const c_char {
+    struct Search {
+        at: u64,
+        path: *const c_char,
+    }
+    unsafe extern "C" fn visit(info: *mut libc::dl_phdr_info, _: usize, data: *mut c_void) -> c_int {
+        let search = &mut *(data as *mut Search);
+        let holds = described(&*info).is_some_and(|o| (o.start..o.end).contains(&search.at));
+        if holds {
+            search.path = (*info).dlpi_name;
+        }
+        holds as c_int
+    }
+    let mut search = Search { at, path: core::ptr::null() };
+    each(visit, &raw mut search as *mut c_void);
+    search.path
+}
+
 /// The object that `info` describes.
 unsafe fn described(info: &libc::dl_phdr_info) -> Option<Object> {
     if info.dlpi_phdr.is_null() {
