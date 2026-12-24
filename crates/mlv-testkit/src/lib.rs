@@ -316,6 +316,12 @@ pub mod programs {
         crate::built!("MLV_KEEPS_STRIPPED")
     }
 
+    /// `structures.c`: a program that keeps two lists and a tree, and says how
+    /// many blocks each has, for the tests of what a block leads to.
+    pub fn structures() -> Option<&'static str> {
+        crate::built!("MLV_STRUCTURES")
+    }
+
     /// `allocates.c`: a program that allocates and frees blocks nearly all the
     /// time, and says how many it had.
     pub fn allocates() -> Option<&'static str> {

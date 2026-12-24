@@ -91,6 +91,8 @@ fn main() {
     build("MLV_HELD_CALLS", "held-calls", "programs/held_calls.c", &[&["-O2", "-pthread"]], &out);
     build("MLV_KEEPS", "keeps", "programs/keeps.c", &[&["-O0", "-pthread"]], &out);
     build("MLV_KEEPS_STRIPPED", "keeps-stripped", "programs/keeps.c", &[&["-O0", "-pthread", "-s"]], &out);
+    let unoptimized: &[&str] = &["-O0", "-g", "-fno-omit-frame-pointer"];
+    build("MLV_STRUCTURES", "structures", "programs/structures.c", &[unoptimized], &out);
     build("MLV_ALLOCATES", "allocates", "programs/allocates.c", &[&["-O2", "-fno-omit-frame-pointer"]], &out);
     // Static where the system has glibc's static library: linked
     // dynamically, the program maps the C library with other processes,
