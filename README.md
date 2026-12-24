@@ -27,7 +27,8 @@ part of memlive.*
 - **Find leaks.** When the program exits, memlive looks for blocks that nothing
   points to any more and prints them, together with the blocks that are still
   in use, the peak, and any bad frees. Press `R` to look for leaks at any other
-  time.
+  time. The list then also shows the text that a leaked block starts with, such
+  as `"GET /orders/206 HTTP/1.1"`.
 - **See what holds the rest.** Memory often grows although nothing leaked: the
   program still holds it. The list that `R` opens names the variables that keep
   the memory alive, such as a cache that nobody empties, and how much each keeps.
@@ -95,6 +96,9 @@ allocations of:
 - **C and C++**, including every form of `new` and `delete`.
 - **Rust**, which uses glibc's malloc by default. Programs that use the
   `mimalloc` or `tikv-jemallocator` crate are traced as root.
+- **Python** 3.13 or later. The Sites tab names the functions of your Python
+  program and their files. Python manages the memory of small objects itself: to
+  see these too, start the program with `--python-objects`.
 - **Other malloc libraries**: jemalloc and mimalloc, with or without root, and
   tcmalloc if it is linked into the program, as root.
 
