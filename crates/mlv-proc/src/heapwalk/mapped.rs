@@ -61,11 +61,11 @@ fn mapped_size(before: u64, field: u64, distance: u64) -> Option<u64> {
 pub(super) fn mapped_block(w: &mut Window, pos: u64, end: u64) -> Option<Mapped> {
     // Sums are checked: a size that wrapped around the address space would end
     // the block before it starts, and the scan would go back.
-    let at = |w: &mut Window, chunk: u64| -> Option<Mapped> {
+    let at = |chunk: u64, [before, field]: [u64; 2]| -> Option<Mapped> {
         if chunk.checked_add(MINSIZE)? > end {
             return None;
         }
-        let size = mapped_size(w.u64(chunk)?, w.u64(chunk + 8)?, chunk - pos)?;
+        let size = mapped_size(before, field, chunk - pos)?;
         let tight = chunk.checked_add(size)?;
         let loose = tight.checked_add(CHUNK_HDR)?;
         let (usable, mapping_end) = if tight <= end && tight.is_multiple_of(PAGE) {
@@ -84,23 +84,27 @@ pub(super) fn mapped_block(w: &mut Window, pos: u64, end: u64) -> Option<Mapped>
     // it). glibc made it by mapping a plain chunk first and moving it
     // there, and that first header stays at the start: the aligned chunk is
     // looked for only behind such a header, within the size it has (so a page
-    // without a block costs a read or two), and the chunk at the start is taken
+    // without a block costs one small read), and the chunk at the start is taken
     // when there is none. The two need not end at the same place: realloc
     // changes the size of the aligned chunk, and where its mapping ends.
-    let first = mapped_size(w.u64(pos)?, w.u64(pos + 8)?, 0)?.min(end - pos);
+    //
+    // The places are far apart, and only a header is read at each. Several alignments
+    // lead to the same one.
+    let head = w.heads(&[pos])[0];
+    let first = mapped_size(head[0], head[1], 0)?.min(end - pos);
+    let mut places = Vec::new();
     let mut align = 32u64;
     while align < first {
         let chunk = (pos + CHUNK_HDR).checked_next_multiple_of(align)? - CHUNK_HDR;
-        for chunk in [Some(chunk), chunk.checked_add(align)].into_iter().flatten() {
-            if chunk > pos
-                && let Some(found) = at(w, chunk)
-            {
-                return Some(found);
-            }
-        }
+        places.extend([Some(chunk), chunk.checked_add(align)].into_iter().flatten());
         align *= 2;
     }
-    at(w, pos)
+    places.retain(|&chunk| chunk > pos && chunk - pos < first);
+    places.sort_unstable();
+    places.dedup();
+    let heads = w.heads(&places);
+    let aligned = places.into_iter().zip(heads).find_map(|(chunk, head)| at(chunk, head));
+    aligned.or_else(|| at(pos, head))
 }
 
 /// Looks for blocks at every page of `rest` that the program wrote, parts of

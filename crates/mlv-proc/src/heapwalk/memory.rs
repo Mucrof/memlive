@@ -51,11 +51,11 @@ impl<'a> Window<'a> {
         (self.read(addr, &mut b) == 8).then(|| u64::from_le_bytes(b))
     }
 
-    /// The first two words of each of `pages`, zeros where they cannot be read.
-    pub(super) fn heads(&mut self, pages: &[u64]) -> Vec<[u64; 2]> {
+    /// The two words at each of `places`, zeros where they cannot be read.
+    pub(super) fn heads(&mut self, places: &[u64]) -> Vec<[u64; 2]> {
         self.budget.until_clock = 0;
-        let mut heads = vec![0; pages.len() * 16];
-        self.mem.read_each(pages, &mut heads);
+        let mut heads = vec![0; places.len() * 16];
+        self.mem.read_each(places, &mut heads);
         heads.as_chunks::<16>().0.iter().map(|b| [word(b, 0), word(b, 8)]).collect()
     }
 
