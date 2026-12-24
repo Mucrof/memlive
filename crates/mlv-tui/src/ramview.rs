@@ -601,36 +601,39 @@ pub struct Square {
 }
 
 impl Square {
-    /// `None` where there is no RAM.
-    pub fn of(tally: &Tally) -> Option<Square> {
-        let ram = tally.ram();
-        if ram == 0 {
+    /// Of frames that have these uses. `None` where there is no RAM.
+    pub fn of(uses: &Uses) -> Option<Square> {
+        let all: u64 = uses.iter().map(|(_, frames)| frames).sum();
+        if all == 0 {
             return None;
         }
-        let most = |of: fn(Use) -> bool| {
-            grouped(tally).into_iter().filter(|(what, _)| of(*what)).max_by_key(|&(_, n)| n).map(|(what, _)| what)
+        let most = |owned| uses.iter().map(|(what, _)| *what).find(|what| is_owned(*what) == owned);
+        let owned: u64 = uses.iter().filter(|(what, _)| is_owned(*what)).map(|(_, frames)| frames).sum();
+        let owned = match most(true) {
+            Some(Use::Owned(owner)) => Some((owner, owned as f64 / all as f64)),
+            _ => None,
         };
-        let share = tally.sum(is_owned) as f64 / ram as f64;
-        let owned =
-            most(is_owned).and_then(|what| if let Use::Owned(owner) = what { Some((owner, share)) } else { None });
-        Some(Square { owned, rest: most(|what| !is_owned(what)), broken: tally.sum(|what| what == Use::Broken) > 0 })
+        let broken = uses.iter().any(|(what, _)| *what == Use::Broken);
+        Some(Square { owned, rest: most(false), broken })
     }
 }
 
-fn is_owned(what: Use) -> bool {
+pub(crate) fn is_owned(what: Use) -> bool {
     matches!(what, Use::Owned(_))
 }
 
-/// The uses of `tally` that are told apart on the screen, with their frames, the
-/// largest first: the page of zeros counts to the kernel.
-pub fn grouped(tally: &Tally) -> Vec<(Use, u64)> {
-    let mut uses: Vec<(Use, u64)> =
-        tally.iter().filter(|(what, _)| *what != Use::NoRam && *what != Use::Zeros).collect();
-    let zeros = tally.sum(|what| what == Use::Zeros);
-    if zeros > 0 {
-        match uses.iter_mut().find(|(what, _)| *what == Use::Kernel) {
-            Some((_, frames)) => *frames += zeros,
-            None => uses.push((Use::Kernel, zeros)),
+/// Uses with their frames, the largest first.
+pub type Uses = Vec<(Use, u64)>;
+
+/// The uses of `tally` that are told apart on the screen: the page of zeros counts to
+/// the kernel, and `seen` says what else is shown as something other than it is.
+pub fn grouped(tally: &Tally, seen: impl Fn(Use) -> Use) -> Uses {
+    let mut uses = Uses::new();
+    for (what, frames) in tally.iter().filter(|(what, _)| *what != Use::NoRam) {
+        let what = if what == Use::Zeros { Use::Kernel } else { seen(what) };
+        match uses.iter_mut().find(|(of, _)| *of == what) {
+            Some((_, sum)) => *sum += frames,
+            None => uses.push((what, frames)),
         }
     }
     uses.sort_by_key(|&(what, frames)| (std::cmp::Reverse(frames), what));
@@ -812,7 +815,7 @@ mod tests {
             picture.find(index);
             picture.own(index, what);
         }
-        Square::of(&picture.tally(0, BLOCK as u64))
+        Square::of(&grouped(&picture.tally(0, BLOCK as u64), |what| what))
     }
 
     #[test]
@@ -829,7 +832,7 @@ mod tests {
             square(&[(512, Use::Owned(0))]).unwrap(),
             Square { owned: Some((0, 1.0)), rest: None, broken: false }
         );
-        assert_eq!(Square::of(&Tally::default()), None, "no RAM");
+        assert_eq!(Square::of(&Uses::new()), None, "no RAM");
     }
 
     /// A block in the middle of a page is looked for by its page, and the view opens

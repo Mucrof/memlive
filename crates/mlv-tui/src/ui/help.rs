@@ -677,6 +677,12 @@ fn pieces(app: &App) -> Vec<Piece> {
              memlive show PID > map.txt",
         )
         .words("text export output"),
+        key(
+            "memlive ram",
+            "Show the RAM of the whole computer, with a color for each of the programs that use the most of it. Enter \
+             watches the program under the cursor. This needs root: sudo memlive ram",
+        )
+        .words("system machine total free memory processes"),
         section("Everywhere"),
         key("1-7, Tab, Shift+Tab", tabs).says("press the number of the tab that you want to see").words("page view"),
         key("?", "Show this help, at the part for the view you are in. Press ? or Esc to go back.")

@@ -66,6 +66,8 @@ mod foreground;
 mod full_command;
 #[cfg(feature = "collect")]
 mod left_running;
+#[cfg(feature = "collect")]
+mod ram;
 mod record;
 mod remote;
 mod repair;
@@ -181,6 +183,13 @@ fn run_command(cli: Cli) -> Result<Ending> {
         }
         #[cfg(feature = "collect")]
         Command::Show { process, size, color } => show::show(process, size, color),
+        #[cfg(feature = "collect")]
+        Command::Ram { poll, session, site_rule: _ } => {
+            poll.config()?;
+            let Some(pid) = ram::process()? else { return Ok(Ending::Done) };
+            let info = target::inspect(pid)?;
+            watch(pid, &poll, &session, summary(&info, false), None)
+        }
         #[cfg(feature = "collect")]
         Command::Run { program_output, output: _, poll, session, site_rule: _, launch, command } => {
             poll.config()?;

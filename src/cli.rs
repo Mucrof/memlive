@@ -25,6 +25,7 @@ Examples:
   memlive run -- ./server --port 8080     start a program and watch it (no root needed)
   memlive top                             pick a running process from a list
   memlive show 1234                       print the map of a running process once
+  sudo memlive ram                        show the RAM of the computer, and pick a program there
   sudo memlive attach 1234                watch a running process and its allocations
   memlive run --record s.mlvr -- ./prog   watch a program and save the session
   memlive record -o s.mlvr -- ./prog      record a program without the interface
@@ -154,6 +155,22 @@ Examples:
         /// memory.
         #[arg(long, value_enum, value_name = "WHEN", default_value_t = InColor::Auto)]
         color: InColor,
+    },
+    #[cfg(feature = "collect")]
+    /// Show the RAM of the whole computer (needs root).
+    ///
+    /// Every cell is a piece of the RAM. Each of the programs that use the most of it
+    /// has a color of its own. Other colors show the files that the kernel keeps in
+    /// RAM, the kernel's own memory, and what is free. Go to a cell and press Enter to
+    /// watch the program that has the most of it. The options are the same as for
+    /// `attach`.
+    Ram {
+        #[command(flatten)]
+        poll: PollArgs,
+        #[command(flatten)]
+        session: SessionArgs,
+        #[command(flatten)]
+        site_rule: SiteArgs,
     },
     #[cfg(feature = "collect")]
     /// Start a program and watch it from the beginning.
@@ -989,6 +1006,7 @@ impl Command {
         match self {
             Command::Attach { poll, .. }
             | Command::Top { poll, .. }
+            | Command::Ram { poll, .. }
             | Command::Run { poll, .. }
             | Command::Record { poll, .. }
             | Command::Serve { poll, .. } => Some(&poll.names),
@@ -1021,6 +1039,7 @@ impl Command {
             #[cfg(feature = "collect")]
             Command::Attach { site_rule, .. }
             | Command::Top { site_rule, .. }
+            | Command::Ram { site_rule, .. }
             | Command::Run { site_rule, .. }
             | Command::Record { site_rule, .. } => &site_rule.site_skip,
             Command::View { site_rule, .. } | Command::Replay { site_rule, .. } | Command::Export { site_rule, .. } => {
@@ -1048,14 +1067,14 @@ fn parse_site_prefix(s: &str) -> Result<String, String> {
 
 /// Where an option belongs when it is given to a command that does not take
 /// it: `record` and `serve` share the options of collection with `attach`,
-/// `top` and `run`, but not those of a session with the interface. Or a word:
+/// `top`, `ram` and `run`, but not those of a session with the interface. Or a word:
 /// `view` takes one, a socket, and a command after `--`.
 fn belongs(command: &str, option: &str) -> Option<&'static str> {
     let option = option.split('=').next().unwrap_or(option);
     Some(match (command, option) {
         ("record", "--record" | "--no-dvr" | "--rewind-limit") => {
             "`memlive record` always writes the file given with -o. --record, --no-dvr and --rewind-limit only work \
-             with attach, top and run"
+             with attach, top, ram and run"
         }
         ("record", "-f" | "--follow-forks") => {
             "`memlive record` only records one process. To record child processes too, use `memlive run -f --record \
@@ -1064,7 +1083,7 @@ fn belongs(command: &str, option: &str) -> Option<&'static str> {
         ("serve", "--record" | "--no-dvr" | "--rewind-limit") => {
             "use this option with `memlive view`, which has the rewind buffer and makes the recording"
         }
-        ("serve", "--log") => "--log only works with attach, top, run and record",
+        ("serve", "--log") => "--log only works with attach, top, ram, run and record",
         ("serve", "--site-skip") => "use --site-skip with `memlive view`",
         ("view", "--debuginfod") => "use --debuginfod with `memlive serve`, on the machine where the program runs",
         ("replay" | "export", "--debuginfod") => {
@@ -1299,7 +1318,7 @@ mod tests {
             let args: Vec<&str> = ["serve"].iter().chain(extra).chain(&["sleep", "1"]).copied().collect();
             refused(&args, "tip: use this option with `memlive view`");
         }
-        refused(&["serve", "--log", "l", "sleep", "1"], "tip: --log only works with attach, top, run and record");
+        refused(&["serve", "--log", "l", "sleep", "1"], "tip: --log only works with attach, top, ram, run and record");
         assert_eq!(parsed(&["run", "--bogus", "true"]).err().map(|e| e.0), Some(UnknownArgument));
         // What they do take.
         let args = ["record", "-o", "x.mlvr", "--log", "l", "--", "true"];
@@ -1392,6 +1411,7 @@ mod tests {
         let commands = [
             vec!["attach", "1234"],
             vec!["top"],
+            vec!["ram"],
             vec!["run", "true"],
             vec!["record", "-o", "r.mlvr", "true"],
             vec!["serve", "1234"],
@@ -1427,6 +1447,7 @@ mod tests {
             commands.extend([
                 vec!["attach", "1234"],
                 vec!["top"],
+                vec!["ram"],
                 vec!["run", "--", "true"],
                 vec!["record", "-o", "r.mlvr", "--", "true"],
             ]);

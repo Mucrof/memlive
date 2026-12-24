@@ -34,6 +34,7 @@ pub mod arenas;
 mod bell;
 pub mod chunks;
 mod clipboard;
+pub mod computer;
 pub mod corestack;
 pub mod coreview;
 mod describe;

@@ -187,5 +187,5 @@ fn serve_refuses_a_log() {
     let printed = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "{printed}");
     assert!(printed.contains("unexpected argument '--log'"), "{printed}");
-    assert!(printed.contains("--log only works with attach, top, run and record"), "{printed}");
+    assert!(printed.contains("--log only works with attach, top, ram, run and record"), "{printed}");
 }

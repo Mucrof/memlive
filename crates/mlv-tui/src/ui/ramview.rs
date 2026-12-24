@@ -23,7 +23,7 @@ use ratatui::widgets::{Block, Paragraph};
 
 use crate::paint::FillLevel;
 use crate::palette::{Hue, InRam, PageState, kind_rgb, to_color};
-use crate::ramview::{Hits, Line as Row, RamView, Square, columns_of, grouped};
+use crate::ramview::{Hits, Line as Row, RamView, Square, Uses, columns_of, grouped, is_owned};
 use crate::squares::{self, Face, HIT, SquareSize};
 use crate::ui::fit::{Part, first_parts, indented, joined};
 use crate::ui::strip::strip_rows;
@@ -49,6 +49,22 @@ pub(crate) trait Subject {
     fn name(&self, owner: u8) -> String;
     /// What all of the numbers stand for together.
     fn all(&self) -> String;
+    /// What frames with this use are shown as.
+    fn seen(&self, what: Use) -> Use {
+        what
+    }
+    /// What the legend under the squares begins with, and how many lines it has for the
+    /// numbers, if they need them.
+    fn lead(&self) -> String {
+        self.all()
+    }
+    fn legend_lines(&self) -> u16 {
+        1
+    }
+    /// The place of the memory with the number `owner` in the legend.
+    fn place(&self, owner: u8) -> usize {
+        owner.into()
+    }
     /// What the frames from `first` to before `end` hold of it, the most first:
     /// the bytes, and what they are.
     fn within(&self, picture: &Picture, first: u64, end: u64) -> Vec<(u64, String)>;
@@ -106,7 +122,8 @@ fn ground(what: Use) -> Option<Rgb> {
         Use::Broken => (255, 255, 255),
         Use::Free => Hue::NoBlock.rgb(),
         Use::Files => PageState::Absent.rgb(),
-        Use::Programs | Use::Several | Use::HugePool | Use::Owned(_) => Hue::SoloOther.rgb(),
+        Use::Programs | Use::HugePool | Use::Owned(_) => Hue::SoloOther.rgb(),
+        Use::Several => InRam::None.apply(kind_rgb(VmaKind::Shared)),
         Use::Kernel | Use::Zeros => InRam::None.apply(kind_rgb(VmaKind::Kernel)),
         Use::Other | Use::Unattributed => Hue::UnknownHeap.rgb(),
     })
@@ -119,6 +136,15 @@ struct Brush<'a> {
 }
 
 impl Brush<'_> {
+    /// The uses that are told apart, with their frames.
+    fn uses(&self, tally: &Tally) -> Uses {
+        grouped(tally, |what| self.subject.seen(what))
+    }
+
+    fn square(&self, tally: &Tally) -> Option<Square> {
+        Square::of(&self.uses(tally))
+    }
+
     fn color(&self, rgb: Rgb) -> Color {
         to_color(rgb, self.truecolor)
     }
@@ -218,11 +244,14 @@ struct Entry {
     stays: bool,
 }
 
-/// The memory of `subject` in all of the RAM, and everything else, each in the
-/// order of its numbers, so that the legend holds still.
+/// The memory of the subject in all of the RAM, in the order that it wants, and
+/// everything else in one that is always the same: so the legend holds still.
 fn legend(brush: &Brush, view: &RamView, picture: &Picture) -> [Vec<Entry>; 2] {
-    let mut uses = grouped(&picture.total());
-    uses.sort_by_key(|(what, _)| *what);
+    let mut uses = brush.uses(&picture.total());
+    uses.sort_by_key(|&(what, _)| match what {
+        Use::Owned(owner) => (0, brush.subject.place(owner), what),
+        _ => (1, 0, what),
+    });
     let (mut own, mut rest) = (Vec::new(), Vec::new());
     for (what, frames) in uses {
         let (sign, bytes) = (brush.sign(what), frames * PAGE_SIZE);
@@ -360,9 +389,10 @@ struct Panels {
 }
 
 impl Panels {
-    /// In `area`, with a gutter of `gutter` columns.
-    fn of(area: Rect, gutter: u16) -> Panels {
-        let legend = |squares: Rect| squares.height.saturating_sub(6).min(2);
+    /// In `area`, with a gutter of `gutter` columns and a legend of `rows` lines under
+    /// the squares, if it goes there.
+    fn of(area: Rect, gutter: u16, rows: u16) -> Panels {
+        let legend = |squares: Rect| squares.height.saturating_sub(6).min(rows);
         if area.width < MIN_WIDTH_FOR_INSPECTOR {
             let strip = strip_rows(area.height);
             let [squares, under] = Layout::vertical([Constraint::Min(0), Constraint::Length(strip)]).areas(area);
@@ -395,7 +425,7 @@ pub(crate) fn draw(
     let brush = Brush { subject, truecolor };
     let digits = digits(picture);
     let gutter = digits as u16 + 1;
-    let panels = Panels::of(area, gutter);
+    let panels = Panels::of(area, gutter, subject.legend_lines() + 1);
     let inner = Block::bordered().inner(panels.squares);
     // The first row is the ruler.
     view.lay_out(picture.ram(), inner.width.saturating_sub(gutter), inner.height.saturating_sub(1 + panels.legend));
@@ -416,7 +446,11 @@ pub(crate) fn draw(
     if panels.legend > 0 {
         // The last line of the legend is in the border, as the map's is.
         let (width, rows) = (inner.width as usize, panels.legend as usize);
-        let mut lines = legend_rows(&format!(" {}", clip(&subject.all(), width / 4)), own, width, 1);
+        let lead = match subject.lead() {
+            lead if lead.is_empty() => lead,
+            lead => format!(" {}", clip(&lead, width / 4)),
+        };
+        let mut lines = legend_rows(&lead, own, width, usize::from(subject.legend_lines()).min(rows));
         lines.truncate(rows);
         let left = rows - lines.len();
         let mut rest = legend_rows("", rest, width, left + 1);
@@ -479,7 +513,7 @@ fn draw_squares(buf: &mut Buffer, inner: Rect, view: &mut RamView, picture: &Pic
                         break;
                     }
                     let marks = Marks { cursor: first == cursor, asked: view.is_marked(first) };
-                    brush.draw(buf, at, size, Square::of(view.tally(picture, first)), marks);
+                    brush.draw(buf, at, size, brush.square(view.tally(picture, first)), marks);
                 }
             }
         }
@@ -489,8 +523,8 @@ fn draw_squares(buf: &mut Buffer, inner: Rect, view: &mut RamView, picture: &Pic
 /// How much of `tally` each use has that is nobody's who is looked at, the most
 /// first. But broken RAM comes before all: it is little, and the last to leave out.
 fn others(tally: &Tally) -> Vec<(u64, String)> {
-    let mut uses = grouped(tally);
-    uses.retain(|(what, _)| !matches!(what, Use::Owned(_)));
+    let mut uses = grouped(tally, |what| what);
+    uses.retain(|(what, _)| !is_owned(*what));
     uses.sort_by_key(|(what, _)| *what != Use::Broken);
     uses.into_iter().map(|(what, frames)| (frames * PAGE_SIZE, name_of(what).into())).collect()
 }
@@ -557,7 +591,7 @@ fn inspector(view: &mut RamView, picture: &Picture, brush: &Brush, area: Rect) -
         kv("cursor", vec![Span::raw(format!("{start:#x}")).bold()]),
         kv("cell", vec![Span::raw(format!("{} of RAM at {start:#x}", format_size(len)))]),
     ];
-    let mut looks = brush.in_a_line(Square::of(&tally), view.is_marked(first));
+    let mut looks = brush.in_a_line(brush.square(&tally), view.is_marked(first));
     let (mut parts, mut rest) = (brush.subject.within(picture, first, end), others(&tally));
     let mut between = Vec::new();
     if end - first == 1 {
@@ -637,7 +671,7 @@ impl Amounts {
 fn draw_strip(f: &mut Frame, area: Rect, view: &mut RamView, picture: &Picture, brush: &Brush) {
     let (first, end) = view.cursor();
     let tally = view.tally(picture, first).clone();
-    let mut looks = brush.in_a_line(Square::of(&tally), view.is_marked(first));
+    let mut looks = brush.in_a_line(brush.square(&tally), view.is_marked(first));
     let address = Span::raw(format!("{:#x} ", first * PAGE_SIZE)).bold();
     looks.insert(0, address);
     let plain = |rank: usize, text: String| (rank.min(200) as u8, vec![Span::raw(text)]);
