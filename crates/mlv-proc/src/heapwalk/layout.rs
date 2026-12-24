@@ -52,10 +52,12 @@ pub struct Layout {
     pub(super) par_ints: usize,
 }
 
-/// glibc 2.43: no fast bins, 76 cache bins (64 of one size each, 12 for
-/// larger chunks up to 4 MiB).
+/// glibc 2.43 and 2.44: no fast bins, 76 cache bins (64 of one size each, 12
+/// for larger chunks up to 4 MiB). They only differ in the last field of `mp_`,
+/// `tcache_unsorted_limit`, which 2.44 no longer has. The walker does not read it,
+/// so the size here is 2.44's.
 pub(super) const GLIBC_2_43: Layout = Layout {
-    versions: "2.43",
+    versions: "2.43 or 2.44",
     heap_info: 0x30,
     heap_pagesize: true,
     state_size: 2112,
@@ -70,7 +72,7 @@ pub(super) const GLIBC_2_43: Layout = Layout {
     counts_free_slots: true,
     safe_linking: true,
     key_is_struct: false,
-    par_size: 144,
+    par_size: 136,
     par_ints: 68,
 };
 
@@ -125,7 +127,7 @@ pub(super) const GLIBC_2_30: Layout = Layout {
 const STATIC_LAYOUTS: [Layout; 4] = [GLIBC_2_43, GLIBC_2_42, GLIBC_2_35, GLIBC_2_30];
 
 /// The layout of glibc `version`'s malloc, if the walker knows it: 2.30 to
-/// 2.43. 2.32 to 2.34 differ from their neighbours only in fields known
+/// 2.44. 2.32 to 2.34 differ from their neighbours only in fields known
 /// from the source (the size of `heap_info`, safe-linking from 2.32, the
 /// random key from 2.34); 2.42 has the older arena, with its fast bins,
 /// and 2.43's cache of 76 bins (checked on Fedora 43).
@@ -136,7 +138,7 @@ pub fn layout_for(version: &str) -> Option<Layout> {
         return None;
     }
     match minor {
-        43 => Some(GLIBC_2_43),
+        43 | 44 => Some(GLIBC_2_43),
         42 => Some(GLIBC_2_42),
         35..=41 => Some(GLIBC_2_35),
         30..=34 => Some(Layout { safe_linking: minor >= 32, key_is_struct: minor < 34, ..GLIBC_2_30 }),
@@ -145,7 +147,7 @@ pub fn layout_for(version: &str) -> Option<Layout> {
 }
 
 /// The versions of glibc whose layout the walker knows, as said to users.
-pub const GLIBC: &str = "2.30 to 2.43";
+pub const GLIBC: &str = "2.30 to 2.44";
 
 /// glibc's malloc in a program: the file whose data holds its state, and
 /// the layouts it may have.

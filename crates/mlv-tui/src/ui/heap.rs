@@ -732,9 +732,15 @@ fn settings(report: &MallocReport, width: u16) -> Vec<Line<'static>> {
         return lines;
     };
     let threshold = size(p.mmap_threshold);
-    let most = match p.arena_max {
-        0 => "up to 8 per core".to_string(),
-        n => format!("up to {n}"),
+    let arenas = format!("arenas: {}", report.arenas.len());
+    // Without a limit of the program's, glibc goes by the processor cores, and 2.44 has a
+    // new rule. A static program with one of the last two does not say which it is.
+    let of = |version| report.glibc.contains(version);
+    let (arenas, limit) = match p.arena_max {
+        0 if of("2.44") && of("2.43") => (arenas, None),
+        0 if of("2.44") => (arenas, Some(format!("limit {}, or 1 per core if that is more", p.arena_test))),
+        0 => (format!("{arenas} of up to 8 per core"), None),
+        n => (format!("{arenas} of up to {n}"), None),
     };
     let lines = [
         vec![
@@ -748,11 +754,15 @@ fn settings(report: &MallocReport, width: u16) -> Vec<Line<'static>> {
             part(1, format!("trim threshold {}", size(p.trim_threshold))),
             part(2, format!("top pad {}", size(p.top_pad))),
         ],
-        vec![
-            part(0, format!("arenas: {} of {most}", report.arenas.len())),
-            part(1, format!("thread caches: {} chunks each of {} sizes", p.tcache_count, p.tcache_bins)),
-            part(2, format!("up to {}", size(p.tcache_max_bytes))),
-        ],
+        [
+            vec![part(0, arenas)],
+            limit.map(|limit| part(3, limit)).into_iter().collect(),
+            vec![
+                part(1, format!("thread caches: {} chunks each of {} sizes", p.tcache_count, p.tcache_bins)),
+                part(2, format!("up to {}", size(p.tcache_max_bytes))),
+            ],
+        ]
+        .concat(),
         vec![
             part(0, mapped(p.mapped.into(), p.mapped_bytes)),
             part(1, format!("peak {}, {}", p.mapped_peak, size(p.mapped_bytes_peak))),

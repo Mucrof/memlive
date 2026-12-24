@@ -98,7 +98,7 @@ allocations of:
 - **Other malloc libraries**: jemalloc and mimalloc, with or without root, and
   tcmalloc if it is linked into the program, as root.
 
-The heap walk reads the internal records of glibc's malloc (glibc 2.30 to 2.43),
+The heap walk reads the internal records of glibc's malloc (glibc 2.30 to 2.44),
 so it only works for programs that use it. With other allocators, the Heap tab
 shows less. If memlive cannot trace the allocator of a program, it says so. The
 [manual](MANUAL.md#languages-and-allocators) has the full table.

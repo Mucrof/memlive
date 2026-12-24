@@ -61,7 +61,7 @@ show recent writes, the kernel needs soft-dirty bits, which arm64 kernels don't 
 so far. If memlive cannot show one of them, `c` passes it over.
 
 **The views of the allocator** (heap walk, arenas, free chunks) work with glibc
-2.30 to 2.43. Mappings, pages and threads work with any program.
+2.30 to 2.44. Mappings, pages and threads work with any program.
 
 **The terminal** needs 256 colors and a font with braille and block characters.
 memlive uses 24-bit color if `COLORTERM` says that the terminal supports it.
@@ -873,7 +873,7 @@ To look at the memory of all programs takes longer than to look at one, so
 memlive records every malloc, free and realloc with its call stack and its thread.
 
 - **Blocks from before memlive attached** are found by a heap walk, which reads the
-  internal records of glibc (2.30 to 2.43). It works for dynamically and statically
+  internal records of glibc (2.30 to 2.44). It works for dynamically and statically
   linked programs, also in containers. When memlive attaches, the walk stops the
   program for at most 100 ms. If the heap is too large for that, memlive leaves a
   part of it out and tells you which. Press `A` to walk the whole heap, no matter
@@ -1406,7 +1406,7 @@ We test memlive with programs that use glibc, jemalloc, mimalloc and tcmalloc, a
 programs that use the mimalloc and jemalloc crates. For each allocation site, memlive's numbers
 match the ones that the programs count themselves.
 
-**What only works with glibc.** The heap walk reads the internal records of glibc (2.30 to 2.43,
+**What only works with glibc.** The heap walk reads the internal records of glibc (2.30 to 2.44,
 dynamic or static). Without it, you don't see the blocks from before memlive attached, and the Heap
 tab cannot tell how much memory is free. If you start the program with `run`, you still see every
 block, because memlive traces it from the first allocation.

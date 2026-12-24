@@ -3,8 +3,8 @@
 //! reports every chunk and its state.
 //!
 //! What this reads is glibc's malloc, in the layouts of the versions in
-//! [`layout_for`]. 2.43's was checked against its source and a running
-//! program; the older ones against the debug information of the C library of
+//! [`layout_for`]. That of 2.43 and 2.44 was checked against their source and
+//! running programs; the older ones against the debug information of the C library of
 //! Ubuntu 20.04, 22.04 and 24.04, Debian 13 and Fedora 43, and their programs.
 //!
 //! # Arenas, heaps and chunks

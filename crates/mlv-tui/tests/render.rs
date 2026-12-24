@@ -812,6 +812,30 @@ fn the_heap_tab_tells_overhead_from_free_memory() {
     assert!(!screen.contains("trim") && !screen.contains("free chunks of the"), "{screen}");
 }
 
+/// How many arenas malloc makes at most is another number since glibc 2.44. Where the
+/// version is not known, the tab does not say it.
+#[test]
+fn the_heap_tab_says_how_many_arenas_there_can_be() {
+    use mlv_core::walk::{HeapWalk, MallocParams, WalkedArena};
+    let settings = |glibc: &str, arena_max| {
+        let params = Some(MallocParams { arena_max, arena_test: 8, tcache_count: 16, ..MallocParams::default() });
+        let main = WalkedArena { system_mem: 0x21000, ..WalkedArena::new(0x7f00_101a_0000, true) };
+        let walk = HeapWalk { arenas: vec![main], params, glibc: glibc.into(), ..HeapWalk::default() };
+        let mut app = with_blocks_that_stay(24, 32);
+        app.tab = Tab::Heap;
+        app.ingest(Message::Events(vec![Event::new(4, Source::Walker, Body::HeapWalk(Arc::new(walk)))]));
+        let screen = render(&mut app, 200, 40);
+        let line = screen.lines().find(|line| line.contains(" · thread caches: ")).expect("malloc's settings");
+        let (said, _) = line.split_once(" · thread caches: ").unwrap();
+        said.split_once("arenas: ").unwrap().1.to_string()
+    };
+    assert_eq!(settings("2.43", 0), "1 of up to 8 per core");
+    assert_eq!(settings("2.44", 0), "1 · limit 8, or 1 per core if that is more");
+    assert_eq!(settings("2.44", 3), "1 of up to 3");
+    assert_eq!(settings("linked statically, 2.43 or 2.44", 0), "1");
+    assert_eq!(settings("linked statically, 2.35 to 2.41", 0), "1 of up to 8 per core");
+}
+
 /// A sentence under the tables is there as a whole, or not at all.
 #[test]
 fn the_heap_tab_cuts_no_sentence_short() {

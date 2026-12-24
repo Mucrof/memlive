@@ -64,7 +64,10 @@ fn malloc_parameters_are_read() {
     let words: [u64; 18] =
         [0x20000, 0x20000, 0x20000, 8, 0, 3, 0, 0, 0, 0x10000, 0, 0, 0, 0xd9ed80, 0x40, 0x411, 0x10, 0];
     let b: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let p = parse_par(&b, &GLIBC_2_43, 0x4b0720).expect("plausible");
+    // glibc 2.44 has all of it but the last field.
+    let size = GLIBC_2_43.par_size;
+    assert_eq!((b.len(), size), (144, 136));
+    let p = parse_par(&b[..size], &GLIBC_2_43, 0x4b0720).expect("plausible");
     assert_eq!((p.mmap_threshold, p.trim_threshold, p.top_pad), (0x20000, 0x20000, 0x20000));
     assert_eq!((p.mapped, p.mapped_limit, p.dynamic_threshold), (0, 65536, true));
     assert_eq!((p.sbrk_base, p.tcache_bins, p.tcache_max_bytes, p.tcache_count), (0xd9ed80, 64, 0x411, 16));
@@ -72,11 +75,11 @@ fn malloc_parameters_are_read() {
     let mut resized = b.clone();
     resized[88..96].copy_from_slice(&16u64.to_le_bytes());
     resized[96..104].copy_from_slice(&0xdc010u64.to_le_bytes());
-    let p = parse_par(&resized, &GLIBC_2_43, 0x4b0720).expect("plausible");
+    let p = parse_par(&resized[..size], &GLIBC_2_43, 0x4b0720).expect("plausible");
     assert_eq!((p.mapped_bytes, p.mapped_bytes_peak), (16, 0xdc010));
     // Read with 2.35's layout, the same bytes do not agree.
     assert!(parse_par(&b[..136], &GLIBC_2_35, 0).is_none());
-    assert!(parse_par(&[0; 144], &GLIBC_2_43, 0).is_none(), "zeros are no mp_");
+    assert!(parse_par(&[0; 136], &GLIBC_2_43, 0).is_none(), "zeros are no mp_");
 }
 
 #[test]

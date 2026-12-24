@@ -174,8 +174,9 @@ fn older_layouts_walk_their_fast_bins_and_caches() {
         walk_a_thread_arena(&layout_for(v).unwrap());
     }
     assert_eq!(layout_for("2.43"), Some(GLIBC_2_43));
+    assert_eq!(layout_for("2.44"), Some(GLIBC_2_43));
     assert_eq!(layout_for("2.29"), None);
-    assert_eq!(layout_for("2.44"), None, "not known yet");
+    assert_eq!(layout_for("2.45"), None, "not known yet");
 }
 
 #[test]

@@ -2,8 +2,8 @@
 # glibc-matrix.sh [IMAGE...]: the heap walker on other versions of glibc.
 #
 # For each container image (by default Ubuntu 20.04, 22.04 and 24.04,
-# Debian 13 and Fedora 43: glibc 2.31, 2.35, 2.39, 2.41 and 2.42; the
-# images use apt or dnf), builds the C++ testbed
+# Debian 13, Fedora 43 and openSUSE Tumbleweed: glibc 2.31, 2.35, 2.39, 2.41,
+# 2.42 and the newest one; the images use apt, dnf or zypper), builds the C++ testbed
 # inside it with that distribution's compiler and C library, runs the
 # testbed's first phase there, and walks its heap from this machine, as
 # root, with the heapwalk example, which checks every block the program
@@ -31,6 +31,7 @@ images=("$@")
     docker.io/library/ubuntu:24.04
     docker.io/library/debian:13
     registry.fedoraproject.org/fedora:43
+    registry.opensuse.org/opensuse/tumbleweed:latest
 )
 # On disk, not in /tmp, which may be memory.
 work=$(mktemp -d -p "${MATRIX_DIR:-$HOME}" mlv-glibc-matrix.XXXXXX)
@@ -49,6 +50,8 @@ for image in "${images[@]}"; do
             export DEBIAN_FRONTEND=noninteractive
             if command -v apt-get >/dev/null; then
                 (apt-get update -qq && apt-get install -y -qq --no-install-recommends g++ libc6-dev) >/out/build.log 2>&1 || exit 1
+            elif command -v zypper >/dev/null; then
+                zypper -nq install --no-recommends gcc gcc-c++ glibc-devel-static >/out/build.log 2>&1 || exit 1
             else
                 dnf -q -y install gcc-c++ procps-ng glibc-static >/out/build.log 2>&1 || exit 1
             fi

@@ -356,7 +356,8 @@ pub struct MallocParams {
     pub mapped_bytes: u64,
     pub mapped_bytes_peak: u64,
     /// How many arenas glibc makes before it checks the limit, and the
-    /// limit (0: eight per processor core).
+    /// limit. 0 is eight per processor core, and since glibc 2.44 one per
+    /// core, or `arena_test` if that is more.
     pub arena_test: u64,
     pub arena_max: u64,
     /// Where the main arena's memory starts: the first address brk gave it
