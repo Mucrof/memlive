@@ -514,7 +514,7 @@ fn a_cast_ends_with_what_the_interface_shows() {
     let dir = Dir::new("cast");
     let path = recording(&dir, HOSTILE);
     let (from_ns, to_ns) = Player::new(Reader::open(&path).unwrap()).time_range().unwrap();
-    let tabs = [Tab::Map, Tab::Mappings, Tab::Sites, Tab::Threads, Tab::Events, Tab::Stats, Tab::Malloc];
+    let tabs = [Tab::Map, Tab::Mappings, Tab::Sites, Tab::Threads, Tab::Events, Tab::Heap];
     let sizes = tabs.map(|tab| (tab, (120, 40))).into_iter().chain([(Tab::Map, (80, 24)), (Tab::Map, (250, 70))]);
     for (tab, size) in sizes {
         let (width, height) = size;

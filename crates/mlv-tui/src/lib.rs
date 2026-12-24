@@ -30,6 +30,7 @@
 //! ([`app::BodyPlan`]).
 
 pub mod app;
+pub mod arenas;
 mod bell;
 pub mod chunks;
 mod clipboard;

@@ -10,13 +10,12 @@ use ratatui::widgets::Paragraph;
 
 use crate::app::{App, Tab};
 use crate::heapview::untraced_program;
-use crate::messages::missing_events;
 use crate::ui::fit::wrapped;
-use crate::ui::{corefile, table_block};
+use crate::ui::{corefile, session, table_block};
 
-/// Help's first section: how each layer is collected, or why it is not; each
-/// layer's state; the losses; and the messages, with their time and source.
-/// Live, the present's; in a replay, the recording's as of its end.
+/// Help's first section: what is wrong; how each layer is collected, or why it is
+/// not; and what [`session`] adds. Live, the present's; in a replay, the
+/// recording's as of its end.
 fn session_lines(app: &App) -> Vec<Line<'static>> {
     let ledger = app.session_ledger();
     let rel = |ts: u64| format!("+{:.1}s", app.timeline.rel(ts));
@@ -24,7 +23,8 @@ fn session_lines(app: &App) -> Vec<Line<'static>> {
         Line::from(vec![Span::styled(format!("  {name:<15}"), Style::new().fg(Color::Cyan)), Span::raw(value)])
     };
     let title = if app.replay { "This session (at the end of the recording)" } else { "This session" };
-    let mut lines = vec![Line::styled(title.to_string(), Style::new().fg(Color::White).bold())];
+    let title = Line::styled(title, Style::new().fg(Color::White).bold());
+    let mut collected = Vec::new();
     let method = match ledger.method() {
         Some((since, m)) if m != app.target.events && !app.target.events.is_empty() => {
             format!("{m} (since {}; at the start: {})", rel(since), app.target.events)
@@ -33,7 +33,7 @@ fn session_lines(app: &App) -> Vec<Line<'static>> {
         None if app.target.events.is_empty() => "unknown".to_string(),
         None => app.target.events.clone(),
     };
-    lines.push(field("data from", method));
+    collected.push(field("data from", method));
     if !app.target.residency.is_empty() {
         let pages = match app.target.residency.as_str() {
             // The names of the two methods say little alone.
@@ -41,25 +41,25 @@ fn session_lines(app: &App) -> Vec<Line<'static>> {
             "pagemap read (slow fallback)" => "read from the pagemap file, which is slower than PAGEMAP_SCAN",
             other => other,
         };
-        lines.push(field("pages in RAM", pages.to_string()));
+        collected.push(field("pages in RAM", pages.to_string()));
     }
     let heap = app.view().heap();
-    lines.push(field(
+    collected.push(field(
         "allocations",
         // A heap walk alone also gives the heap a time.
         match (heap.since_ns.filter(|_| heap.is_traced()), untraced_program(app.view())) {
             (_, Some((at, name))) => {
-                format!("not traced since the program executed {name} at {} (see the messages below)", rel(*at))
+                format!("not traced since the program executed {name} at {} (see the messages above)", rel(*at))
             }
             (Some(since), None) => format!("traced since {}", rel(since)),
             (None, None) if ledger.notes().is_empty() => {
                 "not traced. memlive can trace them only if it starts the program, or as root".to_string()
             }
-            (None, None) => "not traced (see the messages below)".to_string(),
+            (None, None) => "not traced (see the messages above)".to_string(),
         },
     ));
     if app.view().is_traced() && app.view().syncs() > 0 {
-        lines.push(field(
+        collected.push(field(
             "drift",
             format!(
                 "{}. Every two seconds, memlive compares its map with /proc. The drift is how many bytes it had to \
@@ -71,50 +71,13 @@ fn session_lines(app: &App) -> Vec<Line<'static>> {
     let skip = app.view().site_rule().added();
     if !skip.is_empty() {
         let names: Vec<String> = skip.iter().map(|p| format!("{p}…")).collect();
-        lines.push(field(
+        collected.push(field(
             "sites",
             format!("the first caller that is not part of malloc or of {} (--site-skip)", names.join(", ")),
         ));
     }
-    let mut states: Vec<String> = Vec::new();
-    if let Some(gap) = ledger.in_gap() {
-        let from = rel(gap.from_ns);
-        states.push(format!("INCOMPLETE since {from}: events are missing"));
-    }
-    for (layer, st) in ledger.layers() {
-        states.push(match (st.stopped, st.degraded_since, st.healed) {
-            (Some((at, by)), _, _) => format!("{}: stopped at {} ({} failed)", layer.name(), rel(at), by.describe()),
-            (None, Some(since), _) => {
-                format!("{}: DEGRADED since {}, {} lost", layer.name(), rel(since), ledger.lost_since(layer))
-            }
-            (None, None, Some((at, _))) => format!("{}: recovered at {}", layer.name(), rel(at)),
-            (None, None, None) => format!("{}: complete", layer.name()),
-        });
-    }
-    if !states.is_empty() {
-        lines.push(field("affected", states.join(" · ")));
-    }
-    let lost = ledger.told();
-    let missing = missing_events(ledger).map(|events| format!("{events} missing, because the recording is damaged"));
-    let mut lost: Vec<String> = lost.chain(missing).collect();
-    if lost.is_empty() {
-        lost.push("none".to_string());
-    }
-    for (i, what) in lost.into_iter().enumerate() {
-        lines.push(field(if i == 0 { "losses" } else { "" }, what));
-    }
-    if ledger.notes().is_empty() {
-        lines.push(field("messages", "none".to_string()));
-    }
-    for (i, n) in ledger.notes().iter().enumerate() {
-        let times = if n.count > 1 { format!(" (×{}, last at {})", n.count, rel(n.last_ns)) } else { String::new() };
-        let what = format!("{} {}: {}{times}", rel(n.first_ns), n.kind.source(), n.text);
-        lines.push(field(if i == 0 { "messages" } else { "" }, what));
-    }
-    let (more, last) = ledger.more();
-    if more > 0 {
-        lines.push(field("", format!("and {more} more (the last one at {})", rel(last))));
-    }
+    let mut lines = vec![title];
+    lines.extend(session::lines(app, &field, collected));
     lines.push(Line::raw(""));
     lines
 }
@@ -421,18 +384,17 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
              `memlive doctor PID` lists such files, and --debuginfod downloads the names.",
         ),
         key(
-            "Stats tab",
-            "Shows the memory of each arena: live, overhead (what malloc adds to the blocks), free, in RAM, bloat \
-             (free but still in RAM), fragmentation, and trim, which is how much malloc_trim(0) would have given \
-             back at the latest heap walk (W). The lines above the table show what memlive itself costs: its CPU \
-             time, its memory and its rewind buffer.",
+            "Heap tab: ↑ ↓",
+            "Choose an arena, one of the separate heaps that malloc has for the program's threads. The tab says how \
+             much memory malloc has from the system, how much of it is in use, how much is free but still in RAM, and \
+             how much malloc_trim(0) would give back.",
         ),
-        key(
-            "Malloc tab: ↑ ↓",
-            "Shows how malloc works inside, from the latest heap walk (W): its thresholds, the memory and the free \
-             lists (bins) of each arena, the cache of each thread, and what malloc_trim(0) would give back. ↑ ↓ choose \
-             an arena.",
+        also(
+            "For the arena that you choose, it also shows where the free chunks are: in malloc's free lists (bins), in \
+             the caches of the threads, and at the end of the arena. These, malloc's settings and what \
+             malloc_trim(0) would give back come from the latest heap walk (W).",
         ),
+        key("Heap tab: Enter", "Show the arena on the map."),
         Line::raw(""),
         section("Time (memlive records a rewind buffer as it runs; `memlive replay FILE` opens a recording)"),
         key("space", "Pause, to look at the past. Press it again to play from there."),
@@ -556,7 +518,7 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         ),
         Line::raw(""),
         section("Everywhere"),
-        key("1-8, Tab, Shift+Tab", &tabs),
+        key("1-7, Tab, Shift+Tab", &tabs),
         key("?", "Show this help. Press ? or Esc to go back."),
         key("space", "Pause the display. memlive keeps collecting data."),
         key(

@@ -3969,7 +3969,7 @@ mod tests {
         let s = h.last_walk.unwrap();
         // The cache structure is glibc's own, not a block of the program.
         assert_eq!((s.chunks, s.in_use, s.found, s.stale, s.tcache_chunks), (6, 3, 1, 0, 1));
-        // What the walk read of glibc's records is kept for the Malloc tab.
+        // What the walk read of glibc's records is kept for the Heap tab.
         assert_eq!(h.malloc.as_ref().map(|m| m.ts_ns), Some(20));
         // A block found by the walk is freed like any other, and the
         // tallies do not count it as an allocation seen.

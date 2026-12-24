@@ -6,11 +6,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use mlv_core::arena::ARENA_SIZE;
+use mlv_core::heap::NO_STACK;
 use mlv_core::memory::MemoryReader;
 use mlv_core::pages::{PageFlags, PageRun};
 use mlv_core::pointers::{Holder, PointerHit, Pointers};
 use mlv_core::vma::classify;
-use mlv_core::walk::{HeapWalk, WalkedArena};
 use mlv_core::{Body, Event, Message, Perms, Source, Vma};
 use mlv_format::biography::Biography;
 use mlv_tui::app::{BiographyState, BiographyView, FindingsKind, FindingsState, FindingsView, Found, SortKey, Tab};
@@ -41,6 +42,16 @@ fn map(start: u64, len: u64, perms: &str, name: Option<&str>) -> Event {
     Event::new(S, Source::ProcPoll, Body::map(v))
 }
 
+/// The start of the `i`th thread's arena.
+fn arena(i: u64) -> u64 {
+    0x7f40_0000_0000 + i * 2 * ARENA_SIZE
+}
+
+/// A thread's arena, whose memory malloc uses to the end.
+fn arena_at(start: u64) -> Event {
+    map(start, ARENA_SIZE, "rw-p", None)
+}
+
 /// The start of the `i`th library.
 fn lib(i: u64) -> u64 {
     LIBS + i * 0x10_0000
@@ -67,15 +78,14 @@ fn program() -> App {
         events.push(by(tid, Body::Alloc { addr: block(i), size: 200 - i, stack: id }));
         events.push(by(tid, Body::ThreadStack { tid, start: lib(i), end: lib(i) + 0x1000, tls: 0 }));
     }
-    // Of what glibc's records said, the arenas alone.
-    let arenas =
-        (0..MANY).map(|i| WalkedArena { heaps: vec![(lib(i), lib(i) + 0x1000)], ..WalkedArena::new(lib(i), false) });
-    let walk = HeapWalk { arenas: arenas.collect(), glibc: "2.43".into(), ..HeapWalk::default() };
-    events.push(Event::new(3 * S, Source::Walker, Body::HeapWalk(Arc::new(walk))));
     app.ingest(Message::Events(events));
-    // What the walk told covers the last line.
-    app.clear_status();
     app
+}
+
+/// Shows the arenas of as many threads.
+fn show_arenas(app: &mut App) {
+    app.ingest(Message::Events((0..MANY).map(|i| arena_at(arena(i))).collect()));
+    app.tab = Tab::Heap;
 }
 
 /// Shows the pointers found in the blocks, one in each.
@@ -135,9 +145,14 @@ const LISTS: [List; 6] = [
         says: |i| format!("{:x} ", block(i)),
     },
     List {
-        show: |app| app.tab = Tab::Malloc,
-        selected: |app| app.malloc.selected,
-        says: |i| format!("arena at {:#x}", lib(i)),
+        show: show_arenas,
+        selected: |app| app.heap.selected,
+        // The blocks are in no arena.
+        says: |i| match i {
+            0..MANY => format!("{:#x} ", arena(i)),
+            MANY => "mapped separately".into(),
+            _ => String::new(),
+        },
     },
 ];
 
@@ -234,7 +249,7 @@ fn a_click_on_a_title_shows_its_tab() {
         assert_eq!(app.tab, Tab::Map);
         // Help goes back to where a click opened it from, as with its key.
         press_key(&mut app, KeyCode::Char('4'));
-        let help = Screen::of(&mut app, size).at("8 Help");
+        let help = Screen::of(&mut app, size).at("7 Help");
         click(&mut app, (help.0 + 5, 2));
         press_key(&mut app, KeyCode::Esc);
         assert_eq!(app.tab, Tab::Threads);
@@ -341,15 +356,8 @@ const MOVES: [Moves; 4] = [
     ),
     (
         5,
-        |i| {
-            let arena =
-                |start: u64| WalkedArena { heaps: vec![(start, start + 0x1000)], ..WalkedArena::new(start, false) };
-            let arenas = (0..=i).map(|i| arena(LIBS - 0x1_0000 * (i + 1))).chain((0..MANY).map(|i| arena(lib(i))));
-            let walk = HeapWalk { arenas: arenas.collect(), glibc: "2.43".into(), ..HeapWalk::default() };
-            Body::HeapWalk(Arc::new(walk))
-        },
-        // It shows nothing else.
-        |app| app.tab == Tab::Malloc,
+        |i| arena_at(arena(0) - (i + 1) * 2 * ARENA_SIZE).body,
+        |app| app.tab == Tab::Map && app.grid.cursor.is_some_and(|c| (arena(3)..arena(4)).contains(&c)),
     ),
 ];
 
@@ -397,18 +405,15 @@ fn the_selection_goes_along_with_what_it_was_put_on() {
             is_selected(&mut app, 4);
             assert_eq!((list.selected)(&app), 5, "the next row, counted from there");
 
-            // By a double click, whose second press finds another row. The small
-            // screen has room for two of the Malloc tab's arenas only.
-            if (size, *i) != (SIZES[0], 5) {
-                let mut app = shown();
-                let at = Screen::of(&mut app, size).at(&says(3));
-                let now = later();
-                press(&mut app, at, now);
-                come(&mut app, moved(0));
-                assert!(!Screen::of(&mut app, size).row(at.1).contains(&says(3)));
-                press(&mut app, at, now + Duration::from_millis(250));
-                assert!(entered(&app), "{} at {size:?}: {:?}", says(3), app.status());
-            }
+            // By a double click, whose second press finds another row.
+            let mut app = shown();
+            let at = Screen::of(&mut app, size).at(&says(3));
+            let now = later();
+            press(&mut app, at, now);
+            come(&mut app, moved(0));
+            assert!(!Screen::of(&mut app, size).row(at.1).contains(&says(3)));
+            press(&mut app, at, now + Duration::from_millis(250));
+            assert!(entered(&app), "{} at {size:?}: {:?}", says(3), app.status());
 
             // Where nobody chose a row, the list stays at its top.
             let mut app = shown();
@@ -704,6 +709,32 @@ fn the_mark_by_a_site_opens_its_call_paths() {
         assert!(click(&mut app, (x - 2, y)));
         assert_eq!((app.sites.open.as_deref(), app.sites.selected), (None, 4), "at {size:?}");
     }
+}
+
+/// The blocks that malloc mapped on their own are one row of the Heap tab. It
+/// stays the selected one when the program frees the first of them.
+#[test]
+fn the_row_of_the_separate_blocks_outlives_the_first_of_them() {
+    let by = |body| Event { ts_ns: 2 * S, tid: 1000, src: Source::Agent, body };
+    let mut events = vec![map(0x5555_6000_0000, 0x2_1000, "rw-p", Some("[heap]"))];
+    events.push(by(Body::HeapTraced { from_start: true }));
+    for at in [lib(0), lib(1), lib(2)] {
+        events.push(map(at, 0x4_1000, "rw-p", None));
+        events.push(by(Body::Alloc { addr: at + 0x10, size: 0x4_0000, stack: 1 }));
+    }
+    let mut app = App::new(TargetSummary::default());
+    app.ingest(Message::Events(events));
+    app.tab = Tab::Heap;
+    Screen::of(&mut app, SIZES[0]);
+    press_key(&mut app, KeyCode::End);
+    let screen = Screen::of(&mut app, SIZES[0]);
+    let (x, y) = screen.at("mapped separately");
+    assert_eq!(screen.selected(x), [y]);
+    let free = Body::Free { addr: lib(0) + 0x10, size: None, stack: NO_STACK };
+    app.ingest(Message::Events(vec![by(free), by(Body::unmap(lib(0), 0x4_1000))]));
+    // On the map, that is the first of the blocks that are left.
+    press_key(&mut app, KeyCode::Enter);
+    assert_eq!((app.tab, app.grid.cursor), (Tab::Map, Some(lib(1))), "{:?}", app.status());
 }
 
 /// The rows of a list hold still while the selected one moves among them. The

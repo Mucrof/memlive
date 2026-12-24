@@ -20,16 +20,12 @@ use crate::spots::Spot;
 use crate::ui::fit::{indented, wrapped};
 use crate::ui::table::{Column, ListRow, Listing, Rest, draw_listing_with, rows_shown, shows_all};
 use crate::ui::{
-    MIN_WIDTH_FOR_INSPECTOR, addr_text, address_digits, clip, dim, mapping_name, table_block, thread_label,
+    MIN_WIDTH_FOR_INSPECTOR, addr_text, address_digits, clip, dim, mapping_name, session, table_block, thread_label,
 };
 
 /// What no core file holds, whoever wrote it.
 pub(super) const NEVER_HELD: &str =
     "A core file never says which pages were in RAM, what the threads were called, or who allocated a block and when.";
-
-/// In place of what only a walk of the heap tells.
-pub(super) const NOT_WALKED: &str =
-    "memlive is still reading the heap in this core file, or could not read it. The Help tab says why.";
 
 /// Columns that the hint takes that there is more to say.
 const MORE: usize = " (and 9 more: ?)".len();
@@ -514,6 +510,9 @@ pub(super) fn help_lines(app: &App, core: &CoreView, width: u16) -> Vec<Line<'st
     field("what happened", story);
     field("messages", app.session_ledger().notes().iter().map(|n| n.text.to_string()).collect());
     field("code read from", core.elsewhere.clone());
+    field("heap", vec![session::walk(app)]);
+    let (name, cost) = session::own_cost(app);
+    field(name, vec![cost]);
     let texts = |texts: &[&str]| texts.iter().map(|t| t.to_string()).collect();
     field("not known", texts(&[NEVER_HELD]));
     if core.omits {
@@ -546,21 +545,6 @@ pub(super) fn help_lines(app: &App, core: &CoreView, width: u16) -> Vec<Line<'st
     );
     lines.push(Line::raw(""));
     lines
-}
-
-/// What the columns of the arenas' table mean. Those of memory in RAM stay
-/// unknown.
-pub(super) fn arena_notes() -> Vec<Line<'static>> {
-    [
-        " usable: memory that the program can use · live: blocks in use · overhead: what malloc needs besides them · \
-         free: the rest",
-        " largest free: the longest stretch without a live block · frag: how much of the free memory is outside that \
-         stretch (0% = all free memory is in one piece)",
-        " A core file does not say how much is in RAM, so bloat and trim are not known either",
-        " * memlive could not read all of this arena, so live is too low and free is too high",
-    ]
-    .map(|note| Line::styled(note, dim()))
-    .to_vec()
 }
 
 /// "1 part", "3 parts" of a heap, in a message.

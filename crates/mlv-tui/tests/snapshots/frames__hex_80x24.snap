@@ -42,7 +42,7 @@ styles, 256 colors:
 01| heap 224B in 8 blocks  RSS 0B  peak 0B  VSZ 132K  mappings 1  threads 0
   24  7a69×6 d245×4 7a69×18 d245×2 7a69×7 d245×2 7a69×6 d245×4 7a69×11 d245×1 7a69×10 d245×9
   256 7a69×6 d245×4 7a69×18 d245×2 7a69×7 d245×2 7a69×6 d245×4 7a69×11 d245×1 7a69×10 d245×9
-02| 1 Map  2 Mappings  3 Sites  4 Threads  5 Events  6 Stats  7 Malloc  8 Help
+02| 1 Map │ 2 Mappings │ 3 Sites │ 4 Threads │ 5 Events │ 6 Heap │ 7 Help
   24  7a69×1 abf8×5 7a69×74
   256 7a69×1 abf8×5 7a69×74
 03|┌ memory · hjkl move · f follow pointer · Backspace back · g go to · x close ──┐

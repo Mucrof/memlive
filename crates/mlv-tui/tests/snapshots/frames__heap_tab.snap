@@ -1,0 +1,166 @@
+---
+source: crates/mlv-tui/tests/frames.rs
+expression: snapshot(&mut app)
+---
+styles, 24-bit:
+  1026 fg=green bg=-
+  180e fg=i110 bg=-
+  31a5 fg=- bg=- bold
+  35ba fg=#ff1e1e bg=- bold
+  3e3c fg=white bg=- bold
+  4149 fg=cyan bg=-
+  50a4 fg=i238 bg=-
+  7a69 fg=i244 bg=-
+  82f8 fg=i244 bg=- bold
+  abf8 fg=white bg=- bold underlined
+  b6eb fg=green bg=- bold
+  bda7 fg=- bg=i237 bold
+  d245 fg=- bg=-
+  fe34 fg=magenta bg=-
+styles, 256 colors:
+  1026 fg=green bg=-
+  180e fg=i110 bg=-
+  31a5 fg=- bg=- bold
+  3e3c fg=white bg=- bold
+  4149 fg=cyan bg=-
+  50a4 fg=i238 bg=-
+  7a69 fg=i244 bg=-
+  82f8 fg=i244 bg=- bold
+  abf8 fg=white bg=- bold underlined
+  b6eb fg=green bg=- bold
+  bda7 fg=- bg=i237 bold
+  d245 fg=- bg=-
+  eb55 fg=i196 bg=- bold
+  fe34 fg=magenta bg=-
+00| memlive · pid 4242 · attach · ./demo --level 3                                                ● LIVE cell 16 KiB (fit)
+  24  31a5×8 7a69×23 d245×64 b6eb×7 7a69×18
+  256 31a5×8 7a69×23 d245×64 b6eb×7 7a69×18
+01| heap 71.1K in 45 blocks  RSS 3M (anon 2M file 1M shmem 0B)  peak 0B  swap 0B  VSZ 76.3M  mappings 17  threads 3
+  24  7a69×6 d245×5 7a69×19 d245×2 7a69×34 d245×2 7a69×7 d245×2 7a69×6 d245×5 7a69×11 d245×2 7a69×10 d245×9
+  256 7a69×6 d245×5 7a69×19 d245×2 7a69×34 d245×2 7a69×7 d245×2 7a69×6 d245×5 7a69×11 d245×2 7a69×10 d245×9
+02| 1 Map │ 2 Mappings │ 3 Sites │ 4 Threads │ 5 Events │ 6 Heap │ 7 Help
+  24  7a69×55 abf8×6 7a69×59
+  256 7a69×55 abf8×6 7a69×59
+03| malloc has 264K from the system: 71.1K in use, 32.7K that malloc adds to the blocks, 77.1K free but still in RAM, and
+  24  d245×12 3e3c×4 d245×18 3e3c×5 d245×9 3e3c×5 d245×33 3e3c×5 d245×29
+  256 d245×12 3e3c×4 d245×18 3e3c×5 d245×9 3e3c×5 d245×33 3e3c×5 d245×29
+04| 83.1K free and not in RAM. malloc_trim(0) would have given back 12K at the heap walk (+30.0s).
+  24  d245×1 3e3c×5 d245×59 3e3c×3 d245×52
+  256 d245×1 3e3c×5 d245×59 3e3c×3 d245×52
+05|┌ arenas: 2 · ↑ ↓: choose one · Enter: show it on the map ─────────────────────────────────────────────────────────────┐
+  24  50a4×120
+  256 50a4×120
+06|│arena             used by                 from system  in use   blocks   free in RAM  trim     in RAM   frag          │
+  24  50a4×1 82f8×118 50a4×1
+  256 50a4×1 82f8×118 50a4×1
+07|│main ([heap])     4242 demo               132K         26.9K    24       13.6K        12K      64K      29%           │
+  24  50a4×1 bda7×118 50a4×1
+  256 50a4×1 bda7×118 50a4×1
+08|│0x7f0000000000    2 threads               132K         44.2K    21       63.5K        0B       96K      77%           │
+  24  50a4×1 d245×118 50a4×1
+  256 50a4×1 d245×118 50a4×1
+09|└ selected: free 72.8K · overhead 32.4K · largest free 52.0K · peak 196K ──────────────────────────────────────────────┘
+  24  50a4×1 7a69×16 d245×5 7a69×12 d245×5 7a69×16 d245×5 7a69×8 d245×5 50a4×47
+  256 50a4×1 7a69×16 d245×5 7a69×12 d245×5 7a69×16 d245×5 7a69×8 d245×5 50a4×47
+10|┌ free chunks of the main arena · 57.6K, and 416B in caches · heap walk at +30.0s · program stopped for 1.5 ms ────────┐
+  24  50a4×120
+  256 50a4×120
+11|│free chunks in              chunks  bytes    share        sizes                                                       │
+  24  50a4×1 82f8×118 50a4×1
+  256 50a4×1 82f8×118 50a4×1
+12|│end of the arena (top)      1       36K      ███████▌     36K                                                         │
+  24  50a4×1 d245×45 180e×8 d245×65 50a4×1
+  256 50a4×1 d245×45 180e×8 d245×65 50a4×1
+13|│unsorted bin                2       20K      ████▏        4K–16K                                                      │
+  24  50a4×1 d245×45 180e×5 d245×68 50a4×1
+  256 50a4×1 d245×45 180e×5 d245×68 50a4×1
+14|│bin of 1408–1456B chunks    1       1.4K     ▎            1.4K                                                        │
+  24  50a4×1 d245×45 180e×1 d245×72 50a4×1
+  256 50a4×1 d245×45 180e×1 d245×72 50a4×1
+15|│cache of 4242 demo          10      416B     ▏            32B×7 64B×3                                                 │
+  24  50a4×1 d245×45 180e×1 d245×72 50a4×1
+  256 50a4×1 d245×45 180e×1 d245×72 50a4×1
+16|│bin of 48B chunks           5       240B                  48B                                                         │
+  24  50a4×1 d245×118 50a4×1
+  256 50a4×1 d245×118 50a4×1
+17|│                                                                                                                      │
+  24  50a4×1 d245×118 50a4×1
+  256 50a4×1 d245×118 50a4×1
+18|│                                                                                                                      │
+  24  50a4×1 d245×118 50a4×1
+  256 50a4×1 d245×118 50a4×1
+19|└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+  24  50a4×120
+  256 50a4×120
+20| mmap threshold 128K, can grow to 32M · trim threshold 128K · top pad 128K
+  24  7a69×1 d245×36 7a69×3 d245×19 7a69×3 d245×58
+  256 7a69×1 d245×36 7a69×3 d245×19 7a69×3 d245×58
+21| arenas: 2 of up to 8 per core · thread caches: 16 chunks each of 64 sizes · up to 1.0K
+  24  7a69×1 d245×29 7a69×3 d245×41 7a69×3 d245×43
+  256 7a69×1 d245×29 7a69×3 d245×41 7a69×3 d245×43
+22| mapped separately: 2 blocks, 512K · peak 3, 1M · limit 65536 · glibc 2.43
+  24  7a69×1 d245×33 7a69×3 d245×10 7a69×3 d245×11 7a69×3 d245×56
+  256 7a69×1 d245×33 7a69×3 d245×10 7a69×3 d245×11 7a69×3 d245×56
+23| from system: memory that malloc got with brk or mmap · in use: the blocks that the program has not freed, in the size
+  24  7a69×118 d245×2
+  256 7a69×118 d245×2
+24| it asked for
+  24  7a69×13 d245×107
+  256 7a69×13 d245×107
+25| free in RAM: memory that malloc could give out again, and that still takes up RAM · free: all that malloc could give
+  24  7a69×117 d245×3
+  256 7a69×117 d245×3
+26| out again, in RAM or not
+  24  7a69×25 d245×95
+  256 7a69×25 d245×95
+27| trim: how much malloc_trim(0) would have given back to the system at the heap walk · peak: the most that the arena had
+  24  7a69×119 d245×1
+  256 7a69×119 d245×1
+28| from the system until the heap walk
+  24  7a69×36 d245×84
+  256 7a69×36 d245×84
+29| overhead: what malloc adds to the blocks, and its own records · frag: how much of the free memory is outside its
+  24  7a69×113 d245×7
+  256 7a69×113 d245×7
+30| longest piece (0% = it is all in one piece)
+  24  7a69×44 d245×76
+  256 7a69×44 d245×76
+31| bins: malloc's lists of free chunks, sorted by size · unsorted bin: chunks that were freed lately
+  24  7a69×98 d245×22
+  256 7a69×98 d245×22
+32| cache: chunks that a thread freed, from any arena, and can use again without a lock
+  24  7a69×84 d245×36
+  256 7a69×84 d245×36
+33| end of the arena (top): malloc cuts new chunks from it if no other free chunk fits
+  24  7a69×83 d245×37
+  256 7a69×83 d245×37
+34| mmap threshold: malloc maps larger blocks separately, and gives them back as soon as they are freed
+  24  7a69×100 d245×20
+  256 7a69×100 d245×20
+35| trim threshold: once more than this is free at the end of an arena, malloc gives it back · top pad: how much more than
+  24  7a69×119 d245×1
+  256 7a69×119 d245×1
+36| it needs malloc asks the system for
+  24  7a69×36 d245×84
+  256 7a69×36 d245×84
+37|┌ timeline · ● LIVE +30.0s · session 30.0s · no recording (rewind off) · t full screen · space pause · , . step ───────┐
+  24  50a4×120
+  256 50a4×120
+38|│RSS                                                                                                               ████│
+  24  50a4×1 4149×3 d245×111 4149×4 50a4×1
+  256 50a4×1 4149×3 d245×111 4149×4 50a4×1
+39|│heap         ▁▁▁▂▂▂▂▃▃▃▄▄▅▅▅▅▆▆▆▆▇▇███████████████████████████████████████████████████████████████████████████████████│
+  24  50a4×1 1026×4 d245×8 1026×106 50a4×1
+  256 50a4×1 1026×4 d245×8 1026×106 50a4×1
+40|│ev/s █  ▄   ▂▁▁▁▁▁▁▁▁▂▁▁▁▁▁▁▁▁▁▁▁▁▁▂▁▁▁                                             ▁                         ▂   ▁  ▁│
+  24  50a4×1 fe34×4 d245×1 fe34×113 50a4×1
+  256 50a4×1 fe34×4 d245×1 fe34×113 50a4×1
+41|│                                                                                                                     ▲│
+  24  50a4×1 d245×117 35ba×1 50a4×1
+  256 50a4×1 d245×117 eb55×1 50a4×1
+42|└ peak RSS 3M · heap 77.3K · ev/s 79 ──────────────────────────────────────────────────────────────────────────────────┘
+  24  50a4×1 7a69×6 4149×4 7a69×2 50a4×3 1026×5 7a69×5 50a4×3 fe34×5 7a69×2 50a4×84
+  256 50a4×1 7a69×6 4149×4 7a69×2 50a4×3 1026×5 7a69×5 50a4×3 fe34×5 7a69×2 50a4×84
+43| ↑ ↓ arena  Enter show it on the map  y copy  Tab next tab  q quit  ? help
+  24  7a69×74 d245×46
+  256 7a69×74 d245×46

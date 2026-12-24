@@ -55,6 +55,47 @@ fn record(path: &std::path::Path, events: &[Event]) {
     w.finish().unwrap();
 }
 
+/// Memory without a block may be in use where a recording left blocks out: the Heap
+/// tab does not call it free, and says why.
+#[test]
+fn a_recording_without_some_blocks_calls_no_memory_free() {
+    let path = temp("filtered");
+    let header = Header { version: 1, filter: Some("blocks of at least 600 B".into()), ..Default::default() };
+    let mut w = Writer::create(&path, &header, WriterConfig::default()).unwrap();
+    let perms = Perms::parse("rw-p").unwrap();
+    let (kind, name) = (classify(perms, 0, Some("[heap]")), Some("[heap]".into()));
+    let heap = Vma { start: 0x10000, end: 0x20000, perms, offset: 0, dev: (0, 0), inode: 0, name, kind };
+    let by = |ts_ns, body| Event { ts_ns, tid: 7, src: Source::Agent, body };
+    for event in [
+        by(SEC, Body::HeapTraced { from_start: true }),
+        by(SEC, Body::map(heap)),
+        by(2 * SEC, Body::Alloc { addr: 0x10010, size: 0x2000, stack: 1 }),
+        by(3 * SEC, Body::Free { addr: 0x10010, size: None, stack: 1 }),
+    ] {
+        w.push(event).unwrap();
+    }
+    w.finish().unwrap();
+    let mut app = App::new(TargetSummary::default()).replaying(Player::new(Reader::open(&path).unwrap()));
+    app.tab = Tab::Heap;
+    let words = |app: &mut App| screen(app).split_whitespace().collect::<Vec<_>>().join(" ");
+    let kept = "The recording only keeps blocks of at least 600 B.";
+    let end = words(&mut app);
+    let start = "malloc has 64K from the system. memlive does not know how much of it is in use. ";
+    assert!(end.contains(&format!("{start}{kept}")), "{end}");
+    let no_walks = "The recording has no heap walks, because it leaves blocks out.";
+    assert!(end.contains(no_walks), "{end}");
+    app.tab = Tab::Help;
+    let help = words(&mut app);
+    assert!(help.contains("heap walk none. The recording leaves blocks out, so it has no heap walks"), "{help}");
+    app.tab = Tab::Heap;
+    app.handle_key(key('^'));
+    app.handle_key(key('>'));
+    let then = words(&mut app);
+    let start = "malloc has 64K from the system: 8K in use, and 56.0K that may be in use or free. ";
+    assert!(then.contains(&format!("{start}{kept}")), "{then}");
+    std::fs::remove_file(&path).unwrap();
+}
+
 #[test]
 fn replay_starts_at_the_end_and_moves_through_time() {
     let path = temp("replay");
@@ -160,16 +201,13 @@ fn a_damaged_recording_says_what_it_lacks() {
     let mut app = App::new(TargetSummary::default()).replaying(Player::new(reader));
     let at = |ts: u64| format!("+{:.1}s", (ts - SEC) as f64 / 1e9);
     let (from, until, right) = (at(incomplete.start), at(gaps[0].until_ns), at(incomplete.end));
-    app.tab = Tab::Stats;
-    let shown = screen(&mut app);
+    app.tab = Tab::Help;
+    let shown = screen(&mut app).replace('│', " ").split_whitespace().collect::<Vec<_>>().join(" ");
     let told = format!(
-        " 4 events missing, because the recording is damaged there  ({from} to {until}; memlive knows the state \
+        "losses 4 events missing, because the recording is damaged there ({from} to {until}; memlive knows the state \
          again from {right} on)"
     );
     assert!(shown.contains(&told), "{told}: {shown}");
-    app.tab = Tab::Help;
-    let shown = screen(&mut app);
-    assert!(shown.contains("4 events missing, because the recording is damaged"), "{shown}");
     assert!(shown.contains(&format!("{from} the recording: 4 events are missing in the next ")), "{shown}");
     app.tab = Tab::Events;
     assert!(screen(&mut app).contains("LOST   4 events missing until "), "{}", screen(&mut app));
@@ -376,12 +414,11 @@ fn the_timeline_says_rec_at_every_width() {
     std::fs::remove_file(&path).unwrap();
 }
 
-/// The Stats tab says how large the rewind buffer may grow, and what set
-/// that: here its share, with the buffers of other processes, of an eighth
-/// of the memory available. On a narrow terminal the line takes several rows,
-/// each a column in.
+/// Help says how large the rewind buffer may grow, and what set that: here its
+/// share, with the buffers of other processes, of an eighth of the memory
+/// available.
 #[test]
-fn the_stats_tab_says_what_bounds_the_rewind_buffer() {
+fn help_says_what_bounds_the_rewind_buffer() {
     let path = temp(&format!("bounded-{:?}", std::thread::current().id()));
     let cfg = WriterConfig { flush_every: Duration::ZERO, ..Default::default() };
     let writer = Writer::create(&path, &Header { version: 1, ..Default::default() }, cfg).unwrap();
@@ -391,24 +428,12 @@ fn the_stats_tab_says_what_bounds_the_rewind_buffer() {
         RecordingInfo { path: path.clone(), stats: Default::default(), kept: false, limit: Some(limit), in_ram: true };
     let (tx, _rx) = mpsc::sync_channel(16);
     let mut app = App::new(TargetSummary::default()).with_recording(player, info, tx);
-    app.handle_key(key('6'));
-    let mut drawn = |width| -> Vec<String> {
-        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 40)).unwrap();
-        term.draw(|f| mlv_tui::ui::draw(f, &mut app)).unwrap();
-        let buf = term.backend().buffer();
-        (0..buf.area.height).map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()).collect()
-    };
-    let rows = drawn(250);
-    let said = format!(
-        "of at most {} (its share of an eighth of the available memory), in RAM",
-        mlv_core::units::format_size_short(96 << 20)
-    );
-    assert!(rows.iter().any(|r| r.contains("rewind buffer") && r.contains(&said)), "{rows:#?}");
-    let rows = drawn(80);
-    let first = rows.iter().position(|r| r.contains("memlive itself:")).expect("the line");
-    for row in &rows[first..first + 2] {
-        assert!(row.starts_with(' ') && !row.starts_with("  "), "a margin of one column: {row:?}");
-    }
+    app.handle_key(key('?'));
+    let shown = screen(&mut app).replace('│', " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    let dir = path.parent().unwrap().display();
+    let said =
+        format!("rewind buffer 0B of at most 96M (its share of an eighth of the available memory), in RAM ({dir})");
+    assert!(shown.contains(&said), "{said}: {shown}");
     drop(writer);
     std::fs::remove_file(&path).unwrap();
 }

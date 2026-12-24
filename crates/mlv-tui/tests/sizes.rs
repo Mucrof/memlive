@@ -378,10 +378,10 @@ fn scan_at_exit(bytes: u64) -> ExitScan {
     scan
 }
 
-/// The Sites and Stats tabs leave out whole columns too, and each of their
+/// The Sites and Heap tabs leave out whole columns too, and each of their
 /// values stays whole.
 #[test]
-fn sites_and_stats_cut_no_value_short() {
+fn sites_and_arenas_cut_no_value_short() {
     let words = |row: &str| -> BTreeSet<String> {
         // The name of a site, after its mark, may be cut.
         let row = row.split('▸').next().unwrap_or_default();
@@ -395,7 +395,7 @@ fn sites_and_stats_cut_no_value_short() {
         by(5 * S, Body::Free { addr: ARENA + 0x1100, size: None, stack: NO_STACK }),
         by(6 * S, Body::ExitScan(Arc::new(scan_at_exit(LONG_SIZE)))),
     ]));
-    let cases = [(Tab::Sites, "make_buffer", "+1023.8K"), (Tab::Stats, "arena at 0x7f0000000000", "1.0M")];
+    let cases = [(Tab::Sites, "make_buffer", "+1023.8K"), (Tab::Heap, "0x7f0000000000", "1.0M")];
     for (tab, key, value) in cases {
         app.tab = tab;
         let row = |app: &mut App, w| -> String {
@@ -410,17 +410,16 @@ fn sites_and_stats_cut_no_value_short() {
             assert!(shown.contains(value), "{tab:?} at {w} columns: {shown:?}");
         }
     }
-    // What has no column is said of the selected site, and named in a table
-    // without a selection. The title says what growth and leaks are measured
-    // from.
+    // What has no column is said of the selected row. The title says what growth
+    // and leaks are measured from.
     app.tab = Tab::Sites;
     let sites = rows(&mut app, 80, 24).join("\n");
     let title = "┌ sites · 2 · by live bytes (s) · growth since +2.0s · leaked: at the exit ";
     assert!(sites.contains(title) && sites.contains(" 1023.9K   ▸ make_buffer "), "{sites}");
     assert!(sites.contains("selected: trend ") && sites.contains(" · allocs 2 "), "{sites}");
-    app.tab = Tab::Stats;
-    let stats = rows(&mut app, 80, 24).join("\n");
-    assert!(stats.contains(" not shown: usable · overhead · free · largest free "), "{stats}");
+    app.tab = Tab::Heap;
+    let heap = rows(&mut app, 80, 24).join("\n");
+    assert!(heap.contains("└ selected: in RAM 64K · free "), "{heap}");
 }
 
 /// The names that are too long for a list are cut where they still tell one
@@ -464,7 +463,7 @@ fn narrow_tabs_lose_whole_parts_of_a_title_and_keep_file_names() {
         let top = rows.iter().find(|r| r.starts_with('┌')).expect("the tab's border");
         top.trim_matches(['┌', '─', '┐']).to_string()
     };
-    for tab in [Tab::Mappings, Tab::Sites, Tab::Threads, Tab::Events, Tab::Stats] {
+    for tab in [Tab::Mappings, Tab::Sites, Tab::Threads, Tab::Events, Tab::Heap] {
         let whole = title(tab, 300);
         let parts: Vec<&str> = whole.trim().split(" · ").collect();
         for w in 60..90 {
@@ -704,8 +703,8 @@ fn no_size_of_the_terminal_panics() {
         ("sites with their call paths", &|| with(map(), |app| press(app, "d3l"))),
         ("long values, threads", &|| with(long_values(true), |app| press(app, "4"))),
         ("events", &|| with(map(), |app| press(app, "5"))),
-        ("stats", &|| with(long_values(true), |app| press(app, "6"))),
-        ("help", &|| with(map(), |app| press(app, "8"))),
+        ("arenas", &|| with(long_values(true), |app| press(app, "6"))),
+        ("help", &|| with(map(), |app| press(app, "7"))),
         ("map of a core file", &crashed),
         ("whole inspector of a core file's stack", &|| with(crashed(), |app| press(app, "Ee"))),
         ("call stack in a core file", &|| with(crashed(), |app| press(app, "4ljjjj"))),

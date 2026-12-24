@@ -72,7 +72,7 @@ impl App {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Tab => self.show_tab(Tab::ALL[(self.tab.index() + 1) % Tab::ALL.len()]),
             KeyCode::BackTab => self.show_tab(Tab::ALL[(self.tab.index() + Tab::ALL.len() - 1) % Tab::ALL.len()]),
-            KeyCode::Char(d @ '1'..='8') => self.show_tab(Tab::ALL[(d as u8 - b'1') as usize]),
+            KeyCode::Char(d @ '1'..='7') => self.show_tab(Tab::ALL[(d as u8 - b'1') as usize]),
             KeyCode::Char('?') if self.tab == Tab::Help => self.tab = self.help.from,
             KeyCode::Char('?') => self.show_tab(Tab::Help),
             KeyCode::Char(' ') => self.toggle_pause(),
@@ -145,13 +145,7 @@ impl App {
                 Tab::Threads => self.handle_threads_key(key),
                 Tab::Events => self.handle_events_key(key),
                 Tab::Help => self.handle_help_key(key),
-                Tab::Stats => self.unbound(key),
-                Tab::Malloc if !is_scroll_key(key) => self.unbound(key),
-                Tab::Malloc => {
-                    let n = heapview::malloc_report(self.view()).map_or(0, |m| m.arenas.len());
-                    let to = list_nav(key, self.malloc.selected, n, self.grid.rows_visible as usize);
-                    self.choose_row(List::Arenas, to);
-                }
+                Tab::Heap => self.handle_heap_key(key),
             },
         }
     }
@@ -204,6 +198,10 @@ impl App {
     fn show_tab(&mut self, to: Tab) {
         if to == Tab::Help && self.tab != Tab::Help {
             self.help.from = self.tab;
+            // The messages that are not read yet are at its top.
+            if self.unread() > 0 {
+                self.help.scroll = 0;
+            }
         }
         self.tab = to;
     }
@@ -337,6 +335,21 @@ impl App {
                 let n = self.view().vma_count();
                 let to = list_nav(key, self.mappings.selected, n, self.grid.rows_visible as usize);
                 self.choose_row(List::Mappings, to);
+            }
+        }
+    }
+
+    fn handle_heap_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Enter => match self.selected_arena() {
+                Some(start) => self.jump_to(start),
+                None => self.set_status(self.why_nothing()),
+            },
+            _ if !is_scroll_key(key) => self.unbound(key),
+            _ => {
+                let page = self.lists.borrow().room(List::Arenas);
+                let to = list_nav(key, self.heap.selected, self.arenas().rows.len(), page);
+                self.choose_row(List::Arenas, to);
             }
         }
     }

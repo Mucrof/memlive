@@ -8,7 +8,6 @@ use crate::app::keys::does_nothing;
 use crate::app::{App, BiographyView, HEX_ROW_BYTES, Tab};
 use crate::heapview::{self, SitesLine, short_name};
 use crate::lists::List;
-use crate::ui::{in_order, start_of};
 
 impl App {
     /// The addresses `[start, end)` that `key` acts on. Where there are none, the
@@ -52,9 +51,7 @@ impl App {
             Tab::Mappings => self.selected_mapping().map(|v| (v.start, v.end)).ok_or_else(|| self.why_nothing().into()),
             Tab::Sites => self.block_of_site(key),
             Tab::Threads => self.stack_of_thread(),
-            Tab::Malloc => {
-                self.selected_arena().map_or_else(|| Err(self.why_nothing().into()), |at| self.mapping_at(at))
-            }
+            Tab::Heap => self.selected_arena().map_or_else(|| Err(self.why_nothing().into()), |at| self.mapping_at(at)),
             Tab::Events => match (&self.findings, &self.biography) {
                 (Some(view), _) => match (view.kept_row().and_then(|row| row.place()), view.selected_address()) {
                     (Some(place), _) => Ok(place),
@@ -66,7 +63,7 @@ impl App {
                     format!("{key} needs a range of addresses. First add a range, or `cell`, to the filter (f)")
                 }),
             },
-            Tab::Stats | Tab::Help => Err(does_nothing(key)),
+            Tab::Help => Err(does_nothing(key)),
         }
     }
 
@@ -124,13 +121,14 @@ impl App {
             .ok_or_else(|| "memlive does not know the stack of this thread (this needs eBPF)".into())
     }
 
-    /// Where the arena selected in the Malloc tab starts.
+    /// Where the arena selected in the Heap tab starts.
     pub(super) fn selected_arena(&self) -> Option<u64> {
-        let report = heapview::malloc_report(self.view())?;
-        let arenas = in_order(report);
-        match self.malloc.chosen.thing(self.malloc.selected) {
-            Some(start) => arenas.iter().map(|a| start_of(a)).find(|a| a == start),
-            None => arenas.get(self.malloc.selected.min(arenas.len().checked_sub(1)?)).map(|a| start_of(a)),
-        }
+        let arenas = self.arenas();
+        let mut rows = arenas.rows.iter();
+        let arena = match self.heap.chosen.thing(self.heap.selected) {
+            Some(id) => rows.find(|arena| arena.id == *id),
+            None => rows.nth(self.heap.selected.min(arenas.rows.len().checked_sub(1)?)),
+        };
+        arena.map(|arena| arena.start)
     }
 }

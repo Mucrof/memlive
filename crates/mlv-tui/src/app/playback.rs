@@ -99,6 +99,12 @@ impl App {
         self
     }
 
+    /// Which blocks the recording shown has, in words, if it left others out on
+    /// request.
+    pub(crate) fn kept_blocks(&self) -> Option<&str> {
+        self.player.as_ref()?.reader().header().filter.as_deref()
+    }
+
     /// Says in the status line that the recording could not be read, and
     /// keeps the first reason (see [`App::read_whole`]).
     fn reading_failed(&mut self, e: &anyhow::Error) {
@@ -597,7 +603,7 @@ impl App {
                 self.time_view = None;
                 return true;
             }
-            KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('1'..='8' | '?') => {
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('1'..='7' | '?') => {
                 self.time_view = None;
                 return false;
             }

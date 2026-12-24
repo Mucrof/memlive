@@ -107,15 +107,15 @@ mod tests {
 
     #[test]
     fn titles_shorten_before_help_leaves_the_screen() {
-        let whole = " 1 Map │ 2 Mappings │ 3 Sites │ 4 Threads │ 5 Events │ 6 Stats │ 7 Malloc │ 8 Help";
-        assert_eq!(line(Tab::Sites, 82), whole);
-        let closed_up = " 1 Map  2 Mappings  3 Sites  4 Threads  5 Events  6 Stats  7 Malloc  8 Help";
-        assert_eq!(line(Tab::Sites, 81), closed_up);
-        assert_eq!(line(Tab::Sites, 75), closed_up);
-        assert_eq!(line(Tab::Mappings, 62), " 1 Map  2 Mappings  3 Site  4 Thr  5 Ev  6 Stat  7 Mal  8 Help");
-        assert_eq!(line(Tab::Mappings, 40), " 1  2 Mappings  3  4  5  6  7  8 Help");
-        assert_eq!(line(Tab::Mappings, 30), " 1 2 Mappings 3 4 5 6 7 8 Help");
-        assert_eq!(line(Tab::Mappings, 20), " 2 Mappings  8 Help");
+        let whole = " 1 Map │ 2 Mappings │ 3 Sites │ 4 Threads │ 5 Events │ 6 Heap │ 7 Help";
+        assert_eq!(line(Tab::Sites, 70), whole);
+        let closed_up = " 1 Map  2 Mappings  3 Sites  4 Threads  5 Events  6 Heap  7 Help";
+        assert_eq!(line(Tab::Sites, 69), closed_up);
+        assert_eq!(line(Tab::Sites, 64), closed_up);
+        assert_eq!(line(Tab::Mappings, 55), " 1 Map  2 Mappings  3 Site  4 Thr  5 Ev  6 Heap  7 Help");
+        assert_eq!(line(Tab::Mappings, 40), " 1  2 Mappings  3  4  5  6  7 Help");
+        assert_eq!(line(Tab::Mappings, 28), " 1 2 Mappings 3 4 5 6 7 Help");
+        assert_eq!(line(Tab::Mappings, 20), " 2 Mappings  7 Help");
     }
 
     /// Down to the width of the longest title and Help's, every tab's line
@@ -125,7 +125,7 @@ mod tests {
         for shown in Tab::ALL {
             for width in 19..=120 {
                 let line = line(shown, width);
-                assert!(line.ends_with("8 Help"), "{shown:?} at {width}: {line:?}");
+                assert!(line.ends_with("7 Help"), "{shown:?} at {width}: {line:?}");
                 assert!(line.contains(shown.title()), "{shown:?} at {width}: {line:?}");
             }
         }

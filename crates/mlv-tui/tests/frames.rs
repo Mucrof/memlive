@@ -840,15 +840,16 @@ fn the_hex_view_shows_its_text_beside_the_inspector_and_no_value_cut_short() {
 
 /// A heap walk that read glibc's records: the main arena with a free chunk in
 /// the unsorted bin, small and large bins and what malloc_trim(0) would give
-/// back, a thread arena, a thread's cache, and malloc's parameters.
+/// back, a thread arena, a thread's cache, and malloc's parameters. Of the
+/// blocks in the arenas, it found those that tracing knows.
 /// Of the memory in the bins of the thread's arena, `large` bytes are in one
 /// for large chunks.
 fn with_malloc_report(app: &mut App, large: u64) {
-    use mlv_core::walk::{BinTally, HeapWalk, MallocParams, TrimRange, WalkedArena, WalkedCache};
+    use mlv_core::walk::{BinTally, Chunk, ChunkState, HeapWalk, MallocParams, TrimRange, WalkedArena, WalkedCache};
     let tally = |index, count, bytes, min, max| BinTally { index, count, bytes, min, max };
     let main = WalkedArena {
         heaps: vec![(HEAP, HEAP_END)],
-        threads: vec![100],
+        threads: vec![4242],
         top: HEAP_END - 0x9000,
         top_size: 0x9000,
         system_mem: HEAP_END - HEAP,
@@ -860,7 +861,7 @@ fn with_malloc_report(app: &mut App, large: u64) {
     };
     let thread = WalkedArena {
         heaps: vec![(ARENA, ARENA + 0x21000)],
-        threads: vec![101],
+        threads: vec![4243, 4244],
         top: ARENA + 0x20000,
         top_size: 0x1000,
         system_mem: 0x21000,
@@ -870,7 +871,7 @@ fn with_malloc_report(app: &mut App, large: u64) {
         ..WalkedArena::new(ARENA + 0x30, false)
     };
     let cache =
-        WalkedCache { tid: 100, addr: HEAP + 0x10, bins: vec![tally(0, 7, 224, 32, 32), tally(2, 3, 192, 64, 64)] };
+        WalkedCache { tid: 4242, addr: HEAP + 0x10, bins: vec![tally(0, 7, 224, 32, 32), tally(2, 3, 192, 64, 64)] };
     let params = MallocParams {
         addr: LIBC + 0x1e1000,
         mmap_threshold: 128 << 10,
@@ -889,7 +890,15 @@ fn with_malloc_report(app: &mut App, large: u64) {
         tcache_count: 16,
         ..MallocParams::default()
     };
+    let regions = vec![(HEAP, HEAP_END), (ARENA, ARENA + (64 << 20))];
+    let blocks = regions.iter().flat_map(|&(start, end)| app.view().heap().overlapping(start, end));
+    let chunks = blocks.map(|(addr, block)| {
+        let size = (block.size + 8).next_multiple_of(16).max(32);
+        Chunk { addr: addr - 16, size, state: ChunkState::InUse }
+    });
     let walk = HeapWalk {
+        chunks: chunks.collect(),
+        regions,
         arenas: vec![thread, main],
         caches: vec![cache],
         params: Some(params),
@@ -900,25 +909,28 @@ fn with_malloc_report(app: &mut App, large: u64) {
     app.ingest(Message::Events(vec![at(31 * S, Source::Walker, Body::HeapWalk(Arc::new(walk)))]));
 }
 
-/// The Malloc tab: malloc's parameters in words, the arenas with the main one
-/// first, the chosen arena's bins named by what they hold with a bar of their
-/// share, the threads' caches, and what each part is.
+/// The Heap tab: what malloc has from the system in a sentence, the arenas, where
+/// the free chunks of the chosen one are, malloc's settings, and what each part
+/// is. Without a heap walk, what only a walk tells.
 #[test]
-fn the_malloc_tab_shows_what_glibcs_records_said() {
+fn the_heap_tab_says_what_malloc_has_and_what_is_free() {
     let mut app = process();
-    app.handle_key(KeyEvent::from(KeyCode::Char('7')));
-    insta::assert_snapshot!("malloc_tab_without_a_walk", snapshot_rows(&mut app, 3..12));
+    app.handle_key(KeyEvent::from(KeyCode::Char('6')));
+    insta::assert_snapshot!("heap_tab_without_a_walk", snapshot_rows(&mut app, 3..24));
     with_malloc_report(&mut app, 0);
-    insta::assert_snapshot!("malloc_tab", snapshot(&mut app));
-    // The second arena's bins.
+    app.clear_status();
+    insta::assert_snapshot!("heap_tab", snapshot(&mut app));
+    // The second arena's free chunks.
     app.handle_key(KeyEvent::from(KeyCode::Char('j')));
     let Drawn { rows, .. } = draw(&mut app, true);
-    assert!(rows.iter().any(|r| r.contains("bins of the arena at 0x7f0000000000")), "{rows:#?}");
+    assert!(rows.iter().any(|r| r.contains("free chunks of the arena at 0x7f0000000000 · 4.1K ")), "{rows:#?}");
+    assert!(rows.iter().any(|r| r.contains("bin of 32B chunks ") && r.contains(" 96B ")), "{rows:#?}");
     // On a narrower terminal, with fewer columns, no value is cut.
+    app.handle_key(KeyEvent::from(KeyCode::Char('k')));
     let values = |app: &mut App, w: u16| -> std::collections::BTreeSet<String> {
         let rows = draw_on(app, true, (w, 60)).rows;
         let tables = rows.iter().filter(|r| !r.contains('┌') && !r.contains('└'));
-        let tables = tables.filter(|r| r.contains("arena at 0x") || r.contains("small ") || r.contains("B×"));
+        let tables = tables.filter(|r| r.contains("0x7f") || r.contains("bin ") || r.contains("B×"));
         tables.flat_map(|r| r.split([' ', '│', '█', '…']).map(String::from).collect::<Vec<_>>()).collect()
     };
     let whole = values(&mut app, 300);
@@ -926,12 +938,6 @@ fn the_malloc_tab_shows_what_glibcs_records_said() {
         let shown = values(&mut app, w);
         assert!(shown.is_subset(&whole), "cut at {w}: {:?}", shown.difference(&whole).collect::<Vec<_>>());
     }
-    // What the walk said goes after a while, which can fall between the two
-    // frames compared: drawing all those widths takes time.
-    app.clear_status();
-    // The Stats tab: what malloc_trim(0) would give back, next to bloat.
-    app.handle_key(KeyEvent::from(KeyCode::Char('6')));
-    insta::assert_snapshot!("stats_trim", snapshot_rows(&mut app, 3..8));
 }
 
 /// The lines around the tables have numbers too, and none is cut short at any
@@ -960,9 +966,8 @@ fn no_number_around_the_tables_is_cut_short() {
         let number = |word: &&str| word.contains(|c: char| c.is_ascii_digit()) && !word.ends_with('…');
         words.filter(number).map(String::from).collect()
     };
-    // Each has a number at the edge of a terminal of 90 columns, or beyond:
-    // the bins have half of one.
-    for (keys, after, edge) in [("3", "% temporary", 90), ("6", " missed frees", 90), ("7j", "K free in them", 44)] {
+    // Each has a number at the edge of a terminal of 90 columns, or beyond.
+    for (keys, after, edge) in [("3", "% temporary", 90), ("6", " at the heap walk (", 90), ("6j", " ms ", 90)] {
         keys.chars().for_each(|key| app.handle_key(KeyEvent::from(KeyCode::Char(key))));
         let rows = draw_on(&mut app, true, (300, 60)).rows;
         let at = rows.iter().find_map(|r| Some(r[..r.find(after)?].chars().count()));
@@ -989,7 +994,7 @@ fn no_number_around_the_tables_is_cut_short() {
 
 /// A terminal of 80 by 24, the size many open at, and one of 250 by 70, over
 /// a whole screen: the map zoomed into the heap, the Sites tab with a
-/// baseline, the hex view and Help. The narrow one has two lines under the
+/// baseline, the hex view, Help and the Heap tab. The narrow one has two lines under the
 /// map in place of the inspector, a legend on the map's border, and tables
 /// without the columns that do not fit; the wide one has the legend in a
 /// column beside the inspector, and no blank column beside the cells.
@@ -1006,8 +1011,12 @@ fn narrow_and_wide_terminals() {
         insta::assert_snapshot!(name("map"), snapshot_rows_on(&mut app, 0..usize::MAX, size));
         app.handle_key(KeyEvent::from(KeyCode::Char('3')));
         insta::assert_snapshot!(name("sites"), snapshot_rows_on(&mut app, 0..usize::MAX, size));
-        app.handle_key(KeyEvent::from(KeyCode::Char('8')));
+        app.handle_key(KeyEvent::from(KeyCode::Char('7')));
         insta::assert_snapshot!(name("help"), snapshot_rows_on(&mut app, 0..usize::MAX, size));
+        with_malloc_report(&mut app, 0);
+        app.clear_status();
+        app.handle_key(KeyEvent::from(KeyCode::Char('6')));
+        insta::assert_snapshot!(name("heap"), snapshot_rows_on(&mut app, 0..usize::MAX, size));
         let (mut app, base) = records();
         app.grid.fit = false;
         app.grid.bytes_per_cell = 16;

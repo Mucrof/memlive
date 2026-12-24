@@ -71,7 +71,7 @@ impl App {
             },
             Tab::Mappings => "the mapping",
             Tab::Threads => "the thread's stack",
-            Tab::Malloc => "the arena",
+            Tab::Heap => "the arena",
             Tab::Events if self.findings.is_none() && self.biography.is_none() => "the filter's range",
             _ => "the block",
         };
@@ -130,7 +130,7 @@ impl App {
             }
             // Help is under it: closing the view shows it.
             KeyCode::Char('?') if self.tab == Tab::Help => self.ram_view = None,
-            KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('1'..='8' | '?' | 't') => {
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('1'..='7' | '?' | 't') => {
                 self.ram_view = None;
                 return false;
             }

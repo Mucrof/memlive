@@ -15,20 +15,20 @@ pub const SCENARIO: Scenario = Scenario {
     steps: &[
         Step {
             hint: "This mailbox holds 20,000 letters, each in its own block of 1000 bytes. Press `6` to open the \
-                   Stats tab and see how well the heap is used.",
+                   Heap tab and see how well malloc uses its memory.",
             view: View::Any,
-            ends: Ends::Done(|app| app.tab == Tab::Stats),
+            ends: Ends::Done(|app| app.tab == Tab::Heap),
         },
         Step {
             hint: "The program uses 19 MiB, and the heap takes up 19 MiB of RAM. Almost nothing is wasted. Press `;` \
                    and the program will delete 9 out of 10 letters.",
-            view: View::Tab(Tab::Stats),
+            view: View::Tab(Tab::Heap),
             ends: Ends::Act,
         },
         Step {
             hint: "The program now uses 2 MiB, but the heap still takes up 19 MiB of RAM. To see why, press `g`, \
                    type `[heap]` and press `Enter` to find it on the map.",
-            view: View::Tab(Tab::Stats),
+            view: View::Tab(Tab::Heap),
             ends: Ends::Done(|app| app.tab == Tab::Map && app.prompt.is_none()),
         },
         Step {

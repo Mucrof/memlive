@@ -1091,8 +1091,8 @@ fn a_key_acts_on_the_selected_row() {
     let several = "several has 2 blocks. Press Enter to go to the first one on the map, then w";
     assert_eq!(watched("3w"), Err(several.into()));
     assert_eq!(watched("3jw"), Ok((0x400010, 0x400050)), "the only block of the site selected");
-    assert_eq!(watched("6w"), Err("w does nothing here. Press ? for help".into()));
-    assert_eq!(watched("7w"), Err("this list is empty".into()), "no arena is known without a heap walk");
+    assert_eq!(watched("6w"), Ok(heap), "the arena selected");
+    assert_eq!(watched("7w"), Err("w does nothing here. Press ? for help".into()));
     assert_eq!(watched("1xg400014\nw"), Ok((0x400010, 0x400050)), "the block under the hex cursor");
     assert_eq!(watched("g10014\nw"), Ok((0x10010, 0x10020)), "the line, where no block is");
     assert_eq!(watched("2kw"), Ok((0x10000, 0x12000)), "the mapping selected, not the byte in the hex view");
@@ -1170,14 +1170,14 @@ fn help_goes_back_to_the_tab_it_was_opened_from() {
     app.handle_key(key(KeyCode::Char('?')));
     app.handle_key(key(KeyCode::Char('?')));
     assert_eq!(app.tab, Tab::Sites, "? goes back too");
-    app.handle_key(key(KeyCode::Char('8')));
+    app.handle_key(key(KeyCode::Char('7')));
     app.handle_key(key(KeyCode::Esc));
     assert_eq!(app.tab, Tab::Sites, "Help opened by its number");
-    app.handle_key(key(KeyCode::Char('7')));
+    app.handle_key(key(KeyCode::Char('6')));
     app.handle_key(key(KeyCode::Tab));
     assert_eq!(app.tab, Tab::Help);
     app.handle_key(key(KeyCode::Char('?')));
-    assert_eq!(app.tab, Tab::Malloc, "Help reached with Tab");
+    assert_eq!(app.tab, Tab::Heap, "Help reached with Tab");
     // The full-screen timeline opened over Help: `?` closes it and shows
     // Help, rather than leaving Help unseen.
     app.handle_key(key(KeyCode::Char('?')));
@@ -1186,6 +1186,20 @@ fn help_goes_back_to_the_tab_it_was_opened_from() {
     app.handle_key(key(KeyCode::Char('?')));
     assert!(app.time_view.is_none());
     assert_eq!(app.tab, Tab::Help);
+}
+
+/// Help opens where it was left. While there is a message to read, it opens at its
+/// top, which has the messages: the header's ⚠ leads there.
+#[test]
+fn help_opens_at_a_message_that_nobody_has_read() {
+    let mut app = app_with(&[(0x10000, 0x30000, "")]);
+    app.help.scroll = 40;
+    app.handle_key(key(KeyCode::Char('?')));
+    assert_eq!(app.help.scroll, 40);
+    app.handle_key(key(KeyCode::Esc));
+    app.ingest(Message::warning(1, mlv_core::Collector::Setup, "allocations are not traced: no tracefs"));
+    app.handle_key(key(KeyCode::Char('?')));
+    assert_eq!((app.tab, app.help.scroll), (Tab::Help, 0));
 }
 
 /// Zoomed in, mappings that appear or go away above the screen leave the
@@ -1386,24 +1400,17 @@ fn an_untraced_session_says_what_it_does_not_know() {
         let buf = term.backend().buffer().clone();
         (0..44).map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n").collect::<String>()
     };
-    let arena = |screen: &str| {
-        let row = screen.lines().find_map(|l| l.split_once("main arena (")).unwrap_or_else(|| panic!("{screen}")).1;
-        let (_, figures) = row.split_once(')').unwrap();
-        figures.trim_matches('│').split_whitespace().collect::<Vec<_>>().join(" ")
-    };
+    let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let how = "To trace them, start the program with `memlive run`, or attach as root, and leave out --alloc off.";
     for w in [80, 120, 250] {
-        let shown = screen(&mut app, Tab::Stats, w);
-        assert!(shown.contains("stats · memlive does not know the program's blocks"), "{shown}");
-        assert!(shown.contains("? is not known: memlive is not tracing the program's allocations"), "{shown}");
-        assert!(!shown.contains("W: walk the heap"), "there is no walker: {shown}");
-        assert!(!shown.contains(" 0 blocks") && !shown.contains(" * "), "{shown}");
-        // What it uses and has in RAM is known, where there is a column for it.
-        let row = arena(&shown);
-        let known = if w == 80 { "0B ? " } else { "132K 0B ? " };
-        let blocks = row.strip_prefix(known).unwrap_or_else(|| panic!("{row}: {shown}"));
-        assert!(blocks.split(char::is_whitespace).all(|figure| figure == "?"), "{row}: {shown}");
+        let shown = words(&screen(&mut app, Tab::Heap, w));
+        let at_least = "malloc has at least 132K from the system. memlive does not know how much of it is in use, \
+                        because it is not tracing allocations.";
+        assert!(shown.contains(&format!("{at_least} {how}")), "{shown}");
+        assert!(!shown.contains("Press W"), "there is no walker: {shown}");
+        // The table has what is known, and no column for the rest.
+        assert!(shown.contains("│arena from system │ │main ([heap]) 132K │"), "{shown}");
     }
-    // Which sends the reader to Help for the reason.
     let help = screen(&mut app, Tab::Help, 120);
     assert!(help.contains("not traced. memlive can trace them only if it starts the program, or as root"), "{help}");
     // The list of sites says how to trace them, or, once it is known, the reason.
@@ -1411,12 +1418,13 @@ fn an_untraced_session_says_what_it_does_not_know() {
         let shown = screen(app, Tab::Sites, 80).replace('│', "");
         shown.split_whitespace().collect::<Vec<_>>().join(" ")
     };
-    let how = "To trace them, start the program with `memlive run`, or attach as root, and leave out --alloc off.";
     let shown = sites(&mut app);
     assert!(shown.contains(how), "{shown}");
     app.ingest(Message::warning(1, mlv_core::Collector::Setup, "allocations are not traced: no tracefs"));
     let help = screen(&mut app, Tab::Help, 120);
-    assert!(help.contains("not traced (see the messages below)"), "{help}");
+    assert!(help.contains("not traced (see the messages above)"), "{help}");
+    let shown = words(&screen(&mut app, Tab::Heap, 80));
+    assert!(shown.contains("is not tracing allocations. The reason: no tracefs."), "{shown}");
     let shown = sites(&mut app);
     let why = "The reason: no tracefs. You can still look at the program's memory on the map.";
     assert!(shown.contains(why) && !shown.contains("To trace them"), "{shown}");
@@ -1436,14 +1444,91 @@ fn an_untraced_session_says_what_it_does_not_know() {
     app.ingest(Message::Events(vec![traced]));
     let before = "memlive does not know the blocks from before tracing started (W: walk the heap to find them)";
     assert_eq!(said(&mut app, "/make_node"), format!("nothing matches make_node. {before}"));
-    let shown = screen(&mut app, Tab::Stats, 120);
-    assert!(shown.contains(" 0 blocks") && shown.contains("* This arena existed before tracing"), "{shown}");
+    let shown = words(&screen(&mut app, Tab::Heap, 120));
+    let some = "memlive does not know how much of it is in use, because tracing started after the program did.";
+    assert!(shown.contains(some), "{shown}");
     // Traced from its start, nothing is unknown.
     let traced = Event::new(2, Source::Agent, Body::HeapTraced { from_start: true });
     app.ingest(Message::Events(vec![traced]));
     assert_eq!(said(&mut app, "/make_node"), "nothing matches make_node");
-    let shown = screen(&mut app, Tab::Stats, 120);
-    assert!(!shown.contains(" * "), "no arena has a star: {shown}");
+    let shown = words(&screen(&mut app, Tab::Heap, 120));
+    assert!(shown.contains("malloc has 132K from the system: 0B in use, and 132K free."), "{shown}");
+    assert!(!shown.contains("does not know how much") && !shown.contains("does not know all"), "{shown}");
+}
+
+/// A heap walk tells an untraced session which blocks there were. The Heap tab says
+/// that they are from then, and Help counts no calls, since memlive saw none.
+#[test]
+fn the_blocks_of_a_walk_alone_are_said_to_be_of_that_moment() {
+    use mlv_core::walk::{Chunk, ChunkState, HeapWalk};
+    let mut app = app_with(&[(0x10000, 0x31000, "[heap]")]);
+    let chunks = vec![Chunk { addr: 0x10000, size: 0x1000, state: ChunkState::InUse }];
+    let walk = HeapWalk { chunks, regions: vec![(0x10000, 0x31000)], glibc: "2.43".into(), ..HeapWalk::default() };
+    app.ingest(Message::Events(vec![Event::new(2, Source::Walker, Body::HeapWalk(Arc::new(walk)))]));
+    let screen = |app: &mut App, tab: Tab| {
+        app.tab = tab;
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 44)).unwrap();
+        term.draw(|f| crate::ui::draw(f, app)).unwrap();
+        let buf = term.backend().buffer();
+        let text: String = buf.content().iter().map(|cell| cell.symbol()).collect();
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let shown = screen(&mut app, Tab::Heap);
+    let then =
+        "memlive has not seen the program's calls of malloc, so it only knows the blocks from the latest heap walk.";
+    assert!(shown.contains("4.0K in use") && shown.contains(then), "{shown}");
+    let help = screen(&mut app, Tab::Help);
+    assert!(help.contains("heap walk at +") && !help.contains("malloc calls"), "{help}");
+}
+
+/// `W` is offered where it walks the heap, and not once the program has ended.
+#[test]
+fn the_heap_tab_offers_a_walk_while_there_can_be_one() {
+    let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+    let mut app = app_with(&[(0x10000, 0x31000, "[heap]")]).with_heap_walker(tx, true);
+    app.tab = Tab::Heap;
+    let shown = |app: &mut App| {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 44)).unwrap();
+        term.draw(|f| crate::ui::draw(f, app)).unwrap();
+        let screen: String = term.backend().buffer().content().iter().map(|cell| cell.symbol()).collect();
+        screen.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let screen = shown(&mut app);
+    assert!(screen.contains("A heap walk (W) finds the blocks") && screen.contains(" W walk the heap "), "{screen}");
+    let whole = "If the heap is too large for that, press A to read all of it.";
+    assert!(screen.contains(whole), "{screen}");
+    app.walk_whole = false;
+    let screen = shown(&mut app);
+    assert!(screen.contains("Press W to walk the heap.") && !screen.contains(whole), "{screen}");
+    app.ingest(Message::Events(vec![Event::new(2, Source::ProcPoll, Body::Exit(mlv_core::ExitInfo::default()))]));
+    app.clear_status();
+    let screen = shown(&mut app);
+    assert!(!screen.contains("(W)") && !screen.contains(" W walk the heap "), "{screen}");
+    assert!(screen.contains("The program has ended, and there was no heap walk."), "{screen}");
+}
+
+/// Without a heap, the Heap tab says so, and offers no key that needs an arena.
+#[test]
+fn the_heap_tab_of_a_program_without_a_heap_offers_no_arena() {
+    let shown = |app: &mut App| {
+        app.tab = Tab::Heap;
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 44)).unwrap();
+        term.draw(|f| crate::ui::draw(f, app)).unwrap();
+        let screen: String = term.backend().buffer().content().iter().map(|cell| cell.symbol()).collect();
+        screen.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let quiet = (0x10000, 0x31000, "/usr/bin/quiet");
+    let (choose, copy) = ("↑ ↓ arena Enter show it on the map", "y copy");
+    let mut app = app_with(&[quiet]);
+    let screen = shown(&mut app);
+    assert!(screen.contains("memlive found no memory that belongs to malloc in this program."), "{screen}");
+    assert!(!screen.contains(choose) && !screen.contains(copy), "{screen}");
+    app.apply_live(Event::new(1, Source::Agent, Body::HeapTraced { from_start: true }));
+    let screen = shown(&mut app);
+    assert!(screen.contains("The program has not allocated any memory with malloc yet."), "{screen}");
+    assert!(!screen.contains(choose) && !screen.contains(copy), "{screen}");
+    let screen = shown(&mut app_with(&[quiet, (0x40000, 0x61000, "[heap]")]));
+    assert!(screen.contains(choose) && screen.contains(copy), "{screen}");
 }
 
 /// Once the program executed one that the agent is not in, no figure of the heap
@@ -1468,8 +1553,8 @@ fn a_heap_is_not_taken_for_that_of_the_next_program() {
         at(3, Source::Walker, Body::HeapWalk(Arc::new(HeapWalk { glibc: "2.43".into(), ..HeapWalk::default() }))),
     ]));
     assert!(screen(&mut app, Tab::Map).contains("heap 4K in 1 block"));
-    assert!(screen(&mut app, Tab::Malloc).contains("glibc 2.43 · heap walk at +"));
-    assert!(!screen(&mut app, Tab::Stats).contains("is not known"));
+    let heap_tab = screen(&mut app, Tab::Heap);
+    assert!(heap_tab.contains("4K in use") && heap_tab.contains("heap walk at +"), "{heap_tab}");
     assert!(screen(&mut app, Tab::Sites).contains("(no call stack)"));
     assert!(screen(&mut app, Tab::Help).contains("traced since +"));
     let unmap = |(start, end, ..): (u64, u64, &str, &str)| Body::Unmap { start, len: end - start, stack: 0 };
@@ -1492,15 +1577,14 @@ fn a_heap_is_not_taken_for_that_of_the_next_program() {
     ]));
     let map = screen(&mut app, Tab::Map);
     assert!(!map.contains(" in 0 blocks") && !map.contains(" in 1 block"), "{map}");
-    let stats = screen(&mut app, Tab::Stats);
-    assert!(stats.contains("? is not known: memlive is not tracing the program's allocations"), "{stats}");
+    let heap_tab = screen(&mut app, Tab::Heap);
+    assert!(heap_tab.contains("because the program executed static at +"), "{heap_tab}");
+    assert!(!heap_tab.contains("4K in use") && !heap_tab.contains("heap walk at +"), "{heap_tab}");
     let sites = screen(&mut app, Tab::Sites);
     assert!(sites.contains("The program executed static at +"), "{sites}");
     assert!(!sites.contains("(no call stack)"), "{sites}");
     app.handle_key(key(KeyCode::Enter));
     assert_eq!((app.tab, app.status()), (Tab::Sites, Some("this list is empty")));
-    let malloc = screen(&mut app, Tab::Malloc);
-    assert!(malloc.contains("No heap walk yet."), "{malloc}");
     let help = screen(&mut app, Tab::Help);
     assert!(help.contains("not traced since the program executed static at +"), "{help}");
 }

@@ -11,6 +11,7 @@ use crate::app::{App, Tab};
 use crate::spots::Spot;
 use crate::tour::presses;
 use crate::ui::fit::drop_to_fit;
+use crate::ui::heap;
 use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, dim};
 
 /// A key and what it does, with its rank: when the line is too narrow,
@@ -197,8 +198,21 @@ fn hints_of_a_program(app: &App, width: u16) -> Vec<Hint> {
             v.extend([(6, "Tab", "next tab"), (5, "q", "quit")]);
             v
         }
-        Tab::Stats => vec![(1, "W", "walk the heap"), (3, "Tab", "next tab"), (2, "q", "quit")],
-        Tab::Malloc => vec![(1, "↑ ↓", "arena"), (2, "W", "walk the heap"), (4, "Tab", "next tab"), (3, "q", "quit")],
+        Tab::Heap => {
+            let mut v = Vec::new();
+            let any_arena = !app.arenas().rows.is_empty();
+            if any_arena {
+                v.extend([(1, "↑ ↓", "arena"), (2, "Enter", "show it on the map")]);
+            }
+            if heap::can_walk(app) {
+                v.push((3, "W", "walk the heap"));
+            }
+            if any_arena {
+                v.push((6, "y", "copy"));
+            }
+            v.extend([(5, "Tab", "next tab"), (4, "q", "quit")]);
+            v
+        }
         Tab::Help => vec![(1, "j k", "scroll"), (3, "Tab", "next tab"), (2, "q", "quit")],
     }
 }

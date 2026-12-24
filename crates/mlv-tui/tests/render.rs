@@ -223,9 +223,9 @@ fn help_names_every_tab_by_its_number() {
     app.tab = Tab::Help;
     app.handle_key(KeyEvent::from(KeyCode::End));
     let screen = render(&mut app, 120, 30);
-    let tabs = "Switch tabs: 1 Map, 2 Mappings, 3 Sites, 4 Threads, 5 Events, 6 Stats, 7 Malloc, 8 Help";
+    let tabs = "Switch tabs: 1 Map, 2 Mappings, 3 Sites, 4 Threads, 5 Events, 6 Heap, 7 Help";
     assert!(screen.contains(tabs), "the tabs are named");
-    assert_eq!(Tab::ALL.len(), 8, "a new tab needs its name in this test");
+    assert_eq!(Tab::ALL.len(), 7, "a new tab needs its name in this test");
     assert!(screen.contains("Show this help. Press ? or Esc to go back."));
 }
 
@@ -307,7 +307,7 @@ fn every_tab_shows_the_way_to_help() {
             let end = if tab == Tab::Help { "? Esc back" } else { "? help" };
             assert!(hints.ends_with(end), "{tab:?} at {w}×{h}: {hints:?}");
             assert!(hints.chars().count() <= w as usize, "{tab:?} at {w}×{h}: {hints:?}");
-            assert!(tabs.ends_with("8 Help") && tabs.contains(tab.title()), "{tab:?} at {w}×{h}: {tabs:?}");
+            assert!(tabs.ends_with("7 Help") && tabs.contains(tab.title()), "{tab:?} at {w}×{h}: {tabs:?}");
         }
         let mut app = sample_app().with_memory(Box::new(Counting));
         app.jump_to(0x5555_5555_4000);
@@ -541,7 +541,7 @@ fn narrow_terminals_drop_the_inspector() {
     assert!(screen.contains("┌ inspect ") && !screen.contains(" e inspector "), "{screen}");
 }
 
-/// With allocations traced: the Sites and Stats tabs, the blocks in the
+/// With allocations traced: the Sites and Heap tabs, the blocks in the
 /// inspector, and the hatching of heap that predates tracing.
 #[test]
 fn traced_heaps_show_sites_blocks_and_unknown_memory() {
@@ -571,9 +571,10 @@ fn traced_heaps_show_sites_blocks_and_unknown_memory() {
     app.tab = Tab::Sites;
     let screen = render(&mut app, 140, 30);
     assert!(screen.contains("Cache::grow(unsigned long)") && screen.contains("4.0K"), "the Sites tab");
-    app.tab = Tab::Stats;
+    app.tab = Tab::Heap;
     let screen = render(&mut app, 140, 30);
-    assert!(screen.contains("main arena ([heap]) *"), "the Stats tab");
+    assert!(screen.contains("malloc has 264K from the system: 4.0K in use, "), "{screen}");
+    assert!(screen.contains("memlive does not know all blocks from before tracing started."), "{screen}");
 }
 
 /// A cell is the site's that holds the most bytes in it, not the largest
@@ -703,26 +704,137 @@ fn with_blocks_that_stay(size: u64, apart: u64) -> App {
 
 /// malloc puts a header before each block and rounds its size up. That is
 /// overhead, not memory that was freed: a program that never frees has nothing
-/// free but the top of its heap, in one piece.
+/// free but the end of its heap, in one piece.
 #[test]
-fn the_stats_tab_tells_overhead_from_free_memory() {
-    let row = |app: &mut App, w: u16| {
-        app.tab = Tab::Stats;
-        let screen = render(app, w, 40);
-        let row = screen.lines().find(|l| l.contains("main arena")).unwrap_or_else(|| panic!("{screen}"));
-        (row.trim_matches('│').split_whitespace().skip(3).collect::<Vec<_>>().join(" "), screen)
+fn the_heap_tab_tells_overhead_from_free_memory() {
+    use mlv_core::walk::{HeapWalk, MallocParams, WalkedArena};
+    // What the tab says of the memory, and the figures of the heap, by the names
+    // of their columns.
+    let shown = |app: &mut App| {
+        app.tab = Tab::Heap;
+        let screen = render(app, 200, 40);
+        let rows: Vec<&str> = screen.lines().map(|l| l.trim_matches(['│', ' '])).collect();
+        let row = rows.iter().position(|l| l.contains("[heap]")).unwrap_or_else(|| panic!("{screen}"));
+        let cells = |row: &str| row.split("  ").map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect();
+        let (titles, figures): (Vec<String>, Vec<String>) = (cells(rows[row - 1]), cells(rows[row]));
+        let first = rows.iter().position(|l| l.contains(" from the system")).unwrap_or_else(|| panic!("{screen}"));
+        let said = rows[first..row - 2].join(" ");
+        (said, titles.into_iter().zip(figures).skip(2).map(|(title, of)| format!("{title}: {of}")).collect::<Vec<_>>())
     };
-    let mut app = with_blocks_that_stay(24, 32);
-    let (row_text, screen) = row(&mut app, 120);
+    let (said, heap) = shown(&mut with_blocks_that_stay(24, 32));
     // 3000 blocks of 24 bytes take 32 each, after the 0x290 bytes of the cache.
-    assert_eq!(row_text, "132K 132K 70.3K 24.1K 3000 37.6K 37.6K - 37.6K 0%", "{screen}");
-    assert!(screen.contains("overhead: what malloc needs besides the blocks"), "{screen}");
-    // Another allocator: what it needs besides the blocks is not known, and
-    // the screen says so.
+    let parts = "malloc has 264K from the system: 70.3K in use, 24.1K that malloc adds to the blocks, 37.6K free but \
+                 still in RAM, and 132.0K free and not in RAM.";
+    assert!(said.contains(parts), "{said}");
+    let figures = ["from system: 132K", "in use: 70.3K", "blocks: 3000", "free in RAM: 37.6K", "in RAM: 132K"];
+    assert_eq!(heap[..5], figures);
+    assert_eq!(heap[5..], ["free: 37.6K", "overhead: 24.1K", "frag: 0%", "largest free: 37.6K"]);
+    // Another allocator, which has memory besides [heap]: what it needs besides
+    // the blocks is not known, and the screen says so.
     let mut app = with_blocks_that_stay(40, 40);
-    let (row_text, screen) = row(&mut app, 120);
-    assert_eq!(row_text, "132K 132K 117.2K ? 3000 14.8K 14.8K - 14.2K 4%", "{screen}");
-    assert!(screen.contains("overhead: not known, because the program does not use glibc's malloc"), "{screen}");
+    let of_its_own = 0x7f20_0000_0000;
+    app.ingest(Message::Events(vec![
+        vma(of_its_own, of_its_own + 0x1_0000, "rw-p", 0, None),
+        Event { ts_ns: 3, tid: 4242, src: Source::Agent, body: Body::Alloc { addr: of_its_own, size: 64, stack: 1 } },
+    ]));
+    let (said, heap) = shown(&mut app);
+    let start = "The program does not use glibc's malloc. Its allocator has 328K from the system, and 117.2K of that is \
+                 in use. The rest is free, or holds the allocator's own records, which memlive cannot read.";
+    assert!(said.contains(start), "{said}");
+    let figures = ["from system: 132K", "in use: 117.2K", "blocks: 3000", "unknown: 14.8K", "in RAM: 132K"];
+    assert_eq!(heap, figures, "these are all columns");
+    let screen = render(&mut app, 200, 40);
+    assert!(screen.contains("mapped memory ") && screen.contains(" from system: memory that the allocator got "));
+    assert!(!screen.contains("trim") && !screen.contains("walk the heap"), "{screen}");
+    // A walk finds glibc's records, which say nothing of this memory.
+    let main = WalkedArena { trim_known: true, ..WalkedArena::new(0x7f00_101a_0000, true) };
+    let walk = HeapWalk { arenas: vec![main], params: Some(MallocParams::default()), ..HeapWalk::default() };
+    app.ingest(Message::Events(vec![Event::new(4, Source::Walker, Body::HeapWalk(Arc::new(walk)))]));
+    assert_eq!(shown(&mut app), (said, heap));
+    let screen = render(&mut app, 200, 40);
+    assert!(!screen.contains("trim") && !screen.contains("free chunks of the"), "{screen}");
+}
+
+/// A sentence under the tables is there as a whole, or not at all.
+#[test]
+fn the_heap_tab_cuts_no_sentence_short() {
+    let mut app = with_blocks_that_stay(24, 32);
+    app.tab = Tab::Heap;
+    let mut seen = [0; 4];
+    for height in 14..44 {
+        let words = render(&mut app, 80, height).split_whitespace().collect::<Vec<_>>().join(" ");
+        let texts = [
+            ("That needs a program that uses glibc", "root or `memlive run`."),
+            ("memlive does not know the free chunks", "nor malloc's settings."),
+            ("free in RAM: memory", "in RAM or not"),
+            ("overhead: what malloc", "all in one piece)"),
+        ];
+        for (seen, (start, end)) in seen.iter_mut().zip(texts) {
+            assert_eq!(words.contains(start), words.contains(end), "{height} rows: {words}");
+            *seen += u32::from(words.contains(start));
+        }
+    }
+    assert!(seen.is_sorted_by(|a, b| a > b) && seen[3] > 0, "the first ones stay the longest: {seen:?}");
+}
+
+/// Where another allocator has the heap, a walk finds no block of it. That does not
+/// mean that nothing is in use.
+#[test]
+fn the_heap_tab_does_not_take_unknown_blocks_for_none() {
+    use mlv_core::walk::{HeapWalk, WalkedArena};
+    let mut app = sample_app();
+    app.tab = Tab::Heap;
+    // What the tab shows, in one line.
+    let words = |app: &mut App| {
+        let screen = render(app, 120, 40);
+        let (_, below) = screen.split_once("7 Help").unwrap_or_else(|| panic!("{screen}"));
+        let (tab, _) = below.split_once(" timeline ").unwrap_or_else(|| panic!("{screen}"));
+        tab.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let start = "from the system. memlive does not know how much of it is in use, because it is not tracing";
+    let before = words(&mut app);
+    assert!(before.contains("malloc has at least 264K") && before.contains(start), "{before}");
+    let arenas = vec![WalkedArena { trim_known: true, ..WalkedArena::new(0x7f00_101a_0000, true) }];
+    let walk = HeapWalk { arenas, ..HeapWalk::default() };
+    app.ingest(Message::Events(vec![Event::new(2, Source::Walker, Body::HeapWalk(Arc::new(walk)))]));
+    let after = words(&mut app);
+    let other = "The program does not use glibc's malloc. Its allocator has at least 264K from the system.";
+    assert!(after.contains(other) && after.contains(start), "{after}");
+    for not_known in ["in use blocks", "0B", "trim", "free chunks of the"] {
+        assert!(!after.contains(not_known), "{not_known}: {after}");
+    }
+}
+
+/// A block that runs past its end can write over the size of the free chunk at the
+/// end of the heap. That size is not taken for free memory.
+#[test]
+fn the_heap_tab_says_that_a_size_is_damaged() {
+    use mlv_core::walk::{BinTally, HeapWalk, WalkedArena, WalkedCache};
+    let (heap, end) = (0x5555_5557_0000u64, 0x5555_5559_1000u64);
+    let main = WalkedArena {
+        heaps: vec![(heap, end)],
+        threads: vec![4242],
+        system_mem: end - heap,
+        top: heap + 0x1000,
+        top_size: 0x6161_6161_6161_6160,
+        bins: vec![BinTally { index: 3, count: 5, bytes: 240, min: 48, max: 48 }],
+        ..WalkedArena::new(0x7f00_101a_0000, true)
+    };
+    let skipped = vec!["the main arena from 0x555555571000 on: it is damaged there".into()];
+    // A thread's cache can hold more than its arena has: chunks of other arenas.
+    let large = BinTally { index: 60, count: 2, bytes: 2 << 20, min: 1 << 20, max: 1 << 20 };
+    let caches = vec![WalkedCache { tid: 4242, addr: heap + 16, bins: vec![large] }];
+    let walk = HeapWalk { arenas: vec![main], caches, skipped, glibc: "2.43".into(), ..HeapWalk::default() };
+    let mut app = sample_app();
+    app.ingest(Message::Events(vec![Event::new(2, Source::Walker, Body::HeapWalk(Arc::new(walk)))]));
+    app.tab = Tab::Heap;
+    let screen = render(&mut app, 120, 40);
+    let title = " free chunks of the main arena · at least 240B, and 2M in caches · heap walk at ";
+    assert!(screen.contains(title), "{screen}");
+    let row = screen.lines().find(|l| l.contains("end of the arena (top) ")).unwrap_or_else(|| panic!("{screen}"));
+    let cells: Vec<&str> =
+        row.split("  ").map(|cell| cell.trim_matches(['│', ' '])).filter(|c| !c.is_empty()).collect();
+    assert_eq!(cells, ["end of the arena (top)", "1", "?", "its size is damaged"], "{screen}");
 }
 
 /// The inspector says why a full cell holds fewer bytes of blocks than it has.
@@ -1052,7 +1164,8 @@ fn dense_mode_leaves_empty_upper_halves_dark() {
 
 /// After a heap walk: the blocks from before tracing are blocks of their own
 /// color, not unknown memory; the inspector says what the walk found, also
-/// where free memory is kept; the Stats tab reports the walk.
+/// where free memory is kept; the Heap tab knows all of the heap, and Help
+/// reports the walk.
 #[test]
 fn a_heap_walk_turns_unknown_memory_into_blocks_and_free_chunks() {
     use mlv_core::walk::{Chunk, ChunkState, HeapWalk};
@@ -1084,10 +1197,13 @@ fn a_heap_walk_turns_unknown_memory_into_blocks_and_free_chunks() {
     app.jump_to(heap + 0x2000);
     let screen = render(&mut app, 140, 40);
     assert!(screen.contains("in the cache (tcache) of thread 4242"), "where the free chunk is kept");
-    app.tab = Tab::Stats;
+    app.tab = Tab::Heap;
     let screen = render(&mut app, 140, 30);
-    assert!(screen.contains("heap walk at +") && screen.contains(" 1 block from before tracing,"));
-    assert!(screen.contains("main arena ([heap]) ") && !screen.contains("main arena ([heap]) *"), "complete");
+    let row = screen.lines().find(|l| l.contains("main ([heap])")).unwrap_or_else(|| panic!("{screen}"));
+    assert!(row.contains(" 132K ") && row.contains(" 8.0K ") && row.contains(" 1 "), "{screen}");
+    app.tab = Tab::Help;
+    let screen = render(&mut app, 140, 30);
+    assert!(screen.contains("heap walk      at +0.0s: 3 chunks, 1 block from before tracing, "), "{screen}");
 }
 
 /// The minimap: braille dots for the whole address space under the inspector,
@@ -1255,7 +1371,7 @@ fn a_failed_collector_is_named_in_the_header() {
 }
 
 /// A layer that losses counted in different units degraded says what it
-/// lost in each, in the header, Help and Stats: records and blocks are not
+/// lost in each, in the header and in Help: records and blocks are not
 /// added up into one figure such as "heap: 10 lost".
 #[test]
 fn a_degraded_layer_says_what_it_lost_in_each_unit() {
@@ -1268,11 +1384,9 @@ fn a_degraded_layer_says_what_it_lost_in_each_unit() {
     let screen = render(&mut app, 200, 40);
     let header = screen.lines().nth(1).unwrap_or_default();
     assert!(header.contains(" DEGRADED heap: 7 records and 3 blocks lost "), "{header}");
-    for tab in [Tab::Help, Tab::Stats] {
-        app.tab = tab;
-        let screen = render(&mut app, 200, 40);
-        assert!(screen.contains(", 7 records and 3 blocks lost"), "{screen}");
-    }
+    app.tab = Tab::Help;
+    let screen = render(&mut app, 200, 40);
+    assert!(screen.contains(", 7 records and 3 blocks lost"), "{screen}");
 }
 
 /// What a heap walk left out, which the model draws from the walk rather

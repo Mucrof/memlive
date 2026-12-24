@@ -244,9 +244,8 @@ fn tab_key(tab: Tab) -> Way {
         Tab::Sites => Way::Key("3", "in the Sites tab"),
         Tab::Threads => Way::Key("4", "in the Threads tab"),
         Tab::Events => Way::Key("5", "in the Events tab"),
-        Tab::Stats => Way::Key("6", "in the Stats tab"),
-        Tab::Malloc => Way::Key("7", "in the Malloc tab"),
-        Tab::Help => Way::Key("8", "in the Help tab"),
+        Tab::Heap => Way::Key("6", "in the Heap tab"),
+        Tab::Help => Way::Key("7", "in the Help tab"),
     }
 }
 

@@ -1,0 +1,81 @@
+---
+source: crates/mlv-tui/tests/frames.rs
+expression: "snapshot_rows(&mut app, 3..24)"
+---
+styles, 24-bit:
+  3e3c fg=white bg=- bold
+  50a4 fg=i238 bg=-
+  7a69 fg=i244 bg=-
+  82f8 fg=i244 bg=- bold
+  bda7 fg=- bg=i237 bold
+  d245 fg=- bg=-
+styles, 256 colors:
+  3e3c fg=white bg=- bold
+  50a4 fg=i238 bg=-
+  7a69 fg=i244 bg=-
+  82f8 fg=i244 bg=- bold
+  bda7 fg=- bg=i237 bold
+  d245 fg=- bg=-
+03| malloc has 264K from the system: 71.1K in use, 6.2K free but still in RAM, and 102.9K that may be in use or free. Only
+  24  d245×12 3e3c×4 d245×18 3e3c×5 d245×9 3e3c×4 d245×28 3e3c×6 d245×34
+  256 d245×12 3e3c×4 d245×18 3e3c×5 d245×9 3e3c×4 d245×28 3e3c×6 d245×34
+04| a heap walk tells how much of that malloc_trim(0) would give back. memlive does not know all blocks from before tracing
+  24  d245×120
+  256 d245×120
+05| started.
+  24  d245×120
+  256 d245×120
+06|┌ arenas: 2 · ↑ ↓: choose one · Enter: show it on the map ─────────────────────────────────────────────────────────────┐
+  24  50a4×120
+  256 50a4×120
+07|│arena             used by                 from system  in use   blocks   free in RAM  unknown  in RAM                 │
+  24  50a4×1 82f8×118 50a4×1
+  256 50a4×1 82f8×118 50a4×1
+08|│main ([heap])     3 threads               132K         26.9K    24       ?            45.6K    64K                    │
+  24  50a4×1 bda7×118 50a4×1
+  256 50a4×1 bda7×118 50a4×1
+09|│0x7f0000000000    3 threads               132K         44.2K    21       6.2K         57.2K    96K                    │
+  24  50a4×1 d245×118 50a4×1
+  256 50a4×1 d245×118 50a4×1
+10|└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+  24  50a4×120
+  256 50a4×120
+11| memlive cannot walk the heap in this session. That needs a program that uses glibc, and root or `memlive run`. memlive
+  24  d245×120
+  256 d245×120
+12| does not know the free chunks of each arena, nor malloc's settings.
+  24  d245×120
+  256 d245×120
+13| from system: memory that malloc got with brk or mmap · in use: the blocks that the program has not freed, in the size
+  24  7a69×118 d245×2
+  256 7a69×118 d245×2
+14| it asked for
+  24  7a69×13 d245×107
+  256 7a69×13 d245×107
+15| free in RAM: memory that malloc could give out again, and that still takes up RAM · unknown: memory in RAM that may be
+  24  7a69×119 d245×1
+  256 7a69×119 d245×1
+16| in use or free
+  24  7a69×15 d245×105
+  256 7a69×15 d245×105
+17|
+  24  d245×120
+  256 d245×120
+18|
+  24  d245×120
+  256 d245×120
+19|
+  24  d245×120
+  256 d245×120
+20|
+  24  d245×120
+  256 d245×120
+21|
+  24  d245×120
+  256 d245×120
+22|
+  24  d245×120
+  256 d245×120
+23|
+  24  d245×120
+  256 d245×120

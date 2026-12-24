@@ -200,7 +200,7 @@ fn the_program_is_looked_for_where_the_user_says() {
     let there = dir.file("build/prog", &program(1, 0xc3));
     let mut session = Session::open_with(&core, &["--files".as_ref(), build.as_ref()]);
     session.wait_for(&["SIGSEGV"]);
-    session.terminal.write_all(b"8").unwrap();
+    session.terminal.write_all(b"7").unwrap();
     session.wait_for(&["code", "read", there.to_str().unwrap()]);
     session.leave();
     let options = [core.as_os_str(), "--files".as_ref(), there.as_ref()];

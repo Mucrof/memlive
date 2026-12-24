@@ -146,8 +146,8 @@ impl App {
                 }
                 _ => Vec::new(),
             },
-            Tab::Malloc => self.selected_arena().map(Offer::address).into_iter().collect(),
-            Tab::Stats | Tab::Help => Vec::new(),
+            Tab::Heap => self.selected_arena().map(Offer::address).into_iter().collect(),
+            Tab::Help => Vec::new(),
         }
     }
 

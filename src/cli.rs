@@ -705,8 +705,7 @@ pub(super) enum CastTab {
     Sites,
     Threads,
     Events,
-    Stats,
-    Malloc,
+    Heap,
 }
 
 impl CastTab {
@@ -717,8 +716,7 @@ impl CastTab {
             CastTab::Sites => Tab::Sites,
             CastTab::Threads => Tab::Threads,
             CastTab::Events => Tab::Events,
-            CastTab::Stats => Tab::Stats,
-            CastTab::Malloc => Tab::Malloc,
+            CastTab::Heap => Tab::Heap,
         }
     }
 }

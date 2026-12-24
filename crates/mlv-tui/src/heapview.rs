@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use mlv_core::Model;
 use mlv_core::arena::ArenaId;
-use mlv_core::chunks::ArenaUse;
 use mlv_core::heap::{
     Allocation, FastMap, Heap, HeapError, HeapErrorKind, HeldBy, Lifetimes, StackId, holding_thread, stackless,
 };
@@ -55,6 +54,12 @@ pub fn untraced_program(model: &Model) -> Option<&(u64, Arc<str>)> {
 /// Whether memlive traces the allocations of the program that the process runs.
 pub fn is_traced(model: &Model) -> bool {
     model.heap().since_ns.is_some() && untraced_program(model).is_none()
+}
+
+/// Whether memlive has seen the program's own calls of malloc. Without them, the
+/// blocks are those of the latest heap walk.
+pub fn sees_calls(model: &Model) -> bool {
+    is_traced(model) && model.heap().is_traced()
 }
 
 /// What the latest heap walk read of malloc's records: none where it walked the
@@ -696,86 +701,6 @@ pub fn site_rows_with(
 pub struct Baseline {
     pub heap: Heap,
     pub ts_ns: u64,
-}
-
-/// One allocator arena, for the Stats tab.
-#[derive(Clone, Debug)]
-pub struct ArenaRow {
-    pub id: ArenaId,
-    pub start: u64,
-    pub end: u64,
-    pub used: ArenaUse,
-    /// Whether glibc's malloc allocated the blocks, so that what it takes for
-    /// them is known. Otherwise that counts as free.
-    pub chunks: bool,
-    /// Whether the arena existed before tracing: its live figures miss the
-    /// blocks allocated before.
-    pub partly_unknown: bool,
-}
-
-impl ArenaRow {
-    fn new(id: ArenaId, chunks: bool) -> ArenaRow {
-        ArenaRow { id, start: u64::MAX, end: 0, used: ArenaUse::default(), chunks, partly_unknown: false }
-    }
-
-    pub fn name(&self) -> String {
-        self.id.label()
-    }
-
-    /// The row of blocks mapped on their own: fragmentation does not apply.
-    pub fn standalone(&self) -> bool {
-        self.id == ArenaId::OnTheirOwn
-    }
-
-    /// What malloc takes besides the bytes asked for, where that is known.
-    pub fn overhead(&self) -> Option<u64> {
-        self.chunks.then(|| self.used.overhead())
-    }
-
-    /// Free but still in RAM: resident pages beyond what live blocks need.
-    pub fn bloat(&self) -> u64 {
-        self.used.resident.saturating_sub(self.used.usable - self.used.free)
-    }
-
-    /// External fragmentation: the share of free memory not in the largest
-    /// free extent (0% when all free memory is in one piece).
-    pub fn fragmentation(&self) -> f64 {
-        let ArenaUse { free, largest_free, .. } = self.used;
-        if free == 0 || self.standalone() { 0.0 } else { 1.0 - largest_free.min(free) as f64 / free as f64 }
-    }
-}
-
-/// Arenas of the allocator: the brk heap, each per-thread arena, and all
-/// blocks mapped on their own, together, as [`Model::arenas`] tells them
-/// apart (the map's arena colors use the same).
-pub fn arena_rows(model: &Model) -> Vec<ArenaRow> {
-    let heap = model.heap();
-    let chunks = heap.in_glibc_chunks();
-    let mut rows: Vec<ArenaRow> = Vec::new();
-    let mut large = ArenaRow::new(ArenaId::OnTheirOwn, chunks);
-    let arenas = model.arenas();
-    for v in model.vmas() {
-        let Some(id) = arenas.of(v) else { continue };
-        let row = if id == ArenaId::OnTheirOwn {
-            &mut large
-        } else {
-            match rows.iter().position(|r| r.id == id) {
-                Some(i) => &mut rows[i],
-                None => {
-                    rows.push(ArenaRow::new(id, chunks));
-                    rows.last_mut().expect("just pushed")
-                }
-            }
-        };
-        row.start = row.start.min(v.start);
-        row.end = row.end.max(v.end);
-        row.used.add(&model.arena_use(v, id, chunks));
-        row.partly_unknown |= !heap.is_fresh(v.start, v.end);
-    }
-    if large.used.blocks > 0 {
-        rows.push(large);
-    }
-    rows
 }
 
 /// Per call stack, the bytes and blocks of the blocks a leak scan found

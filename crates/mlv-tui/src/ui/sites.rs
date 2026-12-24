@@ -80,6 +80,10 @@ fn lifetime_line(of: &str, l: &Lifetimes, allocs: u64) -> Line<'static> {
     ])
 }
 
+/// How to have allocations traced, where nothing says why they are not.
+pub(super) const HOW_TO_TRACE: &str =
+    "To trace them, start the program with `memlive run`, or attach as root, and leave out --alloc off.";
+
 /// Columns of a count of blocks, and of one of calls.
 const BLOCKS: u16 = 8;
 const CALLS: u16 = 9;
@@ -115,8 +119,8 @@ pub(super) fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
     if app.core.is_some() {
         let why = [
             "A core file does not say which code allocated a block, which thread, or when.",
-            "You can still look at the blocks: the Stats tab counts them per arena, and the Malloc tab shows \
-             malloc's own records. On the map, press c to color them by arena or by size.",
+            "You can still look at the blocks: the Heap tab counts them per arena. On the map, press c to color \
+             them by arena or by size.",
         ];
         return draw_nothing(f, area, "sites", &why);
     }
@@ -140,9 +144,7 @@ pub(super) fn draw_sites(f: &mut Frame, area: Rect, app: &mut App) {
                 "  memlive is not tracing allocations in this session.".into(),
                 match app.view().ledger().why_untraced() {
                     Some(why) => format!("  The reason: {why}. You can still look at the program's memory on the map."),
-                    None => "  To trace them, start the program with `memlive run`, or attach as root, and leave out \
-                             --alloc off."
-                        .into(),
+                    None => format!("  {HOW_TO_TRACE}"),
                 },
             ],
         };

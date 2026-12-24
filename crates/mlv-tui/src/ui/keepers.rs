@@ -14,7 +14,7 @@ use ratatui::text::{Line, Span};
 
 use crate::app::keepers::{KeptRow, row};
 use crate::app::{App, FindingsView, NOT_IN_THE_CORE_FILE, not_searched};
-use crate::heapview::{CellBlock, is_traced, site_text, untraced};
+use crate::heapview::{CellBlock, sees_calls, site_text, untraced};
 use crate::lists::List;
 use crate::ui::inspector::kv;
 use crate::ui::table::{Column, ListRow, Listing, Rest, draw_listing_with, rows_shown};
@@ -104,7 +104,7 @@ fn doubts(app: &App, r: &Reachability) -> Vec<String> {
         );
     }
     let heap = app.live().heap();
-    if app.core.is_none() && !(is_traced(app.live()) && heap.is_traced()) {
+    if app.core.is_none() && !sees_calls(app.live()) {
         out.push(
             "memlive has seen no allocations of this program, so it only knows the blocks that the latest heap walk \
              found. Press W right before R to bring them up to date."

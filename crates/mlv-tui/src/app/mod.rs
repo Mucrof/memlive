@@ -79,7 +79,7 @@ pub use jobs::{BiographyNews, BiographyState, BiographyView, FindingsKind, Findi
 pub use keepers::{KeptBlocks, KeptThen};
 pub use keys::BIG_STEP;
 pub use screen::TakenScreen;
-pub use tabs::{EventsTab, HelpTab, InspectorView, MallocTab, MappingsTab, SitesTab, SortKey, ThreadsTab};
+pub use tabs::{EventsTab, HeapTab, HelpTab, InspectorView, MappingsTab, SitesTab, SortKey, ThreadsTab};
 pub(crate) use tabs::{Order, SitesThing};
 
 const STATUS_TTL: Duration = Duration::from_secs(4);
@@ -156,15 +156,13 @@ pub enum Tab {
     Sites,
     Threads,
     Events,
-    Stats,
-    /// What glibc's records said at the latest heap walk.
-    Malloc,
+    /// What malloc has from the system.
+    Heap,
     Help,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 8] =
-        [Tab::Map, Tab::Mappings, Tab::Sites, Tab::Threads, Tab::Events, Tab::Stats, Tab::Malloc, Tab::Help];
+    pub const ALL: [Tab; 7] = [Tab::Map, Tab::Mappings, Tab::Sites, Tab::Threads, Tab::Events, Tab::Heap, Tab::Help];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -173,8 +171,7 @@ impl Tab {
             Tab::Sites => "Sites",
             Tab::Threads => "Threads",
             Tab::Events => "Events",
-            Tab::Stats => "Stats",
-            Tab::Malloc => "Malloc",
+            Tab::Heap => "Heap",
             Tab::Help => "Help",
         }
     }
@@ -186,9 +183,7 @@ impl Tab {
             Tab::Sites => "Site",
             Tab::Threads => "Thr",
             Tab::Events => "Ev",
-            Tab::Stats => "Stat",
-            Tab::Malloc => "Mal",
-            Tab::Map | Tab::Help => self.title(),
+            Tab::Map | Tab::Heap | Tab::Help => self.title(),
         }
     }
 
@@ -332,7 +327,7 @@ pub struct App {
     /// Whether the walker can walk the whole heap however long it takes
     /// (`A`): not through serve, whose viewers ask for walks within its budget
     /// only.
-    walk_whole: bool,
+    pub(crate) walk_whole: bool,
     /// Asks the collectors to keep the contents of a range at a mark
     /// (`X`), when this session may stop and read the program.
     pub capturer: Option<SyncSender<CaptureRequest>>,
@@ -502,7 +497,7 @@ pub struct App {
     pub mappings: MappingsTab,
     pub threads: ThreadsTab,
     pub sites: SitesTab,
-    pub malloc: MallocTab,
+    pub heap: HeapTab,
     /// The whole inspector over the map, while it is open (`e`).
     pub inspector: InspectorView,
     /// The block of the cursor's cell whose call stack the inspector shows
@@ -645,7 +640,7 @@ impl App {
                 arenas: Default::default(),
             },
             sites: SitesTab { selected: 0, chosen: Chosen::default(), sort: SiteSort::Live, open: None },
-            malloc: MallocTab { selected: 0, chosen: Chosen::default() },
+            heap: HeapTab { selected: 0, chosen: Chosen::default(), arenas: Default::default() },
             inspector: InspectorView::default(),
             picked: None,
             solo: None,

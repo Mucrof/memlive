@@ -16,7 +16,7 @@ pub(crate) enum List {
     /// What a pointer scan found.
     Findings,
     Biography,
-    /// The Malloc tab's arenas.
+    /// The arenas of the Heap tab.
     Arenas,
 }
 

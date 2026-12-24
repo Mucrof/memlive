@@ -20,7 +20,7 @@ use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, dim, names, note_rows, table_block};
 pub(super) struct Column {
     /// Which columns go first, as in [`drop_until`]: one of rank 0 stays.
     rank: u8,
-    title: &'static str,
+    pub(super) title: &'static str,
     width: Constraint,
     /// What its longest value takes. The table squeezes a column down to
     /// this before it leaves any out.

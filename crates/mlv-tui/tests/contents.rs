@@ -237,7 +237,7 @@ fn a_text_is_found_and_named_by_what_holds_it() {
     assert_eq!(said(&app), second);
     // From another tab too, without the closing quote: the first from the cursor
     // on.
-    app.tab = Tab::Stats;
+    app.tab = Tab::Heap;
     assert!(find(&mut app, "\"demo").starts_with("match 2 of 2 for \"demo\": "), "{}", said(&app));
     assert_eq!(app.tab, Tab::Map);
     assert_eq!(find(&mut app, "\"nobody\""), "\"nobody\" was not found in the 24 KiB in RAM");

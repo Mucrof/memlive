@@ -7,10 +7,12 @@
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
+use mlv_core::arena::ArenaId;
 use mlv_core::model::ThreadInfo;
 use mlv_core::{Event, Vma};
 
 use crate::app::{App, BiographyState, BiographyView, Tab};
+use crate::arenas::Kept;
 use crate::eventfilter::EventFilter;
 use crate::heapview::{self, SiteSort, SitesLine};
 use crate::lists::{Chosen, List};
@@ -125,12 +127,14 @@ pub struct SitesTab {
     pub open: Option<String>,
 }
 
-/// The Malloc tab's state.
-pub struct MallocTab {
-    /// The arena whose bins the tab shows.
+/// The Heap tab's state.
+pub struct HeapTab {
+    /// The arena whose free chunks the tab shows.
     pub selected: usize,
-    /// Where that arena starts.
-    pub(crate) chosen: Chosen<u64>,
+    /// Which one that is.
+    pub(crate) chosen: Chosen<ArenaId>,
+    /// The arenas as they were counted last (see [`App::arenas`]).
+    pub(crate) arenas: RefCell<Option<Kept>>,
 }
 
 /// The Events tab's state.
@@ -175,8 +179,8 @@ impl App {
             Tab::Threads => Some(List::Threads),
             Tab::Events if self.findings.is_some() => Some(List::Findings),
             Tab::Events if biography() => Some(List::Biography),
-            Tab::Malloc => Some(List::Arenas),
-            Tab::Map | Tab::Events | Tab::Stats | Tab::Help => None,
+            Tab::Heap => Some(List::Arenas),
+            Tab::Map | Tab::Events | Tab::Help => None,
         }
     }
 
@@ -203,7 +207,7 @@ impl App {
             List::Stack => self.threads.in_stack.as_mut(),
             List::Findings => self.findings.as_mut().map(|view| &mut view.selected),
             List::Biography => self.biography.as_mut().map(|view| &mut view.selected),
-            List::Arenas => Some(&mut self.malloc.selected),
+            List::Arenas => Some(&mut self.heap.selected),
         }
     }
 
@@ -216,7 +220,7 @@ impl App {
             List::Mappings => self.mappings.chosen.choose(row),
             List::Sites => self.sites.chosen.choose(row),
             List::Threads => self.threads.chosen.choose(row),
-            List::Arenas => self.malloc.chosen.choose(row),
+            List::Arenas => self.heap.chosen.choose(row),
             // Their rows stay where they are.
             List::Stack | List::Findings | List::Biography => {}
         }
@@ -236,7 +240,7 @@ impl App {
             List::Mappings => self.mappings.chosen.scrolled_to(to),
             List::Sites => self.sites.chosen.scrolled_to(to),
             List::Threads => self.threads.chosen.scrolled_to(to),
-            List::Arenas => self.malloc.chosen.scrolled_to(to),
+            List::Arenas => self.heap.chosen.scrolled_to(to),
             List::Stack | List::Findings | List::Biography => {}
         }
     }
@@ -299,8 +303,8 @@ impl App {
             Tab::Mappings => self.mappings.chosen.thing(self.mappings.selected).is_some(),
             Tab::Sites => self.sites.chosen.thing(self.sites.selected).is_some(),
             Tab::Threads => self.threads.chosen.thing(self.threads.selected).is_some(),
-            Tab::Malloc => self.malloc.chosen.thing(self.malloc.selected).is_some(),
-            Tab::Map | Tab::Events | Tab::Stats | Tab::Help => false,
+            Tab::Heap => self.heap.chosen.thing(self.heap.selected).is_some(),
+            Tab::Map | Tab::Events | Tab::Help => false,
         };
         if chosen { GONE } else { "this list is empty" }
     }

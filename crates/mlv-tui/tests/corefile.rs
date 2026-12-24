@@ -16,8 +16,8 @@ use mlv_core::memory::MemoryReader;
 use mlv_core::pointers::{PointerHit, PointerScanner, Pointers, Reachability};
 use mlv_core::search::{ContentSearcher, Hit, LeftOut, Pattern, Step};
 use mlv_core::vma::classify;
-use mlv_core::walk::{Chunk, ChunkState, HeapWalk};
-use mlv_core::{Body, Event, FrameName, Message, Perms, Source, SourceLine, Vma};
+use mlv_core::walk::{Chunk, ChunkState, HeapWalk, WalkedArena};
+use mlv_core::{Body, Collector, Event, FrameName, Message, Perms, Source, SourceLine, Vma};
 use mlv_tui::app::Tab;
 use mlv_tui::corestack::{CoreFrame, CoreStack};
 use mlv_tui::coreview::{CoreMap, CoreThread, CoreView};
@@ -193,13 +193,19 @@ fn session() -> App {
 /// The walk of the heap, as it comes once the interface is up: blocks of 24 and
 /// 88 bytes, at [`HEAP`] + 0x10 and + 0x30.
 fn walk() -> Message {
+    walk_of(Vec::new())
+}
+
+/// The same walk, with malloc's records of `arenas`.
+fn walk_of(arenas: Vec<WalkedArena>) -> Message {
     let chunk = |addr, size, state| Chunk { addr, size, state };
     let chunks = vec![
         chunk(HEAP, 0x20, ChunkState::InUse),
         chunk(HEAP + 0x20, 0x60, ChunkState::InUse),
         chunk(HEAP + 0x80, 0x20f80, ChunkState::Top),
     ];
-    let walk = HeapWalk { regions: vec![(HEAP, HEAP + 0x21000)], chunks, glibc: "2.43".into(), ..HeapWalk::default() };
+    let regions = vec![(HEAP, HEAP + 0x21000)];
+    let walk = HeapWalk { regions, chunks, arenas, glibc: "2.43".into(), ..HeapWalk::default() };
     Message::Events(vec![Event::new(1, Source::Walker, Body::HeapWalk(Arc::new(walk)))])
 }
 
@@ -481,9 +487,6 @@ fn what_is_missing_is_said() {
     follow(&mut app, 0, &[(EXE + 0x2345, 0x20, &[("read_null(int)", "src/demo.c", 18)])], None);
     let s = render(&mut app, 80, 24);
     assert!(s.contains("│ thread 4243: read_null demo.c:18 (and 1 more: ?)"), "{s}");
-    press(&mut app, KeyCode::Char('6'));
-    let s = render(&mut app, 120, 44);
-    assert!(s.contains("what is missing from the core file"), "{s}");
 }
 
 /// No screen, wide or narrow, says what no core file tells: whether memory was
@@ -516,12 +519,10 @@ fn nothing_claims_what_a_core_file_does_not_say() {
     ];
     // Where "in RAM" is said not to be known, or a column without values is
     // explained.
-    const IN_RAM: [&str; 5] = [
+    const IN_RAM: [&str; 3] = [
         "in RAM: a core file does not say",
-        "not shown: in RAM · overhead · free · bloat · trim",
         "which pages were in RAM",
-        "how much is in RAM, so bloat",
-        "usable in RAM",
+        "A core file does not say how much of that was in RAM.",
     ];
     let mut app = session();
     let check = |app: &mut App, at: &str| {
@@ -530,10 +531,9 @@ fn nothing_claims_what_a_core_file_does_not_say() {
             for claim in CLAIMS {
                 assert!(!s.contains(claim), "{at} says {claim:?}:\n{s}");
             }
-            for line in s.lines().filter(|l| l.contains("in RAM")) {
-                let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
-                assert!(IN_RAM.iter().any(|known| line.contains(known)), "{at} says {line:?}:\n{s}");
-            }
+            let words = s.split_whitespace().collect::<Vec<_>>().join(" ");
+            let others = IN_RAM.iter().fold(words, |words, known| words.replace(known, ""));
+            assert!(!others.contains("in RAM"), "{at}:\n{s}");
         }
     };
     for walked in [false, true] {
@@ -666,29 +666,55 @@ fn the_hex_views_title_loses_whole_parts() {
     }
 }
 
-/// On a narrow terminal, the Stats tab leaves out the columns that no core file
-/// fills, and says what the file lacks to the last word.
+/// The Heap tab says what a core file tells of the heap, and leaves out what no
+/// core file does: how much of it was in RAM.
 #[test]
-fn a_narrow_stats_tab_keeps_what_the_file_tells() {
+fn the_heap_tab_keeps_what_the_file_tells() {
     let mut app = session();
-    app.tab = Tab::Stats;
+    app.tab = Tab::Heap;
+    let words = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
     let s = render(&mut app, 80, 24);
-    assert!(s.contains("or could not read it.   │\n│ The Help tab says why."), "before the walk:\n{s}");
+    let start = "malloc has at least 132K from the system. memlive does not know how much of it is in use. ";
+    let reading = format!("{start}memlive is still reading the heap in this core file.");
+    assert!(words(&s).contains(&reading), "before the walk:\n{s}");
+    let mut unread = session();
+    unread.tab = Tab::Heap;
+    let why = "memlive cannot read the heap: this program uses musl";
+    unread.ingest(Message::warning(1, Collector::Walker, why));
+    let s = render(&mut unread, 80, 24);
+    assert!(words(&s).contains(&format!("{start}{why}. ")), "{s}");
     app.ingest(walk());
     let s = render(&mut app, 80, 24);
+    let start = "malloc has 132K from the system: 112B in use, and 131.9K free. A core file does not say how much of \
+                 that was in RAM.";
+    assert!(words(&s).contains(start), "{s}");
     let header = s.lines().find(|l| l.contains("arena  ")).unwrap_or_else(|| panic!("{s}"));
     let columns: Vec<&str> = header.trim_matches('│').split("  ").map(str::trim).filter(|c| !c.is_empty()).collect();
-    assert_eq!(columns, ["arena", "usable", "live", "blocks", "largest free", "frag"], "{s}");
-    assert!(s.contains("not shown: in RAM · overhead · free · bloat · trim"), "{s}");
-    assert!(
-        s.contains("it has only 10 MiB of 72 MiB")
-            && s.contains("were called,│\n│ or who allocated a block and when. "),
-        "{s}"
-    );
-    // What this file lacks comes before what all of them do.
-    app.core.as_mut().unwrap().missing.push("memlive does not have 1.5 MiB of libc.so.6".into());
-    let s = render(&mut app, 80, 24);
-    assert!(s.contains("1.5 MiB of libc.so.6") && !s.contains("A core file never says which pages"), "{s}");
+    assert_eq!(columns, ["arena", "from system", "in use", "blocks", "free", "overhead", "frag"], "{s}");
+    assert!(!s.contains("Press W"), "{s}");
+}
+
+/// Nobody walks the heap of a core file: what the Heap tab says of one names no
+/// heap walk, whether memlive could read the arena or not.
+#[test]
+fn the_heap_tab_of_a_core_file_names_no_heap_walk() {
+    let unread = "memlive does not know them, because it could not read this arena (see Help).";
+    for (heaps, says) in [(vec![(HEAP, HEAP + 0x21000)], "end of the arena (top)"), (vec![], unread)] {
+        let mut app = session();
+        app.tab = Tab::Heap;
+        let arena = WalkedArena {
+            heaps,
+            top: HEAP + 0x80,
+            top_size: 0x20f80,
+            system_mem: 0x21000,
+            max_system_mem: 0x21000,
+            ..WalkedArena::new(LIBC + 0x1000, true)
+        };
+        app.ingest(walk_of(vec![arena]));
+        let s = render(&mut app, 120, 60);
+        assert!(s.contains(says) && s.contains("peak: the most that the arena had from the system"), "{s}");
+        assert!(!s.contains("heap walk"), "{s}");
+    }
 }
 
 /// Where a file that can leave mappings out lists none, the map does not say

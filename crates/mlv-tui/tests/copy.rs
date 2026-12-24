@@ -6,7 +6,6 @@ use std::sync::Arc;
 use mlv_core::memory::MemoryReader;
 use mlv_core::pointers::{Holder, PointerHit, Pointers};
 use mlv_core::vma::classify;
-use mlv_core::walk::{HeapWalk, WalkedArena};
 use mlv_core::{Body, Event, FrameName, Message, Perms, Source, SourceLine, Vma};
 use mlv_format::biography::Biography;
 use mlv_tui::app::{BiographyState, BiographyView, FindingsKind, FindingsState, FindingsView, Found, Tab};
@@ -21,6 +20,8 @@ const ARENA: u64 = 0x7f00_0000_0000;
 const NODE: u64 = ARENA + 0x1010;
 const BUFFER: u64 = ARENA + 0x2010;
 const STACK: u64 = 0x7f00_8000_0000;
+/// Where a thread's arena starts.
+const REGION: u64 = 0x7f10_0000_0000;
 
 struct Zeros;
 
@@ -136,7 +137,7 @@ fn y_asks_only_where_there_is_a_choice() {
     assert!(app.prompt.is_none());
     assert_eq!(app.take_copied().as_deref(), Some("0x7f0000008000"));
     assert_eq!(app.status(), Some("copied the address: 0x7f0000008000"));
-    for tab in [Tab::Stats, Tab::Help, Tab::Events, Tab::Malloc] {
+    for tab in [Tab::Help, Tab::Events] {
         app.tab = tab;
         press(&mut app, 'y');
         assert!(app.prompt.is_none() && app.take_copied().is_none(), "{tab:?}");
@@ -273,14 +274,15 @@ fn each_tab_has_its_own_to_copy() {
     app.biography = Some(BiographyView { start: NODE, end: NODE + 24, state, selected: usize::MAX });
     assert_eq!(copied(&mut app, 'a').0, "0x7f0000001010");
     assert_eq!(copied(&mut app, 's').0, "make_node (inlined) node.h:12 ← build demo.c:30 ← main demo.c:60");
-    let arenas = vec![
-        WalkedArena { heaps: vec![(ARENA, ARENA + 0x1000)], ..WalkedArena::new(ARENA + 0x30, false) },
-        WalkedArena::new(STACK, true),
-    ];
-    let walk = HeapWalk { arenas, glibc: "2.43".into(), ..HeapWalk::default() };
-    app.ingest(Message::Events(vec![Event::new(5 * S, Source::Walker, Body::HeapWalk(Arc::new(walk)))]));
-    app.tab = Tab::Malloc;
-    assert_eq!(copied(&mut app, 'a').0, "0x7f0080000000", "the main arena comes first");
-    app.malloc.selected = 1;
+    // The blocks lie in a mapping of their own. An arena comes before them.
+    app.tab = Tab::Heap;
+    assert_eq!(copied(&mut app, 'a').0, "0x7f0000000000");
+    let perms = Perms::parse("rw-p").unwrap();
+    let kind = classify(perms, 0, None);
+    let (start, end) = (REGION, REGION + (64 << 20));
+    let region = Vma { start, end, perms, offset: 0, dev: (0, 0), inode: 0, kind, name: None };
+    app.ingest(Message::Events(vec![Event::new(5 * S, Source::ProcPoll, Body::map(region))]));
+    assert_eq!(copied(&mut app, 'a').0, "0x7f1000000000");
+    app.heap.selected = 1;
     assert_eq!(copied(&mut app, 'a').0, "0x7f0000000000");
 }

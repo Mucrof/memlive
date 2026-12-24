@@ -182,7 +182,7 @@ pub(crate) fn loss_lines(l: &Ledger, start_ns: u64) -> Vec<String> {
 
 /// How many events the recording lacks where it is damaged, as `l` says: "300
 /// events", or "1200 events in 3 places". `None` if it lacks none.
-pub(crate) fn missing_events(l: &Ledger) -> Option<String> {
+fn missing_events(l: &Ledger) -> Option<String> {
     let events = Gap::count_of(l.gaps().iter().fold(0, |n, g| n.saturating_add(g.events)));
     match l.gaps().len() {
         0 => None,

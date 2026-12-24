@@ -43,7 +43,7 @@ pub enum Moment {
     At(u64),
 }
 
-/// The recording being written, for the timeline title and the Stats tab.
+/// The recording being written, for the timeline title and Help.
 #[derive(Clone, Debug)]
 pub struct RecordingInfo {
     pub path: PathBuf,
@@ -59,7 +59,7 @@ pub struct RecordingInfo {
     pub in_ram: bool,
 }
 
-/// The most a rewind buffer may hold, and what set it, for the Stats tab.
+/// The most a rewind buffer may hold, and what set it, for Help.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BufferLimit {
     pub bytes: u64,

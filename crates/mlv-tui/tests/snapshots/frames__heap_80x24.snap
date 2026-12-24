@@ -1,0 +1,102 @@
+---
+source: crates/mlv-tui/tests/frames.rs
+expression: "snapshot_rows_on(&mut app, 0..usize::MAX, size)"
+---
+styles, 24-bit:
+  180e fg=i110 bg=-
+  31a5 fg=- bg=- bold
+  35ba fg=#ff1e1e bg=- bold
+  3e3c fg=white bg=- bold
+  4149 fg=cyan bg=-
+  50a4 fg=i238 bg=-
+  7a69 fg=i244 bg=-
+  82f8 fg=i244 bg=- bold
+  abf8 fg=white bg=- bold underlined
+  b6eb fg=green bg=- bold
+  bda7 fg=- bg=i237 bold
+  d245 fg=- bg=-
+styles, 256 colors:
+  180e fg=i110 bg=-
+  31a5 fg=- bg=- bold
+  3e3c fg=white bg=- bold
+  4149 fg=cyan bg=-
+  50a4 fg=i238 bg=-
+  7a69 fg=i244 bg=-
+  82f8 fg=i244 bg=- bold
+  abf8 fg=white bg=- bold underlined
+  b6eb fg=green bg=- bold
+  bda7 fg=- bg=i237 bold
+  d245 fg=- bg=-
+  eb55 fg=i196 bg=- bold
+00| memlive · pid 4242 · attach · ./demo --level 3        ● LIVE cell 4 KiB (page)
+  24  31a5×8 7a69×23 d245×24 b6eb×7 7a69×18
+  256 31a5×8 7a69×23 d245×24 b6eb×7 7a69×18
+01| heap 71.5K in 48 blocks  RSS 3M  peak 0B  VSZ 76.3M  mappings 17  threads 3
+  24  7a69×6 d245×5 7a69×19 d245×2 7a69×7 d245×2 7a69×6 d245×5 7a69×11 d245×2 7a69×10 d245×5
+  256 7a69×6 d245×5 7a69×19 d245×2 7a69×7 d245×2 7a69×6 d245×5 7a69×11 d245×2 7a69×10 d245×5
+02| 1 Map │ 2 Mappings │ 3 Sites │ 4 Threads │ 5 Events │ 6 Heap │ 7 Help
+  24  7a69×55 abf8×6 7a69×19
+  256 7a69×55 abf8×6 7a69×19
+03| malloc has 264K from the system: 71.5K in use, 32.7K that malloc adds to the
+  24  d245×12 3e3c×4 d245×18 3e3c×5 d245×9 3e3c×5 d245×27
+  256 d245×12 3e3c×4 d245×18 3e3c×5 d245×9 3e3c×5 d245×27
+04| blocks, 77.1K free but still in RAM, and 82.7K free and not in RAM.
+  24  d245×9 3e3c×5 d245×28 3e3c×5 d245×33
+  256 d245×9 3e3c×5 d245×28 3e3c×5 d245×33
+05| malloc_trim(0) would have given back 12K at the heap walk (+30.0s).
+  24  d245×38 3e3c×3 d245×39
+  256 d245×38 3e3c×3 d245×39
+06|┌ arenas: 2 · ↑ ↓: choose one · Enter: show it on the map ─────────────────────┐
+  24  50a4×80
+  256 50a4×80
+07|│arena             used by          from system  in use   free in RAM  trim    │
+  24  50a4×1 82f8×78 50a4×1
+  256 50a4×1 82f8×78 50a4×1
+08|│main ([heap])     4242 demo        132K         26.9K    13.6K        12K     │
+  24  50a4×1 bda7×78 50a4×1
+  256 50a4×1 bda7×78 50a4×1
+09|│0x7f0000000000    2 threads        132K         44.6K    63.5K        0B      │
+  24  50a4×1 d245×78 50a4×1
+  256 50a4×1 d245×78 50a4×1
+10|└ selected: blocks 24 · in RAM 64K · free 72.8K · overhead 32.4K · frag 29% ───┘
+  24  50a4×1 7a69×18 d245×2 7a69×10 d245×3 7a69×8 d245×5 7a69×12 d245×5 7a69×8 d245×4 50a4×4
+  256 50a4×1 7a69×18 d245×2 7a69×10 d245×3 7a69×8 d245×5 7a69×12 d245×5 7a69×8 d245×4 50a4×4
+11|┌ free chunks of the main arena · 57.6K, and 416B in caches ───────────────────┐
+  24  50a4×80
+  256 50a4×80
+12|│free chunks in              chunks  bytes    share        sizes               │
+  24  50a4×1 82f8×78 50a4×1
+  256 50a4×1 82f8×78 50a4×1
+13|│end of the arena (top)      1       36K      ███████▌     36K                 │
+  24  50a4×1 d245×45 180e×8 d245×25 50a4×1
+  256 50a4×1 d245×45 180e×8 d245×25 50a4×1
+14|│unsorted bin                2       20K      ████▏        4K–16K              │
+  24  50a4×1 d245×45 180e×5 d245×28 50a4×1
+  256 50a4×1 d245×45 180e×5 d245×28 50a4×1
+15|└ not shown: 3 rows ───────────────────────────────────────────────────────────┘
+  24  50a4×1 7a69×12 d245×7 50a4×60
+  256 50a4×1 7a69×12 d245×7 50a4×60
+16| mmap threshold 128K, can grow to 32M · trim threshold 128K · top pad 128K
+  24  7a69×1 d245×36 7a69×3 d245×19 7a69×3 d245×18
+  256 7a69×1 d245×36 7a69×3 d245×19 7a69×3 d245×18
+17| arenas: 2 of up to 8 per core · thread caches: 16 chunks each of 64 sizes
+  24  7a69×1 d245×29 7a69×3 d245×47
+  256 7a69×1 d245×29 7a69×3 d245×47
+18| mapped separately: 2 blocks, 512K · peak 3, 1M · limit 65536 · glibc 2.43
+  24  7a69×1 d245×33 7a69×3 d245×10 7a69×3 d245×11 7a69×3 d245×16
+  256 7a69×1 d245×33 7a69×3 d245×10 7a69×3 d245×11 7a69×3 d245×16
+19|┌ timeline · ● LIVE +32.0s · session 32.0s · no recording (rewind off) ────────┐
+  24  50a4×80
+  256 50a4×80
+20|│RSS                                                                    ███████│
+  24  50a4×1 4149×3 d245×68 4149×7 50a4×1
+  256 50a4×1 4149×3 d245×68 4149×7 50a4×1
+21|│                                                                             ▲│
+  24  50a4×1 d245×77 35ba×1 50a4×1
+  256 50a4×1 d245×77 eb55×1 50a4×1
+22|└ peak RSS 3M ─────────────────────────────────────────────────────────────────┘
+  24  50a4×1 7a69×6 4149×4 7a69×2 50a4×67
+  256 50a4×1 7a69×6 4149×4 7a69×2 50a4×67
+23| ↑ ↓ arena  Enter show it on the map  y copy  Tab next tab  q quit  ? help
+  24  7a69×74 d245×6
+  256 7a69×74 d245×6

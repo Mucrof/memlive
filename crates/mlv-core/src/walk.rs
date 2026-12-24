@@ -373,7 +373,7 @@ pub struct MallocParams {
 }
 
 /// What a walk read of glibc's records, without its chunks: what the
-/// Malloc tab shows, with what `malloc_trim(0)` would give back. The model
+/// Heap tab shows of them, with what `malloc_trim(0)` would give back. The model
 /// keeps the latest walk's.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MallocReport {
@@ -404,17 +404,6 @@ impl MallocReport {
             stopped_ns: walk.stopped_ns,
             skipped: walk.skipped.clone(),
         }
-    }
-
-    /// The bytes in RAM that `malloc_trim(0)` would give back in
-    /// `[start, end)`, from the ranges of every arena.
-    pub fn trim_resident_in(&self, start: u64, end: u64) -> u64 {
-        self.arenas.iter().flat_map(|a| &a.trim).filter(|r| r.start >= start && r.end <= end).map(|r| r.resident).sum()
-    }
-
-    /// Whether the residency of every range was read.
-    pub fn trim_known(&self) -> bool {
-        self.arenas.iter().all(|a| a.trim_known || a.trim.is_empty())
     }
 }
 

@@ -1,6 +1,6 @@
 //! memlive's own footprint: the CPU all its threads take, as a share of one
-//! core over the last second, and the memory it holds in RAM. The header and
-//! the Stats tab show it beside the rewind buffer, which the timeline names.
+//! core over the last second, and the memory it holds in RAM. The header shows
+//! it, and so does Help, beside the rewind buffer that the timeline names.
 //!
 //! It is memlive's process that is measured: under `memlive view`, the
 //! viewer's, while the collectors run in `memlive serve`; in a replay, the
@@ -81,9 +81,18 @@ impl Sampler {
 
 /// The CPU time all of memlive's threads have taken.
 fn cpu_time() -> Option<Duration> {
+    time_of(libc::CLOCK_PROCESS_CPUTIME_ID)
+}
+
+/// The CPU time that the thread calling this has taken.
+pub(crate) fn thread_time() -> Duration {
+    time_of(libc::CLOCK_THREAD_CPUTIME_ID).unwrap_or_default()
+}
+
+fn time_of(clock: libc::clockid_t) -> Option<Duration> {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: clock_gettime writes into the timespec it is given.
-    let ok = unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) } == 0;
+    let ok = unsafe { libc::clock_gettime(clock, &mut ts) } == 0;
     ok.then(|| Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32))
 }
 

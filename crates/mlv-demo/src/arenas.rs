@@ -24,17 +24,17 @@ pub const SCENARIO: Scenario = Scenario {
             hint: "Each new thread got an arena of its own, so threads don't have to wait for each other when they \
                    allocate. Press `6` to list the arenas.",
             view: View::Tab(Tab::Threads),
-            ends: Ends::Done(|app| app.tab == Tab::Stats),
+            ends: Ends::Done(|app| app.tab == Tab::Heap),
         },
         Step {
             hint: "Each arena has 391 KiB in use. Press `;` and the three threads will free their items and exit.",
-            view: View::Tab(Tab::Stats),
+            view: View::Tab(Tab::Heap),
             ends: Ends::Act,
         },
         Step {
             hint: "The threads are gone, but malloc keeps their arenas for future threads. They still take up some \
                    RAM, although they are empty. Press `q` to finish.",
-            view: View::Tab(Tab::Stats),
+            view: View::Tab(Tab::Heap),
             ends: Ends::Done(|app| app.quit),
         },
     ],

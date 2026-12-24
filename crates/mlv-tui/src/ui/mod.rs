@@ -16,9 +16,9 @@
 //!   both on a narrow terminal.
 //! - `corefile`: what a core file's session has in place of the timeline, and of
 //!   the mappings' and threads' tables.
-//! - `mappings`, `threads`, `sites`, `stats`, `malloc`, `events` and
-//!   `help`: the other tabs, with `findings` for the pointer scans and the
-//!   biographies the Events tab shows.
+//! - `mappings`, `threads`, `sites`, `heap`, `events` and `help`: the other
+//!   tabs, with `findings` for the pointer scans and the biographies the
+//!   Events tab shows, and `session` for what Help says of the session.
 //! - `ramview`: the RAM of the computer.
 //! - `show`: no panel, but the map and its figures as `memlive show` prints them.
 //! - `fit` and `table`: what a line, and what a table, leaves out where it
@@ -45,14 +45,13 @@ use crate::spots::Spot;
 use crate::timeview;
 use crate::ui::events::draw_events;
 use crate::ui::header::draw_header;
+use crate::ui::heap::draw_heap;
 use crate::ui::help::draw_help;
 use crate::ui::hex::draw_hex;
 use crate::ui::inspector::{draw_inspector, draw_whole};
-use crate::ui::malloc::draw_malloc;
 use crate::ui::map::{draw_grid, gutter_and_columns};
 use crate::ui::mappings::draw_mappings;
 use crate::ui::sites::draw_sites;
-use crate::ui::stats::draw_stats;
 use crate::ui::strip::{draw_strip, strip_rows};
 use crate::ui::tabline::draw_tabs;
 use crate::ui::threads::draw_threads;
@@ -62,20 +61,20 @@ mod events;
 mod findings;
 pub(crate) mod fit;
 mod header;
+mod heap;
 mod help;
 mod hex;
 mod hints;
 mod inspector;
 pub(crate) mod keepers;
-mod malloc;
 mod map;
 mod mappings;
 mod minimap;
 pub(crate) mod names;
 pub(crate) mod ramview;
+mod session;
 pub mod show;
 mod sites;
-mod stats;
 mod strip;
 mod table;
 mod tabline;
@@ -84,7 +83,6 @@ mod threads;
 pub use crate::squares::{GHOST, HIT};
 pub(crate) use hex::hit_style;
 pub(crate) use hints::note_keys;
-pub(crate) use malloc::{in_order, start_of};
 pub use map::{flash_rgb, ghost_rgb};
 pub(crate) use minimap::address_at;
 
@@ -228,8 +226,7 @@ pub fn draw_in(f: &mut Frame, area: Rect, app: &mut App) {
         Tab::Threads if app.core.is_some() => corefile::draw_threads(f, body, app),
         Tab::Mappings => draw_mappings(f, body, app),
         Tab::Sites => draw_sites(f, body, app),
-        Tab::Stats => draw_stats(f, body, app),
-        Tab::Malloc => draw_malloc(f, body, app),
+        Tab::Heap => draw_heap(f, body, app),
         Tab::Threads => draw_threads(f, body, app),
         Tab::Events => draw_events(f, body, app),
         Tab::Help => draw_help(f, body, app),
