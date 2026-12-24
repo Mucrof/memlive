@@ -1540,6 +1540,17 @@ fn the_blocks_of_a_walk_alone_are_said_to_be_of_that_moment() {
     assert!(shown.contains("4.0K in use") && shown.contains(then), "{shown}");
     let help = screen(&mut app, Tab::Help);
     assert!(help.contains("heap walk at +") && !help.contains("malloc calls"), "{help}");
+    // The header says when that was, and no thread is said to have allocated nothing.
+    assert!(shown.contains(" heap 4.0K in 1 block at +0.0s RSS "), "{shown}");
+    let thread = Body::ThreadStart { tid: 7, name: "worker".into() };
+    app.ingest(Message::Events(vec![Event::new(3, Source::ProcPoll, thread)]));
+    let threads = screen(&mut app, Tab::Threads);
+    assert!(threads.contains("7 worker 0.0s"), "{threads}");
+    // Traced as well, it goes on from there.
+    app.ingest(Message::Events(vec![Event::new(4, Source::Ebpf, Body::HeapTraced { from_start: false })]));
+    let shown = screen(&mut app, Tab::Threads);
+    assert!(shown.contains(" heap 4.0K in 1 block ") && !shown.contains("1 block at +"), "{shown}");
+    assert!(shown.contains("7 worker 0B"), "{shown}");
 }
 
 /// `W` is offered where it walks the heap, and not once the program has ended.

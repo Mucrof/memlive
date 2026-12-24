@@ -11,7 +11,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::app::{App, stop_name};
-use crate::heapview::is_traced;
+use crate::heapview::{is_traced, sees_calls};
 use crate::history::Mode;
 use crate::spots::Spot;
 use crate::ui::fit::{Part, drop_to_fit, numbers_whole};
@@ -155,15 +155,19 @@ fn second_line(app: &App, width: u16) -> (Line<'static>, Line<'static>) {
         part(0, vec![Span::raw("  at the end:")]);
     }
     // While allocations are traced: the live heap, the calls a second, and
-    // what tracing them costs the program.
+    // what tracing them costs the program. After a heap walk alone, the heap
+    // as it was then.
     if is_traced(app.view()) {
-        let t = app.view().heap().total();
+        let heap = app.view().heap();
+        let t = heap.total();
+        let walk = heap.last_walk.filter(|_| app.core.is_none() && !sees_calls(app.view()));
+        let then = walk.map_or(String::new(), |walk| format!(" at +{:.1}s", app.timeline.rel(walk.ts_ns)));
         part(
             1,
             vec![
                 Span::styled("  heap ", dim()),
                 Span::raw(sz(t.live_bytes)),
-                Span::styled(format!(" in {}", counted(t.live_count, "block")), dim()),
+                Span::styled(format!(" in {}{then}", counted(t.live_count, "block")), dim()),
             ],
         );
         if app.following() && app.heap_rate > 0.0 {

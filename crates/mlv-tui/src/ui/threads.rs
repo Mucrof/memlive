@@ -9,7 +9,7 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
 use crate::app::App;
-use crate::heapview::is_traced;
+use crate::heapview::sees_calls;
 use crate::lists::List;
 use crate::ui::table::{Column, ListRow, Listing, draw_listing};
 use crate::ui::{count_text, format_count, signed_size};
@@ -52,7 +52,7 @@ pub(super) fn draw_threads(f: &mut Frame, area: Rect, app: &mut App) {
     let playhead = app.playhead();
     let main_stack = view.vmas().find(|v| v.name.as_deref() == Some("[stack]")).map(|v| (v.start, v.end));
     let size = |b: u64| format_size_short(b);
-    let traced = is_traced(view);
+    let traced = sees_calls(view);
     // Allocations a second in each step of the last 32 seconds, per
     // thread, on one scale for all threads.
     let spark: std::collections::HashMap<u32, Vec<f64>> = app
