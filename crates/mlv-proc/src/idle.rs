@@ -133,6 +133,24 @@ struct Files {
     buf: Vec<u8>,
 }
 
+/// `e`, from opening `path`.
+fn of(path: &str, e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("{path}: {e}"))
+}
+
+/// The kernel's bitmap of idle frames, and its flags of all frames.
+fn open_of_the_kernel() -> io::Result<(File, File)> {
+    let bitmap = OpenOptions::new().read(true).write(true).open(BITMAP).map_err(|e| of(BITMAP, e))?;
+    let kpageflags = File::open(KPAGEFLAGS).map_err(|e| of(KPAGEFLAGS, e))?;
+    Ok((bitmap, kpageflags))
+}
+
+/// Whether memlive can learn from this kernel which pages a program uses. It needs
+/// root, and a kernel with idle page tracking.
+pub fn supported() -> bool {
+    open_of_the_kernel().is_ok()
+}
+
 impl Frames for Files {
     fn entries(&mut self, first_page: u64, out: &mut [u64]) -> io::Result<usize> {
         match read_words(&self.pagemap, &mut self.buf, first_page * 8, out)? {
@@ -181,11 +199,9 @@ impl IdlePages {
     /// [`crate::target::memory_thread`]). Fails without root, or on a kernel
     /// built without idle page tracking.
     pub fn open(pid: u32) -> io::Result<IdlePages> {
-        let with = |path: &str, e: io::Error| io::Error::new(e.kind(), format!("{path}: {e}"));
-        let bitmap = OpenOptions::new().read(true).write(true).open(BITMAP).map_err(|e| with(BITMAP, e))?;
-        let kpageflags = File::open(KPAGEFLAGS).map_err(|e| with(KPAGEFLAGS, e))?;
+        let (bitmap, kpageflags) = open_of_the_kernel()?;
         let path = crate::target::memory_file(pid, "pagemap");
-        let pagemap = File::open(&path).map_err(|e| with(&path.to_string_lossy(), e))?;
+        let pagemap = File::open(&path).map_err(|e| of(&path.to_string_lossy(), e))?;
         Ok(IdlePages::with(Box::new(Files { pagemap, bitmap, kpageflags, buf: Vec::new() })))
     }
 

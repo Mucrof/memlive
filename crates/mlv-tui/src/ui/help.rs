@@ -214,8 +214,8 @@ fn pieces(app: &App) -> Vec<Piece> {
         key(
             "c  C",
             "Color the map by something else; C goes the other way. You can choose between kind, permissions, \
-             mapped file, page state, recent writes, recent accesses, sharing, site, thread, arena, block age and \
-             block size.",
+             mapped file, page state, recent writes, recent accesses (as root), sharing, site, thread, arena, block \
+             age and block size.",
         )
         .on(TABS)
         .words("colour paint mode heat"),

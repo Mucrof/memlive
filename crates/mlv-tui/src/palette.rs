@@ -82,6 +82,19 @@ pub enum ColorMode {
     Diff,
 }
 
+/// What a session can tell of the program's memory: it decides which modes `c` offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Known {
+    /// The heap's blocks, from tracing or from a heap walk.
+    pub heap: bool,
+    /// Which code made some of the memory, from a tracer.
+    pub calls: bool,
+    /// Which pages were written lately: the kernel keeps soft-dirty bits.
+    pub writes: bool,
+    /// Which pages were used lately: the kernel tells memlive, which needs root.
+    pub accesses: bool,
+}
+
 impl ColorMode {
     /// The mode after this one in the order `c` goes through. The heap
     /// modes come only while allocations are traced (`heap`), except the
@@ -105,18 +118,21 @@ impl ColorMode {
         }
     }
 
-    /// The modes `c` goes through, from `Kind`, in order: those that need
-    /// allocations traced (`heap`) or calls traced (`calls`) only with
-    /// them, and recent writes only where the kernel has soft-dirty bits
-    /// (`writes`).
-    pub fn cycle(heap: bool, calls: bool, writes: bool) -> Vec<ColorMode> {
+    /// The modes `c` goes through, from `Kind`, in order: those that have
+    /// something to show in a session that knows `known`.
+    pub fn cycle(known: Known) -> Vec<ColorMode> {
         let mut modes = vec![ColorMode::Kind];
-        let mut mode = ColorMode::Kind.next(heap, calls);
+        let mut mode = ColorMode::Kind.next(known.heap, known.calls);
         while mode != ColorMode::Kind {
-            if writes || mode != ColorMode::Writes {
+            let shows = match mode {
+                ColorMode::Writes => known.writes,
+                ColorMode::Accesses => known.accesses,
+                _ => true,
+            };
+            if shows {
                 modes.push(mode);
             }
-            mode = mode.next(heap, calls);
+            mode = mode.next(known.heap, known.calls);
         }
         modes
     }
@@ -129,8 +145,8 @@ impl ColorMode {
     /// cycle that [`ColorMode::next`] leads it to. Such a mode is the diff,
     /// which only `d` shows, or a heap mode at a moment before allocations
     /// were traced.
-    pub fn step(self, heap: bool, calls: bool, writes: bool, forward: bool) -> ColorMode {
-        let cycle = ColorMode::cycle(heap, calls, writes);
+    pub fn step(self, known: Known, forward: bool) -> ColorMode {
+        let cycle = ColorMode::cycle(known);
         let n = cycle.len();
         let place = |mode: ColorMode| cycle.iter().position(|m| *m == mode);
         // The places of the modes before and after this one.
@@ -138,11 +154,11 @@ impl ColorMode {
             Some(i) => (i + n - 1, i + 1),
             None => {
                 // `next` leads every mode to `Kind`, the first of the cycle.
-                let mut ahead = self.next(heap, calls);
+                let mut ahead = self.next(known.heap, known.calls);
                 let i = loop {
                     match place(ahead) {
                         Some(i) => break i,
-                        None => ahead = ahead.next(heap, calls),
+                        None => ahead = ahead.next(known.heap, known.calls),
                     }
                 };
                 (i + n - 1, i)
@@ -1087,30 +1103,38 @@ mod tests {
     /// undoes the other, whichever modes this session has.
     #[test]
     fn capital_c_goes_back_through_the_modes_c_goes_through() {
-        for (heap, calls, writes) in
-            [(true, true, true), (false, false, true), (false, true, false), (true, false, false)]
+        let all = Known { heap: true, calls: true, writes: true, accesses: true };
+        let nothing = Known { heap: false, calls: false, writes: false, accesses: false };
+        let heap = Known { calls: false, ..all };
+        for known in
+            [all, nothing, heap, Known { calls: true, writes: true, ..nothing }, Known { writes: false, ..heap }]
         {
-            let cycle = ColorMode::cycle(heap, calls, writes);
-            let step = |mode: ColorMode, forward| mode.step(heap, calls, writes, forward);
+            let cycle = ColorMode::cycle(known);
             for (i, &mode) in cycle.iter().enumerate() {
                 let next = cycle[(i + 1) % cycle.len()];
-                assert_eq!(step(mode, true), next, "{mode:?} with {heap} {calls} {writes}");
-                assert_eq!(step(next, false), mode, "{next:?} with {heap} {calls} {writes}");
+                assert_eq!(mode.step(known, true), next, "{mode:?} with {known:?}");
+                assert_eq!(next.step(known, false), mode, "{next:?} with {known:?}");
             }
         }
         // From the last mode round to the first, and back.
-        assert_eq!(ColorMode::Size.step(true, false, true, true), ColorMode::Kind);
-        assert_eq!(ColorMode::Kind.step(true, false, true, false), ColorMode::Size);
+        assert_eq!(ColorMode::Size.step(heap, true), ColorMode::Kind);
+        assert_eq!(ColorMode::Kind.step(heap, false), ColorMode::Size);
         // Without soft-dirty bits, recent writes are left out both ways.
-        assert_eq!(ColorMode::Pages.step(true, false, false, true), ColorMode::Accesses);
-        assert_eq!(ColorMode::Accesses.step(true, false, false, false), ColorMode::Pages);
+        let no_writes = Known { writes: false, ..heap };
+        assert_eq!(ColorMode::Pages.step(no_writes, true), ColorMode::Accesses);
+        assert_eq!(ColorMode::Accesses.step(no_writes, false), ColorMode::Pages);
+        // So are recent accesses without root.
+        let no_accesses = Known { accesses: false, ..heap };
+        assert_eq!(ColorMode::Writes.step(no_accesses, true), ColorMode::Sharing);
+        assert_eq!(ColorMode::Sharing.step(no_accesses, false), ColorMode::Writes);
         // The diff, which only `d` shows, stands between the last mode and
         // the first; a heap mode at a moment before allocations were
         // traced, between the last of the others and the first.
-        assert_eq!(ColorMode::Diff.step(true, false, true, true), ColorMode::Kind);
-        assert_eq!(ColorMode::Diff.step(true, false, true, false), ColorMode::Size);
-        assert_eq!(ColorMode::Thread.step(false, false, true, true), ColorMode::Kind);
-        assert_eq!(ColorMode::Thread.step(false, false, true, false), ColorMode::Sharing);
+        assert_eq!(ColorMode::Diff.step(heap, true), ColorMode::Kind);
+        assert_eq!(ColorMode::Diff.step(heap, false), ColorMode::Size);
+        let no_heap = Known { heap: false, ..heap };
+        assert_eq!(ColorMode::Thread.step(no_heap, true), ColorMode::Kind);
+        assert_eq!(ColorMode::Thread.step(no_heap, false), ColorMode::Sharing);
     }
 
     #[test]

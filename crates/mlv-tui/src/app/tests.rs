@@ -1371,12 +1371,18 @@ fn c_names_its_place_and_heat_waits_until_the_mode_is_shown() {
             "color by recent accesses (6 of 7): every second, memlive checks which of the pages in view were used (needs root, takes about 1 µs per page)"
         )
     );
-    // Without soft-dirty bits, recent writes are not among them.
-    let mut app = app_with(&[(0x10000, 0x30000, "")]).without_write_heat();
-    for _ in 0..4 {
-        app.handle_key(key(KeyCode::Char('c')));
-    }
-    assert_eq!(app.status(), Some("color by recent accesses (5 of 6)"));
+    // Without soft-dirty bits, recent writes are not among them, nor recent
+    // accesses without root.
+    let fifth = |writes, accesses| {
+        let mut app = app_with(&[(0x10000, 0x30000, "")]).with_heat(writes, accesses);
+        for _ in 0..4 {
+            app.handle_key(key(KeyCode::Char('c')));
+        }
+        app.status().unwrap().to_string()
+    };
+    assert_eq!(fifth(false, true), "color by recent accesses (5 of 6)");
+    assert_eq!(fifth(true, false), "color by recent writes (5 of 6)");
+    assert_eq!(fifth(false, false), "color by sharing (copy-on-write) (5 of 5)");
 }
 
 /// `C` goes back through the color modes `c` goes through, naming each

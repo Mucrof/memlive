@@ -154,9 +154,7 @@ impl Follower {
         if let Some(log) = &self.log {
             app = app.with_log(log.clone());
         }
-        if !mlv_proc::pagemap::soft_dirty_supported() {
-            app = app.without_write_heat();
-        }
+        app = crate::collectors::with_heat_of_this_kernel(app);
         if let Some(model) = &inherited {
             app = app.with_model(model.clone());
         }

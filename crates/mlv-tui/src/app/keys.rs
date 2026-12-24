@@ -11,7 +11,7 @@ use crate::app::{App, FindingsKind, InspectorView, Order, Prompt, PromptKind, Ta
 use crate::eventfilter::EventFilter;
 use crate::heapview::{self, SitesLine, Solo};
 use crate::lists::{Chosen, List};
-use crate::palette::ColorMode;
+use crate::palette::{ColorMode, Known};
 use crate::timeview::TimeView;
 use crate::typing::{Typed, alone, ctrl, edit};
 
@@ -160,15 +160,19 @@ impl App {
     /// its place among those the keys go through ("color by page state (4 of
     /// 12)"), and what a mode that costs something does.
     fn step_color_mode(&mut self, forward: bool) {
-        let traced = self.view().heap().since_ns.is_some();
-        let calls = self.view().origins_in(0, u64::MAX).next().is_some();
+        let known = Known {
+            heap: self.view().heap().since_ns.is_some(),
+            calls: self.view().origins_in(0, u64::MAX).next().is_some(),
+            writes: self.write_heat,
+            accesses: self.access_heat,
+        };
         let cycle = match self.core {
-            Some(_) => ColorMode::of_a_core(traced),
-            None => ColorMode::cycle(traced, calls, self.write_heat),
+            Some(_) => ColorMode::of_a_core(known.heap),
+            None => ColorMode::cycle(known),
         };
         self.color_mode = match self.core {
             Some(_) => self.color_mode.step_in(&cycle, forward),
-            None => self.color_mode.step(traced, calls, self.write_heat, forward),
+            None => self.color_mode.step(known, forward),
         };
         let place = cycle.iter().position(|m| *m == self.color_mode).map_or(0, |i| i + 1);
         let named = format!("color by {} ({place} of {})", self.color_mode.label(), cycle.len());

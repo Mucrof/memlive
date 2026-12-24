@@ -56,8 +56,9 @@ program.
 
 **Newer kernels can do more.** On Linux 6.7 and later, memlive finds out faster
 which pages are in RAM, and on 6.11 and later it looks up mappings faster. To
-show recent accesses, the kernel needs idle page tracking. To show recent writes,
-it needs soft-dirty bits, which arm64 kernels don't have so far.
+show recent accesses, memlive needs root, and a kernel with idle page tracking. To
+show recent writes, the kernel needs soft-dirty bits, which arm64 kernels don't have
+so far. If memlive cannot show one of them, `c` passes it over.
 
 **The views of the allocator** (heap walk, arenas, free chunks) work with glibc
 2.30 to 2.43. Mappings, pages and threads work with any program.

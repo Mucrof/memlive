@@ -431,6 +431,9 @@ pub struct App {
     /// The kernel keeps soft-dirty bits, which write heat needs (arm64 kernels
     /// do not); without them `c` skips it.
     write_heat: bool,
+    /// The kernel tells memlive which pages were used (it needs root); without
+    /// that, `c` skips it too.
+    access_heat: bool,
     /// The color mode as `sync_focus` last saw it, and since when.
     mode_seen: std::cell::Cell<Option<(ColorMode, Instant)>>,
     /// The present when the view stopped following it, where a held
@@ -628,6 +631,7 @@ impl App {
             computer: None,
             hold_timeline: false,
             write_heat: true,
+            access_heat: true,
             mode_seen: std::cell::Cell::new(None),
             held_at: None,
             shared_end: 0,
@@ -772,9 +776,10 @@ impl App {
         self.clock.as_ref().map(|clock| clock())
     }
 
-    /// The kernel keeps no soft-dirty bits: write heat is not offered.
-    pub fn without_write_heat(mut self) -> App {
-        self.write_heat = false;
+    /// Whether the kernel tells memlive which pages the program writes (soft-dirty
+    /// bits), and which ones it uses. `c` offers only what it tells.
+    pub fn with_heat(mut self, writes: bool, accesses: bool) -> App {
+        (self.write_heat, self.access_heat) = (writes, accesses);
         self
     }
 

@@ -40,6 +40,12 @@ pub(super) fn summary(info: &target::TargetInfo, launched: bool) -> TargetSummar
     }
 }
 
+/// `app`, which offers to color the map by recent writes and by recent accesses only
+/// as far as this machine's kernel tells memlive of them.
+pub(crate) fn with_heat_of_this_kernel(app: App) -> App {
+    app.with_heat(mlv_proc::pagemap::soft_dirty_supported(), mlv_proc::idle::supported())
+}
+
 /// This machine's page size, for the header of recordings.
 fn page_size() -> u64 {
     // SAFETY: sysconf has no preconditions.
@@ -1320,8 +1326,7 @@ pub(super) fn watch_with(
     if let Some(log) = &log {
         app = app.with_log(log.clone());
     }
-    if !mlv_proc::pagemap::soft_dirty_supported() {
-        app = app.without_write_heat();
+    app = with_heat_of_this_kernel(app);
     }
     if let Some(f) = family.clone() {
         app = app.with_fork_snapshots(move |child| f.copies(child));
