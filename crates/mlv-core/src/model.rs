@@ -659,6 +659,8 @@ impl Model {
                 self.heap.name_stack(*id, names);
                 false
             }
+            // The walk of a large heap comes a while after its moment.
+            Body::HeapWalk(_) if self.is_before_the_last_exec(ts) => false,
             Body::HeapWalk(walk) => {
                 if !self.lean && self.heap.apply_walk(walk, ts) > 0 {
                     self.ledger.warning(ts, Collector::Walker, IMPOSSIBLE_CHUNKS.into());

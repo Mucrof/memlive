@@ -70,3 +70,20 @@ fn a_walk_delivered_after_newer_frees_brings_none_of_their_blocks_back() {
     let summary = heap.last_walk.expect("applied");
     assert_eq!((summary.in_use, summary.found, summary.unguarded), (4, 1, 0));
 }
+
+/// A walk can come when the process has executed another program since. The blocks that
+/// it found are gone, and the new program has none of them.
+#[test]
+fn a_walk_of_the_program_before_is_not_taken_in() {
+    let chunks = vec![
+        Chunk { addr: 0x1000, size: 0x40, state: ChunkState::InUse },
+        Chunk { addr: 0x1040, size: 0xfc0, state: ChunkState::Top },
+    ];
+    let walk = Arc::new(HeapWalk { regions: vec![(0x1000, 0x2000)], chunks, ..HeapWalk::default() });
+    let mut model = Model::default();
+    model.apply(at(20 * MS, Body::Exec { name: "next".into() }));
+    model.apply(Event::new(10 * MS, Source::Walker, Body::HeapWalk(walk.clone())));
+    assert_eq!((model.heap().len(), model.heap().last_walk.is_none()), (0, true));
+    model.apply(Event::new(30 * MS, Source::Walker, Body::HeapWalk(walk)));
+    assert_eq!((model.heap().len(), model.heap().last_walk.map(|w| w.in_use)), (1, Some(1)));
+}
