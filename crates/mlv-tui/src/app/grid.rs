@@ -388,6 +388,25 @@ impl GridState {
     pub fn shows_all(&self) -> bool {
         self.fit && self.squares() <= self.fit_for
     }
+
+    /// Whether the cursor is where memlive put it itself, as far as is seen here.
+    pub(super) fn is_where_it_was_put(&self) -> bool {
+        self.cursor == self.placed
+    }
+
+    /// Has the cursor put at the start of the memory again.
+    pub(super) fn forget_cursor(&mut self) {
+        (self.cursor, self.placed, self.aim) = (None, None, None);
+    }
+
+    /// The same view for the next run of the program, whose memory is at other
+    /// addresses.
+    pub(super) fn for_the_next_run(mut self) -> GridState {
+        self.forget_cursor();
+        (self.top_line, self.top_addr, self.other.top_addr) = (0, None, None);
+        (self.came_from, self.lane, self.last_shown) = (None, None, None);
+        self
+    }
 }
 
 /// One layout line on the screen, or in dense mode up to two row lines stacked
@@ -744,6 +763,7 @@ impl App {
         } else if self.grid.fit {
             self.grid.bytes_per_cell = self.overview_granularity();
         }
+        self.seek_place();
         self.place_cursor();
         let layout = self.layout();
         self.scroll_to_cursor(&layout);
@@ -763,7 +783,7 @@ impl App {
             return;
         }
         let chosen = self.picked.is_some() || self.selection.is_some() || self.hex.is_some();
-        let unmoved = self.grid.cursor == self.grid.placed && !chosen;
+        let unmoved = self.grid.is_where_it_was_put() && !chosen;
         let first = match self.grid.packed {
             true => self.first_in_ram(),
             false => self.view().first_vma().map(|v| v.start),
@@ -1077,7 +1097,7 @@ impl App {
     }
 
     /// The rows of the screen above the cursor's.
-    fn rows_above_cursor(&self) -> Option<u64> {
+    pub(super) fn rows_above_cursor(&self) -> Option<u64> {
         let layout = self.layout();
         let line = self.cursor_line(&layout)?;
         let shown = screen_rows(&layout, self.grid.top_line, self.grid.term_rows, self.grid.squares());
@@ -1086,7 +1106,7 @@ impl App {
 
     /// Scrolls so that there are `rows` rows of the screen above the cursor's
     /// again, as far as the layout has lines there.
-    fn put_cursor_below(&mut self, rows: Option<u64>) {
+    pub(super) fn put_cursor_below(&mut self, rows: Option<u64>) {
         let layout = self.layout();
         if let (Some(rows), Some(line)) = (rows, self.cursor_line(&layout)) {
             let top = first_above(&layout, line, rows, self.grid.squares());

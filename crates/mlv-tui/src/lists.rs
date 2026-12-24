@@ -90,6 +90,9 @@ pub struct Chosen<T> {
     /// chose it for what it is: a list begins at its top, and the wheel takes
     /// the selection along.
     home: Option<usize>,
+    /// What the selection goes to once the list has it, unless the user chooses something
+    /// else before.
+    awaited: Option<T>,
     /// What the rows on the screen stand for, and the first of them.
     drawn: Vec<T>,
     first: usize,
@@ -97,11 +100,23 @@ pub struct Chosen<T> {
 
 impl<T> Default for Chosen<T> {
     fn default() -> Chosen<T> {
-        Chosen { row: 0, thing: None, home: Some(0), drawn: Vec::new(), first: 0 }
+        Chosen { row: 0, thing: None, home: Some(0), awaited: None, drawn: Vec::new(), first: 0 }
     }
 }
 
-impl<T: Clone> Chosen<T> {
+impl<T: Clone + PartialEq> Chosen<T> {
+    /// At the top of a list, until that has `thing`.
+    pub(crate) fn awaiting(thing: Option<T>) -> Chosen<T> {
+        Chosen { awaited: thing, ..Chosen::default() }
+    }
+
+    /// What such a list waits for in another session, of which `selected` was the row
+    /// here: what the user chose, or what this one still waits for.
+    pub(crate) fn kept(&self, selected: usize) -> Option<&T> {
+        let chosen = self.thing(selected).filter(|_| self.home.is_none());
+        self.awaited.as_ref().filter(|_| self.row == selected).or(chosen)
+    }
+
     /// What the row `selected` stands for: `None` where that was not on the
     /// screen, and is what the row is now.
     pub(crate) fn thing(&self, selected: usize) -> Option<&T> {
@@ -121,12 +136,12 @@ impl<T: Clone> Chosen<T> {
 
     fn go(&mut self, row: usize, home: Option<usize>) {
         self.thing = row.checked_sub(self.first).and_then(|i| self.drawn.get(i)).cloned();
-        (self.row, self.home) = (row, home);
+        (self.row, self.home, self.awaited) = (row, home, None);
     }
 
     /// The user chose `thing`, which is in `row`.
     pub(crate) fn hold(&mut self, row: usize, thing: T) {
-        (self.row, self.thing, self.home) = (row, Some(thing), None);
+        (self.row, self.thing, self.home, self.awaited) = (row, Some(thing), None, None);
     }
 
     fn home_of(&self, selected: usize) -> Option<usize> {
@@ -136,15 +151,23 @@ impl<T: Clone> Chosen<T> {
     /// The row to draw as the selected one, of which `selected` was: where `find`
     /// says that its thing is now, or the same row where that is gone.
     pub(crate) fn row_now(&self, selected: usize, find: impl FnOnce(&T) -> Option<usize>) -> usize {
-        self.home_of(selected).or_else(|| self.thing(selected).and_then(find)).unwrap_or(selected)
+        let stays = self.home_of(selected);
+        let chosen = self.thing(selected).filter(|_| stays.is_none());
+        let goes_to = self.awaited.as_ref().filter(|_| self.row == selected).or(chosen);
+        goes_to.and_then(find).or(stays).unwrap_or(selected)
     }
 
     /// The list was drawn with `row` as the selected one, of which `selected` was.
     /// Its rows on the screen, from `first` on, stand for `drawn`.
     pub(crate) fn note(&mut self, selected: usize, row: usize, first: usize, drawn: Vec<T>) {
         let home = self.home_of(selected);
-        *self = Chosen { row, thing: None, home, drawn, first };
+        let awaited = self.awaited.take().filter(|_| self.row == selected);
+        (self.drawn, self.first) = (drawn, first);
         self.go(row, home);
+        match awaited {
+            Some(thing) if self.thing.as_ref() == Some(&thing) => self.home = None,
+            awaited => self.awaited = awaited,
+        }
     }
 }
 
@@ -230,6 +253,30 @@ mod tests {
         (list.chosen, list.selected) = (Chosen::default(), 0);
         assert_eq!(list.draw("edcba"), (0, 'e'));
         assert_eq!(list.draw("dcbae"), (0, 'd'));
+    }
+
+    /// What was selected in one session is selected in the next one as soon as its list
+    /// has it, unless the user has chosen something else by then.
+    #[test]
+    fn a_selection_waits_for_what_it_stood_for() {
+        let next = |list: &Drawn| {
+            let chosen = Chosen::awaiting(list.chosen.kept(list.selected).copied());
+            Drawn { chosen, ..Drawn::default() }
+        };
+        let mut last = Drawn::default();
+        last.draw("abcde");
+        assert_eq!(last.chosen.kept(0), None, "nobody chose the first row");
+        last.choose(3);
+        last.draw("abcde");
+        let mut list = next(&last);
+        assert_eq!([list.draw("ab"), list.draw("ba")], [(0, 'a'), (0, 'b')], "at the top until then");
+        assert_eq!([list.draw("badc"), list.draw("bacd")], [(2, 'd'), (3, 'd')], "and along with it after");
+        let mut shorter = next(&last);
+        shorter.draw("ab");
+        assert_eq!(next(&shorter).draw("abcd"), (3, 'd'), "a session that ended before it came hands it on");
+        shorter.choose(1);
+        assert_eq!(shorter.draw("abcd"), (1, 'b'));
+        assert_eq!(next(&shorter).draw("abcd"), (1, 'b'));
     }
 
     #[test]

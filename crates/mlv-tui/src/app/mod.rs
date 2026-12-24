@@ -5,6 +5,7 @@
 //! status line. The rest of its methods are in modules by subject:
 //!
 //! - `playback`: time, from the present to a moment of the recording.
+//! - `again`: what of all this goes on in the next run of the program.
 //! - `corefile`: what the keys do in a session opened from a core file.
 //! - `contents`: the search for contents of memory, and its hits.
 //! - `grid`: the map's place and scale, selections, jumps and search.
@@ -53,6 +54,7 @@ use crate::ripple::Ripple;
 use crate::spots::{Spot, Spots};
 use crate::timeview::TimeView;
 
+mod again;
 mod contents;
 mod copy;
 mod corefile;
@@ -77,6 +79,7 @@ mod tabs;
 mod tests;
 mod trail;
 
+pub use again::Look;
 pub use contents::ContentSearch;
 pub(crate) use contents::{NOT_IN_THE_CORE_FILE, not_searched, parts_shown};
 pub use copy::Offer;
@@ -549,6 +552,8 @@ pub struct App {
     not_mine: Option<KeyEvent>,
     /// Where `Esc` goes back to.
     trail: Trail,
+    /// Where the cursor was in the last run of the program, for it to go there.
+    sought: Option<again::Sought>,
     /// The hex view, when open (it replaces the grid on the Map tab).
     pub hex: Option<HexState>,
     /// A frame is drawn for a file: the hex view leaves out the bytes a
@@ -690,6 +695,7 @@ impl App {
             help: HelpTab::default(),
             not_mine: None,
             trail: Trail::default(),
+            sought: None,
             hex: None,
             leaving_out_kept: false,
             shown_at: None,
@@ -1053,7 +1059,7 @@ impl App {
         self.heap_asks.settle(self.live.heap());
         let read =
             self.poll_biography() | self.poll_findings() | self.poll_samples() | self.poll_save() | self.poll_judged();
-        let read = read | self.poll_contents() | self.tick_ripple(elapsed);
+        let read = read | self.poll_contents() | self.tick_ripple(elapsed) | self.open_bytes_again();
         // A wrong free settles with time even when no event follows it, as
         // when glibc ends the program on a double free.
         self.announce_errors();
@@ -1287,6 +1293,7 @@ impl App {
             || self.judging.is_some()
             || self.is_searching()
             || self.ripple_moves()
+            || self.is_back_at_bytes()
             || self.saving();
         if playing || reading || !self.outbox.is_empty() {
             return Some(now + BUSY_POLL);

@@ -559,6 +559,15 @@ impl KeyedHues {
             *next - 1
         })
     }
+
+    /// The colors of files and sites. Their names stay the same in the next run of the
+    /// program. Its threads and arenas are others.
+    pub fn of_names(&self) -> KeyedHues {
+        let named = |family: &Family| matches!(family, Family::Object | Family::Site);
+        let slots = self.slots.iter().filter(|((family, _), _)| named(family)).map(|(&key, &slot)| (key, slot));
+        let next = self.next.iter().filter(|(family, _)| named(family)).map(|(&family, &next)| (family, next));
+        KeyedHues { slots: slots.collect(), next: next.collect() }
+    }
 }
 
 /// How much of a cell's mapped memory is in RAM, for brightness.
