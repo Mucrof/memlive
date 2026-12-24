@@ -16,6 +16,7 @@
 //! - `keys`: the keys.
 //! - `copy`: what `y` hands to other programs.
 //! - `mouse`: the mouse.
+//! - `names`: the functions and variables under the cursor.
 //! - `ramview`: the RAM of the computer.
 //! - `ripples`: what a block points to, which `O` lights up step by step.
 //! - `tabs`: what the tables of the tabs list.
@@ -67,6 +68,7 @@ mod jobs;
 pub(crate) mod keepers;
 mod keys;
 pub(crate) mod mouse;
+pub(crate) mod names;
 mod packed;
 mod place;
 mod playback;
@@ -370,6 +372,8 @@ pub struct App {
     /// Finds functions and variables by name in the program's files, for
     /// `g`, when this session can read them.
     pub symbols: Option<Arc<dyn SymbolFinder>>,
+    /// The names of the files under the cursor (see [`App::named`]).
+    names: names::Names,
     /// The result of a pointer scan shown in the Events tab, while one is
     /// open.
     pub findings: Option<FindingsView>,
@@ -619,6 +623,7 @@ impl App {
             biography: None,
             pointers: None,
             symbols: None,
+            names: Default::default(),
             findings: None,
             leaks: None,
             kept: None,
@@ -1070,6 +1075,7 @@ impl App {
         let read =
             self.poll_biography() | self.poll_findings() | self.poll_samples() | self.poll_save() | self.poll_judged();
         let read = read | self.poll_contents() | self.tick_ripple(elapsed) | self.open_bytes_again();
+        self.tick_names();
         // A wrong free settles with time even when no event follows it, as
         // when glibc ends the program on a double free.
         self.announce_errors();

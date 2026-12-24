@@ -22,7 +22,7 @@ use crate::palette::to_color;
 use crate::ui::corefile::frames_in_short;
 use crate::ui::fit::{Part, joined};
 use crate::ui::inspector::{ERROR, little_endian, look_reasons, look_swatch, mostly, page_state, selection_totals};
-use crate::ui::{CURSOR_RGB, clip, dim, mapping_name, names, ripples};
+use crate::ui::{CURSOR_RGB, clip, dim, mapping_name, named, names, ripples};
 
 /// The rows the map keeps before the strip takes any: its borders, the ruler
 /// and four rows of cells.
@@ -30,6 +30,10 @@ const MAP_ROWS: u16 = 7;
 
 /// The most characters of a mapping's or a function's name.
 const NAME: usize = 32;
+
+/// The columns of a line that the functions and variables leave free: for an
+/// address, what separates it from them, and the space at either end.
+const BESIDE_NAMES: usize = 2 + 14 + 3;
 
 /// The rows of the strip in a map tab `height` rows high.
 pub(super) fn strip_rows(height: u16) -> u16 {
@@ -39,9 +43,9 @@ pub(super) fn strip_rows(height: u16) -> u16 {
 pub(super) fn draw_strip(f: &mut Frame, area: Rect, app: &App, seen: &Seen) {
     let width = area.width as usize;
     let parts = match (&app.hex, app.grid.cursor) {
-        (Some(hex), _) => [byte_place(app, hex.cursor), byte_values(app, hex.cursor, seen)],
+        (Some(hex), _) => [byte_place(app, hex.cursor, width), byte_values(app, hex.cursor, seen)],
         (None, Some(cursor)) => {
-            let (mut place, mut contents) = (cell_place(app, cursor), cell_contents(app, cursor, seen, width));
+            let (mut place, mut contents) = (cell_place(app, cursor, width), cell_contents(app, cursor, seen, width));
             // The cell takes one line then, by its address and what it holds.
             if let Some(ripple) = app.ripple_shown().filter(|_| app.selection.is_none()) {
                 place.truncate(1);
@@ -70,13 +74,14 @@ fn name_of(v: &mlv_core::Vma) -> String {
     clip(mapping_name(v, true), NAME)
 }
 
-/// Where the cell at `cursor` is: its address, its mapping, and that one's
-/// size, its permissions, and how much of it is in RAM, or of a core file's,
-/// how much is not known.
-fn cell_place(app: &App, cursor: u64) -> Vec<Part> {
+/// Where the cell at `cursor` is: its address, the functions and variables
+/// there, its mapping, and that one's size, its permissions, and how much of it
+/// is in RAM, or of a core file's, how much is not known.
+fn cell_place(app: &App, cursor: u64, width: usize) -> Vec<Part> {
     let view = app.view();
     let end = cursor.saturating_add(app.geometry().bytes_per_cell);
     let mut parts = vec![address(cursor)];
+    parts.extend(named::part(app, cursor, end, width.saturating_sub(BESIDE_NAMES)));
     match view.vma_at(cursor).or_else(|| view.overlapping(cursor, end).next()) {
         Some(v) => {
             let more = match view.overlapping(cursor, end).count() {
@@ -175,10 +180,11 @@ fn cell_contents(app: &App, cursor: u64, seen: &Seen, width: usize) -> Vec<Part>
     parts
 }
 
-/// Where the byte at `cursor` is: its address, the block that holds it, and
-/// its mapping.
-fn byte_place(app: &App, cursor: u64) -> Vec<Part> {
+/// Where the byte at `cursor` is: its address, the block, function or variable
+/// that holds it, and its mapping.
+fn byte_place(app: &App, cursor: u64, width: usize) -> Vec<Part> {
     let mut parts = vec![address(cursor)];
+    parts.extend(named::part(app, cursor, cursor.saturating_add(1), width.saturating_sub(BESIDE_NAMES)));
     let in_block = app.view().heap().at(cursor).is_some();
     if let Some((_, what)) = app.pointer_target(cursor).filter(|_| in_block) {
         parts.push(part(1, "in", clip(&what, 2 * NAME)));

@@ -26,7 +26,7 @@ use crate::palette::{ColorMode, to_color};
 use crate::ui::corefile;
 use crate::ui::fit::{drop_to_fit, wrapped};
 use crate::ui::minimap::{MINIMAP_ROWS, draw_minimap_braille, draw_minimap_image};
-use crate::ui::{CURSOR_RGB, clip, dim, faint, keepers, names, ripples, thread_label};
+use crate::ui::{CURSOR_RGB, clip, dim, faint, keepers, named, names, ripples, thread_label};
 
 /// Lines of the inspector kept for the description of the cursor's cell
 /// when the legend is long.
@@ -196,6 +196,7 @@ fn description(app: &App, seen: &Seen, width: usize, height: usize, limits: Limi
     if let Some(cursor) = cursor {
         let cell_end = cursor.saturating_add(cell_bytes);
         lines.push(Line::from(vec![Span::styled("cursor  ", dim()), Span::raw(format!("{cursor:#x}")).bold()]));
+        lines.extend(named::lines(app, cursor, cell_end, width, height == usize::MAX));
         if app.hex.is_some() {
             lines.extend(value_lines(app, &seen.hex_bytes, seen.hex_word, width));
         } else {

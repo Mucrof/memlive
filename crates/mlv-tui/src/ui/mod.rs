@@ -70,6 +70,7 @@ pub(crate) mod keepers;
 mod map;
 mod mappings;
 mod minimap;
+mod named;
 pub(crate) mod names;
 mod packed;
 pub(crate) mod ramview;
