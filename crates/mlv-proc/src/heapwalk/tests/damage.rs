@@ -8,6 +8,7 @@ use anyhow::Result;
 use mlv_core::walk::ChunkState;
 
 use super::*;
+use crate::clock::thread_time;
 use crate::heapwalk::chunks::{End, walk_chunks, walk_segment};
 
 /// A size that wraps around the address space would move the walk back, and
@@ -251,7 +252,7 @@ fn cases() -> u32 {
 /// does), to a size that does not fit, to an address inside the image, to
 /// 0, or with one bit flipped; in half of them the main arena's memory is
 /// not contiguous, so that its parts are searched for. Each walk must end
-/// in under 50 ms. `PROPTEST_CASES=10000` runs ten thousand of them.
+/// in under 50 ms of processor time. `PROPTEST_CASES=10000` runs ten thousand of them.
 #[test]
 fn a_corrupted_heap_is_walked_in_bounded_time() {
     use proptest::prelude::*;
@@ -291,9 +292,10 @@ fn a_corrupted_heap_is_walked_in_bounded_time() {
             img.mem.put_u64(addr, new);
         }
         let glibc = Glibc::with_layout("libc.so.6", l);
-        let t0 = Instant::now();
-        let walked = walk(&img.mem, &img.maps, &img.threads, &glibc, false, t0 + WALK_BUDGET);
-        let took = t0.elapsed();
+        // Not by the clock, or the test would also measure the other programs that run.
+        let before = thread_time();
+        let walked = walk(&img.mem, &img.maps, &img.threads, &glibc, false, Instant::now() + WALK_BUDGET);
+        let took = thread_time() - before;
         times.borrow_mut().push(took);
         prop_assert!(took < Duration::from_millis(50), "the walk took {took:?}");
         match walked {
