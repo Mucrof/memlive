@@ -13,13 +13,18 @@
 //! last ran when it went to sleep, and the kernel tells when that was
 //! (`se.exec_start` in `/proc/<pid>/task/<tid>/sched`). It is the time of a clock
 //! that each processor has of its own: some kernels leave out the time that the
-//! processor spent on interrupts. memlive's thread runs on that processor for a
+//! processor spent on interrupts. A thread of memlive's runs on that processor for a
 //! moment, and compares the clock with its own.
 //!
 //! The thread can wake between the look and the stop, and begin another wait. The
 //! kernel counts how often a thread went to sleep (`nr_voluntary_switches`). The
-//! stop itself adds one. If there are more, the wait has only just begun, and it
-//! gets all of its time.
+//! stop itself adds one. If there are more, or if the call has other arguments than
+//! before, the wait has only just begun, and it gets all of its time.
+//!
+//! One case is not told apart: the stop finds the thread in the next wait, with the
+//! same arguments, before it sleeps there. It takes a stop within the few
+//! microseconds between two waits. The second wait then ends too early, by as long as
+//! the first one had lasted.
 //!
 //! # Where the time goes
 //!
@@ -36,6 +41,8 @@
 
 use std::collections::HashMap;
 use std::mem::offset_of;
+use std::os::unix::thread::JoinHandleExt;
+use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 use std::time::{Duration, Instant};
 
 use libc::user_regs_struct as Regs;
@@ -107,6 +114,8 @@ pub(crate) struct Waits {
 }
 
 struct Wait {
+    /// The number and the arguments of its call.
+    call: (i64, [u64; 6]),
     /// When it began, by memlive's clock.
     began_ns: u64,
     /// How often the thread had gone to sleep then, this time included.
@@ -115,13 +124,12 @@ struct Wait {
 
 impl Waits {
     /// The waits of threads `tids` of process `pid`. To be called just before
-    /// they are stopped, by the thread that stops them: it runs on other
-    /// processors for a moment.
+    /// they are stopped.
     pub(crate) fn of(pid: u32, tids: &[u32]) -> Waits {
-        let (mut waits, mut clocks) = (Waits::default(), Clocks::default());
-        let from = Instant::now();
+        let until = Instant::now() + LOOK;
+        let (mut waits, mut clocks) = (Waits::default(), Clocks { ahead: HashMap::new(), until });
         for &tid in tids {
-            if from.elapsed() > LOOK {
+            if Instant::now() > until {
                 break;
             }
             // The number, six arguments, the stack pointer and the instruction
@@ -137,8 +145,8 @@ impl Waits {
             if !waits.maps.iter().any(in_the_c_library) {
                 continue;
             }
-            if let Some(wait) = Wait::of(pid, tid, &mut clocks) {
-                waits.of.insert(tid, wait);
+            if let Some((began_ns, sleeps)) = asleep(pid, tid, &mut clocks) {
+                waits.of.insert(tid, Wait { call: (nr, arguments), began_ns, sleeps });
             }
         }
         waits
@@ -156,9 +164,10 @@ impl Waits {
         if unsafe { libc::ptrace(libc::PTRACE_GETREGS, tid as libc::pid_t, 0, &mut r as *mut Regs) } != 0 {
             return None;
         }
-        let arguments = arguments(&r);
-        let limit = Limit::of(r.orig_rax as i64).filter(|limit| limit.set(&arguments))?;
-        if r.rax as i64 != -crate::interrupted::ERESTARTNOHAND || last_sleep(pid, tid)?.1 != wait.sleeps + 1 {
+        let (nr, arguments) = (r.orig_rax as i64, arguments(&r));
+        let limit = Limit::of(nr).filter(|limit| limit.set(&arguments))?;
+        let is_made_again = r.rax as i64 == -crate::interrupted::ERESTARTNOHAND;
+        if !is_made_again || (nr, arguments) != wait.call || last_sleep(pid, tid)?.1 != wait.sleeps + 1 {
             return None;
         }
         let time = match limit {
@@ -218,50 +227,74 @@ impl End {
     }
 }
 
-impl Wait {
-    /// The wait that thread `tid` of process `pid` is in, asleep.
-    fn of(pid: u32, tid: u32, clocks: &mut Clocks) -> Option<Wait> {
-        // The kernel writes the time and the count one after the other, and the
-        // thread can wake in between. Where two looks have the same count, the
-        // time in the second belongs to it.
-        let ((_, before), (slept, sleeps)) = (last_sleep(pid, tid)?, last_sleep(pid, tid)?);
-        let stat = read(pid, tid, "stat")?;
-        // The processor, the 39th field; the third follows the name.
-        let cpu = stat.rsplit_once(") ")?.1.split_whitespace().nth(36)?.parse().ok()?;
-        let began_ns = slept.checked_add_signed(clocks.ahead(cpu)?)?;
-        (before == sleeps).then_some(Wait { began_ns, sleeps })
-    }
+/// When thread `tid` of process `pid` went to sleep, by memlive's clock, and how often
+/// it has.
+fn asleep(pid: u32, tid: u32, clocks: &mut Clocks) -> Option<(u64, u64)> {
+    // The kernel writes the time and the count one after the other, and the thread can
+    // wake in between. Where two looks have the same count, the time in the second
+    // belongs to it.
+    let ((_, before), (slept, sleeps)) = (last_sleep(pid, tid)?, last_sleep(pid, tid)?);
+    let stat = read(pid, tid, "stat")?;
+    // The processor, the 39th field; the third follows the name.
+    let cpu = stat.rsplit_once(") ")?.1.split_whitespace().nth(36)?.parse().ok()?;
+    let slept_ns = slept.checked_add_signed(clocks.ahead(cpu)?)?;
+    (before == sleeps).then_some((slept_ns, sleeps))
 }
 
-/// How far memlive's clock is ahead of each processor's own.
-#[derive(Default)]
-struct Clocks(HashMap<usize, Option<i64>>);
+/// How far memlive's clock is ahead of each processor's own, as far as that is known.
+struct Clocks {
+    ahead: HashMap<usize, Option<i64>>,
+    /// How long it may take to find out.
+    until: Instant,
+}
 
 impl Clocks {
     fn ahead(&mut self, cpu: usize) -> Option<i64> {
-        *self.0.entry(cpu).or_insert_with(|| {
-            // SAFETY: a set of processors is plain data; the calls change this
-            // thread alone, and get valid pointers.
-            unsafe {
-                let size = size_of::<libc::cpu_set_t>();
-                let (mut all, mut one): (libc::cpu_set_t, libc::cpu_set_t) = std::mem::zeroed();
-                if cpu >= libc::CPU_SETSIZE as usize || libc::sched_getaffinity(0, size, &mut all) != 0 {
-                    return None;
-                }
-                libc::CPU_SET(cpu, &mut one);
-                if libc::sched_setaffinity(0, size, &one) != 0 {
-                    return None;
-                }
-                // Asked for the time that a thread has run, the kernel brings the
-                // time up to date when it last ran.
-                let mut time = std::mem::zeroed();
-                libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time);
-                let own = std::fs::read_to_string("/proc/thread-self/sched").ok();
-                let now = crate::clock::monotonic_ns();
-                libc::sched_setaffinity(0, size, &all);
-                Some(now as i64 - parse_sched(&own?)?.0 as i64)
+        *self.ahead.entry(cpu).or_insert_with(|| ahead_of(cpu, self.until))
+    }
+}
+
+/// How far memlive's clock is ahead of that of processor `cpu`, if that is known at
+/// `until`. A thread of its own finds out there. Where a real-time task runs, it can
+/// have to wait for a long time: it is then moved to other processors, and ends.
+fn ahead_of(cpu: usize, until: Instant) -> Option<i64> {
+    let size = size_of::<libc::cpu_set_t>();
+    // SAFETY: a set of processors is plain data.
+    let (mut all, mut one): (libc::cpu_set_t, libc::cpu_set_t) = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid pointer.
+    if cpu >= libc::CPU_SETSIZE as usize || unsafe { libc::sched_getaffinity(0, size, &mut all) } != 0 {
+        return None;
+    }
+    // SAFETY: the processor's number is in the set's range.
+    unsafe { libc::CPU_SET(cpu, &mut one) };
+    let (sent, found) = sync_channel(1);
+    let there = move || {
+        // SAFETY: the calls change this thread alone, and get valid pointers.
+        unsafe {
+            if libc::sched_setaffinity(0, size, &one) != 0 {
+                return;
             }
-        })
+            // Asked for the time that a thread has run, the kernel brings the time up
+            // to date when it last ran.
+            let mut time = std::mem::zeroed();
+            libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time);
+        }
+        let own = std::fs::read_to_string("/proc/thread-self/sched").ok();
+        let now = crate::clock::monotonic_ns();
+        let _ = sent.send(own.and_then(|own| Some(now as i64 - parse_sched(&own)?.0 as i64)));
+    };
+    let thread = std::thread::Builder::new().name("mlv-clock".into()).spawn(there).ok()?;
+    match found.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        Ok(ahead) => ahead,
+        Err(RecvTimeoutError::Disconnected) => None,
+        Err(RecvTimeoutError::Timeout) => {
+            // SAFETY: the thread's handle is still held here; a valid pointer.
+            unsafe {
+                libc::CPU_CLR(cpu, &mut all);
+                libc::pthread_setaffinity_np(thread.as_pthread_t(), size, &all);
+            }
+            None
+        }
     }
 }
 
@@ -429,6 +462,48 @@ mod tests {
             let how = ["", "it ended with an error", "it ended early", "it ended late"];
             assert_eq!(status, 0, "{name}: {}", how.get(status as usize).unwrap_or(&"the child died"));
         }
+    }
+
+    /// The thread can be in another wait at the stop than at the look before it. The
+    /// arguments of the call tell.
+    #[test]
+    fn a_wait_with_other_arguments_has_only_just_begun() {
+        // SAFETY: the child makes system calls alone, until the test ends it.
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            let mut event = libc::epoll_event { events: 0, u64: 0 };
+            // SAFETY: a new descriptor, and room for one event.
+            unsafe {
+                let fd = libc::epoll_create1(0);
+                loop {
+                    libc::epoll_wait(fd, &mut event, 1, 60_000);
+                }
+            }
+        }
+        assert!(child > 0, "fork failed: {}", std::io::Error::last_os_error());
+        let (child, pid) = (Child(child), child as u32);
+        let from = Instant::now();
+        let mut looked = loop {
+            let waits = Waits::of(pid, &[pid]);
+            if waits.of.contains_key(&pid) {
+                break waits;
+            }
+            assert!(from.elapsed() < Duration::from_secs(20), "the child does not wait");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        // SAFETY: stops a child of the test's own, and reads its registers.
+        let mut regs = unsafe {
+            assert_eq!(libc::ptrace(libc::PTRACE_SEIZE, child.0, 0, 0), 0);
+            assert_eq!(libc::ptrace(libc::PTRACE_INTERRUPT, child.0, 0, 0), 0);
+            assert_eq!(libc::waitpid(child.0, std::ptr::null_mut(), libc::__WALL), child.0);
+            let mut regs: Regs = std::mem::zeroed();
+            assert_eq!(libc::ptrace(libc::PTRACE_GETREGS, child.0, 0, &mut regs as *mut Regs), 0);
+            regs
+        };
+        crate::interrupted::make_again(pid, &mut regs);
+        assert!(looked.end(pid, pid).is_some(), "the same wait");
+        looked.of.get_mut(&pid).unwrap().call.1[3] = 5_000;
+        assert!(looked.end(pid, pid).is_none(), "it had another limit at the look");
     }
 
     #[test]
