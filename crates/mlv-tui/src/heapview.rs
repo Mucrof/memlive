@@ -744,13 +744,14 @@ pub type ThreadArenas = HashMap<u32, (ArenaId, f64)>;
 /// them it holds. glibc gives each thread an arena, but a thread's cache
 /// (tcache) also hands it chunks that other threads freed, from their
 /// arenas: a thread that frees blocks of others allocates in their arenas
-/// too. Blocks mapped on their own count as a place of their own.
+/// too. Blocks mapped on their own count as a place of their own. Nobody knows
+/// which thread allocated the blocks from before tracing began.
 pub fn thread_arenas(model: &Model) -> ThreadArenas {
     let mut bytes: HashMap<u32, HashMap<ArenaId, u64>> = HashMap::new();
     let arenas = model.arenas();
     for v in model.vmas() {
         let Some(id) = arenas.of(v) else { continue };
-        for (_, al) in model.heap().overlapping(v.start, v.end) {
+        for (_, al) in model.heap().overlapping(v.start, v.end).filter(|(_, al)| al.tid != 0) {
             *bytes.entry(al.tid).or_default().entry(id).or_default() += al.size;
         }
     }
@@ -1060,6 +1061,19 @@ mod tests {
         let paths = site_paths(m.heap(), None, "make_buffer(int)", SiteSort::Live);
         let got: Vec<_> = paths.iter().map(|p| (p.callers.join(" < "), p.live_bytes, p.cut)).collect();
         assert_eq!(got, [("parse < main".to_string(), 64, false), ("parse < main < …".to_string(), 32, true)]);
+    }
+
+    /// A heap walk finds the blocks from before tracing began, and nobody knows which
+    /// thread allocated them. They make no thread of their own.
+    #[test]
+    fn blocks_of_an_unknown_thread_give_no_thread_an_arena() {
+        let perms = mlv_core::Perms::parse("rw-p").unwrap();
+        let name = Some("[heap]".into());
+        let kind = mlv_core::VmaKind::Heap;
+        let heap = Vma { start: 0x10_000, end: 0x20_000, perms, offset: 0, dev: (0, 0), inode: 0, name, kind };
+        let block = |addr| Body::Alloc { addr, size: 64, stack: 0 };
+        let m = traced(vec![(1, Body::map(heap)), (0, block(0x11_000)), (7, block(0x12_000))]);
+        assert_eq!(thread_arenas(&m), HashMap::from([(7, (ArenaId::Main, 1.0))]));
     }
 
     /// Sorted by growth rate, a site without history enough for a trend stands
