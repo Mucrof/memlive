@@ -72,6 +72,8 @@ mod rewind;
 #[cfg(feature = "collect")]
 mod run_as;
 #[cfg(feature = "collect")]
+mod show;
+#[cfg(feature = "collect")]
 mod signals;
 
 /// CLOCK_MONOTONIC, the clock of every event (mlv-proc's, without needing
@@ -174,6 +176,8 @@ fn run_command(cli: Cli) -> Result<Ending> {
             let info = target::inspect(pid)?;
             watch(pid, &poll, &session, summary(&info, false), None)
         }
+        #[cfg(feature = "collect")]
+        Command::Show { process, size, color } => show::show(process, size, color),
         #[cfg(feature = "collect")]
         Command::Run { program_output, output: _, poll, session, site_rule: _, launch, command } => {
             poll.config()?;

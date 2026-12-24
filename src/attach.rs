@@ -8,6 +8,7 @@ use mlv_core::text::printable;
 use mlv_core::units::format_size_short;
 use mlv_tui::picker::{self, ByName, Has, Proc};
 
+use crate::full_command::quoted;
 use crate::{RECORD, needs_terminal};
 
 /// What `attach` is given in place of a list.
@@ -52,55 +53,71 @@ pub(super) fn process(given: Option<Given>) -> Result<Option<u32>> {
 fn named(name: &str, uid: u32) -> Result<Option<u32>> {
     let (by, found) = picker::find(name, uid);
     match &found[..] {
-        [] => bail!("{}", nothing(name, uid)),
+        [] => bail!("{}", nothing("attach", name, uid)),
         [process] if by.has != Has::Part => {
             needs_terminal(RECORD)?;
             say!("watching process {} ({})", process.pid, printable(&process.command));
             Ok(Some(process.pid))
         }
         _ if mlv_tui::check_terminal().is_ok() => picker::pick(uid, Some(by)),
-        found => bail!("{}", choice(&by, found)),
+        found => bail!("{}", choice("attach", &by, found)),
+    }
+}
+
+/// The process that `name` means for `memlive COMMAND NAME`, a command without a list to
+/// pick from. An error if the user has to choose.
+pub(super) fn only_one(command: &str, name: &str) -> Result<u32> {
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let (by, found) = picker::find(name, uid);
+    match &found[..] {
+        [] => bail!("{}", nothing(command, name, uid)),
+        [process] if by.has != Has::Part => Ok(process.pid),
+        found => bail!("{}", choice(command, &by, found)),
     }
 }
 
 /// What to say when no process is meant.
-fn nothing(name: &str, uid: u32) -> String {
-    let name = printable(name);
+fn nothing(command: &str, name: &str, uid: u32) -> String {
+    let word = quoted(name.as_ref());
+    let (name, word) = (printable(name), printable(&word));
     match uid {
         0 => format!("no process has the name {name}, and no command line contains it"),
         _ => format!(
             "none of your processes has the name {name}, and none of their command lines contains it. To look for it \
-             among the processes of all users, use sudo"
+             among the processes of all users, run: sudo memlive {command} {word}"
         ),
     }
 }
 
 /// What to say when the user has to choose and there is no terminal for that.
-fn choice(by: &ByName, found: &[Proc]) -> String {
+fn choice(command: &str, by: &ByName, found: &[Proc]) -> String {
     const LONGEST: usize = 100;
     let name = printable(&by.name);
     let first = found[0].pid;
     let mut text = match (found.len(), by.has) {
         (1, _) => format!(
             "no process has the name {name}, but the command line of one contains it. If you mean this process, run: \
-             memlive attach {first}"
+             memlive {command} {first}"
         ),
         (n, has) => {
             let have = match has {
                 Has::Program => format!("have the name {name}"),
                 Has::Argument | Has::Part => format!("have {name} in their command line"),
             };
-            format!("{n} processes {have}. Choose one of them by its process ID, for example: memlive attach {first}")
+            format!(
+                "{n} processes {have}. Choose one of them by its process ID, for example: memlive {command} {first}"
+            )
         }
     };
     text += &format!("\n{:>9} {:>8}  command", "pid", "RSS");
     for p in found {
-        let mut command: String = printable(&p.command).chars().take(LONGEST + 1).collect();
-        if command.chars().count() > LONGEST {
-            command.pop();
-            command.push('…');
+        let mut line: String = printable(&p.command).chars().take(LONGEST + 1).collect();
+        if line.chars().count() > LONGEST {
+            line.pop();
+            line.push('…');
         }
-        text += &format!("\n{:>9} {:>8}  {command}", p.pid, format_size_short(p.rss));
+        text += &format!("\n{:>9} {:>8}  {line}", p.pid, format_size_short(p.rss));
     }
     text
 }
@@ -120,6 +137,14 @@ mod tests {
         assert!(given("").is_err() && given(" ").is_err(), "every command line contains it");
     }
 
+    /// The processes of others take root, so the whole command is there for the shell to
+    /// take as it is. Root has seen them all.
+    #[test]
+    fn without_a_match_the_command_as_root_is_named() {
+        assert!(nothing("show", "my server", 1000).ends_with(" run: sudo memlive show 'my server'"));
+        assert!(!nothing("show", "my server", 0).contains("sudo"));
+    }
+
     /// The list for somebody without a terminal has a line for each process, whatever is
     /// in its command line.
     #[test]
@@ -128,7 +153,7 @@ mod tests {
         let mut by = ByName::default();
         by.name = "sh".into();
         let found = [of(12, "sh -c echo\n\u{1b}[2J".into()), of(4194304, "y".repeat(5000))];
-        let text = choice(&by, &found);
+        let text = choice("attach", &by, &found);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
             lines[0],
@@ -139,12 +164,12 @@ mod tests {
         assert_eq!(lines[3], format!("  4194304     1.5M  {}…", "y".repeat(100)));
         assert_eq!(lines.len(), 4);
         by.has = Has::Part;
-        let text = choice(&by, &found[..1]);
+        let text = choice("show", &by, &found[..1]);
         assert_eq!(
             text.lines().next(),
             Some(
                 "no process has the name sh, but the command line of one contains it. If you mean this process, run: \
-                 memlive attach 12"
+                 memlive show 12"
             )
         );
         assert_eq!(text.lines().count(), 3);

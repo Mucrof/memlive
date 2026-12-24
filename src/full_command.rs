@@ -42,7 +42,7 @@ fn names_a_program(_: &OsStr) -> bool {
 }
 
 /// `word` as a shell takes it for one word.
-fn quoted(word: &OsStr) -> String {
+pub(super) fn quoted(word: &OsStr) -> String {
     let word = word.to_string_lossy();
     let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+,:@%=".contains(c);
     match !word.is_empty() && word.chars().all(plain) {

@@ -24,6 +24,7 @@ Examples:
   memlive demo                            learn memlive step by step, with example programs
   memlive run -- ./server --port 8080     start a program and watch it (no root needed)
   memlive top                             pick a running process from a list
+  memlive show 1234                       print the map of a running process once
   sudo memlive attach 1234                watch a running process and its allocations
   memlive run --record s.mlvr -- ./prog   watch a program and save the session
   memlive record -o s.mlvr -- ./prog      record a program without the interface
@@ -123,6 +124,36 @@ Examples:
         session: SessionArgs,
         #[command(flatten)]
         site_rule: SiteArgs,
+    },
+    #[cfg(feature = "collect")]
+    /// Print the map of a process once.
+    ///
+    /// Prints the map as `attach` first shows it, what its colors mean, and the
+    /// main figures. memlive only looks at the process: it doesn't stop it, and
+    /// loads nothing into it. You don't need root for your own processes.
+    #[command(after_help = "\
+Examples:
+  memlive show 1234                       print the map of process 1234
+  memlive show firefox                    print the map of the process with this name
+  memlive show firefox > map.txt          save it as plain text, with letters for colors
+  watch -c memlive show --color always firefox
+                                          print it again every two seconds")]
+    Show {
+        /// The process to show: its ID, or the name of its program.
+        ///
+        /// If no program has the name, memlive looks for it in the command lines,
+        /// for example for server.py. If several processes match, memlive lists
+        /// them with their IDs.
+        #[arg(value_name = "PID|NAME")]
+        process: Given,
+        /// Draw the map for a terminal with this many columns and rows (default:
+        /// the size of yours, or 80x24 in a pipe or a file).
+        #[arg(long, value_name = "COLSxROWS", value_parser = parse_terminal_size)]
+        size: Option<(u16, u16)>,
+        /// When to use color. Without color, the map has a letter for each kind of
+        /// memory.
+        #[arg(long, value_enum, value_name = "WHEN", default_value_t = InColor::Auto)]
+        color: InColor,
     },
     #[cfg(feature = "collect")]
     /// Start a program and watch it from the beginning.
@@ -495,6 +526,17 @@ Examples:
     /// names of recordings.
     #[command(after_help = completions::HOW)]
     Completions(completions::Asked),
+}
+
+/// When `show` prints in color, as with `ls` and `grep`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(super) enum InColor {
+    /// On a terminal, unless NO_COLOR is set.
+    Auto,
+    /// Also in a pipe or a file.
+    Always,
+    /// Letters in place of colors.
+    Never,
 }
 
 /// How changes to the address space and threads are followed.
@@ -956,6 +998,7 @@ impl Command {
             | Command::Repair { .. }
             | Command::Export { .. }
             | Command::Doctor { .. }
+            | Command::Show { .. }
             | Command::Demo { .. }
             | Command::Completions(_) => None,
         }
@@ -984,7 +1027,11 @@ impl Command {
             }
             Command::Repair { .. } | Command::Completions(_) => &[],
             #[cfg(feature = "collect")]
-            Command::Serve { .. } | Command::Doctor { .. } | Command::Core { .. } | Command::Demo { .. } => &[],
+            Command::Serve { .. }
+            | Command::Doctor { .. }
+            | Command::Core { .. }
+            | Command::Show { .. }
+            | Command::Demo { .. } => &[],
         }
     }
 }
