@@ -128,6 +128,12 @@ impl Model {
     /// large block that happen to start at such an address almost never end
     /// exactly at the end of the region.
     ///
+    /// An arena that uses all of a region has no inaccessible rest there. The
+    /// kernel then shows it as one mapping with the region after it, which is
+    /// often the next one of the same arena. So one mapping can cover many
+    /// regions, from the start of the first one. As other memory of a program
+    /// can look like that, a block of glibc's has to be in it.
+    ///
     /// Go's runtime reserves its heap in regions of the same size and
     /// alignment, but at an address that it chooses itself, no higher than the
     /// middle of the address space. glibc asks for no address, and the kernel
@@ -135,19 +141,24 @@ impl Model {
     /// older layout, which an unlimited stack (`ulimit -s`) brings, does it
     /// begin lower, so there a block of malloc's in the region decides.
     fn is_arena_region(&self, base: u64) -> bool {
-        if base >= KERNEL_HALF || !self.vma_at(base).is_some_and(|v| v.start == base && !v.perms.is_none()) {
-            return false;
-        }
-        let end = base + ARENA_SIZE;
-        let mut pos = base;
-        for v in self.overlapping(base, end) {
+        let Some(first) = self.vma_at(base).filter(|v| base < KERNEL_HALF && !v.perms.is_none()) else { return false };
+        let start = first.start;
+        // Where the last region begins that `first` reaches into, and where that ends.
+        let last = (first.end - 1) & !(ARENA_SIZE - 1);
+        let Some(end) = last.checked_add(ARENA_SIZE).filter(|_| start.is_multiple_of(ARENA_SIZE)) else { return false };
+        let mut pos = start;
+        for v in self.overlapping(start, end) {
             if v.start != pos || v.end > end || !plain_anonymous(v) {
                 return false;
             }
             pos = v.end;
         }
+        let has_blocks = || self.heap().overlapping(start, end).next().is_some();
+        if pos == end && last > start {
+            return has_blocks() && self.heap().in_glibc_chunks();
+        }
         let top = self.prev_vma(KERNEL_HALF).map_or(0, |v| v.end);
-        pos == end && (base >= top / 3 * 2 || self.heap().overlapping(base, end).next().is_some())
+        pos == end && (base >= top / 3 * 2 || has_blocks())
     }
 }
 
@@ -197,6 +208,42 @@ mod tests {
         let last = u64::MAX - ARENA_SIZE + 1;
         map(&mut m, last, last + 0x1000, "rw-p", None);
         assert_eq!(m.arena_of(m.vma_at(last).unwrap()), None);
+    }
+
+    /// An arena that has filled its region goes on in the next one, which the kernel
+    /// shows as one mapping with it. So does the region of another thread that lies
+    /// right after a full one.
+    #[test]
+    fn regions_in_full_use_belong_to_arenas_too() {
+        let base = 0x7f00_0000_0000u64;
+        let of = |parts: &[(u64, &str)], block: Option<u64>| {
+            let mut m = Model::default();
+            let mut start = base;
+            for &(end, perms) in parts {
+                map(&mut m, start, base + end, perms, None);
+                start = base + end;
+            }
+            m.apply(Event::new(1, Source::Agent, Body::HeapTraced { from_start: false }));
+            for addr in block.into_iter().flat_map(|at| [at, at + 0x20]) {
+                m.apply(Event::new(2, Source::Agent, Body::Alloc { addr: base + addr, size: 24, stack: 1 }));
+            }
+            m.vmas().map(|v| m.arena_of(v)).collect::<Vec<_>>()
+        };
+        let at = |region: u64| Some(ArenaId::At(base + region * ARENA_SIZE));
+        // One that is full, and two of which the second is.
+        assert_eq!(of(&[(ARENA_SIZE, "rw-p")], Some(0x8b0)), [at(0)]);
+        assert_eq!(of(&[(2 * ARENA_SIZE, "rw-p")], Some(0x8b0)), [at(0)]);
+        // Two full ones, and the beginning of a third.
+        let parts = [(2 * ARENA_SIZE + 0x21000, "rw-p"), (3 * ARENA_SIZE, "---p")];
+        for block in [0x8b0, ARENA_SIZE + 0x5010, 2 * ARENA_SIZE + 0x30] {
+            assert_eq!(of(&parts, Some(block)), [at(0), at(2)], "a block at {block:#x}");
+        }
+        // Without a block of malloc's, it can be any memory.
+        assert_eq!(of(&parts, None), [None, None]);
+        // Large blocks that lie side by side end anywhere, and so does what follows.
+        assert_eq!(of(&[(ARENA_SIZE + 0x21000, "rw-p")], Some(0x10)), [Some(ArenaId::OnTheirOwn)]);
+        let parts = [(ARENA_SIZE + 0x21000, "rw-p"), (2 * ARENA_SIZE + 0x1000, "---p")];
+        assert_eq!(of(&parts, Some(0x10)), [Some(ArenaId::OnTheirOwn), None]);
     }
 
     /// /proc shows an arena as anonymous memory and a reservation. Tracing

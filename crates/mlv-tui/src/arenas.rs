@@ -217,9 +217,9 @@ impl Arenas {
 /// The memory that the latest walk found to be of an arena, besides `[heap]`:
 /// `[start, end)` and whose it is, in address order.
 ///
-/// The model knows an arena by its shape, but some have another one: once an arena
-/// uses all of a region, the kernel shows it and the next region as one mapping.
-/// And where the main arena's heap cannot grow, malloc maps more memory for it.
+/// The model knows the regions of arenas by their shape, but not which of them are of
+/// the same arena. And where the main arena's heap cannot grow, malloc maps more
+/// memory for it, which looks like any other.
 #[derive(Default)]
 struct Walked(Vec<(u64, u64, ArenaId)>);
 
@@ -257,23 +257,35 @@ impl Walked {
     }
 
     /// Calls `count` for each part of `v` that is of an arena. By its shape, `v` is
-    /// memory of `id`.
-    fn cut(&self, v: &Vma, id: Option<ArenaId>, count: &mut impl FnMut(ArenaId, &Vma)) {
-        let mut part = |id: Option<ArenaId>, start: u64, end: u64| match id {
-            Some(id) if (start, end) == (v.start, v.end) => count(id, v),
-            Some(id) if start < end => count(id, &Vma { start, end, ..v.clone() }),
-            _ => {}
+    /// memory of `by_shape`.
+    fn cut(&self, v: &Vma, by_shape: Option<ArenaId>, count: &mut impl FnMut(ArenaId, &Vma)) {
+        let mut part = |id: ArenaId, start: u64, end: u64| match (start, end) == (v.start, v.end) {
+            true => count(id, v),
+            false if start < end => count(id, &Vma { start, end, ..v.clone() }),
+            false => {}
+        };
+        // What no walk has found. Regions in full use can be one mapping. Only a walk
+        // tells which of them are of the same arena, so each counts as one.
+        let unwalked = |part: &mut dyn FnMut(ArenaId, u64, u64), mut at: u64, end: u64| {
+            while let Some(id) = by_shape.filter(|_| at < end) {
+                let (id, next) = match id {
+                    ArenaId::At(_) => (ArenaId::At(region_of(at)), region_of(at).saturating_add(ARENA_SIZE).min(end)),
+                    id => (id, end),
+                };
+                part(id, at, next);
+                at = next;
+            }
         };
         let mut at = v.start;
         if anonymous(v) {
             let first = self.0.partition_point(|walked| walked.1 <= v.start);
             for &(start, end, whose) in self.0[first..].iter().take_while(|walked| walked.0 < v.end) {
-                part(id, at, start);
-                part(Some(whose), start.max(at), end.min(v.end));
+                unwalked(&mut part, at, start);
+                part(whose, start.max(at), end.min(v.end));
                 at = end.min(v.end);
             }
         }
-        part(id, at, v.end);
+        unwalked(&mut part, at, v.end);
     }
 }
 

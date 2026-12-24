@@ -153,9 +153,9 @@ fn a_walk_tells_the_parts_of_the_main_arena() {
 }
 
 /// An arena that uses all of a region lies in one mapping with the region after
-/// it, and neither has the shape of an arena then.
+/// it. Each region counts as an arena, until a walk says which are of the same one.
 #[test]
-fn a_walk_tells_arenas_apart_in_one_mapping() {
+fn regions_in_one_mapping_count_apart() {
     let mut m = Model::default();
     apply(&mut m, Source::Agent, 7, Body::HeapTraced { from_start: true });
     let next = ARENA + ARENA_SIZE;
@@ -163,7 +163,11 @@ fn a_walk_tells_arenas_apart_in_one_mapping() {
     map(&mut m, next + 20 * PAGE, ARENA_SIZE - 20 * PAGE, "---p", None);
     alloc(&mut m, 7, ARENA + 0x1000 + 0x10, 5000);
     alloc(&mut m, 7, next + 0x1000 + 0x10, 3000);
-    assert_eq!(ids(&Arenas::of(&m)), [ArenaId::OnTheirOwn], "nothing tells better");
+    let used = |arenas: &Arenas| -> Vec<_> {
+        arenas.rows.iter().map(|row| (row.id, row.figures.used.usable, row.figures.used.live)).collect()
+    };
+    let apart = [(ArenaId::At(ARENA), ARENA_SIZE, 5000), (ArenaId::At(next), 20 * PAGE, 3000)];
+    assert_eq!(used(&Arenas::of(&m)), apart);
     let of = |base: u64, len: u64| WalkedArena {
         heaps: vec![(base, base + len)],
         system_mem: len,
@@ -171,10 +175,10 @@ fn a_walk_tells_arenas_apart_in_one_mapping() {
         ..WalkedArena::new(base + 0x30, false)
     };
     walk(&mut m, vec![of(ARENA, ARENA_SIZE), of(next, 20 * PAGE)]);
-    let arenas = Arenas::of(&m);
-    assert_eq!(ids(&arenas), [ArenaId::At(ARENA), ArenaId::At(next)]);
-    let used: Vec<_> = arenas.rows.iter().map(|row| (row.figures.used.usable, row.figures.used.live)).collect();
-    assert_eq!(used, [(ARENA_SIZE, 5000), (20 * PAGE, 3000)]);
+    assert_eq!(used(&Arenas::of(&m)), apart);
+    let heaps = vec![(next, next + 20 * PAGE), (ARENA, ARENA + ARENA_SIZE)];
+    walk(&mut m, vec![WalkedArena { heaps, ..of(ARENA, ARENA_SIZE + 20 * PAGE) }]);
+    assert_eq!(used(&Arenas::of(&m)), [(ArenaId::At(ARENA), ARENA_SIZE + 20 * PAGE, 8000)]);
     // What came to be there since is not taken for an arena's.
     apply(&mut m, Source::ProcPoll, 0, Body::Unmap { start: next, len: ARENA_SIZE, stack: 0 });
     map(&mut m, next, 8 * PAGE, "rw-p", None);
