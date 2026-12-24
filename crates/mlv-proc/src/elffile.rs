@@ -7,6 +7,7 @@
 
 use std::io::{self, Read};
 
+use mlv_core::names::Load;
 use mlv_core::pages::PAGE_SIZE;
 
 use crate::corefile::elf::{build_id_in, program_headers, u16_at, u32_at, u64_at};
@@ -36,6 +37,11 @@ const PF_W: u32 = 2;
 const SHT_NOTE: u32 = 7;
 const SHT_NOBITS: u32 = 8;
 
+/// The flag of a section that is loaded into memory, and of one that each thread has
+/// for itself.
+const SHF_ALLOC: u64 = 2;
+const SHF_TLS: u64 = 0x400;
+
 /// The flag of a section whose contents are compressed.
 const SHF_COMPRESSED: u64 = 0x800;
 
@@ -51,19 +57,8 @@ pub struct Section {
     pub size: u64,
     /// Its contents are compressed, behind a header that says how.
     pub compressed: bool,
-}
-
-/// A part of the file that is loaded into memory.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Load {
-    offset: u64,
-    /// Its bytes in the file.
-    size: u64,
-    address: u64,
-    /// Its bytes in memory: those that the file does not have start as zeros.
-    memory: u64,
-    /// Whether the program can write to it.
-    write: bool,
+    /// Where it is loaded, `[start, end)` as the file counts addresses, if it is.
+    pub loaded: Option<(u64, u64)>,
 }
 
 /// Where a program has the data of a file that it has loaded.
@@ -139,6 +134,18 @@ impl ElfHeaders {
 
     pub fn sections(&self) -> &[Section] {
         &self.sections
+    }
+
+    /// The parts of the file that are loaded into memory.
+    pub fn loads(&self) -> &[Load] {
+        &self.loads
+    }
+
+    /// Whether one of the sections that are loaded has all of `[start, end)`. The
+    /// others count addresses from 0, as libc's warnings for the linker do, and
+    /// what is there in the program is something else.
+    pub fn is_loaded(&self, start: u64, end: u64) -> bool {
+        self.sections.iter().filter_map(|s| s.loaded).any(|(from, to)| from <= start && end <= to)
     }
 
     /// The section named `name`, if it has contents in the file.
@@ -232,9 +239,13 @@ fn sections(read: &dyn Fn(u64, &mut [u8]) -> bool, header: &[u8], len: u64) -> O
         String::from_utf8_lossy(&rest[..end]).into_owned()
     };
     let section = |h: &[u8; SECTION_HEADER]| {
+        let (kind, flags) = (u32_at(h, 4), u64_at(h, 8));
         let (offset, size) = extent(h);
-        let compressed = u64_at(h, 8) & SHF_COMPRESSED != 0;
-        Section { name: name(u32_at(h, 0) as usize), kind: u32_at(h, 4), offset, size, compressed }
+        // The zeros of the threads' own variables are at addresses of what follows.
+        let is_loaded = flags & SHF_ALLOC != 0 && !(flags & SHF_TLS != 0 && kind == SHT_NOBITS);
+        let loaded = u64_at(h, 16).checked_add(u64_at(h, 32)).filter(|_| is_loaded).map(|end| (u64_at(h, 16), end));
+        let compressed = flags & SHF_COMPRESSED != 0;
+        Section { name: name(u32_at(h, 0) as usize), kind, offset, size, compressed, loaded }
     };
     Some(headers.iter().map(section).collect())
 }
@@ -301,6 +312,12 @@ pub(crate) mod tests {
         let text = stripped.section(".text").unwrap().offset;
         assert!(stripped.address_of(text).is_some_and(|a| Some(a) == whole.address_of(text)));
         assert_eq!(stripped.address_of(u64::MAX), None);
+        // It has the code's addresses too. What says who compiled the code has none.
+        let code = whole.section(".text").unwrap().loaded.unwrap();
+        assert_eq!(debug.sections().iter().find(|s| s.name == ".text").unwrap().loaded, Some(code));
+        assert!([&whole, &stripped, &debug].iter().all(|h| h.is_loaded(code.0, code.1)));
+        assert!(!whole.is_loaded(code.0, code.1 + 1) && !whole.is_loaded(0, 16));
+        assert_eq!(whole.section(".comment").unwrap().loaded, None);
         assert!(headers_of(b"#!/bin/sh\nexit 0\n").is_none());
     }
 
