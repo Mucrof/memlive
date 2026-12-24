@@ -1,4 +1,5 @@
 /* A shop that loses a little memory with every visitor. */
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -10,10 +11,13 @@ enum { CATALOG = 9600 << 10, PAGE = 6000 };
  * lost 50 MiB. */
 enum { BETWEEN_VISITORS_MS = 50, MOST_VISITORS = 50 << 10 };
 
+/* It begins with a text, so that memlive shows whose session leaked. */
 struct session {
-    int visitor;
     char cart[1020];
+    int visitor;
 };
+
+static const char *const CARTS[] = {"2 lamps, 1 book", "1 chair", "2 cups, 1 plate", "3 candles"};
 
 static char *catalog;
 static struct session *latest;
@@ -32,6 +36,8 @@ static void start_session(int visitor) {
     struct session *session = malloc(sizeof *session);
     memset(session, 0, sizeof *session);
     session->visitor = visitor;
+    const char *cart = CARTS[visitor % (sizeof CARTS / sizeof *CARTS)];
+    snprintf(session->cart, sizeof session->cart, "visitor %d: %s", visitor, cart);
     latest = session;
 }
 
@@ -51,8 +57,8 @@ void shop(void) {
     load_catalog();
     MLV_MARK("the shop is ready");
     if (!next_act()) return;
-    serve_visitor(0);
+    serve_visitor(1);
     MLV_MARK("the first visitor");
-    for (int visitor = 1; asked_within(BETWEEN_VISITORS_MS) != THE_END;)
-        if (visitor < MOST_VISITORS) serve_visitor(visitor++);
+    for (int visitor = 2; asked_within(BETWEEN_VISITORS_MS) != THE_END;)
+        if (visitor <= MOST_VISITORS) serve_visitor(visitor++);
 }

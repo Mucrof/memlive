@@ -59,8 +59,8 @@ pub const SCENARIO: Scenario = Scenario {
             ends: Ends::Done(|app| shows(app, FindingsKind::Leaks)),
         },
         Step {
-            hint: "These sessions have leaked: nothing points to them any more. Press `q` to quit, and memlive will \
-                   show a summary of the leaks.",
+            hint: "These sessions have leaked. The text in quotes is what each visitor had in the cart. Press `q` \
+                   to quit, and memlive will show a summary of the leaks.",
             view: View::Tab(Tab::Events),
             ends: Ends::Done(|app| app.quit),
         },
