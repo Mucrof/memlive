@@ -145,9 +145,12 @@ root, how to start a program there, and how to use podman, docker and kubectl.
 | Allocations | only with `run` (0.2 to 0.3 µs per call) | also with `attach`: 0.2 to 0.3 µs per call with the agent, or about 6 µs with uprobes if the agent does not work |
 | Which pages are in RAM | yes | yes, and how many mappings share each page |
 | Hex view, search, heap walk, pointers | programs that memlive started¹ | any process |
-| Recent writes / recent accesses | yes / no | yes / yes |
+| Recent writes / recent accesses² | yes / no | yes / yes |
 
 ¹ Or any of your processes, if `kernel.yama.ptrace_scope` is 0.
+
+² arm64 kernels cannot tell recent writes, and the kernels of Debian, Alpine and WSL 2
+cannot tell recent accesses.
 
 So without root, use `memlive run` to see the allocations of a program. With
 `sudo memlive run`, only memlive runs as root, and the program runs as you. With

@@ -42,12 +42,13 @@ In a container, root also needs `CAP_SYS_PTRACE`. eBPF does not work if memlive
 itself runs in a container (or in LXC or WSL 2), because the kernel's process IDs are
 different there. memlive then reads `/proc`, and the agent still traces allocations.
 To use eBPF, run memlive outside of the container, or start the container with the
-process IDs of the machine (`--pid=host` in Docker and Podman).
+process IDs of the machine (`--pid=host` in Docker and Podman). In WSL 2, neither is
+possible.
 
 **Tracing with eBPF, as root.** This needs a memlive that was built with its eBPF
-programs. If kernel lockdown is on, it must not block tracing. The kernel also
-needs uprobes, which memlive uses to trace malloc where its agent doesn't work.
-memlive is tested on Linux 6.6, 6.12 and 7.0.
+programs. Kernel lockdown must not be at its highest level, `confidentiality`. The
+kernel also needs uprobes, which memlive uses to trace malloc where its agent doesn't
+work. memlive is tested on Linux 6.6, 6.12 and 7.0.
 
 Linux 6.11, 6.12 before 6.12.14 and 6.13 before 6.13.3 have an error: they end a
 program with a seccomp filter, as in a container, if memlive puts uprobes on it.
@@ -56,9 +57,10 @@ program.
 
 **Newer kernels can do more.** On Linux 6.7 and later, memlive finds out faster
 which pages are in RAM, and on 6.11 and later it looks up mappings faster. To
-show recent accesses, memlive needs root, and a kernel with idle page tracking. To
-show recent writes, the kernel needs soft-dirty bits, which arm64 kernels don't have
-so far. If memlive cannot show one of them, `c` passes it over.
+show recent accesses, memlive needs root, and a kernel with idle page tracking, which
+the kernels of Debian, Alpine and WSL 2 don't have. To show recent writes, the kernel
+needs soft-dirty bits, which arm64 kernels don't have so far. If memlive cannot show one
+of them, `c` passes it over.
 
 **The views of the allocator** (heap walk, arenas, free chunks) work with glibc
 2.30 to 2.44. Mappings, pages and threads work with any program. Of a 32-bit program,
@@ -923,7 +925,9 @@ are told apart:
 - *Shared by several programs* is memory that none of them has alone, above all
   the code of libraries.
 - *Programs, not known which yet* is memory that programs took since memlive last
-  looked at the memory of them all. That can be 10 to 20 seconds ago.
+  looked at the memory of them all. That can be 10 to 20 seconds ago. In a container and
+  in WSL 2, memlive only sees the programs there. The memory of all others is then called
+  *programs, not known which*.
 - The legend begins with the program that uses the most. The amounts are smaller
   than those of tools such as `top`, which count shared memory for every program
   that uses it.
@@ -1078,14 +1082,15 @@ About the leak scan:
 - **Child processes.** With `-f`, memlive also checks the child processes that it
   follows, up to 16 at once. They are delayed for a tenth of that time at most. Other
   child processes end without a check.
-- **What it can miss.** A number that looks like an address can hide a leak. The other
-  way round, memlive reports a block as leaked if the program only keeps its address
-  in a different form (for example as a distance, or with extra bits), or only in the
-  kernel (as with `epoll`). The same goes for an address that the program only keeps in a
-  packed structure, where it isn't aligned to 8 bytes, for one in memory that the program
-  protects from reading, and for one that points just past the end of the block. If the
-  program uses another allocator than glibc's, the records of that allocator can point to
-  blocks that leaked. jemalloc hides most small leaks this way.
+- **What it can miss.** A number that looks like an address can hide a leak. On arm64, the
+  old stack of a thread that has ended can do so too. The other way round, memlive
+  reports a block as leaked if the program only keeps its address in a different form (for
+  example as a distance, or with extra bits), or only in the kernel (as with `epoll`). The
+  same goes for an address that the program only keeps in a packed structure, where it
+  isn't aligned to 8 bytes, for one in memory that the program protects from reading, and
+  for one that points just past the end of the block. If the program uses another
+  allocator than glibc's, the records of that allocator can point to blocks that leaked.
+  jemalloc hides most small leaks this way.
 - **The recording contains the result.** `view` and `replay` print the same report
   when they end, and the Sites tab shows the leaked bytes of each site after the
   program has ended.
@@ -1286,7 +1291,7 @@ only sees its name, and says that the program has probably executed another one.
 | Which pages are in RAM, and copy-on-write | yes (pagemap) | yes, and how many mappings share each page |
 | Allocations | with `run`: the agent (0.2 to 0.3 µs per call, with the call stack) | also with `attach`: the agent, loaded into the program, or eBPF uprobes (about 6 µs per call) if the agent doesn't work |
 | Heap walk, pointer scans | programs that memlive started (all your processes if `ptrace_scope` is 0) | any process |
-| Recent writes / recent accesses | yes / no | yes / yes |
+| Recent writes / recent accesses (not on [every kernel](#requirements-in-detail)) | yes / no | yes / yes |
 
 Some words in this table:
 
@@ -1473,6 +1478,7 @@ depends on the allocator of the program:
 | jemalloc or mimalloc as a shared library | yes, with or without root | The agent records each call and passes it on to the library. |
 | tcmalloc or another malloc, linked into the executable | only as root | With uprobes on the functions in the executable. The program uses its own malloc instead of any library, also instead of the agent. Without root, memlive says that it is not traced. |
 | Statically linked programs | only as root | With uprobes, because a static program cannot load the agent. |
+| Programs that use musl, such as those of Alpine | only as root | With uprobes, because the agent only works with glibc. |
 | A stripped program with a Rust allocator crate | no | Without its symbol table, memlive cannot find the functions to trace. It only recognizes the allocator by its messages, and says that it is not traced. |
 | A Rust allocator that never calls malloc or other C functions (for example a bump allocator) | no | There is nothing that memlive can hook into. |
 | Python | large objects, or all with `--python-objects` | Python keeps objects of up to 512 bytes in memory that it manages itself, and asks malloc for larger ones. With `--python-objects`, it asks malloc for every object. memlive shows the names of the Python functions (see [Python programs](#python-programs)). |
@@ -2082,7 +2088,8 @@ Help tab (`?`, then Home) lists what was lost and why. Some common problems:
 - **The kernel skipped some of memlive's eBPF programs.** This happens if another eBPF program runs on
   the same processor at that moment, for example from another monitoring tool, or when `--alloc state`
   reads the live blocks. Changes to mappings and threads can then be missing until memlive compares its
-  map with `/proc` again. Allocations are not affected.
+  map with `/proc` again. Allocations are not affected. Most kernels before Linux 6.7 don't tell memlive
+  when they do this, and Help says so under *losses*.
 - **memlive stopped tracing allocations when a thread ended.** memlive normally puts its uprobes on all
   threads of a program through the kernel's tracefs. Without tracefs, it can only use one thread, and the
   kernel removes the uprobes when that thread ends. memlive tells you about it. To avoid this, mount
