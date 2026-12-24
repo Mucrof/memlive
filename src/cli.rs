@@ -14,6 +14,7 @@ use mlv_tui::share::cast::SIZES;
 
 #[cfg(feature = "collect")]
 use crate::attach::Given;
+use crate::completions;
 use crate::monotonic_ns;
 use crate::rewind::invoking_user;
 
@@ -43,6 +44,13 @@ fn demo_lessons() -> String {
     format!("Lessons:\n{}", lines.collect::<Vec<_>>().join("\n"))
 }
 
+/// The names of the lessons, each with what it is about.
+#[cfg(feature = "collect")]
+fn lesson_names() -> clap::builder::PossibleValuesParser {
+    let lesson = |s: &mlv_tui::tour::Scenario| clap::builder::PossibleValue::new(s.name).help(s.title);
+    mlv_demo::SCENARIOS.iter().map(lesson).collect::<Vec<_>>().into()
+}
+
 #[derive(Parser)]
 #[command(
     name = "memlive",
@@ -68,8 +76,7 @@ pub(super) enum Command {
     #[command(after_help = demo_lessons())]
     Demo {
         /// Start this lesson instead of showing the list.
-        #[arg(value_parser = clap::builder::PossibleValuesParser::new(mlv_demo::SCENARIOS.iter().map(|s| s.name)),
-              hide_possible_values = true, value_name = "LESSON")]
+        #[arg(value_parser = lesson_names(), hide_possible_values = true, value_name = "LESSON")]
         scenario: Option<String>,
     },
     #[cfg(feature = "collect")]
@@ -387,7 +394,7 @@ Examples:
     /// between them.
     Replay {
         /// The .mlvr files.
-        #[arg(required = true)]
+        #[arg(required = true, value_name = "RECORDING")]
         files: Vec<PathBuf>,
         #[command(flatten)]
         site_rule: SiteArgs,
@@ -407,6 +414,7 @@ Examples:
   memlive repair s.mlvr --in-place        replace s.mlvr (its damaged parts are then gone)")]
     Repair {
         /// The .mlvr file.
+        #[arg(value_name = "RECORDING")]
         file: PathBuf,
         /// The file to write, which memlive replaces if it exists already
         /// (default: a new file next to the recording, with `-repaired` added to
@@ -434,7 +442,9 @@ Examples:
                                                       home directories in s-redacted.mlvr")]
     Export {
         /// The .mlvr file.
+        #[arg(value_name = "RECORDING")]
         file: PathBuf,
+        /// What to create from the recording.
         #[arg(long, value_enum)]
         format: ExportFormat,
         /// Export the state at this time, in seconds from the start (default: the
@@ -478,6 +488,13 @@ Examples:
         /// Also check this process.
         pid: Option<u32>,
     },
+    /// Complete memlive's commands with the Tab key, in bash, zsh or fish.
+    ///
+    /// Prints a script for your shell. With it, the Tab key completes commands and
+    /// options, the names and IDs of the processes that you can watch, and the
+    /// names of recordings.
+    #[command(after_help = completions::HOW)]
+    Completions(completions::Asked),
 }
 
 /// How changes to the address space and threads are followed.
@@ -939,7 +956,8 @@ impl Command {
             | Command::Repair { .. }
             | Command::Export { .. }
             | Command::Doctor { .. }
-            | Command::Demo { .. } => None,
+            | Command::Demo { .. }
+            | Command::Completions(_) => None,
         }
     }
 
@@ -964,7 +982,7 @@ impl Command {
             Command::View { site_rule, .. } | Command::Replay { site_rule, .. } | Command::Export { site_rule, .. } => {
                 &site_rule.site_skip
             }
-            Command::Repair { .. } => &[],
+            Command::Repair { .. } | Command::Completions(_) => &[],
             #[cfg(feature = "collect")]
             Command::Serve { .. } | Command::Doctor { .. } | Command::Core { .. } | Command::Demo { .. } => &[],
         }

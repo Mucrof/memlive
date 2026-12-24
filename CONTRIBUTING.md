@@ -33,6 +33,8 @@ Some tests need more, and are skipped if it is missing:
   other allocators;
 - gdb, to write core files and compare them with running programs;
 - curl, which memlive uses to download debug files;
+- zsh, fish and the package `bash-completion`, to press the Tab key in real
+  shells;
 - the client and the server of OpenSSH (`sshd`), to watch a program over ssh. The
   tests start their own server with their own keys;
 - a network connection for the first build, to download the allocator crates for
@@ -80,7 +82,8 @@ and the reason. If a test only leaves out a part, for example one of three alloc
 `, in part` follows its name. The possible needs are `root`, `user` (a user other than
 root), `sudo`, `passwordless-sudo`, `gcc`, `g++`, `python3`, `static-libc`, `jemalloc`,
 `mimalloc`, `tcmalloc`, `rust-allocators`, `ebpf` and `agent` (a memlive that was built
-with them), `ptrace`, `gdb`, `ssh`, `kernel`, `pprof`, `curl`, `platform` and `system`.
+with them), `ptrace`, `gdb`, `ssh`, `kernel`, `pprof`, `curl`, `shells`, `platform` and
+`system`.
 
 You can change this with two variables. The scripts pass them through sudo:
 

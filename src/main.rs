@@ -45,6 +45,7 @@ mod attach;
 mod cli;
 #[cfg(feature = "collect")]
 mod collectors;
+mod completions;
 #[cfg(feature = "collect")]
 mod corefile;
 #[cfg(feature = "collect")]
@@ -145,7 +146,10 @@ fn fail_writes_past_the_file_size_limit() {
 fn run_command(cli: Cli) -> Result<Ending> {
     #[cfg(feature = "collect")]
     launch::raise_open_files_limit();
-    remove_stale_rewind_files();
+    // The shell runs `completions` each time that Tab is pressed, which must change nothing.
+    if !matches!(cli.command, Command::Completions(_)) {
+        remove_stale_rewind_files();
+    }
     // Every model this process makes or reads tells sites by this rule,
     // set before the first.
     let _ = mlv_core::site::SiteRule::set_for_process(mlv_core::site::SiteRule::skipping(cli.command.site_skip()));
@@ -319,6 +323,7 @@ fn run_command(cli: Cli) -> Result<Ending> {
             print!("{report}");
             Ok(())
         }
+        Command::Completions(asked) => completions::print(&asked),
     };
     done.map(|()| Ending::Done)
 }

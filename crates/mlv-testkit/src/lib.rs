@@ -132,6 +132,9 @@ pub enum Need {
     Pprof,
     /// curl, with which memlive fetches debug files.
     Curl,
+    /// bash with the package bash-completion, zsh and fish, where the Tab key completes
+    /// memlive's commands.
+    Shells,
     /// What the platform is: the processor's architecture and features, and
     /// how the system's libraries were built (Ubuntu's mimalloc is built as
     /// C, so its operator new aborts where C++'s throws; a C library may
@@ -143,7 +146,7 @@ pub enum Need {
 
 impl Need {
     /// Every need, in the order the scripts list them.
-    pub const ALL: [Need; 22] = [
+    pub const ALL: [Need; 23] = [
         Need::Root,
         Need::User,
         Need::Sudo,
@@ -164,6 +167,7 @@ impl Need {
         Need::Kernel,
         Need::Pprof,
         Need::Curl,
+        Need::Shells,
         Need::Platform,
         Need::System,
     ];
@@ -191,6 +195,7 @@ impl Need {
             Need::Kernel => "kernel",
             Need::Pprof => "pprof",
             Need::Curl => "curl",
+            Need::Shells => "shells",
             Need::Platform => "platform",
             Need::System => "system",
         }
