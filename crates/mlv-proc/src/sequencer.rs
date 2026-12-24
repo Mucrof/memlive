@@ -135,6 +135,9 @@ fn run(
         // stamped later, and follows them.
         maps.rescan(&reconciler.take_rescan());
         maps.set_uncompared(reconciler.uncompared());
+        if reconciler.take_look() {
+            maps.look_again();
+        }
     }
 }
 
@@ -216,6 +219,24 @@ mod tests {
         drop(tx);
         handle.join().unwrap();
         assert_eq!(maps.take_rescan().iter().collect::<Vec<_>>(), [(0x1000, 0x3000), (0x8000, 0x9000)]);
+    }
+
+    /// The poller sleeps for up to two seconds. A program that executes another ends that
+    /// sleep, so that the new program's mappings are read at once.
+    #[test]
+    fn the_poller_is_woken_when_the_program_executes_another() {
+        let (tx, rx) = mlv_core::pipeline();
+        let (out_tx, _out_rx) = std::sync::mpsc::sync_channel(16);
+        let (maps, pause) = (Arc::new(SharedMaps::default()), Arc::new(crate::pause::Pause::new()));
+        maps.polled_after(pause.clone());
+        let (handle, _) = spawn_from(rx, out_tx, 0, Reconciler::default(), maps);
+        let exec = Event::new(monotonic_ns(), Source::Ebpf, Body::Exec { name: "next".into() });
+        let slept = std::time::Instant::now();
+        tx.send(Message::Events(vec![exec])).unwrap();
+        pause.sleep(Duration::from_secs(20), None);
+        assert!(slept.elapsed() < Duration::from_secs(10), "nothing woke it");
+        drop(tx);
+        handle.join().unwrap();
     }
 
     /// An event alone leaves once its window is over, with nothing more

@@ -11,9 +11,10 @@ use std::sync::Arc;
 use std::collections::VecDeque;
 
 use crate::event::{Body, Event, PendingCall, PendingChange, Source, VmaSnapshot};
+use crate::heap::NO_STACK;
 use crate::model::Model;
 use crate::pages::RangeSet;
-use crate::vma::Vma;
+use crate::vma::{Perms, Vma};
 
 /// Diffs two snapshots of the mapping list, each sorted by start address.
 ///
@@ -444,14 +445,23 @@ pub fn reconcile(model: &Model, snapshot: &[Vma], skip: &[(u64, u64)], unknown: 
 /// than any snapshot takes to read.
 const RECENT_NS: u64 = 5_000_000_000;
 
+/// A change of the address space, at `ts_ns`.
+struct Changed {
+    ts_ns: u64,
+    start: u64,
+    end: u64,
+    /// If all it did was to give the memory these permissions.
+    perms: Option<Perms>,
+}
+
 /// Turns /proc snapshots into corrections, in the stream of ordered events
 /// (it runs after the sequencer). It keeps its own copy of the address
 /// space, updated with every event that passes, so that it compares each
 /// snapshot with the model exactly as it was when the snapshot was taken.
 pub struct Reconciler {
     shadow: Model,
-    /// Recent changes, the corrections among them: (time, start, end).
-    recent: VecDeque<(u64, u64, u64)>,
+    /// Recent changes, the corrections among them.
+    recent: VecDeque<Changed>,
     /// The last snapshot, if it was read while nothing changed and the
     /// shadow needed no correction, with the shadow's table as it was then
     /// (see [`Model::vmas_generation`]). A program at rest is snapshotted
@@ -475,6 +485,8 @@ pub struct Reconciler {
     /// The shadow's table as the last comparison left it, if that one left
     /// no range alone (see [`Reconciler::uncompared`]).
     compared: Option<u64>,
+    /// See [`Reconciler::take_look`].
+    look: bool,
 }
 
 impl Default for Reconciler {
@@ -486,6 +498,7 @@ impl Default for Reconciler {
             unknown: vec![(0, u64::MAX)],
             rescan: RangeSet::default(),
             compared: None,
+            look: false,
         }
     }
 }
@@ -503,6 +516,7 @@ impl Reconciler {
             unknown: Vec::new(),
             rescan: RangeSet::default(),
             compared: None,
+            look: false,
         }
     }
 
@@ -533,6 +547,13 @@ impl Reconciler {
         std::mem::take(&mut self.rescan)
     }
 
+    /// Whether /proc is to be read again at once, told once. The model lacks memory that a
+    /// snapshot would show: the program has executed another, whose mappings no event tells,
+    /// or a snapshot left alone what it has never known, because that was changing.
+    pub fn take_look(&mut self) -> bool {
+        std::mem::take(&mut self.look)
+    }
+
     pub fn pass(&mut self, event: Event, out: &mut Vec<Event>) {
         match event.body {
             Body::VmaSync(snapshot) => {
@@ -543,20 +564,38 @@ impl Reconciler {
                 let mut entered: Vec<u64> = calls.iter().map(|c| c.entry_ns).collect();
                 entered.sort_unstable();
                 let during = |t: u64| t >= started_ns || entered.binary_search(&t).is_ok();
-                let mut skip: Vec<(u64, u64)> =
-                    self.recent.iter().filter(|(t, _, _)| during(*t)).map(|&(_, s, e)| (s, e)).collect();
+                let (mut skip, mut protected) = (Vec::new(), Vec::new());
+                for c in self.recent.iter().filter(|c| during(c.ts_ns)) {
+                    let Some(perms) = c.perms else {
+                        skip.push((c.start, c.end));
+                        continue;
+                    };
+                    // The event tells the permissions, but not what is mapped there. Where the
+                    // model has never known that, the snapshot does, perhaps with the
+                    // permissions from before: the new ones are set once more after it.
+                    skip.extend(outside(&self.unknown, c.start, c.end));
+                    let protect = |(start, end)| Body::Protect { start, len: end - start, perms, stack: NO_STACK };
+                    protected.extend(common(&self.unknown, &[(c.start, c.end)]).into_iter().map(protect));
+                }
                 if !calls.is_empty() {
                     skip = pending_ranges(&self.shadow, &vmas, &calls, &skip, &self.unknown);
                 }
                 let at = |body| correction(body, started_ns, event.ts_ns);
                 let generation = self.shadow.vmas_generation();
-                let same = skip.is_empty() && self.clean.as_ref().is_some_and(|(v, g)| *g == generation && *v == vmas);
+                let quiet = skip.is_empty() && protected.is_empty();
+                let same = quiet && self.clean.as_ref().is_some_and(|(v, g)| *g == generation && *v == vmas);
                 let drift_bytes = if same {
                     0
                 } else {
                     let r = reconcile(&self.shadow, &vmas, &skip, &self.unknown);
-                    let clean = skip.is_empty() && r.bodies.is_empty();
-                    for body in r.bodies {
+                    let clean = quiet && r.bodies.is_empty();
+                    for body in r.bodies.into_iter().chain(protected) {
+                        if let Body::Protect { start, len, perms, .. } = body {
+                            let other = |v: &Vma| v.perms != Perms { shared: v.perms.shared, ..perms };
+                            if !self.shadow.overlapping(start, start + len).any(other) {
+                                continue;
+                            }
+                        }
                         // The model keeps the pages of memory it had, however
                         // the kernel merged, split or named it.
                         if let Body::Map { vma, .. } = &body {
@@ -577,11 +616,15 @@ impl Reconciler {
                     self.clean = clean.then(|| (vmas, self.shadow.vmas_generation()));
                     r.drift_bytes
                 };
-                self.compared = skip.is_empty().then(|| self.shadow.vmas_generation());
+                self.compared = quiet.then(|| self.shadow.vmas_generation());
                 // What this comparison left alone stays unknown: nothing,
                 // when the snapshot is like the last and nothing changed
                 // during its read.
-                self.unknown = common(&self.unknown, &joined(skip));
+                let unknown = common(&self.unknown, &joined(skip));
+                // The next snapshot is wanted at once then, unless this one left alone just
+                // what the last one did: a call that takes long is in progress there.
+                self.look = !unknown.is_empty() && (self.look || unknown != self.unknown);
+                self.unknown = unknown;
                 let done = at(Body::Synced { drift_bytes, started_ns });
                 self.shadow.apply(done.clone());
                 out.push(done);
@@ -637,6 +680,7 @@ impl Reconciler {
         let is_new = matches!(*body, Body::Unmap { start: 0, len: u64::MAX, .. });
         if is_new || self.shadow.execs().len() > programs {
             self.unknown = vec![(0, u64::MAX)];
+            self.look = true;
         } else if body.changes_vmas() && !self.unknown.is_empty() {
             self.learn(body);
         }
@@ -645,9 +689,10 @@ impl Reconciler {
     /// Keeps where `body` changed the address space at `ts_ns`, for the
     /// snapshots whose reading began before.
     fn remember(&mut self, ts_ns: u64, body: &Body) {
-        self.recent.extend(body.ranges().into_iter().map(|(s, e)| (ts_ns, s, e)));
+        let perms = if let Body::Protect { perms, .. } = body { Some(*perms) } else { None };
+        self.recent.extend(body.ranges().into_iter().map(|(start, end)| Changed { ts_ns, start, end, perms }));
         let horizon = ts_ns.saturating_sub(RECENT_NS);
-        while self.recent.front().is_some_and(|(t, _, _)| *t < horizon) {
+        while self.recent.front().is_some_and(|c| c.ts_ns < horizon) {
             self.recent.pop_front();
         }
     }
@@ -787,6 +832,59 @@ mod reconcile_tests {
             );
             assert_eq!(pass(sync(40, 39, program)), (all, 0));
         }
+    }
+
+    /// The loader protects part of a new program just as the first snapshot is read, which
+    /// can show that memory with its old permissions or the new ones.
+    #[test]
+    fn memory_protected_during_the_first_look_is_shown_with_its_new_permissions() {
+        let perms = |p| Perms::parse(p).unwrap();
+        let protect = |p| Body::Protect { start: 0x9000, len: 0x1000, perms: perms(p), stack: NO_STACK };
+        let program = |p| vec![anon(0x5000, 0x8000, "r-xp"), anon(0x9000, 0xa000, p), anon(0xa000, 0xb000, "rw-p")];
+        for (calls, seen, set_again) in [
+            (vec!["r--p"], "rw-p", 1),
+            (vec!["r--p"], "r--p", 0),
+            (vec!["---p", "r--p"], "rw-p", 2),
+            (vec!["---p", "r--p"], "---p", 1),
+        ] {
+            let (mut rec, mut model) = (Reconciler::default(), Model::default());
+            let mut pass = |event: Event| {
+                let mut out = Vec::new();
+                rec.pass(event, &mut out);
+                let set = out.iter().filter(|e| e.src == Source::Reconcile && matches!(e.body, Body::Protect { .. }));
+                let set = set.count();
+                out.into_iter().for_each(|e| model.apply(e));
+                (ranges(&model), model.drift_bytes(), set, rec.uncompared())
+            };
+            pass(traced(20, Body::unmap(0, u64::MAX)));
+            calls.iter().zip(26..).for_each(|(p, at)| drop(pass(traced(at, protect(p)))));
+            let all: Vec<_> = program("r--p").iter().map(|v| (v.start, v.end, v.perms.to_string())).collect();
+            assert_eq!(pass(sync(30, 25, program(seen))), (all.clone(), 0, set_again, true), "{calls:?}, {seen}");
+            assert_eq!(pass(sync(40, 39, program("r--p"))), (all, 0, 0, false));
+        }
+    }
+
+    /// While the model lacks memory that a snapshot would show, one is asked for: after an
+    /// exec, and where a snapshot left never-known memory alone. A call that stays in progress
+    /// asks for no more than one.
+    #[test]
+    fn a_snapshot_is_asked_for_where_the_model_lacks_memory() {
+        let mut rec = Reconciler::default();
+        let mut look = |event: Event| {
+            rec.pass(event, &mut Vec::new());
+            (rec.take_look(), rec.take_look())
+        };
+        let program = || vec![anon(0x5000, 0x8000, "r-xp"), anon(0x9000, 0xa000, "rw-p")];
+        let unmaps = [PendingChange::Within(0x9000, 0xa000)];
+        assert_eq!(look(sync_with(10, 9, program(), 8, &unmaps)), (true, false), "left alone at the first");
+        assert_eq!(look(sync_with(20, 19, program(), 8, &unmaps)), (false, false), "still in progress");
+        assert_eq!(look(sync(30, 29, program())), (false, false), "all of it known");
+        assert_eq!(look(sync_with(40, 39, program(), 38, &unmaps)), (false, false), "known, whatever changes it");
+        assert_eq!(look(traced(50, Body::Exec { name: "next".into() })), (true, false));
+        // As the poller tells an exec that nothing traces, with the snapshot that shows it.
+        rec.pass(Event::new(60, Source::ProcPoll, Body::Exec { name: "last".into() }), &mut Vec::new());
+        rec.pass(sync(60, 59, program()), &mut Vec::new());
+        assert!(!rec.take_look(), "the snapshot has come already");
     }
 
     /// Where eBPF failed, or tells nothing of a program, the poller finds each change.
@@ -1268,15 +1366,17 @@ mod reconcile_tests {
         let mut rec = Reconciler::default();
         let mut out = Vec::new();
         rec.pass(traced(12, Body::map(anon(0x20000, 0x21000, "r--p"))), &mut out);
-        // Re-protected while the first snapshot was read: left alone.
+        // A call protects it as the first snapshot is read: left alone.
+        let read = vec![anon(0x1000, 0x3000, "rw-p"), anon(0x20000, 0x21000, "r--p")];
+        rec.pass(sync_with(25, 15, read, 20, &[PendingChange::Within(0x1000, 0x3000)]), &mut out);
+        assert_eq!(rec.unknown(), [(0x1000, 0x3000)]);
         rec.pass(
             traced(
-                20,
+                27,
                 Body::Protect { start: 0x1000, len: 0x2000, perms: Perms::parse("r--p").unwrap(), stack: NO_STACK },
             ),
             &mut out,
         );
-        rec.pass(sync(25, 15, vec![anon(0x1000, 0x3000, "rw-p"), anon(0x20000, 0x21000, "r--p")]), &mut out);
         // Then moved, and once more, before the next comparison.
         rec.pass(moved(30, 0x1000, 0x8000, 0x2000), &mut out);
         rec.pass(moved(32, 0x8000, 0xc000, 0x2000), &mut out);

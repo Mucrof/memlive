@@ -192,6 +192,9 @@ impl Poller {
             cfg.pin = Pin::new(pid).ok().map(Arc::new);
         }
         let stop = Arc::new(Pause::new());
+        if let Some(maps) = &cfg.publish_maps {
+            maps.polled_after(stop.clone());
+        }
         let stop_flag = stop.clone();
         let thread = thread::Builder::new()
             .name("mlv-poller".into())
@@ -704,7 +707,7 @@ fn poll(
         }
         // The tick after the program's end tells it. Should it not, the
         // pauses after leave out the pidfd, readable for good.
-        if sleep_unless_stopped(pause, stop, end) {
+        if sleep_between_ticks(least_pause(busy), pause, stop, end) {
             end = None;
         }
     }
@@ -714,8 +717,25 @@ fn poll(
 /// longer than the configured interval would ask for.
 fn next_pause(interval: Duration, busy: Duration) -> (Duration, bool) {
     let wanted = interval.saturating_sub(busy);
-    let minimum = busy.mul_f64(1.0 / MAX_DUTY_CYCLE - 1.0);
+    let minimum = least_pause(busy);
     if minimum > wanted { (minimum, true) } else { (wanted, false) }
+}
+
+/// The shortest pause after a tick that took `busy`: it keeps the poller to its share
+/// of a core.
+fn least_pause(busy: Duration) -> Duration {
+    busy.mul_f64(1.0 / MAX_DUTY_CYCLE - 1.0)
+}
+
+/// As [`sleep_unless_stopped`]. The sequencer can end the pause too (see
+/// [`SharedMaps::look_again`]), but not before `least` is over.
+fn sleep_between_ticks(least: Duration, total: Duration, stop: &Pause, end: Option<&Pin>) -> bool {
+    let began = Instant::now();
+    let mut ended = sleep_unless_stopped(total, stop, end);
+    while !ended && !stop.stopped() && began.elapsed() < least {
+        ended = sleep_unless_stopped(least.saturating_sub(began.elapsed()), stop, end);
+    }
+    ended
 }
 
 /// Sleeps `total`, or until stopped, or until the program ends, which
@@ -1050,6 +1070,23 @@ mod tests {
         let (pause, throttled) = next_pause(Duration::from_millis(100), Duration::from_millis(2));
         assert_eq!(pause, Duration::from_millis(98));
         assert!(!throttled);
+    }
+
+    /// Woken to look again, the poller goes on at once after a cheap tick. After one that
+    /// took long, it waits as long as its share of a core asks for.
+    #[test]
+    fn a_woken_poller_keeps_to_its_share_of_a_core() {
+        let pause = Pause::new();
+        for least in [Duration::ZERO, Duration::from_millis(200)] {
+            pause.wake();
+            let slept = Instant::now();
+            assert!(!sleep_between_ticks(least, Duration::from_secs(20), &pause, None));
+            assert!(slept.elapsed() >= least && slept.elapsed() < Duration::from_secs(10), "{:?}", slept.elapsed());
+        }
+        pause.stop();
+        let slept = Instant::now();
+        sleep_between_ticks(Duration::from_secs(20), Duration::from_secs(20), &pause, None);
+        assert!(slept.elapsed() < Duration::from_secs(10), "stopped, it sleeps no longer");
     }
 
     /// Why the agent is not in a program is told by its C library, also once an

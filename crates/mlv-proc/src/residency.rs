@@ -23,7 +23,7 @@ use std::hash::{Hash, Hasher};
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -40,13 +40,16 @@ use crate::target::Pin;
 
 /// What the collectors that read the program's memory tell one another: the
 /// scannable mappings, published by the poller after each snapshot, and from
-/// the sequencer, where it saw the model lose the pages scanned, and whether
-/// events changed the mappings since a snapshot was compared with them.
+/// the sequencer, where it saw the model lose the pages scanned, whether
+/// events changed the mappings since a snapshot was compared with them, and
+/// when the model waits for the next snapshot.
 #[derive(Debug, Default)]
 pub struct SharedMaps {
     published: Mutex<Published>,
     rescan: Mutex<Rescan>,
     uncompared: AtomicBool,
+    /// What the poller sleeps on between two rounds.
+    poller: OnceLock<Arc<Pause>>,
 }
 
 /// See [`SharedMaps::rescan`].
@@ -155,6 +158,19 @@ impl SharedMaps {
 
     pub(crate) fn set_uncompared(&self, uncompared: bool) {
         self.uncompared.store(uncompared, Ordering::Relaxed);
+    }
+
+    /// Lets [`SharedMaps::look_again`] end `pause`, the poller's between two rounds.
+    pub(crate) fn polled_after(&self, pause: Arc<Pause>) {
+        let _ = self.poller.set(pause);
+    }
+
+    /// Has the poller read the program's mappings now, and not at its next round, which
+    /// can be two seconds away (see `Reconciler::take_look`).
+    pub(crate) fn look_again(&self) {
+        if let Some(pause) = self.poller.get() {
+            pause.wake();
+        }
     }
 
     pub(crate) fn snapshot(&self) -> Arc<Vec<(u64, u64)>> {

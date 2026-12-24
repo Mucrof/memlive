@@ -286,6 +286,26 @@ fn the_processes_that_a_program_starts_are_said_to_be_left_out() {
     assert!(!said.contains("not counted") && !said.contains("only records one process"), "{said}");
 }
 
+/// The kernel maps a program that another one executes, and no system call tells of it.
+/// As root, the mappings are read every two seconds: here only after the recording's end,
+/// were they not read as the program executes.
+#[test]
+fn a_program_that_a_shell_executes_is_recorded_with_its_mappings() {
+    let dir = Dir::new("executes");
+    let (output, program, pipe) = (dir.0.join("executes.mlvr"), dir.victim(), dir.0.join("pipe"));
+    let (program, pipe) = (program.to_str().unwrap(), pipe.to_str().unwrap());
+    // It waits for a line that never comes, without a process of its own.
+    let script = r#"mkfifo "$1"; sleep 0.2; exec "$0" -c 'read -r _ <>"$0"' "$1""#;
+    let (done, said) = ended(record(&["--duration", "1"], &output, &["sh", "-c", script, program, pipe]));
+    assert!(done, "{said}");
+    let mut player = Player::new(Reader::open(&output).unwrap());
+    player.seek_index(player.total_events()).unwrap();
+    let model = player.model();
+    let names: Vec<_> = model.vmas().filter_map(|v| v.name.as_deref()).collect();
+    assert!(names.contains(&program), "after {:?}: {names:#?}", model.execs());
+    assert_eq!(model.drift_bytes(), 0, "nothing was missed");
+}
+
 /// A filtered recording leaves blocks out. The report names them beside those that it
 /// counts.
 #[test]
