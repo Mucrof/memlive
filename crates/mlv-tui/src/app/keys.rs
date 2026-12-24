@@ -103,7 +103,7 @@ impl App {
             }
             KeyCode::Char('t') => {
                 self.time_view = Some(TimeView::default());
-                self.set_status("full-screen timeline (h l: move, + -: zoom, Enter: go to that moment, t: close)");
+                self.say_keys("full-screen timeline (h l: move, + -: zoom, Enter: go to that moment, t: close)");
             }
             KeyCode::Char('r') => self.open_ram_view(),
             KeyCode::Char('w') => self.toggle_watch(),
@@ -389,7 +389,7 @@ impl App {
                         self.sites.open = Some(row.name.clone());
                         // The site opened before closes: stay on this one.
                         self.select_site(&row.name);
-                        self.set_status(format!(
+                        self.say_keys(format!(
                             "call paths of {}, innermost function first (h: close)",
                             heapview::short_name(&row.name)
                         ));

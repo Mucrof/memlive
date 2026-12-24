@@ -655,7 +655,7 @@ impl App {
                 self.set_status("you are already looking at this moment. Move the cursor with h l, then press Enter")
             }
             KeyCode::Enter => self.go_to_time(cursor),
-            _ => self.set_status("timeline (h l: move, + -: zoom, Enter: go to the cursor's moment, t or Esc: close)"),
+            _ => self.say_keys("timeline (h l: move, + -: zoom, Enter: go to the cursor's moment, t or Esc: close)"),
         }
         true
     }

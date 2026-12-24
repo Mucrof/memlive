@@ -150,7 +150,7 @@ impl App {
             _ => match view.handle_key(&key, |view| landing(view, &board)) {
                 Taken::Yes => {}
                 Taken::Saying(what) => self.set_status(what),
-                Taken::No => self.set_status(
+                Taken::No => self.say_keys(
                     "the RAM of the computer (hjkl: move, + -: zoom, 0: all of the RAM, Enter: zoom in, and at last \
                      show the page on the map, r or Esc: close)",
                 ),

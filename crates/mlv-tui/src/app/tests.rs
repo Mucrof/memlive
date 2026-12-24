@@ -1239,6 +1239,29 @@ fn enter_on_a_site_goes_to_its_largest_block() {
     assert_eq!(goes_to("3ljj\n"), (0x440000, "solo: make, at its largest block of 500 B".to_string()));
 }
 
+/// A message that tells the keys of a view goes as soon as that view is closed or out of
+/// sight. It would tell the user to press a key that does something else there.
+#[test]
+fn a_message_about_the_keys_of_a_view_goes_with_it() {
+    let mut app = app_with(&[(0x400000, 0x480000, "[heap]")]);
+    fixed_grid(&mut app);
+    let agent = |body| Event::new(1, Source::Agent, body);
+    app.apply_live(agent(Body::HeapTraced { from_start: true }));
+    app.apply_live(agent(Body::StackNames { id: 1, names: vec!["make()".into(), "main".into()] }));
+    app.apply_live(agent(Body::Alloc { addr: 0x410010, size: 64, stack: 1 }));
+    let mut said_after = |keys: &str| {
+        keys.chars().for_each(|c| app.handle_key(key(KeyCode::Char(c))));
+        app.status().map(str::to_string)
+    };
+    let paths = Some("call paths of make, innermost function first (h: close)".to_string());
+    assert_eq!(said_after("3l"), paths);
+    assert_eq!(said_after("5"), None, "on another tab");
+    assert_eq!(said_after("3"), paths, "back, with the call paths still open");
+    assert_eq!(said_after("h"), None, "closed");
+    assert!(said_after("t").is_some_and(|said| said.starts_with("full-screen timeline (")));
+    assert_eq!(said_after("2"), None, "a key that closes the timeline and shows a tab");
+}
+
 #[test]
 fn focus_follows_the_visible_rows() {
     let mut app = app_with(&[(0x10000, 0x30000, "")]);

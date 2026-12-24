@@ -100,6 +100,10 @@ pub use tabs::{EventsTab, HeapTab, InspectorView, MappingsTab, SitesTab, SortKey
 pub(crate) use tabs::{Order, SitesThing};
 pub(crate) use trail::{EscDoes, Trail};
 
+/// What a message can tell the keys of: the tab, whether the full-screen timeline or the
+/// view of the RAM is over it, and the site whose call paths are listed.
+type Opened = (Tab, [bool; 2], Option<String>);
+
 /// How long a message stays on the status line: 4 seconds, and one more for every 15
 /// letters beyond 40. So there is time to read it, and to copy a command that it names.
 fn time_to_read(message: &str) -> Duration {
@@ -472,6 +476,9 @@ pub struct App {
     /// What `y` copied, until the loop hands it to the terminal.
     copied: Option<String>,
     status: Option<(String, Instant)>,
+    /// What was open when the message on the status line told the keys for it (see
+    /// [`App::say_keys`]).
+    told_of: Option<Opened>,
     /// Messages stay on the status line until the next key at least, rather
     /// than for a few seconds: a tour's hint may speak of one, however long it
     /// is read.
@@ -667,6 +674,7 @@ impl App {
             prompt: None,
             copied: None,
             status: None,
+            told_of: None,
             hold_messages: false,
             held: false,
             error_announced_ns: 0,
@@ -1167,15 +1175,28 @@ impl App {
 
     pub fn set_status(&mut self, text: impl Into<String>) {
         self.status = Some((text.into(), Instant::now()));
+        self.told_of = None;
         self.held = self.hold_messages;
         self.changes += 1;
+    }
+
+    /// Tells the keys of the view that is open. The message goes with that view, since the
+    /// same keys do something else then, or nothing.
+    pub(crate) fn say_keys(&mut self, text: impl Into<String>) {
+        self.set_status(text);
+        self.told_of = Some(self.opened());
+    }
+
+    fn opened(&self) -> Opened {
+        (self.tab, [self.time_view.is_some(), self.ram_view.is_some()], self.sites.open.clone())
     }
 
     /// The message on the status line, until it expires; then how far a search
     /// for contents is, while one is under way. Asked while drawing, it has the
     /// next frame drawn when the message expires.
     pub fn status(&self) -> Option<&str> {
-        let stays = |(text, at): &&(String, Instant)| self.held || at.elapsed() < time_to_read(text);
+        let is_open = self.told_of.as_ref().is_none_or(|told_of| *told_of == self.opened());
+        let stays = |(text, at): &&(String, Instant)| is_open && (self.held || at.elapsed() < time_to_read(text));
         let Some((text, at)) = self.status.as_ref().filter(stays) else {
             return self.search_progress();
         };
