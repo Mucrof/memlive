@@ -415,9 +415,10 @@ fn a_heap_too_large_to_copy_is_given_up() {
     has_state(&small);
     let whole = small.copy.expect("a small heap fits").image.len();
     assert!(whole >= 1 << 12, "{whole}");
-    // Stopping the threads is in the budget: none is left for the copy.
+    // Letting the threads go again is in the budget, and is counted to take this long:
+    // no time is left to stop them.
     let t = Instant::now();
-    let why = read(Duration::from_micros(5200), &|| true).copy.expect_err("there is no time for a copy");
+    let why = read(Duration::from_millis(5), &|| true).copy.expect_err("there is no time for a copy");
     assert!(why.contains("ms"), "{why}");
     assert!(t.elapsed() < budget, "{:?}", t.elapsed());
     // Its threads stand still in time, but then the time is over.
