@@ -495,7 +495,7 @@ and the cells larger together with Ctrl and `+`.
 | `+` or Enter, `-` | zoom in or out ×4 at the cursor. Both stop at 2 MiB per cell (a huge page), 4 KiB (a page) and 16 B (malloc places blocks at multiples of 16 bytes). `+` does not go below 16 B |
 | Backspace | go back to the previous zoom level |
 | `z` | choose where the cursor goes when you zoom in: to the first data in the cell (a live block in the heap, a block of the site in solo mode, a lit block after `O`, mapped memory elsewhere), to the first mapped byte, or nowhere. The header shows the last two. After you go to an address with `g`, zooming in always goes to that address |
-| `0`, `Z` | show the whole address space (with at least 4 KiB per cell), or fit the mapping under the cursor |
+| `0`, `Z` | show the whole address space (with at least 4 KiB per cell), or fit the mapping under the cursor. If the program maps more memory later, the size of a cell follows after a second, and after ten seconds if it needs less. Memory that is mapped only for a moment changes nothing |
 | `=` | set the size of a cell: a power of two from 1 byte to 64G |
 | `*` `_` | make the cells larger or smaller on the screen, without changing how much memory each stands for: for eyes that need it (see [Larger cells](#larger-cells)) |
 | `[` `]` | go to the previous or next mapping |

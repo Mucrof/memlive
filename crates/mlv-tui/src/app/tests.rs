@@ -726,6 +726,8 @@ fn the_kept_layout_follows_each_change_it_depends_on() {
     }
     let mut app = app_with(&[(0x10000, 0x30000, ""), (0x7f00_0000_0000, 0x7f00_0003_0000, "")]);
     let check = |app: &mut App, columns: u64, rows: u64, what: &str| {
+        // No size is held for what might be there for a moment only.
+        app.fit_anew();
         let layout = app.prepare_grid(columns, rows);
         assert_eq!((app.grid.bytes_per_cell, layout.total_lines()), fresh(app, columns, rows), "after {what}");
     };
@@ -756,6 +758,78 @@ fn the_kept_layout_follows_each_change_it_depends_on() {
     app.grid.true_scale = true;
     check(&mut app, 64, 3, "true scale");
     assert!(!Rc::ptr_eq(&kept, &app.layout()), "the first layout outlived the changes");
+}
+
+/// The overview of a program that maps more memory at times: of more mappings than
+/// there are rows, far apart.
+struct Moments {
+    app: App,
+    now: Rc<std::cell::Cell<u64>>,
+}
+
+impl Moments {
+    fn new() -> Moments {
+        let now = Rc::new(std::cell::Cell::new(0));
+        let clock = now.clone();
+        Moments { app: app_with(&[(0x10000, 0x30000, "")]).with_clock(move || clock.get()), now }
+    }
+
+    /// The size of a cell at this many tenths of a second, once the program maps more or
+    /// unmaps it, if it does.
+    fn size_at(&mut self, tenths: u64, mapped: Option<bool>) -> u64 {
+        let at = tenths * 100_000_000;
+        self.now.set(at);
+        let event = |(start, end)| {
+            let perms = Perms::parse("rw-p").unwrap();
+            let kind = classify(perms, 0, None);
+            let vma = Vma { start, end, perms, offset: 0, dev: (0, 0), inode: 0, kind, name: None };
+            let body = if mapped == Some(true) { Body::map(vma) } else { Body::unmap(start, end - start) };
+            Event::new(at, Source::ProcPoll, body)
+        };
+        let extra = (1..=12).map(|i: u64| (i << 32, (i << 32) + 0x10000));
+        self.app.ingest(Message::Events(extra.filter(|_| mapped.is_some()).map(event).collect()));
+        self.app.prepare_grid(16, 10);
+        self.app.grid.bytes_per_cell
+    }
+}
+
+/// The overview keeps its size of cell while the program maps memory for a moment,
+/// again and again. The cells get larger once such memory was there for a second, and
+/// smaller ten seconds after it is gone.
+#[test]
+fn memory_mapped_for_a_moment_leaves_the_fitted_size() {
+    let mut program = Moments::new();
+    let mut size_at = |tenths, mapped| program.size_at(tenths, mapped);
+    assert_eq!([size_at(0, Some(false)), size_at(20, None)], [4096; 2]);
+    for second in 3..9 {
+        assert_eq!(size_at(10 * second, Some(true)), 4096, "mapped at {second} s");
+        assert_eq!(size_at(10 * second + 5, Some(false)), 4096, "unmapped half a second later");
+    }
+    assert_eq!([size_at(100, Some(true)), size_at(109, None)], [4096; 2]);
+    let larger = size_at(110, None);
+    assert!(larger > 4096, "it stays, and everything is on the screen");
+    assert_eq!([size_at(120, Some(false)), size_at(219, None)], [larger; 2]);
+    assert_eq!(size_at(220, None), 4096);
+}
+
+/// The same from the program's beginning on: everything is on the screen in its first
+/// second, and soon after that the size is the one for what stays. A program that this
+/// one executes begins in the same way.
+#[test]
+fn an_overview_settles_though_a_program_begins_with_moments() {
+    let mut program = Moments::new();
+    for start in [0, 300] {
+        if start > 0 {
+            program.now.set(start * 100_000_000);
+            let exec = Event::new(start * 100_000_000, Source::Ebpf, Body::Exec { name: "next".into() });
+            program.app.ingest(Message::Events(vec![exec]));
+        }
+        let steps = (0..200).map(|i| (start + i, [Some(false), None, None, Some(true), None][i as usize % 5]));
+        let sizes: Vec<u64> = steps.map(|(tenths, mapped)| program.size_at(tenths, mapped)).collect();
+        assert_eq!(sizes[..3], [4096; 3], "from {start} on");
+        assert!(sizes[3..10].iter().all(|&size| size > 4096), "from {start} on: {sizes:?}");
+        assert_eq!(sizes[25..], [4096; 175], "from {start} on");
+    }
 }
 
 /// The samples collectors send every second or two whatever happens (what

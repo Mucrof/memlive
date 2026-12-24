@@ -1329,6 +1329,8 @@ impl App {
             (g.hilbert, g.borders, g.shading, g.bars);
         self.grid.true_scale = g.true_scale;
         self.adopt_size(g);
+        // It was not drawn for a while.
+        self.fit_anew();
         self.minimap = other.minimap;
         self.inspector.open = other.inspector.open;
         // The processes share one clock: the full-screen timeline stays open on

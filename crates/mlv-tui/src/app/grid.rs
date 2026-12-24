@@ -14,8 +14,10 @@ use mlv_core::vma::file_path;
 
 use crate::app::{App, Query, Search, Tab};
 use crate::heapview::{self, Baseline, CellBlock, CountBy, Holder, Holders, Solo};
+use crate::history::Mode;
 use crate::palette::ColorMode;
 use crate::squares::SquareSize;
+use crate::steady::{SMALLER_NS, Steady};
 
 /// Zoom steps multiply or divide the granularity by this factor.
 pub const ZOOM_FACTOR: u64 = 4;
@@ -158,6 +160,8 @@ pub(super) struct LayoutMemo {
     spans: Vec<Span>,
     /// The overview's granularity, with the space and arrangement it fits.
     fit: Option<(FitKey, u64)>,
+    /// The one drawn, which does not follow what is mapped for a moment only.
+    drawn: Steady<FitKey>,
     /// The layout last built, with its geometry and whether it folds.
     layout: Option<(Geometry, bool, Rc<Layout>)>,
 }
@@ -170,6 +174,16 @@ pub(super) struct FitKey {
     term_rows: u64,
     size: SquareSize,
     fold: bool,
+}
+
+/// The moment that a frame showed.
+#[derive(Clone, Copy, Debug)]
+struct Shown {
+    at: u64,
+    /// Whether time passed without a key.
+    passes: bool,
+    /// When the program that ran then was executed.
+    executed: Option<u64>,
 }
 
 impl LayoutMemo {
@@ -247,6 +261,8 @@ pub struct GridState {
     pub top_addr: Option<u64>,
     /// Granularities to return to with Backspace.
     pub history: Vec<u64>,
+    /// The moment that the last frame showed.
+    last_shown: Option<Shown>,
     /// Where zooming in puts the cursor inside its cell (`z`).
     pub landing: Landing,
     /// Cells per screen line, set by the renderer from the space available.
@@ -299,6 +315,7 @@ impl Default for GridState {
             top_line: 0,
             top_addr: None,
             history: Vec::new(),
+            last_shown: None,
             landing: Landing::Data,
             columns: 64,
             term_rows: 20,
@@ -585,27 +602,67 @@ impl App {
         layout
     }
 
-    /// The overview's granularity: the finest from [`FIT_MIN_BYTES_PER_CELL`]
-    /// at which every mapping fits on screen, found again only when the
-    /// mappings, the space or the arrangement changed.
-    fn overview_granularity(&self) -> u64 {
+    /// What the granularity of an overview depends on besides the program's memory.
+    fn fit_key(&self) -> FitKey {
         let size = self.grid.fit_for;
-        let key = FitKey {
+        FitKey {
             template: self.geometry_with(size).with_bytes_per_cell(FIT_MIN_BYTES_PER_CELL),
             term_rows: self.grid.term_rows,
             size,
             fold: !self.grid.true_scale,
-        };
+        }
+    }
+
+    /// The overview's granularity: the finest from [`FIT_MIN_BYTES_PER_CELL`]
+    /// at which every mapping fits on screen, found again only when the
+    /// mappings, the space or the arrangement changed. It holds still while the
+    /// program maps memory for a moment (see [`Steady`]).
+    fn overview_granularity(&self) -> u64 {
+        let key = self.fit_key();
         let mut memo = self.layouts.borrow_mut();
         memo.sync(self.view());
-        if let Some((k, bytes)) = memo.fit
-            && k == key
-        {
-            return bytes;
+        let wanted = match memo.fit {
+            Some((k, bytes)) if k == key => bytes,
+            _ => self.fit_granularity(&memo.spans, FIT_MIN_BYTES_PER_CELL, key.size),
+        };
+        memo.fit = Some((key, wanted));
+        self.held_size(&mut memo.drawn, key, wanted)
+    }
+
+    /// The size that `steady` gives when `wanted` is the right one now. The map is
+    /// drawn again when that changes with time alone.
+    fn held_size(&self, steady: &mut Steady<FitKey>, key: FitKey, wanted: u64) -> u64 {
+        let (size, due) = steady.follow(key, wanted, self.playhead(), self.time_passes());
+        if let Some(due) = due {
+            self.redraw_by_ns(due);
         }
-        let bytes = self.fit_granularity(&memo.spans, FIT_MIN_BYTES_PER_CELL, size);
-        memo.fit = Some((key, bytes));
-        bytes
+        size
+    }
+
+    /// Has the overview fitted anew: what it shows is not what was there a moment ago.
+    pub(super) fn fit_anew(&mut self) {
+        self.layouts.get_mut().drawn.forget();
+    }
+
+    /// Whether the moment shown moves on without a key.
+    fn time_passes(&self) -> bool {
+        match self.mode {
+            Mode::Live => self.time_moves(),
+            Mode::Frozen(_) => false,
+            Mode::History { playing, .. } => playing,
+        }
+    }
+
+    /// Has the overview fitted anew, as for a program that begins, if another program was
+    /// executed since the last frame or the user went far through time.
+    fn notice_jump(&mut self) {
+        let executed = self.view().execs().last().map(|&(at, _)| at);
+        let now = Shown { at: self.playhead(), passes: self.time_passes(), executed };
+        let Some(before) = self.grid.last_shown.replace(now) else { return };
+        let far = !(before.passes && now.passes) && before.at.abs_diff(now.at) > SMALLER_NS;
+        if far || before.executed != now.executed {
+            self.layouts.get_mut().drawn = Steady::default();
+        }
     }
 
     /// Finest granularity from `min` at which all of `spans` fits on screen, in
@@ -631,6 +688,7 @@ impl App {
     pub fn prepare_grid(&mut self, columns: u64, term_rows: u64) -> Rc<Layout> {
         self.grid.columns = columns.max(1);
         self.grid.term_rows = term_rows.max(1);
+        self.notice_jump();
         if self.grid.fit {
             self.grid.bytes_per_cell = self.overview_granularity();
         }
@@ -985,6 +1043,7 @@ impl App {
         let size = self.grid.squares();
         (self.grid.fit, self.grid.fit_for) = (true, size.min(SquareSize::Normal));
         self.grid.history.clear();
+        self.fit_anew();
         self.set_status(match size.is_large() {
             false => "the whole address space now fits on the screen",
             true => "with cells of the normal size (_), the whole address space now fits on the screen",

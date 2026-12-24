@@ -60,6 +60,7 @@ pub mod sessions;
 pub mod share;
 pub(crate) mod spots;
 pub mod squares;
+mod steady;
 mod terminal;
 pub mod timeview;
 mod tmux;
