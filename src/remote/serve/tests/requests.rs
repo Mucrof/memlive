@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use mlv_core::contents::CaptureRequest;
 use mlv_core::focus::Focus;
+use mlv_core::ripples::Ripples;
 use mlv_core::search::Pattern;
 use mlv_core::{Body, Message, Model};
 use mlv_format::wire::{self, Reply, Request, ToServer, ToViewer};
@@ -16,7 +17,7 @@ use mlv_proc::{ProcessMemory, target};
 
 use super::*;
 use crate::monotonic_ns;
-use crate::remote::serve::process::{Asking, ENDED, Handles, MARK_LABEL_MAX};
+use crate::remote::serve::process::{Asking, ENDED, Handles, MARK_LABEL_MAX, Stream};
 use crate::remote::serve::viewer::SCANS_WAITING;
 
 /// `serve` against a child of the test (which may read its memory
@@ -401,6 +402,66 @@ fn a_viewer_searches_memory_in_steps() {
     let _ = std::fs::remove_dir_all(socket.parent().unwrap());
 }
 
+/// A viewer asks what a block leads to, and serve goes by the blocks that its
+/// own model has. Here they are parts of the program's stack: one with the
+/// pointers to its arguments, which the kernel put there, and one with these.
+#[test]
+fn a_viewer_follows_pointers_from_a_block() {
+    let program = Program::sleep();
+    let pid = program.pid();
+    let arguments = |_| {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let (_, stat) = stat.rsplit_once(") ").unwrap();
+        // The 48th and the 49th field; the third comes first here.
+        let mut fields = stat.split(' ').skip(45).map(|n| n.parse::<u64>().unwrap());
+        (fields.next().unwrap(), fields.next().unwrap())
+    };
+    // The kernel puts them there after it closed the files of the program before,
+    // which is what the start of a child waits for. Their end comes last.
+    let arguments = (0..100_000).map(arguments).find(|(start, end)| start < end).expect("the program has arguments");
+    let pointers = (arguments.0 - (16 << 10), arguments.0);
+    let mut model = Model::default();
+    let at = |ts, body| mlv_core::Event::new(ts, mlv_core::Source::Agent, body);
+    model.apply(at(4, Body::HeapTraced { from_start: true }));
+    for (ts, (start, end)) in [(5, pointers), (6, arguments)] {
+        model.apply(at(ts, Body::Alloc { addr: start, size: end - start, stack: 0 }));
+    }
+    let (marks, _stream) = mpsc::sync_channel(16);
+    let p = Arc::new(Process {
+        pid,
+        pin: Arc::new(target::Pin::new(pid).unwrap()),
+        target: crate::collectors::summary(&target::inspect(pid).unwrap(), false),
+        from_fork: false,
+        can: (false, false, false),
+        memory: ProcessMemory::new(pid),
+        handles: Mutex::new(Some(Handles {
+            focus: Arc::new(Focus::default()),
+            marks,
+            walker: None,
+            capturer: None,
+            pointers: None,
+        })),
+        stream: Mutex::new(Stream { model, ..Stream::default() }),
+        collectors: Mutex::new(None),
+        ended: AtomicBool::new(false),
+        exited: AtomicBool::new(false),
+        foreign: AtomicBool::new(false),
+        asked: Mutex::new(Vec::new()),
+        forwarder: Mutex::new(None),
+    });
+    let (viewer, mut theirs) = viewer_pair();
+    p.handle(&viewer, Request::Ripples { id: 1, start: pointers.0, end: pointers.1 });
+    let ToViewer::Reply { id: 1, reply: Reply::Ripples(Ok(found)) } = frame(&mut theirs) else { panic!("no reply") };
+    let steps: Vec<_> = found.blocks.iter().map(|b| (b.start, b.end, b.step)).collect();
+    assert_eq!(steps, [(pointers.0, pointers.1, 0), (arguments.0, arguments.1, 1)]);
+    assert_eq!((found.at_ns, found.more), (6, false));
+    // Nothing is mapped there that serve knows of: it does not go through the rest
+    // of the address space.
+    p.handle(&viewer, Request::Ripples { id: 2, start: arguments.1, end: u64::MAX });
+    let nothing = Ripples { at_ns: 6, ..Ripples::default() };
+    assert_eq!(frame(&mut theirs), ToViewer::Reply { id: 2, reply: Reply::Ripples(Ok(nothing)) });
+}
+
 /// Every request a viewer makes is answered: scans that wait when the
 /// program ends get an answer each, and so do requests made once it has
 /// ended, or about a process serve does not serve. Serve reaps the program
@@ -454,12 +515,13 @@ fn requests_are_answered_when_the_program_ends() {
     // Serve reaped the program it started, and says how it ended.
     assert_eq!(exit.unwrap().signal, Some(libc::SIGKILL), "{exit:?}");
     assert!(!Path::new(&format!("/proc/{pid}")).exists(), "the program was reaped");
-    // Requests once it has ended: a scan, a read, a search, a mark and a
+    // Requests once it has ended: scans, a read, a search, a mark and a
     // copy, all answered that the program has ended, whatever process has its
     // pid by now; and requests about a process serve does not serve.
     assert!(ask(pid, reach(100)));
     assert!(ask(pid, Request::Read { id: 101, addr: 0x1000, len: 16 }));
     assert!(ask(pid, Request::Search { id: 103, what: Pattern::Bytes(vec![1]), from: 0, limit: 1 }));
+    assert!(ask(pid, Request::Ripples { id: 104, start: 0x1000, end: 0x2000 }));
     let mark = |label: &str| {
         Request::Mark(mlv_core::Event::new(0, mlv_core::Source::Agent, Body::Mark { label: label.into() }))
     };
@@ -469,7 +531,7 @@ fn requests_are_answered_when_the_program_ends() {
     assert!(ask(u32::MAX, mark("m")));
     let mut replies = std::collections::BTreeMap::new();
     let (mut refused, mut ended) = (None, Vec::new());
-    while replies.len() < 4 || refused.is_none() || ended.len() < 2 {
+    while replies.len() < 5 || refused.is_none() || ended.len() < 2 {
         match frame(&mut reader) {
             ToViewer::Reply { id, reply } => {
                 replies.insert(id, reply);
@@ -490,6 +552,7 @@ fn requests_are_answered_when_the_program_ends() {
     assert_eq!(replies[&100], Reply::Reach(Err(ENDED.into())));
     assert_eq!(replies[&101], Reply::Memory(Err(ENDED.into())));
     assert_eq!(replies[&103], Reply::Found(Err(ENDED.into())));
+    assert_eq!(replies[&104], Reply::Ripples(Err(ENDED.into())));
     assert_eq!(
         ended,
         [format!("{}: {ENDED}", mlv_core::MARK_NOT_SET), format!("{} at after: {ENDED}", mlv_core::contents::NOT_KEPT)]

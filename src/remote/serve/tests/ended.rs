@@ -64,8 +64,9 @@ fn nothing_is_read_once_the_pid_names_another_process() {
     p.handle(&viewer, Request::Read { id: 1, addr: stack, len: 16 });
     p.handle(&viewer, Request::Reach { id: 2 });
     p.handle(&viewer, Request::Search { id: 3, what: Pattern::Bytes(b"sleep".to_vec()), from: 0, limit: 1 });
+    p.handle(&viewer, Request::Ripples { id: 4, start: stack, end: stack + 16 });
     let mut replies = std::collections::BTreeMap::new();
-    while replies.len() < 3 {
+    while replies.len() < 4 {
         if let ToViewer::Reply { id, reply } = frame(&mut theirs) {
             replies.insert(id, reply);
         }
@@ -73,6 +74,7 @@ fn nothing_is_read_once_the_pid_names_another_process() {
     assert_eq!(replies[&1], Reply::Memory(Err(ENDED.into())));
     assert_eq!(replies[&2], Reply::Reach(Err(ENDED.into())));
     assert_eq!(replies[&3], Reply::Found(Err(ENDED.into())));
+    assert_eq!(replies[&4], Reply::Ripples(Err(ENDED.into())));
     // A copy, with its mark, and a walk, made by the pid; a mark of the
     // user's and an allocation stay.
     let at = |ts, body| mlv_core::Event::new(ts, mlv_core::Source::Launcher, body);

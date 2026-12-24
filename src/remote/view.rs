@@ -15,6 +15,7 @@ use mlv_core::focus::Focus;
 use mlv_core::leaks::KnownHeap;
 use mlv_core::leaks::moment::HeapAsker;
 use mlv_core::pointers::{PointerScanner, Pointers, Reachability};
+use mlv_core::ripples::{LiveBlocks, Progress, RippleReader, Ripples};
 use mlv_core::search::{ContentSearcher, Pattern, Step};
 use mlv_core::{Message, Model};
 use mlv_format::Recorder;
@@ -134,7 +135,7 @@ impl PointerScanner for RemotePointers {
     }
 }
 
-/// Contents looked for by the collector.
+/// Contents looked for by the collector, and pointers followed there.
 struct RemoteContents(Arc<Client>, u32);
 
 impl ContentSearcher for RemoteContents {
@@ -142,6 +143,21 @@ impl ContentSearcher for RemoteContents {
         let (what, limit) = (what.clone(), limit as u32);
         match self.0.call(self.1, |id| Request::Search { id, what, from, limit }, SCAN_TIMEOUT)? {
             Reply::Found(r) => r,
+            _ => Err("memlive serve sent an unexpected answer".into()),
+        }
+    }
+}
+
+impl RippleReader for RemoteContents {
+    /// Among the blocks that serve's model has. How far it has come is not known
+    /// here, and it goes on to its end if it is given up.
+    fn ripples(&self, _: &LiveBlocks, start: u64, end: u64, _: &Progress) -> Result<Ripples, String> {
+        match self.0.call(self.1, |id| Request::Ripples { id, start, end }, SCAN_TIMEOUT)? {
+            Reply::Ripples(Ok(found)) => match found.check() {
+                Ok(()) => Ok(found),
+                Err(why) => Err(format!("memlive serve sent {why}")),
+            },
+            Reply::Ripples(refused) => refused,
             _ => Err("memlive serve sent an unexpected answer".into()),
         }
     }
@@ -752,6 +768,32 @@ pub(super) mod tests {
         assert_eq!(collector.join().unwrap(), [(7, what.clone(), 0, 100), (7, what.clone(), 0x7f00_0010_0000, 99)]);
         reader.join().unwrap();
         assert_eq!(searcher.look(&what, 0, 1), Err("memlive serve has ended".into()));
+    }
+
+    /// Pointers are followed by the collector. What it sends is looked at before
+    /// it is drawn.
+    #[test]
+    fn pointers_are_followed_by_the_collector() {
+        let (client, reader, mut theirs) = connected();
+        let reached = |start, step| mlv_core::ripples::Reached { start, end: start + 32, step };
+        let of = |blocks: &[_]| Ripples { at_ns: 5, blocks: blocks.to_vec(), ..Ripples::default() };
+        let found = of(&[reached(0x1000, 1), reached(0x2000, 0)]);
+        let nonsense = of(&[reached(0x1000, 1000), reached(0x2000, 0)]);
+        let answers = [Ok(found.clone()), Ok(nonsense), Err("the program has ended".to_string())];
+        let collector = std::thread::spawn(move || {
+            for answer in answers {
+                let ToServer::For { pid: 7, request } = wire::read_request(&mut theirs).unwrap() else { panic!() };
+                let Request::Ripples { id, start: 0x2000, end: 0x2020 } = request else { panic!("{request:?}") };
+                wire::write_frame(&mut theirs, &ToViewer::Reply { id, reply: Reply::Ripples(answer) }).unwrap();
+            }
+        });
+        let remote = RemoteContents(client, 7);
+        let ask = || remote.ripples(&LiveBlocks::default(), 0x2000, 0x2020, &Progress::default());
+        assert_eq!(ask(), Ok(found));
+        assert_eq!(ask(), Err("memlive serve sent blocks that make no sense".into()));
+        assert_eq!(ask(), Err("the program has ended".into()));
+        collector.join().unwrap();
+        reader.join().unwrap();
     }
 
     /// A child whose stream has not arrived when the viewer ends has no recording, and

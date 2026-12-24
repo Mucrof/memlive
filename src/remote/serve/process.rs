@@ -13,6 +13,7 @@ use mlv_core::leaks::moment::{HeapAsker, HeapAsks};
 use mlv_core::leaks::{Judge, KnownHeap};
 use mlv_core::memory::MemoryReader;
 use mlv_core::pointers::PointerScanner;
+use mlv_core::ripples::{LiveBlocks, Progress, RippleReader};
 use mlv_core::search::ContentSearcher;
 use mlv_core::{Body, Message, Model};
 use mlv_format::wire::{self, Reply, Request, ToViewer};
@@ -376,6 +377,26 @@ impl Process {
                     not_made: Box::new(move |why| ToViewer::Reply { id, reply: Reply::Found(Err(why.into())) }),
                 });
             }
+            Request::Ripples { id, start, end } => {
+                let process = self.clone();
+                viewer.scan(Scan {
+                    make: Box::new(move || {
+                        let found = scanned(&process.pin, || {
+                            let (blocks, mapped) = {
+                                let s = lock(&process.stream);
+                                let mapped = s.model.vma_at(start).map_or(start, |v| v.end);
+                                (LiveBlocks::of(s.model.heap(), s.model.last_ts_ns()), mapped)
+                            };
+                            // Where there is no block, all of the range is read: no
+                            // more than is mapped, whatever the viewer asks for.
+                            let end = if blocks.any_in(start, end) { end } else { end.min(mapped) };
+                            ProcessContents::new(process.pid).ripples(&blocks, start, end, &Progress::default())
+                        });
+                        ToViewer::Reply { id, reply: Reply::Ripples(found) }
+                    }),
+                    not_made: Box::new(move |why| ToViewer::Reply { id, reply: Reply::Ripples(Err(why.into())) }),
+                });
+            }
         }
     }
 
@@ -667,6 +688,7 @@ pub(super) fn refuse(viewer: &Viewer, pid: u32, request: Request, why: &str) {
         Request::WhoPoints { id, .. } => ToViewer::Reply { id, reply: Reply::Pointers(Err(why.into())) },
         Request::Reach { id, .. } => ToViewer::Reply { id, reply: Reply::Reach(Err(why.into())) },
         Request::Search { id, .. } => ToViewer::Reply { id, reply: Reply::Found(Err(why.into())) },
+        Request::Ripples { id, .. } => ToViewer::Reply { id, reply: Reply::Ripples(Err(why.into())) },
         Request::Mark(_) => ToViewer::Warning { pid, text: format!("{}: {why}", mlv_core::MARK_NOT_SET) },
         // As the walker says when a walk fails.
         Request::Walk => ToViewer::Warning { pid, text: format!("memlive could not walk the heap: {why}") },
