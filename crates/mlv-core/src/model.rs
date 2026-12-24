@@ -217,6 +217,10 @@ pub struct Model {
     /// Whether any event came from eBPF, which makes the address space
     /// event-driven rather than polled.
     traced: bool,
+    /// Whether the poller took over from eBPF: it alone finds out what changes.
+    /// Not stored: only the reconciler reads it, live.
+    #[serde(skip)]
+    polled_alone: bool,
     /// Whether the preload agent reported the program's own calls that
     /// change the address space: the C library's internal ones are still only
     /// seen in /proc, so this is not `traced`.
@@ -306,6 +310,7 @@ impl Model {
             stacks: self.stacks.clone(),
             longest_stack: self.longest_stack,
             traced: self.traced,
+            polled_alone: self.polled_alone,
             calls_traced: self.calls_traced,
             syncs: self.syncs,
             mapped_bytes: self.mapped_bytes,
@@ -579,6 +584,7 @@ impl Model {
             }
             Body::Collection { method } => {
                 self.ledger.collection(ts, method.clone());
+                self.polled_alone = event.src == Source::ProcPoll;
                 true
             }
             Body::VmaSync(snapshot) => {
@@ -1404,6 +1410,11 @@ impl Model {
     /// Whether the address space is followed through eBPF events.
     pub fn is_traced(&self) -> bool {
         self.traced
+    }
+
+    /// Whether a comparison with /proc that finds a change says that eBPF missed it.
+    pub fn can_drift(&self) -> bool {
+        self.traced && !self.polled_alone && self.syncs > 0
     }
 
     /// Whether the program's own calls that change the address space are

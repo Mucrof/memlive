@@ -263,8 +263,7 @@ pub(super) enum AttachPath {
     Uprobes { why: String, started: bool },
     /// Nothing, for the reason given.
     Untraced(String),
-    /// Nothing, however memlive watches the program: it calls no function that
-    /// memlive could trace, for the reason given.
+    /// Nothing, however memlive watches the program, for the reason given.
     Nothing(&'static str),
 }
 
@@ -457,6 +456,8 @@ pub(super) struct Launch {
     allocator_objects: Vec<String>,
     /// For uprobes: the program's file, for the allocators linked into it.
     program: Option<String>,
+    /// Whether it is a 32-bit program, which nothing traces.
+    of_32_bits: bool,
     /// Things the user should know about how the program is traced.
     pub(super) notes: Vec<String>,
     /// Python programs ask malloc for every object (see [`python`]).
@@ -562,7 +563,9 @@ pub(super) fn prepare_launch(
     // A dynamic loader other than glibc's (musl's, say) takes no agent,
     // built for glibc: preloaded, it would keep the program from starting. So would
     // glibc's, if the program brings one that is too old for the agent.
+    let of_32_bits = file.as_ref().is_some_and(|f| f.of_32_bits);
     let loader_blocker: Option<String> = match &file {
+        _ if of_32_bits => None,
         _ if lacks.is_some() => lacks.map(|lacks| format!("the agent needs {lacks}")),
         Some(f) if f.dynamic && !f.privileged && !f.glibc_loader() => Some(match (&f.loader, f.script) {
             (Some(loader), _) => {
@@ -581,6 +584,7 @@ pub(super) fn prepare_launch(
     let mut notes = Vec::new();
     // Why the agent cannot work for this program, if it cannot.
     let agent_blocker: Option<String> = match &file {
+        _ if of_32_bits => Some(mlv_trace::OF_32_BITS.into()),
         _ if !mlv_trace::agent::built_in() => Some("this memlive was built without the agent".into()),
         None => None,
         Some(f) if !f.dynamic => Some("the program is statically linked, so it cannot load the agent".into()),
@@ -609,10 +613,10 @@ pub(super) fn prepare_launch(
     // uprobes trace the program instead, and without root memlive says what is
     // not traced. A script's are its interpreter's.
     let linked = match &file {
-        Some(f) if !f.privileged && !f.script => mlv_trace::linked_allocators(&path.to_string_lossy()),
+        Some(f) if !f.privileged && !f.script && !of_32_bits => mlv_trace::linked_allocators(&path.to_string_lossy()),
         _ => mlv_trace::Linked::default(),
     };
-    let uprobes = uprobes_work(poll);
+    let uprobes = uprobes_work(poll) && !of_32_bits;
     let use_agent = poll.alloc != Alloc::Off
         && match poll.alloc_via {
             AllocVia::Agent => match agent_blocker {
@@ -625,7 +629,11 @@ pub(super) fn prepare_launch(
                 agent_blocker.is_none() && !(uprobes && (poll.alloc == Alloc::State || !linked.probed.is_empty()))
             }
         };
-    if use_agent {
+    if of_32_bits {
+        if poll.alloc != Alloc::Off {
+            notes.push(format!("{UNTRACED}: {}", mlv_trace::OF_32_BITS));
+        }
+    } else if use_agent {
         if !linked.probed.is_empty() {
             notes.push(linked_untraced(&linked.probed));
         }
@@ -658,6 +666,7 @@ pub(super) fn prepare_launch(
     // Why eBPF does not trace them either is said once collection starts.
     if root
         && !uprobes
+        && !of_32_bits
         && poll.alloc != Alloc::Off
         && let Some(why) = &agent_blocker
     {
@@ -748,7 +757,18 @@ pub(super) fn prepare_launch(
         a.set_target(held.pid());
     }
     let program = program_file;
-    Ok(Launch { held, agent, allocator_objects, program, notes, python_objects, person, lent, before_it_runs: None })
+    Ok(Launch {
+        held,
+        agent,
+        allocator_objects,
+        program,
+        of_32_bits,
+        notes,
+        python_objects,
+        person,
+        lent,
+        before_it_runs: None,
+    })
 }
 
 /// Ends the program `launch` holds without letting it run, a signal having
@@ -908,8 +928,16 @@ impl Collectors {
         // been reaped, and loading the agent changes the process it reaches (it
         // stops it with ptrace and maps a library into it), where tracing and
         // polling only read.
+        //
+        // Nothing is loaded into a 32-bit program, and nothing traces or stops it:
+        // its registers, its stacks and its heap are not as memlive reads them.
+        let of_32_bits = launch.as_ref().map_or_else(|| mlv_proc::mapped::runs_32_bits(pid), |l| l.of_32_bits);
+        if of_32_bits && launch.is_none() && fed.is_none() && poll.alloc != Alloc::Off {
+            let text = format!("{UNTRACED}: {}", mlv_trace::OF_32_BITS);
+            send_unblocked(&tx, Message::warning(monotonic_ns(), mlv_core::Collector::Setup, text));
+        }
         let (injected, told) = match (&launch, fed, target.parent) {
-            (None, None, None) => inject_agent(pid, poll, &tx),
+            (None, None, None) if !of_32_bits => inject_agent(pid, poll, &tx),
             _ => (None, false),
         };
         let agent_injected = injected.is_some();
@@ -928,6 +956,7 @@ impl Collectors {
         }
         let (tracer, why_not) = match fed {
             Some(_) => (None, String::new()),
+            None if of_32_bits => (None, "32-bit program".into()),
             None => start_tracer(pid, poll, launch.as_ref(), agent_injected, told, &tx, family, &exit, pin.as_ref())?,
         };
         if let (Some(f), Some(t)) = (family, &tracer)
@@ -1012,7 +1041,7 @@ impl Collectors {
             sources.push(format!("{by} from the fork{objects}"));
         }
         // A child that the agent of its parent is not in.
-        let alone = fed.is_none() && target.parent.is_some() && family.is_some_and(|f| f.streaming());
+        let alone = fed.is_none() && target.parent.is_some() && family.is_some_and(|f| f.streaming()) && !of_32_bits;
         if alone && tracer.is_none() && poll.alloc != Alloc::Off {
             let there =
                 matches!(target::read_maps(pid), Ok(target::MapsRead::Live(v)) if v.iter().any(Vma::is_the_agents));
@@ -1058,6 +1087,8 @@ impl Collectors {
                 failed,
                 interval: polling,
                 method: format!("{agent}/proc, read {often} (the eBPF reader failed)"),
+                of_32_bits: format!("/proc, read {often} (32-bit program)"),
+                beside: String::new(),
             }
         });
         target.events = match (&tracer, why_not.is_empty()) {
@@ -1071,6 +1102,9 @@ impl Collectors {
                 sources.iter().map(|s| format!("{s} + ")).collect::<String>()
             ),
         };
+        if let Some(fallback) = &mut cfg.fallback {
+            fallback.beside.clone_from(&target.events);
+        }
         // How changes are collected, from the start: the ledger keeps it,
         // and a change later. Where eBPF traces the address space, the event is
         // eBPF's: what a comparison with /proc corrects counts as drift from
@@ -1128,7 +1162,7 @@ impl Collectors {
         // the walker walks once right away, so that the blocks from before
         // tracing are known: what fits in 100 ms. SAFETY: geteuid has no
         // preconditions.
-        let can_stop = unsafe { libc::geteuid() } == 0 || child.0.is_some() || descendant;
+        let can_stop = (unsafe { libc::geteuid() } == 0 || child.0.is_some() || descendant) && !of_32_bits;
         let walker = can_stop.then(|| {
             let traced =
                 (agent_injected || tracer.as_ref().is_some_and(|t| t.allocator.is_ok())) && poll.alloc != Alloc::Off;
@@ -1382,9 +1416,12 @@ pub(super) fn watch_with(
         app = app.with_log(log.clone());
     }
     app = with_heat_of_this_kernel(app);
-    // Said at once: the map alone looks as if nothing was missing.
+    // Said at once: the map alone looks as if nothing was missing. Of a program that
+    // has nothing to trace, that is said instead.
+    let exe = mlv_proc::target::memory_file(pid, "exe");
+    let could = || mlv_trace::nothing_to_trace(&exe.to_string_lossy()).is_none();
     // SAFETY: geteuid has no preconditions.
-    if !launched && poll.alloc != Alloc::Off && unsafe { libc::geteuid() } != 0 {
+    if !launched && poll.alloc != Alloc::Off && unsafe { libc::geteuid() } != 0 && could() {
         app.set_status(format!(
             "without root, memlive does not see the blocks of the heap. To see them, run: {}",
             crate::as_root::as_root(&format!("attach {pid}"))

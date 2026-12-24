@@ -529,6 +529,8 @@ pub struct ProgramFile {
     pub capabilities: bool,
     /// A script (`#!`): the interpreter is what runs.
     pub script: bool,
+    /// A 32-bit program, or a script that one runs. Nothing more is read of it.
+    pub of_32_bits: bool,
     /// The dynamic loader the kernel starts for it: the program interpreter
     /// its `PT_INTERP` header names, or for a script, that of the program
     /// its `#!` line names (followed through scripts, as the kernel does).
@@ -575,7 +577,7 @@ fn glibc_loader_name(name: &str) -> bool {
 
 /// Reads the ELF program headers of `path` to tell whether it is
 /// dynamically linked (a `PT_INTERP` header), and which loader it names.
-/// 64-bit little-endian only, like the rest of memlive.
+/// Little-endian only, like the rest of memlive.
 pub fn inspect_program(path: &Path) -> io::Result<ProgramFile> {
     inspect_at(path, 0)
 }
@@ -607,10 +609,15 @@ fn inspect_at(path: &Path, depth: u32) -> io::Result<ProgramFile> {
             Some(i) => (privileged || i.privileged, capabilities || i.capabilities),
             None => (privileged, capabilities),
         };
+        let of_32_bits = interpreter.as_ref().is_some_and(|i| i.of_32_bits);
         let loader = interpreter.and_then(|i| i.loader);
-        return Ok(ProgramFile { dynamic: true, privileged, capabilities, script: true, loader });
+        return Ok(ProgramFile { dynamic: true, privileged, capabilities, script: true, of_32_bits, loader });
     }
     let ehdr = &head[..n.min(64)];
+    if ehdr.starts_with(b"\x7fELF\x01") {
+        let (dynamic, script) = (true, false);
+        return Ok(ProgramFile { dynamic, privileged, capabilities, script, of_32_bits: true, loader: None });
+    }
     if n < 64 || &ehdr[..4] != b"\x7fELF" || ehdr[4] != 2 || ehdr[5] != 1 {
         return Err(io::Error::other("not a 64-bit little-endian ELF file"));
     }
@@ -652,7 +659,7 @@ fn inspect_at(path: &Path, depth: u32) -> io::Result<ProgramFile> {
         use std::os::unix::ffi::OsStrExt;
         Some(PathBuf::from(std::ffi::OsStr::from_bytes(name)))
     });
-    Ok(ProgramFile { dynamic: interp.is_some(), privileged, capabilities, script: false, loader })
+    Ok(ProgramFile { dynamic: interp.is_some(), privileged, capabilities, script: false, of_32_bits: false, loader })
 }
 
 /// Whether the file at `path` has file capabilities: a `security.capability`

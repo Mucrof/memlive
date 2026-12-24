@@ -382,7 +382,7 @@ pub fn reconcile(model: &Model, snapshot: &[Vma], skip: &[(u64, u64)], unknown: 
     let mut maps = Vec::new();
     let mut unmaps = Vec::new();
     let mut drift = 0u64;
-    let count_drift = model.is_traced() && model.syncs() > 0;
+    let count_drift = model.can_drift();
     let counts = |v: &Vma| count_drift && v.name.as_deref() != Some("[stack]");
     for v in snapshot {
         if !overlaps(skip, v.start, v.end) {
@@ -787,6 +787,26 @@ mod reconcile_tests {
             );
             assert_eq!(pass(sync(40, 39, program)), (all, 0));
         }
+    }
+
+    /// Where eBPF failed, or tells nothing of a program, the poller finds each change.
+    #[test]
+    fn what_the_poller_finds_alone_is_no_drift() {
+        let mut model = Model::default();
+        let collected = |src| Event::new(1, src, Body::Collection { method: "".into() });
+        let mut maps = Vec::new();
+        let mut found = |model: &mut Model| {
+            let at = 0x1000 * (maps.len() as u64 + 1);
+            maps.push(anon(at, at + 0x1000, "rw-p"));
+            model.apply(sync(9, 8, maps.clone()));
+            model.drift_bytes()
+        };
+        model.apply(collected(Source::Ebpf));
+        assert_eq!([found(&mut model), found(&mut model)], [0, 0x1000]);
+        model.apply(collected(Source::ProcPoll));
+        assert_eq!(found(&mut model), 0x1000);
+        model.apply(collected(Source::Ebpf));
+        assert_eq!(found(&mut model), 0x2000);
     }
 
     /// The file that a program maps can be moved, deleted or replaced on the disk,

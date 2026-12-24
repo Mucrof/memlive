@@ -188,9 +188,9 @@ pub(super) fn debuginfod_check() -> Check {
 
 /// What names the functions of the files that process `pid` maps code of, and
 /// where those names come from. Nothing about what memlive does not see (see
-/// [`sees`]).
+/// [`sees`]), nor of a 32-bit program, whose calls it does not trace.
 pub(super) fn names_checks(pid: u32) -> Vec<Check> {
-    if !sees(pid) {
+    if !sees(pid) || mlv_proc::mapped::runs_32_bits(pid) {
         return Vec::new();
     }
     let files = match mlv_trace::codefile::origins(pid) {

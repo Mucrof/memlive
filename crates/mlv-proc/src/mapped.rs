@@ -157,6 +157,11 @@ pub fn read(pid: u32) -> io::Result<Vec<Mapping>> {
     Ok(parse(&crate::target::read_whole(crate::target::memory_file(pid, "maps"))?))
 }
 
+/// Whether process `pid` runs a 32-bit program, as far as memlive may know.
+pub fn runs_32_bits(pid: u32) -> bool {
+    open_exe(pid, MAX_FILE_BYTES).is_ok_and(|file| crate::elffile::of_32_bits(&file))
+}
+
 /// Whether a file of this name is a C library: glibc's (`libc.so.6`, or
 /// `libc-2.31.so` and the like before 2.34) or musl's, whose dynamic loader
 /// is the library itself (`ld-musl-x86_64.so.1`, and `libc.musl-*` names).

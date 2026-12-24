@@ -61,7 +61,8 @@ show recent writes, the kernel needs soft-dirty bits, which arm64 kernels don't 
 so far. If memlive cannot show one of them, `c` passes it over.
 
 **The views of the allocator** (heap walk, arenas, free chunks) work with glibc
-2.30 to 2.44. Mappings, pages and threads work with any program.
+2.30 to 2.44. Mappings, pages and threads work with any program. Of a 32-bit program,
+memlive only shows these and the contents of its memory, not its allocations.
 
 **The terminal** needs 256 colors and a font with braille and block characters.
 memlive uses 24-bit color if `COLORTERM` says that the terminal supports it.

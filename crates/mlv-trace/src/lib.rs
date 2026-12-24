@@ -68,7 +68,7 @@ use mlv_ebpf_common::{
     role, rss,
 };
 
-use mlv_proc::elffile::ElfHeaders;
+use mlv_proc::elffile::{ElfHeaders, of_32_bits};
 use mlv_proc::mapped;
 use mlv_proc::poller::PendingCalls;
 use mlv_proc::target::{MapsRead, Pin};
@@ -590,12 +590,20 @@ pub fn defines_malloc(path: &str) -> bool {
     inherit::offsets(path, &["malloc"]).is_ok_and(|found| found[0].is_some())
 }
 
+/// Why nothing traces a 32-bit program. The agent is a 64-bit library, the probes
+/// read the registers of a 64-bit program's calls, and the kernel has no tracepoints
+/// for the system calls of others.
+pub const OF_32_BITS: &str = "this is a 32-bit program, for which memlive only shows the map and what is in RAM";
+
 /// Why nothing traces the allocations of the program file at `path`, neither the
-/// agent nor uprobes, if the file tells: a program in Go calls no malloc. Go's
-/// linker leaves a mark in it. C code can be linked into it too, and then it has a
-/// malloc, or loads the C library.
+/// agent nor uprobes, if the file tells: it is a 32-bit program, or one in Go,
+/// which calls no malloc. Go's linker leaves a mark in it. C code can be linked
+/// into it too, and then it has a malloc, or loads the C library.
 pub fn nothing_to_trace(path: &str) -> Option<&'static str> {
     let file = mapped::open_in(None, Path::new(path), 0, mapped::MAX_FILE_BYTES).ok()?;
+    if of_32_bits(&file) {
+        return Some(OF_32_BITS);
+    }
     let headers = ElfHeaders::read(&file)?;
     let in_go = headers.section(".go.buildinfo").is_some() && headers.section(".interp").is_none();
     (in_go && !defines_malloc(path)).then_some("the program is written in Go, which manages its memory itself")
@@ -1229,8 +1237,13 @@ impl<'a> Sink<'a> {
     /// one (aliases: mimalloc's free is also its operator delete[]) are
     /// probed once. An uprobe opened through perf finds its symbol by name,
     /// so one not found here is still tried that way (`Some(0)`, unknown),
-    /// unless children are followed: they would not inherit it.
+    /// unless children are followed: they would not inherit it. None of a 32-bit
+    /// file's is to be probed (see [`OF_32_BITS`]).
     fn locate(&self, file: &str, symbols: &[&str]) -> Vec<Option<u64>> {
+        let opened = mapped::open_in(None, Path::new(file), 0, mapped::MAX_FILE_BYTES);
+        if opened.is_ok_and(|file| of_32_bits(&file)) {
+            return vec![None; symbols.len()];
+        }
         let found = inherit::offsets(file, symbols).unwrap_or_else(|_| vec![None; symbols.len()]);
         if self.set.children() {
             return found;
@@ -2546,6 +2559,12 @@ impl Reader {
         // which its pin tells before the reader may.
         if self.ended || self.cfg.pin.as_deref().is_some_and(Pin::ended) {
             self.verify_until = None;
+            return;
+        }
+        if mapped::runs_32_bits(self.pid) {
+            self.verify_until = None;
+            let text = format!("{UNTRACED}: {OF_32_BITS}");
+            let _ = self.tx.send(Message::warning(mlv_core_clock(), Collector::Ebpf, text));
             return;
         }
         self.probe_new_malloc_libraries();

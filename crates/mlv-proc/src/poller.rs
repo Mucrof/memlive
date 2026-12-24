@@ -133,16 +133,27 @@ pub struct PollConfig {
     pub agent: Option<Arc<dyn AgentPresence>>,
 }
 
-/// When the collector that traces the address space fails, the poller takes
-/// over: it polls at `interval` from then on, sends only what changed, and says
-/// how changes are collected now (a `Collection` event).
-#[derive(Clone, Debug)]
+/// When the collector that traces the address space fails, or while the process runs a
+/// 32-bit program, of whose system calls the kernel tells that collector nothing, the
+/// poller works alone: it polls at `interval`, sends only what changed, and says how
+/// changes are collected now (a `Collection` event).
+#[derive(Clone, Debug, Default)]
 pub struct Fallback {
     /// Set by that collector's thread when it fails.
     pub failed: Arc<AtomicBool>,
     pub interval: Duration,
-    /// How changes are collected from then on, as the header says it.
+    /// How changes are collected once it has failed, as the header says it.
     pub method: String,
+    /// The same of a 32-bit program, and while that collector works.
+    pub of_32_bits: String,
+    pub beside: String,
+}
+
+/// Why the poller works alone.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Alone {
+    Failed,
+    Of32Bits,
 }
 
 impl Default for PollConfig {
@@ -233,6 +244,10 @@ struct State {
     remapped: bool,
     /// The program the process runs, as the last tick saw it (see `Image`).
     image: Option<Image>,
+    /// Whether that is a 32-bit program.
+    of_32_bits: bool,
+    /// Why the poller works alone, while it does (see [`Fallback`]).
+    alone: Option<Alone>,
     /// How often the agent had started in a program at the last tick, or 1: its
     /// first start is in the program that memlive launched, and the first tick
     /// can come before that.
@@ -274,6 +289,27 @@ struct Executed {
 const AGENT_START: Duration = Duration::from_secs(1);
 
 impl State {
+    /// Decides whether the poller works alone from now on. The event that says so, of
+    /// time `ts`, if that is new.
+    fn works_alone(&mut self, cfg: &PollConfig, ts: u64) -> Option<Event> {
+        let fallback = cfg.fallback.as_ref()?;
+        let alone = match fallback.failed.load(Ordering::Acquire) {
+            true => Some(Alone::Failed),
+            false => self.of_32_bits.then_some(Alone::Of32Bits),
+        };
+        if alone == self.alone {
+            return None;
+        }
+        self.alone = alone;
+        let (source, method) = match alone {
+            Some(Alone::Failed) => (Source::ProcPoll, &fallback.method),
+            Some(Alone::Of32Bits) => (Source::ProcPoll, &fallback.of_32_bits),
+            // What a snapshot corrects counts as drift again.
+            None => (Source::Ebpf, &fallback.beside),
+        };
+        Some(Event::new(ts, source, Body::Collection { method: method.as_str().into() }))
+    }
+
     /// Looks for the agent in the program that the process executed. What to say
     /// once it has had the time to start there and has not.
     fn missing_agent(&mut self, vmas: &[Vma]) -> Option<String> {
@@ -283,7 +319,7 @@ impl State {
             return None;
         }
         let executed = self.executed.take_if(|e| e.seen.elapsed() >= AGENT_START)?;
-        Some(untraced(&executed.name, why_no_agent(vmas)))
+        Some(untraced(&executed.name, why_no_agent(vmas, self.of_32_bits)))
     }
 
     /// What to say of a program whose mappings can no longer be read, if it has
@@ -308,7 +344,8 @@ impl State {
         let came_to_exit = agent.and_then(|a| a.came_to_exit(pid));
         let had_it = |since: u32| came_to_exit == Some(true) || agent.is_some_and(|a| a.starts() != since);
         if let Some(e) = &self.executed {
-            let text = (!had_it(e.agent_starts)).then(|| untraced(&e.name, why_no_agent(&self.vmas)));
+            let why = why_no_agent(&self.vmas, self.of_32_bits);
+            let text = (!had_it(e.agent_starts)).then(|| untraced(&e.name, why));
             return text.map(warning).into_iter().collect();
         }
         // eBPF tells of every program executed.
@@ -365,10 +402,11 @@ fn untraced(name: &str, why: &str) -> String {
 }
 
 /// Why the agent cannot be in a program with the mappings `vmas`, as far as they
-/// tell it.
-fn why_no_agent(vmas: &[Vma]) -> &'static str {
+/// tell it, or in one `of_32_bits`.
+fn why_no_agent(vmas: &[Vma], of_32_bits: bool) -> &'static str {
     let mut files = vmas.iter().filter_map(Vma::file_name).map(str::as_bytes);
     match files.find(|file| crate::mapped::is_libc(file)) {
+        _ if of_32_bits => ", because it is a 32-bit program",
         Some(libc) if crate::mapped::is_musl(libc) => ", because it uses the C library musl",
         Some(_) => "",
         None => ", because it is statically linked",
@@ -395,13 +433,13 @@ const READ_AGAIN: u32 = 5;
 /// can mix the two: taken for what the program before did to its memory, they
 /// would have all its blocks freed. They are read again then. None if the process
 /// goes on executing programs.
-fn read_program(pid: u32, cfg: &PollConfig) -> Option<Reading> {
+fn read_program(pid: u32, cfg: &PollConfig, pending: Option<&dyn PendingCalls>) -> Option<Reading> {
     (0..READ_AGAIN).find_map(|_| {
         let started = monotonic_ns();
         let agent_starts = cfg.agent.as_ref().map_or(0, |agent| agent.starts());
         let exe = target::exe_id(pid);
         let name = target::read_name(pid);
-        let (maps, calls) = read_maps_and_calls(pid, cfg.pending.as_deref());
+        let (maps, calls) = read_maps_and_calls(pid, pending);
         let image = match &maps {
             Ok(MapsRead::Live(vmas)) => Image::of(pid, vmas),
             _ => None,
@@ -614,7 +652,7 @@ fn gone(pid: u32, pin: Option<&Pin>) -> bool {
 /// pause short as the program ends (see [`sleep_unless_stopped`]).
 fn poll(
     pid: u32,
-    mut cfg: PollConfig,
+    cfg: PollConfig,
     child: &mut Option<Child>,
     tx: &SyncSender<Message>,
     stop: &Pause,
@@ -624,15 +662,6 @@ fn poll(
     loop {
         if stop.stopped() {
             break false;
-        }
-        if let Some(f) = cfg.fallback.take_if(|f| f.failed.load(Ordering::Acquire)) {
-            cfg.interval = f.interval;
-            cfg.always_sync = false;
-            cfg.pending = None;
-            let method = Event::new(monotonic_ns(), Source::ProcPoll, Body::Collection { method: f.method.into() });
-            if tx.send(Message::Events(vec![method])).is_err() {
-                break false;
-            }
         }
         let started = Instant::now();
         match tick(pid, &cfg, child, &mut st) {
@@ -652,7 +681,8 @@ fn poll(
             }
         }
         let busy = started.elapsed();
-        let (pause, throttled) = next_pause(cfg.interval, busy);
+        let interval = cfg.fallback.as_ref().filter(|_| st.alone.is_some()).map_or(cfg.interval, |f| f.interval);
+        let (pause, throttled) = next_pause(interval, busy);
         st.avg_busy = smooth(st.avg_busy, busy.as_secs_f64());
         st.avg_period = smooth(st.avg_period, (busy + pause).as_secs_f64());
         st.throttled_ticks = if throttled { st.throttled_ticks + 1 } else { 0 };
@@ -844,14 +874,15 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
         return attached_exit(pid, ts, cfg);
     }
 
-    let mut events = Vec::new();
+    let mut events: Vec<Event> = st.works_alone(cfg, ts).into_iter().collect();
     let mut warning = None;
     let mut synced = false;
     // The program's processor time, before anything is read: a change made
     // while the files are read moves it after (see `State::threads_due`).
     let cpu = target::cpu_time(pid);
     let mut remapped = false;
-    let Some(Reading { started: ts, agent_starts, image, maps, calls }) = read_program(pid, cfg) else {
+    let pending = cfg.pending.as_deref().filter(|_| st.alone.is_none());
+    let Some(Reading { started: ts, agent_starts, image, maps, calls }) = read_program(pid, cfg, pending) else {
         return Tick::Continue(events, None);
     };
     let ev = |body| Event::new(ts, Source::ProcPoll, body);
@@ -877,7 +908,13 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
                         st.executed = Some(Executed { name, seen: Instant::now(), agent_starts });
                     }
                 }
+                if st.image.as_ref() != Some(&now) {
+                    st.of_32_bits = crate::mapped::runs_32_bits(pid);
+                }
                 st.image = Some(now);
+                // Before the snapshot: what it corrects of a 32-bit program is no
+                // drift.
+                events.extend(st.works_alone(cfg, ts));
             }
             st.agent_starts = agent_starts.max(1);
             if let Some(missing) = st.missing_agent(&vmas) {
@@ -886,7 +923,7 @@ fn tick(pid: u32, cfg: &PollConfig, child: &mut Option<Child>, st: &mut State) -
             remapped = vmas != st.vmas;
             st.remapped |= remapped;
             let uncompared = cfg.publish_maps.as_ref().is_some_and(|maps| maps.uncompared());
-            if cfg.always_sync || remapped || uncompared {
+            if cfg.always_sync && st.alone.is_none() || remapped || uncompared {
                 synced = true;
                 let read = monotonic_ns();
                 let snapshot = VmaSnapshot { vmas: vmas.clone(), started_ns: ts, calls };
@@ -1020,12 +1057,33 @@ mod tests {
     fn a_program_without_the_agent_is_told_by_its_c_library() {
         let why = |file: &str| {
             let line = format!("7f0000000000-7f0000001000 r-xp 00000000 08:01 7 /usr/lib/{file}\n");
-            why_no_agent(&crate::parse::parse_maps(&line).unwrap())
+            why_no_agent(&crate::parse::parse_maps(&line).unwrap(), false)
         };
         assert_eq!(why("libz.so.1"), ", because it is statically linked");
         assert_eq!(why("libc-2.31.so"), "");
         assert_eq!(why("libc-2.31.so (deleted)"), "");
         assert_eq!(why("ld-musl-x86_64.so.1 (deleted)"), ", because it uses the C library musl");
+    }
+
+    /// eBPF tells nothing of what a 32-bit program does to its address space, and all of
+    /// a 64-bit one that this executes.
+    #[test]
+    fn the_poller_works_alone_while_ebpf_tells_nothing() {
+        let (method, of_32_bits, beside) = ("failed".into(), "32 bits".into(), "eBPF".into());
+        let fallback = Fallback { method, of_32_bits, beside, ..Fallback::default() };
+        let failed = fallback.failed.clone();
+        let cfg = PollConfig { fallback: Some(fallback), ..PollConfig::default() };
+        let mut st = State::default();
+        let mut says = |of_32_bits| {
+            st.of_32_bits = of_32_bits;
+            let said = st.works_alone(&cfg, 1)?;
+            let Body::Collection { method } = said.body else { panic!("{said:?}") };
+            Some((said.src, method.to_string()))
+        };
+        assert_eq!([says(false), says(true)], [None, Some((Source::ProcPoll, "32 bits".into()))]);
+        assert_eq!([says(true), says(false)], [None, Some((Source::Ebpf, "eBPF".into()))]);
+        failed.store(true, Ordering::Release);
+        assert_eq!([says(false), says(true)], [Some((Source::ProcPoll, "failed".into())), None]);
     }
 
     /// The threads whose files a tick reads: every one at first, all being

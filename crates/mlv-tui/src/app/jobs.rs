@@ -171,8 +171,8 @@ impl App {
         }
         if self.capturer.is_none() {
             self.set_status(
-                "memlive cannot save memory contents in this session. This needs root, or a program that you started \
-                 with `memlive run`",
+                "memlive cannot save memory contents in this session. This needs a 64-bit program, and root or \
+                 `memlive run`",
             );
             return;
         }
@@ -342,8 +342,8 @@ impl App {
         }
         match &self.walker {
             None => self.set_status(
-                "memlive cannot walk the heap in this session. This needs a program that uses glibc, and root or \
-                 `memlive run`",
+                "memlive cannot walk the heap in this session. This needs a 64-bit program that uses glibc, and root \
+                 or `memlive run`",
             ),
             Some(tx) => match tx.try_send(bound) {
                 Ok(()) if bound == WalkBound::Whole => {
@@ -419,8 +419,8 @@ impl App {
         }
         let Some(scanner) = self.pointers.clone() else {
             self.set_status(
-                "memlive cannot search for pointers in this session. This needs root, or a program that you started \
-                 with `memlive run`",
+                "memlive cannot search for pointers in this session. This needs a 64-bit program, and root or \
+                 `memlive run`",
             );
             return;
         };

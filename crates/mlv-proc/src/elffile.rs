@@ -71,6 +71,12 @@ pub struct Loaded {
     pub data: Vec<(u64, u64)>,
 }
 
+/// Whether `file` is a program or a library of 32 bits.
+pub fn of_32_bits(file: &MappedFile) -> bool {
+    let mut head = [0; 5];
+    file.read_at(0, &mut head).is_ok_and(|n| n == head.len()) && head == *b"\x7fELF\x01"
+}
+
 /// The headers of a 64-bit, little-endian ELF file.
 #[derive(Clone, Debug, Default)]
 pub struct ElfHeaders {

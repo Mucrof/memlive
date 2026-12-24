@@ -40,10 +40,10 @@ styles, 256 colors:
 10|└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
   24  50a4×120
   256 50a4×120
-11| memlive cannot walk the heap in this session. That needs a program that uses glibc, and root or `memlive run`. memlive
+11| memlive cannot walk the heap in this session. That needs a 64-bit program that uses glibc, and root or `memlive run`.
   24  d245×120
   256 d245×120
-12| does not know the free chunks of each arena, nor malloc's settings.
+12| memlive does not know the free chunks of each arena, nor malloc's settings.
   24  d245×120
   256 d245×120
 13| from system: memory that malloc got with brk or mmap · in use: the blocks that the program has not freed, in the size

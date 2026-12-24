@@ -845,7 +845,7 @@ fn the_heap_tab_cuts_no_sentence_short() {
     for height in 14..44 {
         let words = render(&mut app, 80, height).split_whitespace().collect::<Vec<_>>().join(" ");
         let texts = [
-            ("That needs a program that uses glibc", "root or `memlive run`."),
+            ("That needs a 64-bit program", "root or `memlive run`."),
             ("memlive does not know the free chunks", "nor malloc's settings."),
             ("free in RAM: memory", "in RAM or not"),
             ("overhead: what malloc", "all in one piece)"),

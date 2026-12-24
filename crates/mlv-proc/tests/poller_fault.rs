@@ -25,7 +25,7 @@ fn a_poller_that_fails_stops_what_it_alone_fed() {
         let child = launch::launch(&OsString::from("sleep"), &[OsString::from("30")], None).expect("starting sleep");
         let (tx, rx) = mpsc::sync_channel(64);
         let failed = Arc::new(AtomicBool::new(ebpf_failed));
-        let fallback = Fallback { failed, interval: Duration::from_millis(100), method: "polling /proc".into() };
+        let fallback = Fallback { failed, interval: Duration::from_millis(100), ..Fallback::default() };
         // As while eBPF traces the address space.
         let cfg = PollConfig { always_sync: true, fallback: Some(fallback), ..Default::default() };
         let poller = Poller::spawn(child.id(), cfg, Some(child), tx);

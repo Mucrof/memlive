@@ -360,6 +360,11 @@ fn stop_threads(
     if let Some(why) = crate::target::unstoppable(pid) {
         bail!("{why}");
     }
+    // A wait of theirs would end too early: their calls have other numbers than those
+    // that `interrupted` knows.
+    if crate::mapped::runs_32_bits(pid) {
+        bail!("this is a 32-bit program, and memlive can only stop 64-bit ones");
+    }
     // The threads attached, those seen stopped, and those found to have
     // exited, which are not tried again.
     let (mut tried, mut seen): (HashSet<u32>, HashSet<u32>) = (HashSet::new(), HashSet::new());

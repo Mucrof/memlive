@@ -412,8 +412,8 @@ fn without_a_walk(app: &App, arenas: &Arenas) -> String {
         return format!("The program has ended, and there was no heap walk. {UNKNOWN}");
     }
     format!(
-        "memlive cannot walk the heap in this session. That needs a program that uses glibc, and root or `memlive \
-         run`. {UNKNOWN}"
+        "memlive cannot walk the heap in this session. That needs a 64-bit program that uses glibc, and root or \
+         `memlive run`. {UNKNOWN}"
     )
 }
 
