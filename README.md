@@ -43,6 +43,9 @@ part of memlive.*
 - **Look at a crash.** Open a core file to see which signal ended the program,
   where, and in which thread. You get the call stacks of all threads, and the
   same map, hex view, search and leak scan as for a running program.
+- **See the RAM of the whole computer.** As root, press `r` to see where the
+  memory of the program lies in it, and what the rest is used for: files, other
+  programs, the kernel, or nothing.
 - **Learn how malloc works.** Watch the arenas, bins and thread caches of glibc
   in a real program.
 

@@ -514,6 +514,7 @@ and the cells larger together with Ctrl and `+`.
 | `u` | true scale: draw unmapped and reserved memory at its real size instead of folding it |
 | `#` | Hilbert layout: tiles of 8×8 cells, so that nearby addresses stay close together |
 | `M` | a minimap of the whole address space |
+| `r` | the RAM of the whole computer, and where the program's memory lies in it (see [The RAM of the computer](#the-ram-of-the-computer)). This needs root |
 | `d` | set a baseline: memory that has grown since then is green, memory that has shrunk is orange. Press `d` again to end it |
 
 ### The heap and the contents of memory
@@ -738,6 +739,45 @@ see everything that the program itself does at once, and also memory that the
 kernel takes back. But changes that other processes cause in an idle program can
 appear up to 10 seconds late. For example, its PSS changes when another process
 maps the same file.
+
+### The RAM of the computer
+
+The map shows the memory of a program at the program's own addresses. The kernel
+can put each page of it anywhere in the RAM of the computer. Press `r` to see
+where. This needs root, because the kernel tells nobody else.
+
+Every cell is a piece of the RAM. The rows are in the order of the addresses
+that the RAM itself has, and a line says where there is no RAM.
+
+- **The bar** shows how much of the cell your program has, in the color of the
+  map: heap, stack, code and so on.
+- **The darker color behind it** says what most of the rest is used for: *files*
+  are parts of files that the kernel keeps to have them at hand, and *the
+  kernel* is the memory that it needs for its own work. *Other* is memory of
+  which the kernel does not say what it is for.
+- `•` marks the pages of the cell that the cursor was on when you pressed `r`.
+- `×` marks RAM that is broken. The kernel noticed it and does not use it any
+  more.
+- **The legend** says how much there is of each color in all of the RAM. The
+  inspector says what the cell under the cursor holds, for example how much of
+  the heap of a thread. On a small terminal, `e` shows both with everything in
+  them, as on the map.
+
+Move and zoom as on the map. With one page per cell, the inspector names the
+page, and Enter shows it on the map. `r` or Esc closes the view. Larger cells
+(`*`) stand for as much RAM as before, so only a part of it fits on the screen,
+and the view scrolls with the cursor.
+
+A page that several programs use, such as the code of a library, has the color
+of your program. In a virtual machine, you see the RAM that the machine was
+given. A recording or a core file does not say where in the RAM the memory was,
+and `memlive view` cannot show the RAM of the other machine.
+
+memlive only reads all this while you look at it, and takes about 3% of one
+processor for it. So the picture is not of one moment: its title says how old
+the oldest part on the screen is. That can be 10 to 20 seconds with 12 GB of
+RAM, and some minutes with 256 GB. When you zoom in, the part on the screen
+comes first, and the legend says how old its amounts are.
 
 ### Allocations
 

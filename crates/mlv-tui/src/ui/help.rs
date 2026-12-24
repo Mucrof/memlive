@@ -277,6 +277,18 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
              the copy, and leaves out pages that are not in RAM. The limit is 64 MiB. To see the contents later, \
              press x in a replay or while paused. Be careful: they can include passwords and keys.",
         ),
+        key(
+            "r",
+            "Show the RAM of the whole computer (needs root). Every cell is a piece of it, and the program's memory has \
+             the colors of the map. The bar shows how much of a cell the program has. Behind it, a darker color says \
+             what the rest is used for: files, other programs, the kernel, or nothing. The legend adds up all of the RAM.",
+        ),
+        also(
+            "• marks the pages of the cell that the cursor was on, and × marks RAM that is broken. You can move and zoom \
+             as on the map, down to a single page per cell. Enter then shows this page on the map. On a small terminal, \
+             e shows the whole legend. r or Esc closes the view. In a virtual machine, you see the RAM that the machine \
+             was given.",
+        ),
         Line::raw(""),
         section("Heap (memlive traces allocations if it started the program, or as root)"),
         key(
