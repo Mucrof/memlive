@@ -163,17 +163,19 @@ pub fn runs_32_bits(pid: u32) -> bool {
 }
 
 /// Whether a file of this name is a C library: glibc's (`libc.so.6`, or
-/// `libc-2.31.so` and the like before 2.34) or musl's, whose dynamic loader
-/// is the library itself (`ld-musl-x86_64.so.1`, and `libc.musl-*` names).
+/// `libc-2.31.so` and the like before 2.34) or musl's (see [`is_musl`]).
 pub fn is_libc(file_name: &[u8]) -> bool {
     file_name.starts_with(b"libc.so")
         || (file_name.starts_with(b"libc-") && file_name.ends_with(b".so"))
         || is_musl(file_name)
 }
 
-/// Whether a file of this name is musl's C library.
+/// Whether a file of this name is musl's C library, which is its dynamic loader too:
+/// `ld-musl-x86_64.so.1` and `libc.musl-*` names on Alpine, and `libc.so`, as musl itself
+/// calls it, on Debian and Ubuntu. glibc's file of that name is a text for the linker, and no
+/// program maps it.
 pub fn is_musl(file_name: &[u8]) -> bool {
-    file_name.starts_with(b"ld-musl-") || file_name.starts_with(b"libc.musl-")
+    file_name.starts_with(b"ld-musl-") || file_name.starts_with(b"libc.musl-") || file_name == b"libc.so"
 }
 
 /// The largest file opened: larger ones are refused rather than read
@@ -575,13 +577,13 @@ mod tests {
 
     #[test]
     fn c_libraries_are_known_by_name() {
-        for name in ["libc.so.6", "libc-2.31.so", "ld-musl-x86_64.so.1", "libc.musl-aarch64.so.1"] {
+        for name in ["libc.so.6", "libc-2.31.so", "ld-musl-x86_64.so.1", "libc.musl-aarch64.so.1", "libc.so"] {
             assert!(is_libc(name.as_bytes()), "{name}");
         }
         for name in ["libcap.so.2", "libc++.so.1", "libcrypt.so.1", "ld-linux-x86-64.so.2", "libc-client.so.2007"] {
             assert!(!is_libc(name.as_bytes()), "{name}");
         }
-        assert!(is_musl(b"ld-musl-x86_64.so.1") && !is_musl(b"libc.so.6"));
+        assert!(is_musl(b"ld-musl-x86_64.so.1") && is_musl(b"libc.so") && !is_musl(b"libc.so.6"));
     }
 
     /// The path here is not taken for a program in another mount namespace,
