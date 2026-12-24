@@ -474,7 +474,7 @@ fn help_says_what_bounds_the_rewind_buffer() {
         RecordingInfo { path: path.clone(), stats: Default::default(), kept: false, limit: Some(limit), in_ram: true };
     let (tx, _rx) = mpsc::sync_channel(16);
     let mut app = App::new(TargetSummary::default()).with_recording(player, info, tx);
-    app.handle_key(key('?'));
+    app.handle_key(key('7'));
     let shown = screen(&mut app).replace('│', " ").split_whitespace().collect::<Vec<_>>().join(" ");
     let dir = path.parent().unwrap().display();
     let said =

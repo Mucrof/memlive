@@ -196,6 +196,8 @@ impl App {
                     self.press_key(KeyCode::Enter);
                 }
             }
+            Spot::Help(line) => self.select_in_help(line),
+            Spot::InHelp(name) => self.stepping(|app| app.open_help_on(name)),
             Spot::Message => self.clear_status(),
             Spot::Cover | Spot::Answer(_) => return false,
         }
@@ -295,6 +297,8 @@ impl App {
                 self.point_at_time(timeline, x - area.x);
             }
             self.press_key(KeyCode::Char(if up { '+' } else { '-' }));
+        } else if self.tab == Tab::Help {
+            self.scroll_help(up, by_a_page);
         } else if let Some(list) = self.list_at(x, y) {
             let rows = if by_a_page { self.lists.get_mut().room(list) as isize } else { 1 };
             self.scroll_list(list, if up { -rows } else { rows });

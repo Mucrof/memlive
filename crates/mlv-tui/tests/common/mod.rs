@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, sync_channel};
 use std::time::{Duration, Instant};
 
+use mlv_core::computer::{BLOCK, Board, Page, Pages, Picture, Ram, Use};
 use mlv_core::contents::CaptureRequest;
 use mlv_core::leaks::keepers::{Keeper, Keepers, Kept};
 use mlv_core::leaks::moment::HeapAsker;
@@ -132,6 +133,8 @@ pub struct Session {
     pub app: App,
     /// The columns and rows of its screen.
     pub size: (u16, u16),
+    /// Where the RAM of its computer is drawn.
+    board: Arc<Board>,
     writer: Writer,
     path: PathBuf,
     _asked: (Receiver<Message>, Receiver<CaptureRequest>, mpsc::Receiver<SaveRequest>),
@@ -161,7 +164,9 @@ impl Session {
             .with_saver(save)
             .with_pointer_scanner(Arc::new(Scans))
             .with_memory(Box::new(Bytes));
-        let mut session = Session { app, size: (120, 40), writer, path, _asked: (marks, copies, saves) };
+        let board = Arc::new(Board::default());
+        let app = app.with_computer(board.clone());
+        let mut session = Session { app, size: (120, 40), board, writer, path, _asked: (marks, copies, saves) };
         session.happens(events());
         session.screen();
         session.app.clear_status();
@@ -181,6 +186,10 @@ impl Session {
         for _ in 0..1000 {
             self.app.tick(Duration::ZERO);
             let mut screen = draw(&mut self.app, self.size.0, self.size.1);
+            if self.app.ram_view.is_some() && self.board.see(|_| ()).is_none() {
+                self.board.begin(ram());
+                screen = draw(&mut self.app, self.size.0, self.size.1);
+            }
             // Another session has another recording.
             screen.text = screen.text.replace(&name, &"-".repeat(name.len()));
             let looks =
@@ -211,6 +220,23 @@ impl Session {
         self.app.clear_status();
         self.screen()
     }
+}
+
+/// 128 MiB of RAM, with the heap in it. Half of the rest is free.
+fn ram() -> Picture {
+    let (ram, now) = (Ram::new(&[(0, 128 << 20)]), Instant::now());
+    let mut picture = Picture::new(ram.clone());
+    for i in 0..picture.blocks() {
+        picture.read(i, &[if i % 2 == 0 { Use::Free } else { Use::Files }; BLOCK], now);
+    }
+    let mut pages = Pages::default();
+    for i in 0..0x21 {
+        let index = ram.index_of(0x1000 + i).unwrap();
+        picture.find(index);
+        pages.push(Page { addr: HEAP + 0x1000 * i, index, shared: false });
+    }
+    picture.end_look(Arc::new(pages), now, false);
+    picture
 }
 
 pub fn events() -> Vec<Event> {

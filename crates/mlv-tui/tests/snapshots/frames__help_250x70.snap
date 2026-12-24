@@ -8,10 +8,13 @@ styles, 24-bit:
   35ba fg=#ff1e1e bg=- bold
   3e3c fg=white bg=- bold
   4149 fg=cyan bg=-
+  449b fg=- bg=i237
+  4b84 fg=cyan bg=i237
   50a4 fg=i238 bg=-
   7a69 fg=i244 bg=-
   abf8 fg=white bg=- bold underlined
   b6eb fg=green bg=- bold
+  d00e fg=white bg=i237
   d245 fg=- bg=-
   fe34 fg=magenta bg=-
 styles, 256 colors:
@@ -19,10 +22,13 @@ styles, 256 colors:
   31a5 fg=- bg=- bold
   3e3c fg=white bg=- bold
   4149 fg=cyan bg=-
+  449b fg=- bg=i237
+  4b84 fg=cyan bg=i237
   50a4 fg=i238 bg=-
   7a69 fg=i244 bg=-
   abf8 fg=white bg=- bold underlined
   b6eb fg=green bg=- bold
+  d00e fg=white bg=i237
   d245 fg=- bg=-
   eb55 fg=i196 bg=- bold
   fe34 fg=magenta bg=-
@@ -35,183 +41,183 @@ styles, 256 colors:
 02| 1 Map │ 2 Mappings │ 3 Sites │ 4 Threads │ 5 Events │ 6 Heap │ 7 Help
   24  7a69×64 abf8×6 7a69×180
   256 7a69×64 abf8×6 7a69×180
-03|┌ help · lines 1–58 of 285 · j/k PgUp/PgDn scroll · ? Esc back ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+03|┌ help · This session · lines 1–58 of 468 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
   24  50a4×250
   256 50a4×250
 04|│This session                                                                                                                                                                                                                                            │
   24  50a4×1 3e3c×12 d245×236 50a4×1
   256 50a4×1 3e3c×12 d245×236 50a4×1
-05|│  messages       none                                                                                                                                                                                                                                   │
-  24  50a4×1 4149×17 d245×231 50a4×1
-  256 50a4×1 4149×17 d245×231 50a4×1
-06|│  losses         none                                                                                                                                                                                                                                   │
-  24  50a4×1 4149×17 d245×231 50a4×1
-  256 50a4×1 4149×17 d245×231 50a4×1
-07|│  data from      eBPF                                                                                                                                                                                                                                   │
-  24  50a4×1 4149×17 d245×231 50a4×1
-  256 50a4×1 4149×17 d245×231 50a4×1
-08|│  pages in RAM   read with PAGEMAP_SCAN                                                                                                                                                                                                                 │
-  24  50a4×1 4149×17 d245×231 50a4×1
-  256 50a4×1 4149×17 d245×231 50a4×1
-09|│  allocations    traced since +2.0s                                                                                                                                                                                                                     │
-  24  50a4×1 4149×17 d245×231 50a4×1
-  256 50a4×1 4149×17 d245×231 50a4×1
-10|│  malloc calls   52 allocations · 4 frees · 0 frees of unknown blocks · 0 missed frees                                                                                                                                                                  │
-  24  50a4×1 4149×17 d245×231 50a4×1
-  256 50a4×1 4149×17 d245×231 50a4×1
-11|│  heap walk      none yet, so memlive does not know the blocks from before tracing started                                                                                                                                                              │
-  24  50a4×1 4149×17 d245×231 50a4×1
-  256 50a4×1 4149×17 d245×231 50a4×1
-12|│  memlive itself CPU time and memory are measured once a second                                                                                                                                                                                         │
-  24  50a4×1 4149×17 d245×231 50a4×1
-  256 50a4×1 4149×17 d245×231 50a4×1
-13|│  rewind buffer  none, so memlive cannot go back in time (--no-dvr)                                                                                                                                                                                     │
-  24  50a4×1 4149×17 d245×231 50a4×1
-  256 50a4×1 4149×17 d245×231 50a4×1
-14|│                                                                                                                                                                                                                                                        │
+05|│                                                                                                                                                                                                                                                        │
   24  50a4×1 d245×248 50a4×1
   256 50a4×1 d245×248 50a4×1
-15|│Reading the map                                                                                                                                                                                                                                         │
+06|│▌ messages       none                                                                                                                                                                                                                                   │
+  24  50a4×1 d00e×1 4b84×16 449b×231 50a4×1
+  256 50a4×1 d00e×1 4b84×16 449b×231 50a4×1
+07|│                                                                                                                                                                                                                                                        │
+  24  50a4×1 d245×248 50a4×1
+  256 50a4×1 d245×248 50a4×1
+08|│  losses         none                                                                                                                                                                                                                                   │
+  24  50a4×1 4149×17 d245×231 50a4×1
+  256 50a4×1 4149×17 d245×231 50a4×1
+09|│                                                                                                                                                                                                                                                        │
+  24  50a4×1 d245×248 50a4×1
+  256 50a4×1 d245×248 50a4×1
+10|│  data from      eBPF                                                                                                                                                                                                                                   │
+  24  50a4×1 4149×17 d245×231 50a4×1
+  256 50a4×1 4149×17 d245×231 50a4×1
+11|│                                                                                                                                                                                                                                                        │
+  24  50a4×1 d245×248 50a4×1
+  256 50a4×1 d245×248 50a4×1
+12|│  pages in RAM   read with PAGEMAP_SCAN                                                                                                                                                                                                                 │
+  24  50a4×1 4149×17 d245×231 50a4×1
+  256 50a4×1 4149×17 d245×231 50a4×1
+13|│                                                                                                                                                                                                                                                        │
+  24  50a4×1 d245×248 50a4×1
+  256 50a4×1 d245×248 50a4×1
+14|│  allocations    traced since +2.0s                                                                                                                                                                                                                     │
+  24  50a4×1 4149×17 d245×231 50a4×1
+  256 50a4×1 4149×17 d245×231 50a4×1
+15|│                                                                                                                                                                                                                                                        │
+  24  50a4×1 d245×248 50a4×1
+  256 50a4×1 d245×248 50a4×1
+16|│  malloc calls   52 allocations · 4 frees · 0 frees of unknown blocks · 0 missed frees                                                                                                                                                                  │
+  24  50a4×1 4149×17 d245×231 50a4×1
+  256 50a4×1 4149×17 d245×231 50a4×1
+17|│                                                                                                                                                                                                                                                        │
+  24  50a4×1 d245×248 50a4×1
+  256 50a4×1 d245×248 50a4×1
+18|│  heap walk      none yet, so memlive does not know the blocks from before tracing started                                                                                                                                                              │
+  24  50a4×1 4149×17 d245×231 50a4×1
+  256 50a4×1 4149×17 d245×231 50a4×1
+19|│                                                                                                                                                                                                                                                        │
+  24  50a4×1 d245×248 50a4×1
+  256 50a4×1 d245×248 50a4×1
+20|│  memlive itself CPU time and memory are measured once a second                                                                                                                                                                                         │
+  24  50a4×1 4149×17 d245×231 50a4×1
+  256 50a4×1 4149×17 d245×231 50a4×1
+21|│                                                                                                                                                                                                                                                        │
+  24  50a4×1 d245×248 50a4×1
+  256 50a4×1 d245×248 50a4×1
+22|│  rewind buffer  none, so memlive cannot go back in time (--no-dvr)                                                                                                                                                                                     │
+  24  50a4×1 4149×17 d245×231 50a4×1
+  256 50a4×1 4149×17 d245×231 50a4×1
+23|│                                                                                                                                                                                                                                                        │
+  24  50a4×1 d245×248 50a4×1
+  256 50a4×1 d245×248 50a4×1
+24|│                                                                                                                                                                                                                                                        │
+  24  50a4×1 d245×248 50a4×1
+  256 50a4×1 d245×248 50a4×1
+25|│Reading the map                                                                                                                                                                                                                                         │
   24  50a4×1 3e3c×15 d245×233 50a4×1
   256 50a4×1 3e3c×15 d245×233 50a4×1
-16|│  Each row of the map starts at the address on the left. Each cell stands for a small piece of memory; the map's title                                                                                                                                  │
+26|│                                                                                                                                                                                                                                                        │
   24  50a4×1 d245×248 50a4×1
   256 50a4×1 d245×248 50a4×1
-17|│  says how big. Long stretches with nothing to show are folded into one ┄ line: unmapped memory, reserved memory, and                                                                                                                                   │
+27|│  Each row of the map starts at the address on the left. Each cell stands for a small piece of memory; the map's title                                                                                                                                  │
+  24  50a4×1 4149×2 d245×246 50a4×1
+  256 50a4×1 4149×2 d245×246 50a4×1
+28|│  says how big. Long stretches with nothing to show are folded into one ┄ line: unmapped memory, reserved memory, and                                                                                                                                   │
   24  50a4×1 d245×248 50a4×1
   256 50a4×1 d245×248 50a4×1
-18|│  memory that belongs to memlive. A cell tells you three things:                                                                                                                                                                                        │
+29|│  memory that belongs to memlive. A cell tells you three things:                                                                                                                                                                                        │
   24  50a4×1 d245×248 50a4×1
   256 50a4×1 d245×248 50a4×1
-19|│    color  What kind of memory it is. Press c to color the map by something else, such as permissions, file or                                                                                                                                          │
+30|│                                                                                                                                                                                                                                                        │
+  24  50a4×1 d245×248 50a4×1
+  256 50a4×1 d245×248 50a4×1
+31|│    color  What kind of memory it is. Press c to color the map by something else, such as permissions, file or                                                                                                                                          │
   24  50a4×1 4149×11 d245×237 50a4×1
   256 50a4×1 4149×11 d245×237 50a4×1
-20|│           allocation site.                                                                                                                                                                                                                             │
-  24  50a4×1 d245×248 50a4×1
-  256 50a4×1 d245×248 50a4×1
-21|│    shade  How much of it is in RAM. Full color: all of it. Darker: a part of it. Darkest: nothing. Pages that were                                                                                                                                     │
-  24  50a4×1 4149×11 d245×237 50a4×1
-  256 50a4×1 4149×11 d245×237 50a4×1
-22|│           swapped out, and the zero page, don't count as in RAM. Color the map by page state to tell them apart.                                                                                                                                       │
-  24  50a4×1 d245×248 50a4×1
-  256 50a4×1 d245×248 50a4×1
-23|│    bar    How much of it is mapped: █ all ▆ ¾ ▄ ½ ▂ less. In the heap, the bar shows how much of it is in live                                                                                                                                         │
-  24  50a4×1 4149×11 d245×237 50a4×1
-  256 50a4×1 4149×11 d245×237 50a4×1
-24|│           blocks, if memlive traces allocations. That includes the few bytes that malloc adds to each block.                                                                                                                                           │
-  24  50a4×1 d245×248 50a4×1
-  256 50a4×1 d245×248 50a4×1
-25|│  The legend explains every color on the screen and highlights the one under the cursor. The line 'looks' in the                                                                                                                                        │
-  24  50a4×1 d245×248 50a4×1
-  256 50a4×1 d245×248 50a4×1
-26|│  inspector describes the cell under the cursor in words.                                                                                                                                                                                               │
-  24  50a4×1 d245×248 50a4×1
-  256 50a4×1 d245×248 50a4×1
-27|│  ?? means that memlive has not scanned these pages yet. ╱╱ is heap memory that may be in use. memlive does not know:                                                                                                                                   │
-  24  50a4×1 d245×248 50a4×1
-  256 50a4×1 d245×248 50a4×1
-28|│  the memory is from before tracing started, or some blocks are left out (--min-alloc).                                                                                                                                                                 │
-  24  50a4×1 d245×248 50a4×1
-  256 50a4×1 d245×248 50a4×1
-29|│  When you color by site, thread, arena, age or size, only live blocks have a color. Gray memory has no live blocks.                                                                                                                                    │
-  24  50a4×1 d245×248 50a4×1
-  256 50a4×1 d245×248 50a4×1
-30|│  Magenta is bloat: memory that was freed but is still in RAM. Red is always the cursor.                                                                                                                                                                │
-  24  50a4×1 d245×248 50a4×1
-  256 50a4×1 d245×248 50a4×1
-31|│  The hex view only reads pages that are in RAM, because reading any other page would load it into RAM. memlive never                                                                                                                                   │
-  24  50a4×1 d245×248 50a4×1
-  256 50a4×1 d245×248 50a4×1
-32|│  records the contents of memory, unless you press X.                                                                                                                                                                                                   │
+32|│           allocation site.                                                                                                                                                                                                                             │
   24  50a4×1 d245×248 50a4×1
   256 50a4×1 d245×248 50a4×1
 33|│                                                                                                                                                                                                                                                        │
   24  50a4×1 d245×248 50a4×1
   256 50a4×1 d245×248 50a4×1
-34|│Map                                                                                                                                                                                                                                                     │
+34|│    shade  How much of it is in RAM. Full color: all of it. Darker: a part of it. Darkest: nothing. Pages that were                                                                                                                                     │
+  24  50a4×1 4149×11 d245×237 50a4×1
+  256 50a4×1 4149×11 d245×237 50a4×1
+35|│           swapped out, and the zero page, don't count as in RAM. Color the map by page state to tell them apart.                                                                                                                                       │
+  24  50a4×1 d245×248 50a4×1
+  256 50a4×1 d245×248 50a4×1
+36|│                                                                                                                                                                                                                                                        │
+  24  50a4×1 d245×248 50a4×1
+  256 50a4×1 d245×248 50a4×1
+37|│    bar    How much of it is mapped: █ all ▆ ¾ ▄ ½ ▂ less. In the heap, the bar shows how much of it is in live                                                                                                                                         │
+  24  50a4×1 4149×11 d245×237 50a4×1
+  256 50a4×1 4149×11 d245×237 50a4×1
+38|│           blocks, if memlive traces allocations. That includes the few bytes that malloc adds to each block.                                                                                                                                           │
+  24  50a4×1 d245×248 50a4×1
+  256 50a4×1 d245×248 50a4×1
+39|│                                                                                                                                                                                                                                                        │
+  24  50a4×1 d245×248 50a4×1
+  256 50a4×1 d245×248 50a4×1
+40|│  The legend explains every color on the screen and highlights the one under the cursor. The line 'looks' in the                                                                                                                                        │
+  24  50a4×1 4149×2 d245×246 50a4×1
+  256 50a4×1 4149×2 d245×246 50a4×1
+41|│  inspector describes the cell under the cursor in words.                                                                                                                                                                                               │
+  24  50a4×1 d245×248 50a4×1
+  256 50a4×1 d245×248 50a4×1
+42|│                                                                                                                                                                                                                                                        │
+  24  50a4×1 d245×248 50a4×1
+  256 50a4×1 d245×248 50a4×1
+43|│  ?? means that memlive has not scanned these pages yet. ╱╱ is heap memory that may be in use. memlive does not know:                                                                                                                                   │
+  24  50a4×1 4149×2 d245×246 50a4×1
+  256 50a4×1 4149×2 d245×246 50a4×1
+44|│  the memory is from before tracing started, or some blocks are left out (--min-alloc).                                                                                                                                                                 │
+  24  50a4×1 d245×248 50a4×1
+  256 50a4×1 d245×248 50a4×1
+45|│                                                                                                                                                                                                                                                        │
+  24  50a4×1 d245×248 50a4×1
+  256 50a4×1 d245×248 50a4×1
+46|│  When you color by site, thread, arena, age or size, only live blocks have a color. Gray memory has no live blocks.                                                                                                                                    │
+  24  50a4×1 4149×2 d245×246 50a4×1
+  256 50a4×1 4149×2 d245×246 50a4×1
+47|│  Magenta is bloat: memory that was freed but is still in RAM. Red is always the cursor.                                                                                                                                                                │
+  24  50a4×1 d245×248 50a4×1
+  256 50a4×1 d245×248 50a4×1
+48|│                                                                                                                                                                                                                                                        │
+  24  50a4×1 d245×248 50a4×1
+  256 50a4×1 d245×248 50a4×1
+49|│  The hex view only reads pages that are in RAM, because reading any other page would load it into RAM. memlive never                                                                                                                                   │
+  24  50a4×1 4149×2 d245×246 50a4×1
+  256 50a4×1 4149×2 d245×246 50a4×1
+50|│  records the contents of memory, unless you press X.                                                                                                                                                                                                   │
+  24  50a4×1 d245×248 50a4×1
+  256 50a4×1 d245×248 50a4×1
+51|│                                                                                                                                                                                                                                                        │
+  24  50a4×1 d245×248 50a4×1
+  256 50a4×1 d245×248 50a4×1
+52|│                                                                                                                                                                                                                                                        │
+  24  50a4×1 d245×248 50a4×1
+  256 50a4×1 d245×248 50a4×1
+53|│Map                                                                                                                                                                                                                                                     │
   24  50a4×1 3e3c×3 d245×245 50a4×1
   256 50a4×1 3e3c×3 d245×245 50a4×1
-35|│  h j k l / arrows      Move the cursor by one cell or row.                                                                                                                                                                                             │
-  24  50a4×1 4149×24 d245×224 50a4×1
-  256 50a4×1 4149×24 d245×224 50a4×1
-36|│  Shift+arrows, H J K L Move by 8 cells or rows.                                                                                                                                                                                                        │
-  24  50a4×1 4149×24 d245×224 50a4×1
-  256 50a4×1 4149×24 d245×224 50a4×1
-37|│  PgUp PgDn Home End    Move by a page, or to the first or last row.                                                                                                                                                                                    │
-  24  50a4×1 4149×24 d245×224 50a4×1
-  256 50a4×1 4149×24 d245×224 50a4×1
-38|│  +  Enter              Zoom in ×4 at the cursor. On the way, zooming stops at 2 MiB per cell (a huge page), at 4 KiB                                                                                                                                   │
-  24  50a4×1 4149×24 d245×224 50a4×1
-  256 50a4×1 4149×24 d245×224 50a4×1
-39|│                        (a page) and at 16 B. malloc places blocks at multiples of 16 bytes, so a cell of 16 B holds                                                                                                                                    │
+54|│                                                                                                                                                                                                                                                        │
   24  50a4×1 d245×248 50a4×1
   256 50a4×1 d245×248 50a4×1
-40|│                        one block at most.                                                                                                                                                                                                              │
+55|│  h j k l / arrows      Move the cursor by one cell or row.                                                                                                                                                                                             │
+  24  50a4×1 4149×24 d245×224 50a4×1
+  256 50a4×1 4149×24 d245×224 50a4×1
+56|│                                                                                                                                                                                                                                                        │
   24  50a4×1 d245×248 50a4×1
   256 50a4×1 d245×248 50a4×1
-41|│  -                     Zoom out ×4, with the same stops.                                                                                                                                                                                               │
+57|│  Shift+arrows, H J K L Move by 8 cells or rows.                                                                                                                                                                                                        │
   24  50a4×1 4149×24 d245×224 50a4×1
   256 50a4×1 4149×24 d245×224 50a4×1
-42|│  Backspace             Go back to the previous zoom level.                                                                                                                                                                                             │
-  24  50a4×1 4149×24 d245×224 50a4×1
-  256 50a4×1 4149×24 d245×224 50a4×1
-43|│  z                     Choose where the cursor goes when you zoom in: to the first data in the cell (a live block in                                                                                                                                   │
-  24  50a4×1 4149×24 d245×224 50a4×1
-  256 50a4×1 4149×24 d245×224 50a4×1
-44|│                        the heap, mapped memory elsewhere), to the first mapped byte, or nowhere. The header shows the                                                                                                                                  │
+58|│                                                                                                                                                                                                                                                        │
   24  50a4×1 d245×248 50a4×1
   256 50a4×1 d245×248 50a4×1
-45|│                        last two. After you go to an address with g, zooming in always goes to that address.                                                                                                                                            │
+59|│  PgUp PgDn Home End    Move by a page, or to the first or last row.                                                                                                                                                                                    │
+  24  50a4×1 4149×24 d245×224 50a4×1
+  256 50a4×1 4149×24 d245×224 50a4×1
+60|│                                                                                                                                                                                                                                                        │
   24  50a4×1 d245×248 50a4×1
   256 50a4×1 d245×248 50a4×1
-46|│  0                     Fit the whole address space on the screen, with cells of at least 4 KiB.                                                                                                                                                        │
+61|│  +  Enter              Zoom in ×4 at the cursor. On the way, zooming stops at 2 MiB per cell (a huge page), at 4 KiB                                                                                                                                   │
   24  50a4×1 4149×24 d245×224 50a4×1
   256 50a4×1 4149×24 d245×224 50a4×1
-47|│  Z                     Fit the mapping under the cursor to the screen, or the selection (v).                                                                                                                                                           │
-  24  50a4×1 4149×24 d245×224 50a4×1
-  256 50a4×1 4149×24 d245×224 50a4×1
-48|│  = <size>              Set the size of a cell: a power of two from 1 byte to 64G, for example 16, 4K or 2M.                                                                                                                                            │
-  24  50a4×1 4149×24 d245×224 50a4×1
-  256 50a4×1 4149×24 d245×224 50a4×1
-49|│  *  _                  Make the cells larger or smaller on the screen. Each stands for as much memory as before.                                                                                                                                       │
-  24  50a4×1 4149×24 d245×224 50a4×1
-  256 50a4×1 4149×24 d245×224 50a4×1
-50|│  [  ]                  Go to the previous or next mapping.                                                                                                                                                                                             │
-  24  50a4×1 4149×24 d245×224 50a4×1
-  256 50a4×1 4149×24 d245×224 50a4×1
-51|│  g <addr|name>         Go to a hex address, to a mapping, or to a function or variable of the program, for example                                                                                                                                     │
-  24  50a4×1 4149×24 d245×224 50a4×1
-  256 50a4×1 4149×24 d245×224 50a4×1
-52|│                        main, malloc or Cache::grow. If several match, n and N go through them. memlive reads the                                                                                                                                       │
-  24  50a4×1 d245×248 50a4×1
-  256 50a4×1 d245×248 50a4×1
-53|│                        names from the program's files on disk.                                                                                                                                                                                         │
-  24  50a4×1 d245×248 50a4×1
-  256 50a4×1 d245×248 50a4×1
-54|│  c  C                  Color the map by something else; C goes the other way. You can choose between kind,                                                                                                                                             │
-  24  50a4×1 4149×24 d245×224 50a4×1
-  256 50a4×1 4149×24 d245×224 50a4×1
-55|│                        permissions, mapped file, page state, recent writes, recent accesses, sharing, site, thread,                                                                                                                                    │
-  24  50a4×1 d245×248 50a4×1
-  256 50a4×1 d245×248 50a4×1
-56|│                        arena, block age and block size.                                                                                                                                                                                                │
-  24  50a4×1 d245×248 50a4×1
-  256 50a4×1 d245×248 50a4×1
-57|│                        Site: the code that allocated each heap block. Memory outside the heap is colored by the code                                                                                                                                   │
-  24  50a4×1 4149×24 d245×224 50a4×1
-  256 50a4×1 4149×24 d245×224 50a4×1
-58|│                        that mapped it (with mmap, mremap, brk or shmat), if memlive saw that call. The inspector and                                                                                                                                   │
-  24  50a4×1 d245×248 50a4×1
-  256 50a4×1 d245×248 50a4×1
-59|│                        the Mappings tab show this code as "made by", and the Events tab shows it behind ←.                                                                                                                                             │
-  24  50a4×1 d245×248 50a4×1
-  256 50a4×1 d245×248 50a4×1
-60|│                        Block age and block size: a cell has the color of its largest block, from orange (new, or                                                                                                                                       │
-  24  50a4×1 4149×24 d245×224 50a4×1
-  256 50a4×1 4149×24 d245×224 50a4×1
-61|│                        small) to blue (old, or large). The steps are 1 second, 10 seconds and 1 minute, and 64 B, 1                                                                                                                                    │
-  24  50a4×1 d245×248 50a4×1
-  256 50a4×1 d245×248 50a4×1
 62|└────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
   24  50a4×250
   256 50a4×250
@@ -233,6 +239,6 @@ styles, 256 colors:
 68|└ peak RSS 3M · heap 77.3K · ev/s 159 ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
   24  50a4×1 7a69×6 4149×4 7a69×2 50a4×3 1026×5 7a69×5 50a4×3 fe34×5 7a69×3 50a4×213
   256 50a4×1 7a69×6 4149×4 7a69×2 50a4×3 1026×5 7a69×5 50a4×3 fe34×5 7a69×3 50a4×213
-69| j k scroll  Tab next tab  q quit  ? Esc back
-  24  7a69×45 d245×205
-  256 7a69×45 d245×205
+69| j k select  Home top  Tab next tab  q quit  ? Esc back to the sites
+  24  7a69×68 d245×182
+  256 7a69×68 d245×182

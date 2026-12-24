@@ -8,24 +8,21 @@ use mlv_core::Gap;
 use mlv_core::heap::Omitted;
 use mlv_core::ledger::{Heal, LayerState};
 use mlv_core::units::{counted, format_size_short};
-use ratatui::style::{Color, Style};
-use ratatui::text::Line;
+use ratatui::style::Color;
 
 use crate::app::App;
 use crate::heapview::{is_traced, sees_calls, settled_error_count};
+use crate::help::{Piece, field};
 use crate::ui::corefile::parts;
+use crate::ui::help::MESSAGES;
 
 /// How many places where a recording is damaged are listed one by one.
 const LISTED_GAPS: usize = 8;
 
-/// Makes a line of Help from a name and what there is to say. Without a name, it
-/// belongs to the line above.
-type Field<'a> = &'a dyn Fn(&str, String) -> Line<'static>;
-
 /// The session's lines. `collected` are those that say how its data is
 /// collected. What is wrong comes before them: the header's ⚠ leads here.
-pub(super) fn lines(app: &App, field: Field, collected: Vec<Line<'static>>) -> Vec<Line<'static>> {
-    let mut lines = what_is_wrong(app, field);
+pub(super) fn lines(app: &App, collected: Vec<Piece>) -> Vec<Piece> {
+    let mut lines = what_is_wrong(app);
     lines.extend(collected);
     if let Some(calls) = calls(app) {
         lines.push(field("malloc calls", calls));
@@ -41,31 +38,31 @@ pub(super) fn lines(app: &App, field: Field, collected: Vec<Line<'static>>) -> V
 
 /// The messages, the layers of the model that a loss or a failure touched, and
 /// the losses.
-fn what_is_wrong(app: &App, field: Field) -> Vec<Line<'static>> {
+fn what_is_wrong(app: &App) -> Vec<Piece> {
     let ledger = app.session_ledger();
     let rel = |ts: u64| format!("+{:.1}s", app.timeline.rel(ts));
-    let (red, yellow) = (Style::new().fg(Color::Red), Style::new().fg(Color::Yellow));
-    let mut messages: Vec<(String, Style)> = Vec::new();
+    let (red, yellow) = (Some(Color::Red), Some(Color::Yellow));
+    let mut messages: Vec<(String, Option<Color>)> = Vec::new();
     for n in ledger.notes() {
         let times = if n.count > 1 { format!(" (×{}, last at {})", n.count, rel(n.last_ns)) } else { String::new() };
         let what = format!("{} {}: {}{times}", rel(n.first_ns), n.kind.source(), n.text);
-        messages.push((what, Style::new()));
+        messages.push((what, None));
     }
     let (more, last) = ledger.more();
     if more > 0 {
-        messages.push((format!("and {more} more (the last one at {})", rel(last)), Style::new()));
+        messages.push((format!("and {more} more (the last one at {})", rel(last)), None));
     }
 
-    let mut affected: Vec<(String, Style)> = Vec::new();
+    let mut affected: Vec<(String, Option<Color>)> = Vec::new();
     if let Some(gap) = ledger.in_gap() {
         affected.push((format!("INCOMPLETE since {}: events are missing", rel(gap.from_ns)), red));
     }
     for (layer, st) in ledger.layers() {
         let state = state_of(st, &rel, || ledger.lost_since(layer).to_string());
-        affected.push((format!("{}: {state}", layer.name()), if st.is_marked() { red } else { Style::new() }));
+        affected.push((format!("{}: {state}", layer.name()), if st.is_marked() { red } else { None }));
     }
 
-    let mut losses: Vec<(String, Style)> = Vec::new();
+    let mut losses: Vec<(String, Option<Color>)> = Vec::new();
     for (loss, t) in ledger.losses() {
         let when = match t.first_ns == t.last_ns {
             true => format!("at {}", rel(t.first_ns)),
@@ -91,17 +88,13 @@ fn what_is_wrong(app: &App, field: Field) -> Vec<Line<'static>> {
         losses.push((format!("{events} missing in {places}, the last one at {}", rel(last.from_ns)), red));
     }
 
-    let none = || vec![("none".to_string(), Style::new())];
+    let none = || vec![("none".to_string(), None)];
     let messages = if messages.is_empty() { none() } else { messages };
     let losses = if losses.is_empty() { none() } else { losses };
     let mut lines = Vec::new();
-    for (name, all) in [("messages", messages), ("affected", affected), ("losses", losses)] {
-        for (i, (what, style)) in all.into_iter().enumerate() {
-            let mut line = field(if i == 0 { name } else { "" }, what);
-            if let Some(what) = line.spans.last_mut() {
-                what.style = what.style.patch(style);
-            }
-            lines.push(line);
+    for (name, all) in [(MESSAGES, messages), ("affected", affected), ("losses", losses)] {
+        for (i, (what, color)) in all.into_iter().enumerate() {
+            lines.push(field(if i == 0 { name } else { "" }, what).colored(color));
         }
     }
     lines

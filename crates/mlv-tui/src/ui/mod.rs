@@ -62,7 +62,7 @@ mod findings;
 pub(crate) mod fit;
 mod header;
 mod heap;
-mod help;
+pub(crate) mod help;
 mod hex;
 mod hints;
 mod inspector;

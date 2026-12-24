@@ -7,19 +7,25 @@ styles, 24-bit:
   35ba fg=#ff1e1e bg=- bold
   3e3c fg=white bg=- bold
   4149 fg=cyan bg=-
+  449b fg=- bg=i237
+  4b84 fg=cyan bg=i237
   50a4 fg=i238 bg=-
   7a69 fg=i244 bg=-
   abf8 fg=white bg=- bold underlined
   b6eb fg=green bg=- bold
+  d00e fg=white bg=i237
   d245 fg=- bg=-
 styles, 256 colors:
   31a5 fg=- bg=- bold
   3e3c fg=white bg=- bold
   4149 fg=cyan bg=-
+  449b fg=- bg=i237
+  4b84 fg=cyan bg=i237
   50a4 fg=i238 bg=-
   7a69 fg=i244 bg=-
   abf8 fg=white bg=- bold underlined
   b6eb fg=green bg=- bold
+  d00e fg=white bg=i237
   d245 fg=- bg=-
   eb55 fg=i196 bg=- bold
 00| memlive · pid 4242 · attach · ./demo --level 3        ● LIVE cell 4 KiB (page)
@@ -31,51 +37,51 @@ styles, 256 colors:
 02| 1 Map │ 2 Mappings │ 3 Sites │ 4 Threads │ 5 Events │ 6 Heap │ 7 Help
   24  7a69×64 abf8×6 7a69×10
   256 7a69×64 abf8×6 7a69×10
-03|┌ help · lines 1–14 of 433 · j/k PgUp/PgDn scroll · ? Esc back ────────────────┐
+03|┌ help · This session · lines 1–14 of 620 ─────────────────────────────────────┐
   24  50a4×80
   256 50a4×80
 04|│This session                                                                  │
   24  50a4×1 3e3c×12 d245×66 50a4×1
   256 50a4×1 3e3c×12 d245×66 50a4×1
-05|│  messages       none                                                         │
-  24  50a4×1 4149×17 d245×61 50a4×1
-  256 50a4×1 4149×17 d245×61 50a4×1
-06|│  losses         none                                                         │
-  24  50a4×1 4149×17 d245×61 50a4×1
-  256 50a4×1 4149×17 d245×61 50a4×1
-07|│  data from      eBPF                                                         │
-  24  50a4×1 4149×17 d245×61 50a4×1
-  256 50a4×1 4149×17 d245×61 50a4×1
-08|│  pages in RAM   read with PAGEMAP_SCAN                                       │
-  24  50a4×1 4149×17 d245×61 50a4×1
-  256 50a4×1 4149×17 d245×61 50a4×1
-09|│  allocations    traced since +2.0s                                           │
-  24  50a4×1 4149×17 d245×61 50a4×1
-  256 50a4×1 4149×17 d245×61 50a4×1
-10|│  malloc calls   52 allocations · 4 frees · 0 frees of unknown blocks · 0     │
-  24  50a4×1 4149×17 d245×61 50a4×1
-  256 50a4×1 4149×17 d245×61 50a4×1
-11|│                 missed frees                                                 │
+05|│                                                                              │
   24  50a4×1 d245×78 50a4×1
   256 50a4×1 d245×78 50a4×1
-12|│  heap walk      none yet, so memlive does not know the blocks from before    │
-  24  50a4×1 4149×17 d245×61 50a4×1
-  256 50a4×1 4149×17 d245×61 50a4×1
-13|│                 tracing started                                              │
+06|│▌ messages       none                                                         │
+  24  50a4×1 d00e×1 4b84×16 449b×61 50a4×1
+  256 50a4×1 d00e×1 4b84×16 449b×61 50a4×1
+07|│                                                                              │
   24  50a4×1 d245×78 50a4×1
   256 50a4×1 d245×78 50a4×1
-14|│  memlive itself CPU time and memory are measured once a second               │
+08|│  losses         none                                                         │
   24  50a4×1 4149×17 d245×61 50a4×1
   256 50a4×1 4149×17 d245×61 50a4×1
-15|│  rewind buffer  none, so memlive cannot go back in time (--no-dvr)           │
-  24  50a4×1 4149×17 d245×61 50a4×1
-  256 50a4×1 4149×17 d245×61 50a4×1
-16|│                                                                              │
+09|│                                                                              │
   24  50a4×1 d245×78 50a4×1
   256 50a4×1 d245×78 50a4×1
-17|│Reading the map                                                               │
-  24  50a4×1 3e3c×15 d245×63 50a4×1
-  256 50a4×1 3e3c×15 d245×63 50a4×1
+10|│  data from      eBPF                                                         │
+  24  50a4×1 4149×17 d245×61 50a4×1
+  256 50a4×1 4149×17 d245×61 50a4×1
+11|│                                                                              │
+  24  50a4×1 d245×78 50a4×1
+  256 50a4×1 d245×78 50a4×1
+12|│  pages in RAM   read with PAGEMAP_SCAN                                       │
+  24  50a4×1 4149×17 d245×61 50a4×1
+  256 50a4×1 4149×17 d245×61 50a4×1
+13|│                                                                              │
+  24  50a4×1 d245×78 50a4×1
+  256 50a4×1 d245×78 50a4×1
+14|│  allocations    traced since +2.0s                                           │
+  24  50a4×1 4149×17 d245×61 50a4×1
+  256 50a4×1 4149×17 d245×61 50a4×1
+15|│                                                                              │
+  24  50a4×1 d245×78 50a4×1
+  256 50a4×1 d245×78 50a4×1
+16|│  malloc calls   52 allocations · 4 frees · 0 frees of unknown blocks · 0     │
+  24  50a4×1 4149×17 d245×61 50a4×1
+  256 50a4×1 4149×17 d245×61 50a4×1
+17|│                 missed frees                                                 │
+  24  50a4×1 d245×78 50a4×1
+  256 50a4×1 d245×78 50a4×1
 18|└──────────────────────────────────────────────────────────────────────────────┘
   24  50a4×80
   256 50a4×80
@@ -91,6 +97,6 @@ styles, 256 colors:
 22|└ peak RSS 3M ─────────────────────────────────────────────────────────────────┘
   24  50a4×1 7a69×6 4149×4 7a69×2 50a4×67
   256 50a4×1 7a69×6 4149×4 7a69×2 50a4×67
-23| j k scroll  Tab next tab  q quit  ? Esc back
-  24  7a69×45 d245×35
-  256 7a69×45 d245×35
+23| j k select  Home top  Tab next tab  q quit  ? Esc back
+  24  7a69×55 d245×25
+  256 7a69×55 d245×25

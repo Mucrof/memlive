@@ -5,7 +5,6 @@
 use mlv_core::Gap;
 use mlv_core::units::{counted, format_size, format_size_short};
 use ratatui::Frame;
-use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
@@ -16,6 +15,7 @@ use crate::heapview::is_traced;
 use crate::history::Mode;
 use crate::spots::Spot;
 use crate::ui::fit::{Part, drop_to_fit, numbers_whole};
+use crate::ui::help::MESSAGES;
 use crate::ui::{dim, format_count, time_state};
 
 pub(super) fn exit_text(app: &App) -> Option<String> {
@@ -126,9 +126,9 @@ pub(super) fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         Layout::horizontal([Constraint::Min(0), Constraint::Length(right_width)]).areas(line2);
     f.render_widget(Paragraph::new(left), left_area);
     f.render_widget(Paragraph::new(right).alignment(Alignment::Right), right_area);
-    // It comes first. Help has the messages.
+    // It comes first.
     let badge = unread_badge(app).iter().map(Span::width).sum::<usize>();
-    app.note(Rect { width: badge as u16, ..left_area }.intersection(left_area), Spot::Key(KeyCode::Char('?')));
+    app.note(Rect { width: badge as u16, ..left_area }.intersection(left_area), Spot::InHelp(MESSAGES));
 }
 
 /// The header's second line, in order of importance: what is wrong (the
@@ -249,7 +249,7 @@ fn footprint(app: &App) -> Vec<Span<'static>> {
     ]
 }
 
-/// "⚠ N": the session's messages not read yet, which opening Help reads.
+/// "⚠ N": the session's messages not read yet, which Help has in its first part.
 fn unread_badge(app: &App) -> Vec<Span<'static>> {
     match app.unread() {
         0 => Vec::new(),

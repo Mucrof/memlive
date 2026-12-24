@@ -29,7 +29,9 @@ use std::mem;
 use mlv_core::arena::ArenaId;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
-use crate::app::{App, BiographyView, EventsTab, FindingsKind, FindingsView, GridState, HexState, InspectorView};
+use crate::app::{
+    App, BiographyView, EventsTab, FindingsKind, FindingsView, GridState, HelpTab, HexState, InspectorView,
+};
 use crate::app::{SitesThing, Tab, tabs};
 use crate::eventfilter::EventFilter;
 use crate::heapview::Solo;
@@ -148,9 +150,10 @@ struct Place {
     marked: Option<String>,
 }
 
-/// The row chosen in the list of a tab.
+/// The row chosen in the list of a tab, or the line of the help.
 enum Row {
     None,
+    Help(HelpTab),
     Mapping(usize, Chosen<u64>),
     Site(usize, Chosen<SitesThing>, Option<String>),
     Thread(usize, Chosen<u32>, Option<usize>, bool),
@@ -160,7 +163,7 @@ enum Row {
 impl Row {
     fn number(&self) -> Option<(usize, Option<usize>)> {
         match self {
-            Row::None => None,
+            Row::None | Row::Help(_) => None,
             Row::Mapping(row, _) | Row::Site(row, ..) | Row::Arena(row, _) => Some((*row, None)),
             Row::Thread(row, _, in_stack, _) => Some((*row, *in_stack)),
         }
@@ -262,7 +265,8 @@ impl App {
                 Row::Thread(t.selected, t.chosen.clone(), t.in_stack, t.registers)
             }
             Tab::Heap => Row::Arena(self.heap.selected, self.heap.chosen.clone()),
-            Tab::Map | Tab::Events | Tab::Help => Row::None,
+            Tab::Help => Row::Help(self.help.clone()),
+            Tab::Map | Tab::Events => Row::None,
         };
         Place {
             tab: self.tab,
@@ -481,6 +485,7 @@ impl App {
         self.look_again(left.grid);
         match left.row {
             Row::None => {}
+            Row::Help(help) => self.help = help,
             Row::Mapping(row, chosen) => (self.mappings.selected, self.mappings.chosen) = (row, chosen),
             Row::Site(row, chosen, open) => {
                 (self.sites.selected, self.sites.chosen, self.sites.open) = (row, chosen, open)
@@ -572,8 +577,8 @@ impl App {
         ));
     }
 
-    /// Where `Esc` goes back to, in the words of its hint.
-    fn way_back(&self) -> Option<&'static str> {
+    /// Where the last step leads back to, in the words of the hint for `Esc`.
+    pub(crate) fn way_back(&self) -> Option<&'static str> {
         let step = self.trail.steps.last()?;
         let left = &step.left;
         Some(match left.tab {

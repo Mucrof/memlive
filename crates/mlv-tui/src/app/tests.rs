@@ -1262,20 +1262,6 @@ fn help_goes_back_to_the_tab_it_was_opened_from() {
     assert_eq!(app.tab, Tab::Help);
 }
 
-/// Help opens where it was left. While there is a message to read, it opens at its
-/// top, which has the messages: the header's ⚠ leads there.
-#[test]
-fn help_opens_at_a_message_that_nobody_has_read() {
-    let mut app = app_with(&[(0x10000, 0x30000, "")]);
-    app.help.scroll = 40;
-    app.handle_key(key(KeyCode::Char('?')));
-    assert_eq!(app.help.scroll, 40);
-    app.handle_key(key(KeyCode::Esc));
-    app.ingest(Message::warning(1, mlv_core::Collector::Setup, "allocations are not traced: no tracefs"));
-    app.handle_key(key(KeyCode::Char('?')));
-    assert_eq!((app.tab, app.help.scroll), (Tab::Help, 0));
-}
-
 /// Zoomed in, mappings that appear or go away above the screen leave the
 /// view where it is: the same address on the top line and the cursor on the
 /// same screen row. Held by its line index, the view was pushed down by the

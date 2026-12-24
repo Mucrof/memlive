@@ -659,8 +659,8 @@ fn help_says_the_same_at_every_width() {
     app.clear_status();
     app.tab = Tab::Help;
     let text = |app: &mut App, w: u16| -> Vec<String> {
-        let rows = rows(app, w, 900);
-        rows[4..].iter().take_while(|r| !r.starts_with('└')).map(|r| r.trim_matches('│').to_string()).collect()
+        let rows = rows(app, w, 1500);
+        rows[4..].iter().take_while(|r| !r.starts_with('└')).map(|r| r.trim_matches(['│', '▌']).to_string()).collect()
     };
     let words = |text: Vec<String>| -> Vec<String> { text.join(" ").split_whitespace().map(String::from).collect() };
     let whole = words(text(&mut app, 300));

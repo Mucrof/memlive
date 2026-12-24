@@ -5,19 +5,20 @@
 
 use mlv_core::units::format_size_short;
 use ratatui::Frame;
-use ratatui::crossterm::event::KeyCode;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use crate::app::{App, Order, SortKey};
+use crate::app::{App, Order, SortKey, Tab};
 use crate::corestack::{CoreFrame, StackRow, rounds_text};
 use crate::coreview::{CoreThread, CoreView};
+use crate::help::{Piece, also, field, section};
 use crate::lists::List;
 use crate::palette::{kind_rgb, to_color};
 use crate::spots::Spot;
 use crate::ui::fit::{indented, wrapped};
+use crate::ui::help::MESSAGES;
 use crate::ui::table::{Column, ListRow, Listing, Rest, draw_listing_with, rows_shown, shows_all};
 use crate::ui::{
     MIN_WIDTH_FOR_INSPECTOR, addr_text, address_digits, clip, dim, mapping_name, session, table_block, thread_label,
@@ -27,8 +28,8 @@ use crate::ui::{
 pub(super) const NEVER_HELD: &str =
     "A core file never says which pages were in RAM, what the threads were called, or who allocated a block and when.";
 
-/// Columns that the hint takes that there is more to say.
-const MORE: usize = " (and 9 more: ?)".len();
+/// Columns that the hint takes that there is more to say, at the top of Help.
+const MORE: usize = " (9 more: ? Home)".len();
 
 /// Rows of the panel on a tall terminal of size `area`: as many as it has lines,
 /// at least the timeline's that it takes the place of, and at most a fifth of
@@ -80,13 +81,14 @@ pub(super) fn draw_panel(f: &mut Frame, area: Rect, app: &App, core: &CoreView) 
         .into_iter()
         .enumerate()
         .map(|(i, (text, style))| {
-            // The last line says that there is more.
-            let hint = if more > 0 && i == last { format!(" (and {more} more: ?)") } else { String::new() };
+            // The last line says that there is more, and which keys show it.
+            let way = if app.tab == Tab::Help { "Home" } else { "? Home" };
+            let hint = if more > 0 && i == last { format!(" ({more} more: {way})") } else { String::new() };
             let room = (inner.width as usize).saturating_sub(hint.len());
             let text = clip(&format!(" {text}"), room);
             let x = inner.x + text.chars().count() as u16;
             let place = Rect { x, y: inner.y + i as u16, width: hint.len() as u16, height: 1 };
-            app.note(place, Spot::Key(KeyCode::Char('?')));
+            app.note(place, Spot::InHelp("what happened"));
             Line::from(vec![Span::styled(text, style), Span::styled(hint, dim())])
         })
         .collect();
@@ -492,59 +494,45 @@ pub(super) fn frames_in_short(app: &App, start: u64, end: u64) -> Option<(&'stat
 
 /// Help's first section: what the file says happened, what it lacks, what
 /// memlive said while it read it, and what differs from a live program's
-/// session. `width` columns are there for it.
-pub(super) fn help_lines(app: &App, core: &CoreView, width: u16) -> Vec<Line<'static>> {
-    const NAME: usize = 17;
-    let mut lines = vec![Line::styled("This core file", Style::new().fg(Color::White).bold())];
-    let mut field = |name: &str, texts: Vec<String>| {
+/// session.
+pub(super) fn help_pieces(app: &App, core: &CoreView) -> Vec<Piece> {
+    let mut pieces = vec![section("This core file")];
+    // One line of the help for all `texts`.
+    let mut line = |name: &'static str, texts: Vec<String>| {
         for (i, text) in texts.into_iter().enumerate() {
-            let name = format!("{:<NAME$}", if i == 0 { format!("  {name}") } else { String::new() });
-            let line = Line::from(vec![Span::styled(name, Style::new().fg(Color::Cyan)), Span::raw(text)]);
-            lines.extend(wrapped(line, width as usize));
+            pieces.push(if i == 0 { field(name, text) } else { also(text) });
         }
     };
-    field("file", vec![format!("{}, written by {}", core.file, core.writer)]);
+    line("file", vec![format!("{}, written by {}", core.file, core.writer)]);
     // The callers in three lines, more than most panels have room for.
-    let mut story = app.core_story(core, 3 * (width as usize).saturating_sub(NAME));
+    let mut story = app.core_story(core, 3 * app.help.columns().saturating_sub(17));
     story.extend(core.start_text());
-    field("what happened", story);
-    field("messages", app.session_ledger().notes().iter().map(|n| n.text.to_string()).collect());
-    field("code read from", core.elsewhere.clone());
-    field("heap", vec![session::walk(app)]);
-    let (name, cost) = session::own_cost(app);
-    field(name, vec![cost]);
-    let texts = |texts: &[&str]| texts.iter().map(|t| t.to_string()).collect();
-    field("not known", texts(&[NEVER_HELD]));
-    if core.omits {
-        field(
-            "unlisted",
-            texts(&["Memory that the core file does not list. gdb leaves out the kernel's own mappings ([vvar]) and \
-                 memory that the program excluded from core files, and it does not say so."]),
-        );
+    line("what happened", story);
+    for (i, note) in app.session_ledger().notes().iter().enumerate() {
+        line(if i == 0 { MESSAGES } else { "" }, vec![note.text.to_string()]);
     }
-    field(
-        "perm",
-        texts(&[
-            "The permissions have only three letters, because a core file does not say whether a mapping is shared \
-             or private. A ? stands for a permission that it does not mention. \"from the file's headers\" means \
-             that memlive read the permissions from the program or library itself.",
-        ]),
-    );
-    field(
-        "?? on the map",
-        texts(&["The contents are not in the core file, and memlive found no file on this machine that is certainly \
-                 the one the program used."]),
-    );
-    field(
-        "keys",
-        texts(&[
-            "E goes back to the crash. In the Threads tab, l goes into the call stack of the selected thread, Enter \
-             shows the frame of a function on the map, and h goes back. If there is no room for both, r switches \
-             between the stack and the registers. Keys for time, recordings and heap walks do nothing here.",
-        ]),
-    );
-    lines.push(Line::raw(""));
-    lines
+    line("code read from", core.elsewhere.clone());
+    line("heap", vec![session::walk(app)]);
+    let (name, cost) = session::own_cost(app);
+    line(name, vec![cost]);
+    line("not known", vec![NEVER_HELD.into()]);
+    if core.omits {
+        let text = "Memory that the core file does not list. gdb leaves out the kernel's own mappings ([vvar]) and \
+                    memory that the program excluded from core files, and it does not say so.";
+        line("unlisted", vec![text.into()]);
+    }
+    let text = "The permissions have only three letters, because a core file does not say whether a mapping is shared \
+                or private. A ? stands for a permission that it does not mention. \"from the file's headers\" means \
+                that memlive read the permissions from the program or library itself.";
+    line("perm", vec![text.into()]);
+    let text = "The contents are not in the core file, and memlive found no file on this machine that is certainly the \
+                one the program used.";
+    line("?? on the map", vec![text.into()]);
+    let text = "E goes back to the crash. In the Threads tab, l goes into the call stack of the selected thread, Enter \
+                shows the frame of a function on the map, and h goes back. If there is no room for both, r switches \
+                between the stack and the registers. Keys for time, recordings and heap walks do nothing here.";
+    line("keys", vec![text.into()]);
+    pieces
 }
 
 /// "1 part", "3 parts" of a heap, in a message.

@@ -187,7 +187,7 @@ fn other_tabs_render() {
     let mut app = sample_app();
     for tab in [Tab::Mappings, Tab::Threads, Tab::Events, Tab::Help] {
         app.tab = tab;
-        let screen = render(&mut app, 120, 30);
+        let screen = render(&mut app, 120, 44);
         match tab {
             Tab::Mappings => assert!(screen.contains("libc.so.6")),
             Tab::Threads => assert!(screen.contains("4242")),
@@ -211,7 +211,7 @@ fn help_scrolls_to_its_end() {
         "the last line is reachable"
     );
     app.handle_key(KeyEvent::from(KeyCode::Home));
-    assert!(render(&mut app, 120, 30).contains("Reading the map"));
+    assert!(render(&mut app, 120, 30).contains("This session"));
 }
 
 /// Help lists every tab with the number that shows it, as the tab line
@@ -222,11 +222,11 @@ fn help_names_every_tab_by_its_number() {
     let mut app = sample_app();
     app.tab = Tab::Help;
     app.handle_key(KeyEvent::from(KeyCode::End));
-    let screen = render(&mut app, 120, 30);
+    let screen = render(&mut app, 120, 60);
     let tabs = "Switch tabs: 1 Map, 2 Mappings, 3 Sites, 4 Threads, 5 Events, 6 Heap, 7 Help";
     assert!(screen.contains(tabs), "the tabs are named");
     assert_eq!(Tab::ALL.len(), 7, "a new tab needs its name in this test");
-    assert!(screen.contains("Show this help. Press ? or Esc to go back."));
+    assert!(screen.contains("Press ? or Esc to go back."));
 }
 
 /// A busy header at 120 columns: the heap, the calls a second and what

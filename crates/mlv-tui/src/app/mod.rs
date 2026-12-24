@@ -9,6 +9,7 @@
 //! - `contents`: the search for contents of memory, and its hits.
 //! - `grid`: the map's place and scale, selections, jumps and search.
 //! - `packed`: the same of the map's other view, of the memory in RAM alone.
+//! - `help`: the Help tab.
 //! - `hex`: the hex view.
 //! - `jobs`: work done beside the interface, whose results it polls for.
 //! - `keys`: the keys.
@@ -57,6 +58,7 @@ mod corefile;
 mod delay;
 mod exit_scan;
 mod grid;
+mod help;
 mod hex;
 mod jobs;
 pub(crate) mod keepers;
@@ -82,12 +84,13 @@ pub use grid::{
     GridHits, GridState, HILBERT_SIDE, LandedOn, Landing, ScreenRow, ZOOM_FACTOR, ZOOM_STOPS, screen_rows, stop_name,
 };
 pub(crate) use grid::{zoomed_in, zoomed_out};
+pub use help::HelpTab;
 pub use hex::{HEX_ROW_BYTES, HexSource, HexState, hex_top_limit, read_resident};
 pub use jobs::{BiographyNews, BiographyState, BiographyView, FindingsKind, FindingsState, FindingsView, Found};
 pub use keepers::{KeptBlocks, KeptThen};
 pub use keys::BIG_STEP;
 pub use screen::TakenScreen;
-pub use tabs::{EventsTab, HeapTab, HelpTab, InspectorView, MappingsTab, SitesTab, SortKey, ThreadsTab};
+pub use tabs::{EventsTab, HeapTab, InspectorView, MappingsTab, SitesTab, SortKey, ThreadsTab};
 pub(crate) use tabs::{Order, SitesThing};
 pub(crate) use trail::{EscDoes, Trail};
 
@@ -464,8 +467,8 @@ pub struct App {
     saver: Option<std::sync::mpsc::Sender<mlv_format::SaveRequest>>,
     saving: Option<save::Saving>,
     saved: Vec<String>,
-    /// The messages of the session's ledger read so far: opening Help reads
-    /// them.
+    /// The messages of the session's ledger read so far: once Help shows them,
+    /// they are.
     pub messages_read: u64,
     /// In a replay, the recording's ledger as of its end.
     end_ledger: Option<mlv_core::Ledger>,
@@ -669,7 +672,7 @@ impl App {
             heap_rate: 0.0,
             rate_sample: None,
             events: EventsTab { scroll: 0, filter: EventFilter::default() },
-            help: HelpTab { scroll: 0 },
+            help: HelpTab::default(),
             trail: Trail::default(),
             hex: None,
             leaving_out_kept: false,
@@ -1331,6 +1334,7 @@ impl App {
         self.spots.get_mut().clear();
         self.pointer = mouse::Pointer::default();
         self.tab = other.tab;
+        self.help = other.help.clone();
         let mode = other.color_mode;
         if mode != ColorMode::Diff && (!mode.is_heap() || self.live.heap().since_ns.is_some()) {
             self.color_mode = mode;

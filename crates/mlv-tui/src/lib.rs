@@ -44,6 +44,7 @@ pub mod footprint;
 pub mod graphics;
 pub mod heap_end;
 pub mod heapview;
+mod help;
 pub mod history;
 mod input;
 pub mod legend;

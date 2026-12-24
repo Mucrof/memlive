@@ -357,7 +357,7 @@ fn the_programs_own_code_is_among_the_callers() {
         assert!(s.contains(&format!("called by {callers}")), "{callers:?} at {width} in\n{s}");
     }
     let s = render(&mut app, 80, 24);
-    assert!(s.contains("thread 4243: 5 functions of libraries ← drop node.c:24 ← … (and 1 more: ?)"), "{s}");
+    assert!(s.contains("thread 4243: 5 functions of libraries ← drop node.c:24 ← … (1 more: ? Home)"), "{s}");
     // With nothing more to say, the line has room for one more.
     app.core.as_mut().unwrap().missing.clear();
     let s = render(&mut app, 80, 24);
@@ -473,8 +473,8 @@ fn glibcs_own_message_says_why() {
 }
 
 /// What the file lacks is in the panel, before where the map starts, and counted
-/// where there is no room; the header counts it as a message until Help was
-/// opened.
+/// where there is no room; the header counts it as a message until Help has
+/// shown it.
 #[test]
 fn what_is_missing_is_said() {
     let mut app = session();
@@ -482,11 +482,11 @@ fn what_is_missing_is_said() {
     let place = |text: &str| s.find(text).unwrap_or_else(|| panic!("{text:?} in\n{s}"));
     assert!(place("the file is cut short: it has only 10 MiB of 72 MiB") < place("the map starts at 0x7f0000ffee60"));
     let s = render(&mut app, 80, 24);
-    assert!(s.contains("(and 1 more: ?)"), "{s}");
+    assert!(s.contains("(1 more: ? Home)"), "{s}");
     // The callers are in the thread's line, and no line of their own is missed.
     follow(&mut app, 0, &[(EXE + 0x2345, 0x20, &[("read_null(int)", "src/demo.c", 18)])], None);
     let s = render(&mut app, 80, 24);
-    assert!(s.contains("│ thread 4243: read_null demo.c:18 (and 1 more: ?)"), "{s}");
+    assert!(s.contains("│ thread 4243: read_null demo.c:18 (1 more: ? Home)"), "{s}");
 }
 
 /// No screen, wide or narrow, says what no core file tells: whether memory was
@@ -767,6 +767,7 @@ fn addresses_are_unlisted_where_the_file_may_omit_mappings() {
             assert!(s.contains(&format!("{text} {told}")), "{text:?} in\n{s}");
         }
         press(&mut app, KeyCode::Char('?'));
+        press(&mut app, KeyCode::Home);
         assert_eq!(render(&mut app, 120, 60).contains("that the program excluded from core files"), omits);
     }
 }
@@ -1327,6 +1328,7 @@ fn scans_say_what_they_could_not_read() {
 fn help_starts_with_the_core_file() {
     let mut app = session();
     press(&mut app, KeyCode::Char('?'));
+    press(&mut app, KeyCode::Home);
     let s = render(&mut app, 100, 60);
     for text in [
         "This core file",

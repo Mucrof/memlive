@@ -130,7 +130,9 @@ impl App {
             }
             // Help is under it: closing the view shows it.
             KeyCode::Char('?') if self.tab == Tab::Help => self.ram_view = None,
-            KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('1'..='7' | '?' | 't') => {
+            // Help opens at the part for the view, and closes it.
+            KeyCode::Char('?') => return false,
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('1'..='7' | 't') => {
                 self.ram_view = None;
                 return false;
             }

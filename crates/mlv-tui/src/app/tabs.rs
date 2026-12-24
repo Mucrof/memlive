@@ -160,12 +160,6 @@ pub struct InspectorView {
     pub about: Option<u64>,
 }
 
-/// The Help tab's state.
-pub struct HelpTab {
-    /// The first line shown.
-    pub scroll: u16,
-}
-
 impl App {
     /// The list in which the keys that choose a row do so, if the tab shown has
     /// one.

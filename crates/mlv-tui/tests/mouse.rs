@@ -802,9 +802,14 @@ fn the_wheel_goes_by_a_page_with_shift() {
         }
         let mut app = program();
         app.tab = Tab::Help;
-        Screen::of(&mut app, size);
+        let text = |app: &mut App| -> Vec<String> {
+            let rows = Screen::of(app, size).rows().split_off(4);
+            rows.iter().take_while(|row| !row.starts_with('└')).map(|row| row.replace('▌', " ")).collect()
+        };
+        let before = text(&mut app);
         turn(&mut app, false, held);
-        assert_eq!(app.help.scroll, 10, "at {size:?}");
+        let last = before.iter().rfind(|row| !row.trim_matches(['│', ' ']).is_empty());
+        assert_eq!(text(&mut app).first(), last, "at {size:?}");
         app.tab = Tab::Map;
         app.grid.fit = false;
         app.grid.bytes_per_cell = 256;

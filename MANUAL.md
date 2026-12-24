@@ -440,9 +440,10 @@ From top to bottom:
   memlive's clock stands still too.
 - **The last line** shows the main keys of the current tab.
 
-The Help tab (`?`) starts with information about this session: where the data
-comes from, what was lost, and all messages and warnings. Then it explains the
-colors and keys.
+The Help tab (`?`) explains the colors and keys (see [The help](#the-help-)). It
+starts with information about this session: where the data comes from, what was
+lost, and all messages and warnings. If there are new messages, the header shows
+how many: `⚠ 2`. Click on it to read them.
 
 ### Narrow and wide terminals
 
@@ -659,6 +660,17 @@ steps, each press goes back one step, up to 16.
   start afresh there, and Esc does not go back. Only the Help tab keeps the way back.
 - The last line shows where Esc goes next, for example `Esc back to the map`. If there is
   nothing to go back to, Esc does nothing. To quit memlive, press `q`.
+
+### The help (`?`)
+
+`?` opens the help at the part for the view you are in, for example the map, the hex
+view or the Sites tab. `?` or Esc takes you back.
+
+| Key | |
+|---|---|
+| `j` `k`, arrows | select the next or previous line |
+| PgUp, PgDn | move by a page. One line of the page before stays on the screen, so that you don't lose your place |
+| Home, End | go to the beginning, where the information about this session is, or to the end |
 
 ### The mouse
 
@@ -1741,7 +1753,7 @@ build, the panel and the Help tab say so.
 | `apport-unpack REPORT DIR` | a crash report of Ubuntu from `/var/crash`; the core file is `DIR/CoreDump` |
 | `gcore -o core PID` | a running program, which keeps running; gdb writes `core.PID` |
 
-**What can be missing.** The panel and the Help tab tell you:
+**What can be missing.** The panel and the beginning of the Help tab (`?`, then Home) tell you:
 
 - If the file was cut short, by `ulimit -c` or a full disk, memlive opens what is there.
 - gdb stops at the first page of a mapping that it cannot read, and writes zeros for the rest. With
@@ -1806,7 +1818,7 @@ memlive run --site-skip xmalloc --site-skip xstrdup -- ./prog
 - You can use it with `attach`, `top`, `run`, `view`, `replay` and `export`, and with `record` for
   `--save-on site:` and for the report at the end. With `serve`, use it in the viewer instead.
 - A recording contains the names of the functions, but not this option. Use it again when you replay
-  or export the recording. The Help tab lists the prefixes in use.
+  or export the recording. The Help tab lists the prefixes in use at its beginning.
 
 If the program has debug information, inlined functions can be sites too. Two allocations in the same
 function belong to the same site, as in pprof. Press `L` in the Sites tab to split the sites by line
@@ -1869,8 +1881,8 @@ You don't have to link anything:
 
 ## Troubleshooting
 
-`memlive doctor PID` tells you what memlive can see of a process. In a session, the Help tab (`?`) lists
-what was lost and why. Some common problems:
+`memlive doctor PID` tells you what memlive can see of a process. In a session, the beginning of the
+Help tab (`?`, then Home) lists what was lost and why. Some common problems:
 
 - **`sudo: memlive: command not found`.** Install memlive where sudo looks for programs (see [Building
   and installing](#building-and-installing)), or use its path.

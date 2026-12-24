@@ -19,9 +19,11 @@ use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, dim, heap, ripples};
 pub(super) type Hint = (u8, &'static str, &'static str);
 
 /// The hint always shown, last: the way to Help, or on Help the way back.
-fn pinned(app: &App) -> (&'static str, &'static str) {
+fn pinned(app: &App, width: u16) -> (&'static str, &'static str) {
+    // On a narrower screen, it leaves the place of other hints to them.
+    let back = app.way_back().filter(|_| width >= 100).unwrap_or("back");
     let covered = app.time_view.is_some() || app.ram_view.is_some();
-    if app.tab == Tab::Help && !covered { ("? Esc", "back") } else { ("?", "help") }
+    if app.tab == Tab::Help && !covered { ("? Esc", back) } else { ("?", "help") }
 }
 
 /// The keys of what is shown on a terminal `width` columns wide, in the
@@ -219,14 +221,17 @@ fn hints_of_a_program(app: &App, width: u16) -> Vec<Hint> {
             v.extend([(5, "Tab", "next tab"), (4, "q", "quit")]);
             v
         }
-        Tab::Help => vec![(1, "j k", "scroll"), (3, "Tab", "next tab"), (2, "q", "quit")],
+        Tab::Help => {
+            let top = if app.unread() > 0 { "messages" } else { "top" };
+            vec![(1, "j k", "select"), (3, "Home", top), (5, "Tab", "next tab"), (4, "q", "quit")]
+        }
     }
 }
 
 /// Draws the hints that fit in `area`: " hjkl move  + - zoom … ? help".
 pub(super) fn draw(f: &mut Frame, area: Rect, app: &App) {
     let mut items: Vec<_> = hints(app, area.width).into_iter().map(|(rank, keys, what)| (rank, (keys, what))).collect();
-    items.push((0, pinned(app)));
+    items.push((0, pinned(app, area.width)));
     let item = |keys: &str, what: &str| format!(" {keys} {what} ");
     let wide = |(_, (keys, what)): &(u8, (&str, &str))| item(keys, what).chars().count();
     drop_to_fit(&mut items, area.width as usize, |items| items.iter().map(wide).sum());

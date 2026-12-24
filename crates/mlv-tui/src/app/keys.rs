@@ -67,13 +67,18 @@ impl App {
         if self.handle_ripple_key(key) || self.handle_core_key(key) {
             return;
         }
+        if self.tab == Tab::Help && self.time_view.is_none() && self.handle_help_key(key) {
+            return;
+        }
         match key.code {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Tab => self.show_tab(Tab::ALL[(self.tab.index() + 1) % Tab::ALL.len()]),
             KeyCode::BackTab => self.show_tab(Tab::ALL[(self.tab.index() + Tab::ALL.len() - 1) % Tab::ALL.len()]),
             KeyCode::Char(d @ '1'..='7') => self.show_tab(Tab::ALL[(d as u8 - b'1') as usize]),
-            KeyCode::Char('?') if self.tab == Tab::Help => self.go_back_or(|app| app.tab = Tab::Map),
-            KeyCode::Char('?') => self.show_tab(Tab::Help),
+            KeyCode::Char('?') if self.tab == Tab::Help && self.time_view.is_none() => {
+                self.go_back_or(|app| app.tab = Tab::Map);
+            }
+            KeyCode::Char('?') => self.open_help(),
             KeyCode::Char(' ') => self.toggle_pause(),
             KeyCode::Char(',') => self.step(false),
             KeyCode::Char('.') => self.step(true),
@@ -127,8 +132,8 @@ impl App {
                 Tab::Sites => self.handle_sites_key(key),
                 Tab::Threads => self.handle_threads_key(key),
                 Tab::Events => self.handle_events_key(key),
-                Tab::Help => self.handle_help_key(key),
                 Tab::Heap => self.handle_heap_key(key),
+                Tab::Help => self.unbound(key),
             },
         }
     }
@@ -179,12 +184,7 @@ impl App {
     /// Shows the tab `to`. From another one than Help, nothing leads back: `?` and
     /// Esc close Help whichever key opened it.
     fn show_tab(&mut self, to: Tab) {
-        if to == Tab::Help {
-            // The messages that are not read yet are at its top.
-            if self.tab != Tab::Help && self.unread() > 0 {
-                self.help.scroll = 0;
-            }
-        } else if to != self.tab {
+        if to != self.tab && to != Tab::Help {
             self.trail.start_afresh();
         }
         self.tab = to;
@@ -490,15 +490,6 @@ impl App {
             _ => self.events.scroll,
         }
         .min(n.saturating_sub(1));
-    }
-
-    /// Scrolls the help tab; drawing keeps it within the text.
-    fn handle_help_key(&mut self, key: KeyEvent) {
-        if !is_scroll_key(key) {
-            return self.unbound(key);
-        }
-        const PAGE: u16 = 10;
-        self.help.scroll = scrolled(key, self.help.scroll, PAGE);
     }
 
     fn handle_prompt_key(&mut self, key: KeyEvent) {

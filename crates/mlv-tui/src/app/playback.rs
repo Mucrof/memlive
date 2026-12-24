@@ -590,13 +590,9 @@ impl App {
                 self.status = None;
                 return true;
             }
-            // Help is under the timeline: closing the timeline shows it, where
-            // `?` on Help would go back to the tab Help was opened from.
-            KeyCode::Char('?') if self.tab == Tab::Help => {
-                self.time_view = None;
-                return true;
-            }
-            KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('1'..='7' | '?') => {
+            // Help takes the timeline's place, and says what the keys do here.
+            KeyCode::Char('?') => return false,
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('1'..='7') => {
                 self.time_view = None;
                 return false;
             }

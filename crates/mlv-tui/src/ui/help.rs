@@ -1,29 +1,61 @@
-//! The Help tab: this session (what is collected, each layer's state, the
-//! losses and the messages), how to read the map, then the keys.
+//! The Help tab: its texts, as one reads them from its top, and how it is drawn.
+//! They say what is collected in this session, with each layer's state, the losses
+//! and the messages; how to read the map; and what the keys do.
+//!
+//! A new line is one call of [`key`] at its place in [`pieces`], with its keys and
+//! its text. `on` says where the keys work, if that is not what the title says.
 
 use mlv_core::units::format_size_short;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
-use ratatui::text::{Line, Span, Text};
+use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::app::{App, Tab};
 use crate::heapview::untraced_program;
+use crate::help::{Help, HelpLine, Kind, Nth, On, Piece, Where, also, channel, field, key, section, text};
+use crate::spots::Spot;
 use crate::ui::fit::wrapped;
 use crate::ui::{corefile, session, table_block};
+
+/// What the lines about the session's messages are called.
+pub(crate) const MESSAGES: &str = "messages";
+
+const MAP: On = On::Only(&[Where::Map]);
+const HEX: On = On::Only(&[Where::Hex]);
+const MAP_AND_HEX: On = On::Only(&[Where::Map, Where::Hex]);
+/// The keys that work on every tab, most of which the full-screen timeline and the
+/// RAM of the computer leave out.
+const TABS: On = On::Except(&[Where::Timeline, Where::Ram]);
+/// What the RAM of the computer leaves out: it is known only as it is now.
+const NOT_IN_RAM: On = On::Except(&[Where::Ram]);
+const EVERYWHERE: On = On::Except(&[]);
+/// Those that act on the memory at the cursor, or in the selected row.
+const MEMORY: On = On::Except(&[Where::Timeline, Where::Ram, Where::Help]);
+/// `w` does so too, and in the timeline it ends what it began.
+const WATCHED: On = On::Except(&[Where::Ram, Where::Help]);
+/// The views with rows to choose, or to scroll.
+const LISTS: On = On::Only(&[
+    Where::Mappings,
+    Where::Sites,
+    Where::Threads,
+    Where::CoreThreads,
+    Where::Events,
+    Where::Keepers,
+    Where::Found,
+    Where::History,
+    Where::Heap,
+]);
 
 /// Help's first section: what is wrong; how each layer is collected, or why it is
 /// not; and what [`session`] adds. Live, the present's; in a replay, the
 /// recording's as of its end.
-fn session_lines(app: &App) -> Vec<Line<'static>> {
+fn session_lines(app: &App) -> Vec<Piece> {
     let ledger = app.session_ledger();
     let rel = |ts: u64| format!("+{:.1}s", app.timeline.rel(ts));
-    let field = |name: &str, value: String| {
-        Line::from(vec![Span::styled(format!("  {name:<15}"), Style::new().fg(Color::Cyan)), Span::raw(value)])
-    };
     let title = if app.replay { "This session (at the end of the recording)" } else { "This session" };
-    let title = Line::styled(title, Style::new().fg(Color::White).bold());
+    let mut lines = vec![section(title)];
     let mut collected = Vec::new();
     let method = match ledger.method() {
         Some((since, m)) if m != app.target.events && !app.target.events.is_empty() => {
@@ -79,38 +111,12 @@ fn session_lines(app: &App) -> Vec<Line<'static>> {
             format!("the first caller that is not part of malloc or of {} (--site-skip)", names.join(", ")),
         ));
     }
-    let mut lines = vec![title];
-    lines.extend(session::lines(app, &field, collected));
-    lines.push(Line::raw(""));
+    lines.extend(session::lines(app, collected));
     lines
 }
 
-/// The widest that help is written: a longer line is hard to read.
-const WIDEST: usize = 118;
-
-/// The help tab: how to read the map first, then the keys. It scrolls, since
-/// it is taller than most terminals.
-pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
-    // Opening Help reads the session's messages.
-    app.messages_read = app.session_ledger().message_count();
-    let session = match &app.core {
-        Some(core) => corefile::help_lines(app, core, area.width.saturating_sub(2)),
-        None => session_lines(app),
-    };
-    let section = |s: &str| Line::styled(s.to_string(), Style::new().fg(Color::White).bold());
-    // At least one space after a key: the longest fill the column.
-    let key = |k: &str, what: &str| {
-        Line::from(vec![Span::styled(format!("  {k:<21} "), Style::new().fg(Color::Cyan)), Span::raw(what.to_string())])
-    };
-    // More about the key above.
-    let also = |what: &str| key("", what);
-    let text = |what: &str| Line::from(vec![Span::raw("  "), Span::raw(what.to_string())]);
-    let channel = |name: &str, what: &str| {
-        Line::from(vec![
-            Span::styled(format!("    {name:<7}"), Style::new().fg(Color::Cyan)),
-            Span::raw(what.to_string()),
-        ])
-    };
+/// The rest of the help: how to read the map, then the keys.
+fn pieces(app: &App) -> Vec<Piece> {
     // Every tab with its number, as the tab line shows them.
     let tabs: Vec<String> = Tab::ALL.iter().enumerate().map(|(i, t)| format!("{} {}", i + 1, t.title())).collect();
     let tabs = format!("Switch tabs: {}.", tabs.join(", "));
@@ -152,8 +158,7 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
             "The hex view only reads pages that are in RAM, because reading any other page would load it into RAM. \
              memlive never records the contents of memory, unless you press X.",
         ),
-        Line::raw(""),
-        section("Map"),
+        section("Map").on(MAP),
         key("h j k l / arrows", "Move the cursor by one cell or row."),
         key("Shift+arrows, H J K L", "Move by 8 cells or rows."),
         key("PgUp PgDn Home End", "Move by a page, or to the first or last row."),
@@ -172,20 +177,24 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         ),
         key("0", "Fit the whole address space on the screen, with cells of at least 4 KiB."),
         key("Z", "Fit the mapping under the cursor to the screen, or the selection (v)."),
-        key("= <size>", "Set the size of a cell: a power of two from 1 byte to 64G, for example 16, 4K or 2M."),
+        key("= <size>", "Set the size of a cell: a power of two from 1 byte to 64G, for example 16, 4K or 2M.")
+            .on(TABS),
         key("*  _", "Make the cells larger or smaller on the screen. Each stands for as much memory as before."),
-        key("[  ]", "Go to the previous or next mapping."),
+        key("[  ]", "Go to the previous or next mapping.").on(MAP_AND_HEX),
         key(
             "g <addr|name>",
             "Go to a hex address, to a mapping, or to a function or variable of the program, for example main, malloc \
              or Cache::grow. If several match, n and N go through them. memlive reads the names from the program's \
              files on disk.",
-        ),
+        )
+        .on(TABS),
         key(
             "c  C",
             "Color the map by something else; C goes the other way. You can choose between kind, permissions, \
-             mapped file, page state, recent writes, recent accesses, sharing, site, thread, arena, block age and block size.",
-        ),
+             mapped file, page state, recent writes, recent accesses, sharing, site, thread, arena, block age and \
+             block size.",
+        )
+        .on(TABS),
         also(
             "Site: the code that allocated each heap block. Memory outside the heap is colored by the code that \
              mapped it (with mmap, mremap, brk or shmat), if memlive saw that call. The inspector and the Mappings \
@@ -235,7 +244,8 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
             "Open the full inspector. It shows whole call stacks, and more of the blocks and mappings in the cell. \
              j k scroll it, h l go to the previous and next cell, and i goes to the next block. e or Esc closes it. On \
              a screen with fewer than 90 columns, two lines under the map replace the inspector beside it.",
-        ),
+        )
+        .on(On::Only(&[Where::Map, Where::Hex, Where::Inspector])),
         key(
             "x",
             "Open the hex view, which shows the contents of memory at the cursor. This needs root, or a program that \
@@ -247,44 +257,47 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
              lines in the hex view, or the cell under the cursor. It stops the program for a moment while it makes \
              the copy, and leaves out pages that are not in RAM. The limit is 64 MiB. To see the contents later, \
              press x in a replay or while paused. Be careful: they can include passwords and keys.",
-        ),
+        )
+        .on(MEMORY),
         key(
             "r",
             "Show the RAM of the whole computer (needs root). Every cell is a piece of it, and the program's memory has \
              the colors of the map. The bar shows how much of a cell the program has. Behind it, a darker color says \
              what the rest is used for: files, other programs, the kernel, or nothing. The legend adds up all of the RAM.",
-        ),
+        )
+        .on(On::Except(&[Where::Timeline, Where::Ram, Where::CoreThreads])),
         also(
-            "• marks the pages of the cell that the cursor was on, and × marks RAM that is broken. You can move and zoom \
-             as on the map, down to a single page per cell. Enter then shows this page on the map. On a small terminal, \
-             e shows the whole legend. r or Esc closes the view. In a virtual machine, you see the RAM that the machine \
-             was given.",
+            "• marks the pages of the cell that the cursor was on, and × marks RAM that is broken. In a virtual \
+             machine, you see the RAM that the machine was given.",
         ),
-        Line::raw(""),
-        section("Heap (memlive traces allocations if it started the program, or as root)"),
+        section("Heap (memlive traces allocations if it started the program, or as root)").on(TABS),
         key(
             "{  }",
             "Go to the previous or next traced block. If a cell holds several blocks, this goes through each of them \
              (in cells of 64 KiB or less).",
-        ),
+        )
+        .on(MAP_AND_HEX),
         key(
             "i  I",
             "Go to the next or previous block in the cell under the cursor. The inspector shows the call stack that \
              allocated it, with the innermost function first. \"cut at N\" means that the stack is deeper than the N \
              frames that memlive keeps: 16 by default, up to 64 with --frames.",
-        ),
+        )
+        .on(MAP),
         key(
             "v",
             "Select a range of memory: press v, then move the cursor to the other end. The inspector adds up what is \
              in the range. Z fits it to the screen, B shows its history and p finds pointers into it. v or Esc ends \
              the selection.",
-        ),
+        )
+        .on(MAP),
         key(
             "s",
             "Solo: show only the blocks of one site, the one with the most memory in the cell under the cursor. If you \
              color the map by thread, show only the blocks of that thread. Bars then show how much of a cell these \
              blocks take. Press s again to end it.",
-        ),
+        )
+        .on(MAP),
         key(
             "W",
             "Walk the heap: read malloc's own records to find every block, also those from before tracing started, \
@@ -299,13 +312,15 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
             "B",
             "Show the history of the memory under the cursor: every recorded event that changed it. The list opens in \
              the Events tab. Press Enter there to go to the moment of an event.",
-        ),
+        )
+        .on(MEMORY),
         key(
             "O",
             "Ripples: the block under the cursor lights up, then the blocks that it points to, then the blocks that \
              those point to, and so on. This shows how a list or a tree lies in memory. Space holds them, . and , go \
              one step on or back, Z fits everything on the screen, and O or Esc ends them.",
-        ),
+        )
+        .on(MAP),
         also(
             "The ripples can also start from a selection, from a variable that you went to with g, or from a stack. \
              The program keeps running. If it stores pointers in another form, such as packed pointers or handles, \
@@ -315,19 +330,15 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
             "p",
             "Find out what points here: search the program's memory and registers for pointers to the block under the \
              cursor.",
-        ),
+        )
+        .on(MEMORY),
         key(
             "R",
             "See what keeps the program's memory alive: its variables by name, and the stacks of its threads. The \
              list also has the blocks that leaked, because nothing points to them any more. A number that looks like \
              an address counts as a pointer, so a few leaks can stay hidden.",
         ),
-        also(
-            "\"keeps alive\" is all that the program can reach from a variable, and \"only it\" is the part that \
-             nothing else leads to. Press Enter to go to the variable, or to list the blocks that leaked. Press s to \
-             show only the blocks of a row on the map. After the scan, the inspector says of each block what keeps it \
-             alive.",
-        ),
+        also("After the scan, the inspector says of each block what keeps it alive."),
     ];
     // The program of a core file has ended already.
     if app.core.is_none() {
@@ -374,48 +385,12 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
              d again to end it.",
         ),
         key(
-            "Sites tab: s, Enter",
-            "s sorts by live bytes, blocks, allocations, temporary allocations, growth or growth rate. Enter shows \
-             the site on the map. ↗ marks a site whose memory keeps growing, which can be a leak.",
-        ),
-        also(
-            "\"temp\" is how many of the allocations were temporary: the thread freed the block again before it \
-             allocated another one. Reusing one block instead can make the program faster.",
-        ),
-        key(
-            "Sites tab: l  h",
-            "Open a site to see its call paths (who called it, starting with the innermost function), or close it. \
-             \"cut\" means that memlive did not keep the callers further up.",
-        ),
-        key(
-            "Sites tab: L",
-            "Split the sites by line, so that every line that allocates is a site of its own. This needs a program \
-             with debug information (-g). Press L again to join them. Growth is always shown per function.",
-        ),
-        key(
-            "Threads tab",
-            "\"x-free\" is how many of a thread's blocks another thread freed. \"sp depth\" is how much of its stack \
-             a thread uses now, and \"deepest\" is the most that memlive has seen.",
-        ),
-        key(
             "names",
             "If you see an address instead of a function's name, the names were stripped from that file. \
              `memlive doctor PID` lists such files, and --debuginfod downloads the names.",
         ),
-        key(
-            "Heap tab: ↑ ↓",
-            "Choose an arena, one of the separate heaps that malloc has for the program's threads. The tab says how \
-             much memory malloc has from the system, how much of it is in use, how much is free but still in RAM, and \
-             how much malloc_trim(0) would give back.",
-        ),
-        also(
-            "For the arena that you choose, it also shows where the free chunks are: in malloc's free lists (bins), in \
-             the caches of the threads, and at the end of the arena. These, malloc's settings and what \
-             malloc_trim(0) would give back come from the latest heap walk (W).",
-        ),
-        key("Heap tab: Enter", "Show the arena on the map."),
-        Line::raw(""),
-        section("Time (memlive records a rewind buffer as it runs; `memlive replay FILE` opens a recording)"),
+        section("Time (memlive records a rewind buffer as it runs; `memlive replay FILE` opens a recording)")
+            .on(NOT_IN_RAM),
         key("space", "Pause, to look at the past. Press it again to play from there."),
         key(",  .", "Step back or forward to the last or next thing that the program did, and say what it was."),
         key("<  >", "Step back or forward by one second."),
@@ -431,13 +406,9 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
             "While paused, stop the timeline from growing, and stop counting how far you are behind live. memlive \
              keeps recording. Press T again to let it grow.",
         ),
-        key("t", "Open the timeline in full screen, with a larger graph for each curve and the names of the marks:"),
-        key("  h l  H L  Home End", "Move the cursor by one column, by eight columns, or to an end."),
-        key("  + -  0", "Zoom in or out at the cursor, down to 100 ms, or show the whole session."),
-        key("  '  \"", "Go to the next or previous mark."),
-        key("  Enter", "Go to the moment under the cursor. This pauses a live session."),
-        key("  a", "Scale each curve from zero, or from its lowest value in view. t or Esc closes the timeline."),
-        key("w", "Watch the cell under the cursor: playback stops when it changes."),
+        key("t", "Open the timeline in full screen, with a larger graph for each curve and the names of the marks.")
+            .on(EVERYWHERE),
+        key("w", "Watch the cell under the cursor: playback stops when it changes.").on(WATCHED),
         also(
             "The rewind buffer takes 1 GiB at most. It also takes no more than half of the free disk space or, if it \
              is kept in RAM, an eighth of the available memory. With -f, all processes share this limit. When the \
@@ -447,24 +418,42 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
             "Ctrl+S",
             "Save the rewind buffer as a recording, to replay it later. memlive asks for a file name, and the session \
              goes on while it saves. With --record, this saves a copy of the recording so far.",
-        ),
-        Line::raw(""),
-        section("Hex view"),
+        )
+        .on(EVERYWHERE),
+        section("Full-screen timeline (t)").on(On::Only(&[Where::Timeline])),
+        key("h l ← →  H L Home End", "Move the cursor by one column, by eight columns, or to an end."),
+        key("+ =  -  0", "Zoom in or out at the cursor, down to 100 ms, or show the whole session."),
+        key("'  \"", "Go to the next or previous mark."),
+        key("Enter", "Go to the moment under the cursor. This pauses a live session."),
+        key("a", "Scale each curve from zero, or from its lowest value in view. t or Esc closes the timeline."),
+        section("RAM of the computer (r)").on(On::Only(&[Where::Ram])),
+        key("h j k l / arrows", "Move the cursor by one cell or row."),
+        key("Shift+arrows, H J K L", "Move by 8 cells or rows."),
+        key("PgUp PgDn Home End", "Move by a page, or to the first or last row."),
+        key("+ =  Enter", "Zoom in at the cursor, down to one page per cell. Enter then shows this page on the map."),
+        key("-  0", "Zoom out, or show all of the RAM again."),
+        key("*  _", "Make the cells larger or smaller on the screen, as on the map."),
+        key("e", "Show the whole legend, where there is no room for it under the cells."),
+        key("r  Esc", "Close this view."),
+        section("Hex view (x)").on(HEX),
         key("h j k l / arrows", "Move by one byte or line."),
         key("Shift+arrows, H J K L", "Move by 8 bytes or 8 lines."),
+        key("PgUp PgDn", "Move by a page."),
         key(
             "f  Enter",
             "Follow the pointer under the cursor. Pointers are underlined, in the color of what they point to.",
         ),
         key("Backspace", "Go back to the pointer that you followed."),
-        key("g <addr|name>", "Go to an address, a function or a variable."),
-        key("/  n  N", "Search for contents (\"text\", x:de ad, =42) or for a block. Matches are black on gray."),
+        key("g <addr|name>", "Go to an address, a function or a variable.").on(TABS),
+        key("/  n  N", "Search for contents (\"text\", x:de ad, =42) or for a block. Matches are black on gray.")
+            .on(TABS),
         key(
             "B  p  w",
             "Show the history of the block under the cursor, find what points into it, or watch it. If there is no \
              block, they act on the line.",
-        ),
-        key("X", "Save the contents on the screen to the recording, at a new mark (see X above)."),
+        )
+        .on(MEMORY),
+        key("X", "Save the contents on the screen to the recording, at a new mark (see X above).").on(MEMORY),
         key("x  Esc", "Close the hex view. If a list led you to these bytes, Esc goes back to the list."),
         also(
             "Behind each byte is the color of its block, as on the map (c). The headers that glibc writes between the \
@@ -478,25 +467,93 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
             "In the past, the hex view shows the latest contents that were saved with X. Its title says when they \
              were saved.",
         ),
-        Line::raw(""),
-        section("Mappings, Threads, Events and Help"),
-        key("j k PgUp PgDn Home End", "Move or scroll."),
-        key(
-            "B  p  w  X",
-            "Do what they do on the map, for the selected row: a mapping, the stack of a thread, an arena, a result of \
-             a scan, or the block of a site that has only one.",
+        section("Mappings tab").on(On::Only(&[Where::Mappings])),
+        key("Enter", "Show the selected mapping on the map."),
+        key("s", "Sort by address, size, RSS or swap."),
+        section("Sites tab").on(On::Only(&[Where::Sites])),
+        key("Enter", "Show the site on the map. ↗ marks a site whose memory keeps growing, which can be a leak."),
+        key("s", "Sort by live bytes, blocks, allocations, temporary allocations, growth or growth rate."),
+        also(
+            "\"temp\" is how many of the allocations were temporary: the thread freed the block again before it \
+             allocated another one. Reusing one block instead can make the program faster.",
         ),
-        also("If some columns don't fit on the screen, the border below the table shows them for the selected row."),
         key(
-            "f (Events)",
+            "l h  → ←",
+            "Open a site to see its call paths (who called it, starting with the innermost function), or close it. \
+             \"cut\" means that memlive did not keep the callers further up.",
+        ),
+        key(
+            "L",
+            "Split the sites by line, so that every line that allocates is a site of its own. This needs a program \
+             with debug information (-g). Press L again to join them. Growth is always shown per function.",
+        ),
+        section("Threads tab").on(On::Only(&[Where::Threads, Where::CoreThreads])),
+        key("Enter", "Show the stack of the selected thread on the map, at the place where the thread is now."),
+        text(
+            "\"x-free\" is how many of a thread's blocks another thread freed. \"sp depth\" is how much of its stack \
+             a thread uses now, and \"deepest\" is the most that memlive has seen.",
+        ),
+    ]);
+    if app.core.is_some() {
+        lines.push(
+            key(
+                "l h  → ←",
+                "Go into the call stack of the selected thread, or leave it. There, Enter shows the frame of a \
+                 function on the map.",
+            )
+            .on(On::Only(&[Where::CoreThreads])),
+        );
+        lines.push(
+            key("r", "Switch between the stack and the registers, if there is no room for both.")
+                .on(On::Only(&[Where::CoreThreads])),
+        );
+    }
+    lines.extend([
+        section("Events tab").on(On::Only(&[Where::Events])),
+        key(
+            "f",
             "Show only some events. Type one or more kinds (map unmap prot remap discard thread stack process mark \
              lost alloc free realloc pool walk contents; vm, heap), a thread (t TID), a range (0xA-0xB, 0xA+16K), or \
              cell for the memory under the cursor. Esc removes the filter. The list only holds changes to mappings \
              and threads. To see the allocations in a range as well, press B.",
         ),
-        key("s (Mappings)", "Sort by address, size, RSS or swap."),
-        key("Enter (Mappings)", "Show the selected mapping on the map."),
-        Line::raw(""),
+        section("Results of a scan (R or p)").on(On::Only(&[Where::Keepers, Where::Found])),
+        key("Enter", "Go to the variable or the pointer. On the row of the blocks that leaked, list them."),
+        key("s", "Show only the blocks of a row on the map.").on(On::Only(&[Where::Keepers])),
+        text(
+            "\"keeps alive\" is all that the program can reach from a variable, and \"only it\" is the part that \
+             nothing else leads to.",
+        ),
+        section("History of a piece of memory (B)").on(On::Only(&[Where::History])),
+        key("Enter", "Go to the moment of an event."),
+        key("f", "Show only some events, as in the Events tab."),
+        key("B", "Close the history."),
+        section("Heap tab").on(On::Only(&[Where::Heap])),
+        key(
+            "↑ ↓",
+            "Choose an arena, one of the separate heaps that malloc has for the program's threads. The tab says how \
+             much memory malloc has from the system, how much of it is in use, how much is free but still in RAM, and \
+             how much malloc_trim(0) would give back.",
+        ),
+        also(
+            "For the arena that you choose, it also shows where the free chunks are: in malloc's free lists (bins), in \
+             the caches of the threads, and at the end of the arena. These, malloc's settings and what \
+             malloc_trim(0) would give back come from the latest heap walk (W).",
+        ),
+        key("Enter", "Show the arena on the map."),
+        section("Lists").on(LISTS),
+        key("j k ↑ ↓", "Select the next or previous row, or scroll."),
+        key("PgUp PgDn Home End", "Move by a page, or to the first or last row."),
+        key(
+            "B  p  w  X",
+            "Do what they do on the map, for the selected row: a mapping, the stack of a thread, an arena, a result of \
+             a scan, or the block of a site that has only one.",
+        )
+        .on(MEMORY),
+        text("If some columns don't fit on the screen, the border below the table shows them for the selected row."),
+        section("Help").on(On::Only(&[Where::Help])),
+        key("j k ↑ ↓", "Select the next or previous line."),
+        key("PgUp PgDn Home End", "Move by a page, or to the beginning or the end."),
         section("Processes (start memlive with -f to follow child processes)"),
         key(
             "P",
@@ -511,7 +568,6 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
             "Each child has its own rewind buffer. A forked child opens with the same view as its parent, so that you \
              can compare the two. `memlive replay A.mlvr B.mlvr` shows several recordings in the same way.",
         ),
-        Line::raw(""),
         section("Mouse"),
         key("click", "A tab, or a process in the top line: show it."),
         also("The map, the minimap, or a byte in the hex view: move the cursor there."),
@@ -535,11 +591,10 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
             "In most terminals, hold Shift to select text. MEMLIVE_NO_MOUSE=1 turns the mouse off in memlive. In \
              tmux, the mouse only works with `mouse on`.",
         ),
-        Line::raw(""),
         section("Everywhere"),
-        key("1-7, Tab, Shift+Tab", &tabs),
-        key("?", "Show this help. Press ? or Esc to go back."),
-        key("space", "Pause the display. memlive keeps collecting data."),
+        key("1-7, Tab, Shift+Tab", tabs),
+        key("?", "Show this help, at the part for the view you are in. Press ? or Esc to go back."),
+        key("space", "Pause the display. memlive keeps collecting data.").on(NOT_IN_RAM),
         key(
             "S",
             "Save the screen as a picture (.svg or .html), which any browser can open. Contents that were saved with X \
@@ -549,14 +604,15 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
             "y",
             "Copy something: an address, a block, a call stack, or a gdb command that stops when the block changes. \
              memlive asks which one you want.",
-        ),
+        )
+        .on(TABS),
         also(
             "The text goes to the clipboard of your terminal (OSC 52). If you can't paste it, the terminal may need a \
              setting that allows this. tmux needs `set -s set-clipboard on` if it is older than 3.2 or if memlive runs \
              over ssh.",
         ),
         key("Ctrl+L", "Draw the whole screen again, for example after another program wrote on it."),
-        key("Ctrl+U, Ctrl+W", "In a prompt: delete everything, or the last word."),
+        key("Ctrl+U, Ctrl+W", "In a prompt: delete everything, or the last word.").on(On::Only(&[])),
         key(
             "Esc",
             "Close what is open: a prompt, a search, the hex view, the inspector, a selection or a filter. If nothing \
@@ -570,25 +626,121 @@ pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
         ),
         key("; :", "In the demo: go to the next step, or back to the previous one."),
     ]);
-    let width = usize::from(area.width.saturating_sub(2)).min(WIDEST);
-    let lines = session.into_iter().chain(lines);
-    let text = Text::from(match area.width {
-        // Narrower than the column of keys, it shows nothing to read, and
-        // would only cost thousands of rows.
-        0..30 => lines.collect::<Vec<_>>(),
-        _ => lines.flat_map(|line| wrapped(line, width)).collect(),
-    });
-    let total = text.lines.len() as u16;
-    let last = total.saturating_sub(area.height.saturating_sub(2));
-    app.help.scroll = app.help.scroll.min(last);
-    let title = if last > 0 {
-        format!(
-            " help · lines {}–{} of {total} · j/k PgUp/PgDn scroll · ? Esc back ",
-            app.help.scroll + 1,
-            (app.help.scroll + area.height.saturating_sub(2)).min(total)
-        )
-    } else {
-        " help · ? Esc back ".to_string()
+    lines
+}
+
+/// The whole help, as it is for this session now.
+pub(crate) fn help(app: &App) -> Help {
+    let session = match &app.core {
+        Some(core) => corefile::help_pieces(app, core),
+        None => session_lines(app),
     };
-    f.render_widget(Paragraph::new(text).block(table_block(title, area.width)).scroll((app.help.scroll, 0)), area);
+    Help::new(session, pieces(app))
+}
+
+/// The widest that help is written: a longer line is hard to read.
+const WIDEST: u16 = 118;
+
+/// Lines of the help on rows.
+pub(crate) struct Page {
+    rows: Vec<Line<'static>>,
+    pub(crate) lines: Vec<OnPage>,
+}
+
+/// Where a line of the help is on a page.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OnPage {
+    pub(crate) nth: Nth,
+    /// The row of the title above it, or its own first one if there is none.
+    pub(crate) top: usize,
+    pub(crate) first: usize,
+    /// The row after its last one.
+    pub(crate) end: usize,
+}
+
+impl Page {
+    /// `lines` on rows of `width` columns, with an empty row between two of them and
+    /// two above a title.
+    pub(crate) fn of(lines: &[HelpLine], width: usize) -> Page {
+        let mut page = Page { rows: Vec::new(), lines: Vec::new() };
+        let mut title = "";
+        for line in lines {
+            if !page.rows.is_empty() {
+                page.rows.push(Line::default());
+            }
+            let mut top = page.rows.len();
+            if line.title.name != title {
+                title = &line.title.name;
+                if top > 0 {
+                    page.rows.push(Line::default());
+                    top += 1;
+                }
+                let bold = Style::new().fg(Color::White).bold();
+                page.rows.extend(wrapped(Line::styled(title.to_string(), bold), width));
+                page.rows.push(Line::default());
+            }
+            let first = page.rows.len();
+            page.rows.extend(line.pieces.iter().flat_map(|piece| on_rows(line, piece, width)));
+            page.lines.push(OnPage { nth: line.nth, top, first, end: page.rows.len() });
+        }
+        page
+    }
+
+    pub(crate) fn rows(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Whether `row` separates two lines.
+    pub(crate) fn is_empty_at(&self, row: usize) -> bool {
+        self.rows.get(row).is_none_or(|row| row.spans.is_empty())
+    }
+}
+
+/// A `piece` of `line`, on as many rows of `width` columns as it takes.
+fn on_rows(line: &HelpLine, piece: &Piece, width: usize) -> Vec<Line<'static>> {
+    let name = &piece.name;
+    let name = match line.pieces[0].kind {
+        // At least one space after a key: the longest fill the column.
+        Kind::Keys => format!("  {name:<21} "),
+        Kind::Channel => format!("    {name:<7}"),
+        Kind::Field => format!("  {name:<15}"),
+        Kind::Text | Kind::Title | Kind::Also => "  ".into(),
+    };
+    let color = piece.color.map_or(Style::new(), |color| Style::new().fg(color));
+    let name = Span::styled(name, Style::new().fg(Color::Cyan));
+    let line = Line::from(vec![name, Span::styled(piece.text.to_string(), color)]);
+    // Narrower than the column of keys, a screen shows nothing to read, and
+    // wrapping would only cost thousands of rows.
+    if width < 28 { vec![line] } else { wrapped(line, width) }
+}
+
+/// The help. It scrolls, since it is taller than any terminal.
+pub(super) fn draw_help(f: &mut Frame, area: Rect, app: &mut App) {
+    let inner = table_block(String::new(), area.width).inner(area);
+    let (help, page, top) = app.help_to_draw((inner.width.min(WIDEST), inner.height));
+    let bottom = (top + usize::from(inner.height)).min(page.rows());
+    let shown = || page.lines.iter().filter(|line| line.first < bottom && line.end > top);
+    // Once they are on the screen, the header no longer counts them.
+    let messages = help.field(MESSAGES);
+    if shown().any(|line| Some(line.nth) == messages) {
+        app.messages_read = app.session_ledger().message_count();
+    }
+    let part = page.lines.iter().rfind(|line| line.top <= top).and_then(|line| help.line(line.nth));
+    let part = part.map_or("", HelpLine::title);
+    let title = format!(" help · {part} · lines {}–{bottom} of {} ", top + 1, page.rows());
+    f.render_widget(table_block(title, area.width), area);
+    let text = Paragraph::new(page.rows[top..bottom].to_vec());
+    let on_screen = |line: &OnPage| {
+        let (from, to) = (line.first.max(top), line.end.min(bottom));
+        Rect { y: inner.y + (from - top) as u16, height: (to - from) as u16, ..inner }
+    };
+    shown().for_each(|line| app.note(on_screen(line), Spot::Help(line.nth)));
+    let selected = shown().find(|line| line.nth == app.help.selected()).map(on_screen);
+    // The text comes over it: what was found is marked there too.
+    f.buffer_mut().set_style(selected.unwrap_or_default(), Style::new().bg(Color::Indexed(237)));
+    f.render_widget(text, inner);
+    if let Some(rows) = selected {
+        let edge = vec![Line::styled("▌", Style::new().fg(Color::White)); rows.height.into()];
+        f.render_widget(Paragraph::new(edge), Rect { width: rows.width.min(1), ..rows });
+    }
 }

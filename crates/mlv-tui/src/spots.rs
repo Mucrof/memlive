@@ -7,6 +7,7 @@ use ratatui::layout::{Position, Rect};
 
 use crate::app::{Order, Tab};
 use crate::heapview::Solo;
+use crate::help::Nth;
 use crate::lists::List;
 use crate::timeview::Columns;
 
@@ -37,6 +38,10 @@ pub(crate) enum Spot {
     Minimap(u64, u64),
     /// A key that answers the question on the status line.
     Answer(KeyCode),
+    /// A line of the help.
+    Help(Nth),
+    /// What the help says about this session under a name has more to say.
+    InHelp(&'static str),
     /// A message, which can lie over the rows above the status line.
     Message,
     /// Something without a use for clicks, over what has one.
