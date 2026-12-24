@@ -1034,9 +1034,6 @@ fn hex_view_follows_pointers_only_on_resident_pages() {
     assert_eq!(app.grid.cursor, Some(0x10000));
 }
 
-/// The hex cursor moves by a byte, and with Shift by a word; `f` follows
-/// the pointer in the word under the cursor from any of its bytes, to the
-/// very byte it names, which need not start a word.
 /// Bytes read from the program change without an event: the hex view in
 /// the present asks to be drawn again four times a second, and not once
 /// closed.
@@ -1055,6 +1052,50 @@ fn the_hex_view_reads_the_present_again() {
     assert!(app.redraw_at().is_none_or(|t| t > Instant::now() + Duration::from_millis(250)));
 }
 
+/// Without root, memlive cannot read the memory of a program that it did not start. The
+/// hex view says so in whole sentences, where the bytes would be, on terminals of any size.
+#[test]
+fn the_hex_view_says_in_full_why_it_has_no_bytes() {
+    struct Refused(&'static str);
+    impl MemoryReader for Refused {
+        fn read(&self, _: u64, _: &mut [u8]) -> Result<usize, String> {
+            Err(self.0.into())
+        }
+    }
+    let why = "memlive cannot read memory contents. This needs root, or a program that you started with `memlive run`";
+    let mut app = app_with(&[(0x10000, 0x12000, "")]);
+    app.memory = Some(Box::new(Refused(why)));
+    let flags = PageFlags(PageFlags::PRESENT);
+    let runs = vec![mlv_core::pages::PageRun { start: 0x10000, end: 0x12000, flags }];
+    app.apply_live(Event::new(1, Source::PageScan, Body::PageRuns { start: 0x10000, end: 0x12000, runs }));
+    app.jump_to(0x10000);
+    app.handle_key(key(KeyCode::Char('x')));
+    let shown = |app: &mut App, w: u16, h: u16| {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        term.draw(|f| crate::ui::draw(f, app)).unwrap();
+        let screen = term.backend().to_string();
+        // The rows of the view, without the panel beside it and without addresses.
+        let rows = screen.lines().filter_map(|line| line.trim_matches('"').strip_prefix('│')?.split('│').next());
+        rows.map(|row| row.trim().to_string()).collect::<Vec<_>>()
+    };
+    for (w, h) in [(80, 24), (120, 40), (220, 50)] {
+        let rows = shown(&mut app, w, h);
+        let words = rows.iter().filter(|row| row.starts_with("0000") && !row.contains("··"));
+        let words: Vec<&str> = words.map(|row| row.split_once(' ').unwrap().1.trim()).collect();
+        assert_eq!(words.join(" "), why, "at {w} by {h}: {rows:#?}");
+        assert!(rows[0].contains("·· ··"), "the first row is the cursor's: {}", rows[0]);
+        assert_eq!(rows.iter().filter(|row| row.contains('…')).count(), 0, "{rows:#?}");
+        let under = rows.iter().rfind(|row| row.starts_with("0x10000")).unwrap();
+        assert!(under == "0x10000" || under.ends_with(why), "{under}");
+    }
+    // Under the cursor, its letters stay what they are.
+    app.handle_key(key(KeyCode::Char('j')));
+    assert!(shown(&mut app, 80, 24)[1].ends_with(" memlive cannot read memory contents. This needs root, or a"));
+}
+
+/// The hex cursor moves by a byte, and with Shift by a word; `f` follows
+/// the pointer in the word under the cursor from any of its bytes, to the
+/// very byte it names, which need not start a word.
 #[test]
 fn the_hex_cursor_moves_by_bytes_and_lands_on_the_byte_a_pointer_names() {
     use mlv_core::pages::PageRun;

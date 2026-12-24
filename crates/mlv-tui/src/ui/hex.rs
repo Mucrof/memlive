@@ -21,7 +21,7 @@ use mlv_core::search::Pattern;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::Span;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::Block;
 
 use crate::app::{App, HEX_ROW_BYTES, HexSource};
@@ -29,7 +29,7 @@ use crate::chunks;
 use crate::paint::{CURSOR_BYTES, Painter, Seen};
 use crate::palette::{Hue, darken, to_color};
 use crate::spots::Spot;
-use crate::ui::fit::{drop_to_fit, first_parts};
+use crate::ui::fit::{drop_to_fit, first_parts, wrapped};
 use crate::ui::{MIN_WIDTH_FOR_INSPECTOR, addr_text, clip, cursor_style, dim, faint};
 
 /// The lightness of the color behind a block's bytes, as a share of the
@@ -168,6 +168,14 @@ pub(super) fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
     let under = app.hex_word();
     seen.hex_word = under.as_ref().ok().copied();
     let app = &*app;
+    let layout = LineLayout::of(area.width);
+    // Why bytes are missing, by the row it is written on in their place.
+    let missing: Vec<Option<&str>> = (0..rows)
+        .map(|i| hex.top + i * HEX_ROW_BYTES)
+        .map(|a| app.view().vma_at(a).and_then(|_| pages.get(&(a - a % PAGE_SIZE))?.as_ref().err()).map(String::as_str))
+        .collect();
+    let reasons = reasons(&missing, inner.width.saturating_sub(layout.bytes).into());
+    let room = inner.width as usize;
     // The word `f` follows: where it points, else its value.
     let at = hex.cursor & !7;
     let mut footer = match under {
@@ -180,9 +188,14 @@ pub(super) fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
                 (1, format!("  hex {v:#x}")),
             ],
         },
-        Err(e) => vec![(0, format!("{:#x}: {e}", hex.cursor))],
+        Err(e) => {
+            let (at, row) = (format!("{:#x}", hex.cursor), hex.cursor.saturating_sub(hex.top) / HEX_ROW_BYTES);
+            let whole = format!("{at}: {e}");
+            // One too long for this row stands above it, on as many rows as it takes.
+            let is_above = reasons.get(row as usize).is_some_and(|reason| reason.is_whole);
+            vec![(0, if whole.chars().count() > room && is_above { at } else { whole })]
+        }
     };
-    let room = inner.width as usize;
     drop_to_fit(&mut footer, room, |parts| parts.iter().map(|(_, text)| text.chars().count()).sum());
     let footer = clip(&footer.into_iter().map(|(_, text)| text).collect::<String>(), room);
     let view = app.view();
@@ -201,7 +214,6 @@ pub(super) fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
     seen.hex_bytes = bytes_from(&pages, hex.cursor, CURSOR_BYTES);
     let mut colors = Colors { painter: Painter::with_cells_of(app, 1), cells: Vec::new(), behind: HashMap::new() };
     let truecolor = app.truecolor;
-    let layout = LineLayout::of(area.width);
     let buf = f.buffer_mut();
     // Everything within the view: on a narrow screen, the text would run on
     // into the inspector.
@@ -211,7 +223,6 @@ pub(super) fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
             buf.set_stringn(x, y, text, (right - x) as usize, style);
         }
     };
-    let mut last_note_page = None;
     for i in 0..rows {
         let addr = hex.top + i * HEX_ROW_BYTES;
         let sy = inner.y + i as u16;
@@ -299,17 +310,27 @@ pub(super) fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
                     put(text_x + b as u16, sy, ch.encode_utf8(&mut [0; 4]), style);
                 }
             }
-            Err(msg) => {
-                put(x0, sy, "·· ".repeat(8).trim_end(), faint());
-                put(x0 + 25, sy, "·· ".repeat(8).trim_end(), faint());
-                if last_note_page != Some(page) {
-                    let x = if layout.bars { text_x - 1 } else { text_x };
-                    put(x, sy, &clip(msg, right.saturating_sub(x) as usize), dim());
-                    last_note_page = Some(page);
+            Err(_) => {
+                let words = reasons.get(i as usize).and_then(|reason| reason.line.as_deref());
+                match words {
+                    Some(words) => put(x0, sy, words, Style::new()),
+                    None => {
+                        put(x0, sy, "·· ".repeat(8).trim_end(), faint());
+                        put(x0 + 25, sy, "·· ".repeat(8).trim_end(), faint());
+                    }
                 }
                 if hex.cursor >= addr && hex.cursor < addr + HEX_ROW_BYTES {
-                    let off = (hex.cursor - addr) as u16;
-                    put(inner.x + layout.digits_of(off), sy, "▒▒", Style::new().fg(Color::White));
+                    let column = layout.digits_of((hex.cursor - addr) as u16);
+                    let x = inner.x + column;
+                    match words {
+                        // The words stay readable under the cursor.
+                        Some(words) => {
+                            let under =
+                                words.chars().chain(std::iter::repeat(' ')).skip((column - layout.bytes).into());
+                            put(x, sy, &under.take(2).collect::<String>(), cursor_style(truecolor));
+                        }
+                        None => put(x, sy, "▒▒", Style::new().fg(Color::White)),
+                    }
                 }
             }
         }
@@ -321,6 +342,38 @@ pub(super) fn draw_hex(f: &mut Frame, area: Rect, app: &mut App) -> Seen {
         buf.set_stringn(inner.x, inner.bottom() - 1, footer, inner.width as usize, Style::new().fg(Color::Yellow));
     }
     seen
+}
+
+/// What a row whose bytes are missing shows of the reason.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Reason {
+    /// The part of it that stands on this row.
+    line: Option<String>,
+    /// All of it stands on this row and those around it.
+    is_whole: bool,
+}
+
+/// Why bytes are missing (`missing`, by row), in lines of at most `width` columns. Rows
+/// one after the other with the same reason tell it once. It starts on the second
+/// of them if there is room, as the first is often the cursor's.
+fn reasons(missing: &[Option<&str>], width: usize) -> Vec<Reason> {
+    let mut rows = Vec::with_capacity(missing.len());
+    for same in missing.chunk_by(|a, b| a == b) {
+        let Some(why) = same[0] else {
+            rows.extend(same.iter().map(|_| Reason::default()));
+            continue;
+        };
+        let mut lines: Vec<String> = wrapped(Line::raw(why.to_string()), width).iter().map(Line::to_string).collect();
+        let is_whole = lines.len() <= same.len();
+        if !is_whole {
+            let rest = lines.split_off(same.len() - 1).join(" ");
+            lines.push(clip(&rest, width));
+        }
+        let first = usize::from(lines.len() < same.len());
+        let mut lines = lines.into_iter();
+        rows.extend((0..same.len()).map(|i| Reason { line: (i >= first).then(|| lines.next()).flatten(), is_whole }));
+    }
+    rows
 }
 
 /// Bytes that `/` looked for: as a pager shows them, in no color that a block
@@ -478,6 +531,27 @@ mod tests {
         assert_eq!(c_string("żółw\0".as_bytes()), "\"żółw\"", "UTF-8 text reads as it is");
         assert_eq!(c_string(b"\x90ab\0"), "\"\\x90ab\"", "other bytes are escaped");
         assert_eq!(c_string(b"no end"), "\"no end\"…");
+    }
+
+    /// Rows next to each other that miss their bytes for one reason tell it once.
+    #[test]
+    fn a_reason_takes_as_many_rows_as_it_needs() {
+        let told = |missing: &[Option<&str>]| {
+            let rows = reasons(missing, 12).into_iter();
+            rows.map(|row| (row.line.unwrap_or_default(), row.is_whole)).collect::<Vec<_>>()
+        };
+        let why = Some("the page is not in RAM");
+        let line = |text: &str, whole| (text.to_string(), whole);
+        assert_eq!(
+            told(&[why; 4]),
+            [line("", true), line("the page is", true), line("not in RAM", true), line("", true)]
+        );
+        assert_eq!(told(&[None, why, why]), [line("", false), line("the page is", true), line("not in RAM", true)]);
+        assert_eq!(
+            told(&[why, Some("gone"), Some("gone")]),
+            [line("the page is…", false), line("", true), line("gone", true)]
+        );
+        assert_eq!(told(&[]), []);
     }
 
     #[test]
