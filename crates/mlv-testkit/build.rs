@@ -93,6 +93,8 @@ fn main() {
     build("MLV_KEEPS_STRIPPED", "keeps-stripped", "programs/keeps.c", &[&["-O0", "-pthread", "-s"]], &out);
     build("MLV_REBUILDS", "rebuilds", "programs/rebuilds.c", &[&["-O0"]], &out);
     build("MLV_REBUILDS_STATIC", "rebuilds-static", "programs/rebuilds.c", &[&["-O0", "-static"]], &out);
+    build("MLV_CHANGES_HEAP", "changes-heap", "programs/changes_heap.c", &[&["-O2"]], &out);
+    build("MLV_CHANGES_HEAP_STATIC", "changes-heap-static", "programs/changes_heap.c", &[&["-O2", "-static"]], &out);
     let unoptimized: &[&str] = &["-O0", "-g", "-fno-omit-frame-pointer"];
     build("MLV_STRUCTURES", "structures", "programs/structures.c", &[unoptimized], &out);
     build("MLV_ALLOCATES", "allocates", "programs/allocates.c", &[&["-O2", "-fno-omit-frame-pointer"]], &out);

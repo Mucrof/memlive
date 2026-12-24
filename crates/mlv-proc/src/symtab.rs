@@ -26,6 +26,9 @@ const STT_OBJECT: u8 = 1;
 const STT_FUNC: u8 = 2;
 const STT_GNU_IFUNC: u8 = 10;
 
+/// How a symbol is bound that only its own part of the program knows.
+const STB_LOCAL: u8 = 0;
+
 /// A symbol that a file defines.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Symbol<'a> {
@@ -36,6 +39,8 @@ pub struct Symbol<'a> {
     pub address: u64,
     /// 0 if the file does not say it.
     pub size: u64,
+    /// Whether other parts of the program than its own can use it by its name.
+    pub global: bool,
 }
 
 /// Gives `each` the symbols of `file` with these `headers`: first those of the full
@@ -79,7 +84,13 @@ fn symbol<'a>(entry: &[u8; ENTRY], text: &'a [u8]) -> Option<Symbol<'a>> {
         return None;
     }
     let name = CStr::from_bytes_until_nul(text.get(u32_at(entry, 0) as usize..)?).ok()?;
-    Some(Symbol { name: name.to_string_lossy(), kind, address: u64_at(entry, 8), size: u64_at(entry, 16) })
+    Some(Symbol {
+        name: name.to_string_lossy(),
+        kind,
+        address: u64_at(entry, 8),
+        size: u64_at(entry, 16),
+        global: entry[4] >> 4 != STB_LOCAL,
+    })
 }
 
 #[cfg(test)]
@@ -100,6 +111,25 @@ mod tests {
         };
         for_each(&file, &headers, &mut each).unwrap();
         all
+    }
+
+    /// With all its symbols, a file also names the functions that only it knows. It has
+    /// no code of those that it calls in others.
+    #[test]
+    fn functions_are_named() {
+        let (Some(whole), Some(stripped)) = (programs::split_code(), programs::split_code_stripped()) else { return };
+        let functions = |path: &str| {
+            let mut all = symbols(&std::fs::read(path).unwrap());
+            all.retain(|s| s.kind == SymbolKind::Function);
+            all
+        };
+        let all = functions(whole);
+        let named = |name: &str| all.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("{name} in {all:?}"));
+        assert_eq!(["main", "split_work", "split_work.cold"].map(|name| named(name).global), [true, true, false]);
+        let (work, cold) = (named("split_work"), named("split_work.cold"));
+        assert!(!(work.address..work.address + work.size).contains(&cold.address));
+        assert!(!all.iter().any(|s| s.name.starts_with("fprintf")), "{all:?}");
+        assert!(!functions(stripped).iter().any(|s| s.name == "main"));
     }
 
     /// Whatever a tool left behind in the table, all other symbols are there.

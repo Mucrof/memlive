@@ -7,6 +7,7 @@ use mlv_core::vma::Vma;
 
 use crate::heapwalk::SIZE_BITS;
 use crate::heapwalk::arenas::{Arenas, struct_sized};
+use crate::heapwalk::code::Code;
 use crate::heapwalk::memory::Window;
 use crate::mapped::{self, MappedFile};
 
@@ -164,17 +165,20 @@ pub struct Glibc {
     pub version: Option<String>,
     is_static: bool,
     pub(super) layouts: Vec<Layout>,
+    /// Where the program has malloc's code.
+    pub(super) code: Code,
 }
 
 impl Glibc {
     /// A C library of a known layout (tests and tools).
     pub fn with_layout(file: &str, layout: Layout) -> Glibc {
-        Glibc { file: file.to_string(), version: None, is_static: false, layouts: vec![layout] }
+        Glibc { layouts: vec![layout], ..Glibc::of_unknown_version(file) }
     }
 
     /// A program linked statically with glibc, whose layout is not known.
     pub fn statically_linked(file: &str) -> Glibc {
-        Glibc { file: file.to_string(), version: None, is_static: true, layouts: STATIC_LAYOUTS.to_vec() }
+        let layouts = STATIC_LAYOUTS.to_vec();
+        Glibc { file: file.to_string(), version: None, is_static: true, layouts, code: Code::default() }
     }
 
     /// A shared C library whose version is not known, since its file could
@@ -188,9 +192,7 @@ impl Glibc {
     pub(crate) fn of_library(name: &str, contents: &[u8]) -> Result<Glibc> {
         let Some(v) = glibc_version(contents) else { bail!("{name} does not say which glibc it is") };
         match layout_for(&v) {
-            Some(layout) => {
-                Ok(Glibc { file: name.to_string(), version: Some(v), is_static: false, layouts: vec![layout] })
-            }
+            Some(layout) => Ok(Glibc { version: Some(v), ..Glibc::with_layout(name, layout) }),
             None => bail!("memlive can walk the heap of glibc {GLIBC}, but this program uses glibc {v}"),
         }
     }
@@ -301,10 +303,11 @@ pub fn check_glibc(pid: u32, maps: &[Vma]) -> Result<Glibc> {
         if mapped::is_musl(m.file_name()) {
             bail!(uses_musl(&libc));
         }
-        let file = mapped::open(pid, m, mapped::MAX_FILE_BYTES)
-            .and_then(|f| f.read())
+        let (file, contents) = mapped::open(pid, m, mapped::MAX_FILE_BYTES)
+            .and_then(|f| f.read().map(|contents| (f, contents)))
             .with_context(|| format!("cannot read {libc}, the program's C library"))?;
-        return Glibc::of_library(&libc, &file);
+        let glibc = Glibc::of_library(&libc, &contents)?;
+        return Ok(Glibc { code: Code::of(&file, &libc, maps), ..glibc });
     }
     // No shared C library: a program linked statically carries glibc's
     // malloc itself (a dynamic loader mapped means another C library).
@@ -323,5 +326,6 @@ pub fn check_glibc(pid: u32, maps: &[Vma]) -> Result<Glibc> {
         .find(|v| v.inode == inode && v.name.is_some())
         .and_then(|v| v.name.as_deref())
         .context("the program's own file is not in its memory map")?;
-    Glibc::of_program(name, &exe)
+    let glibc = Glibc::of_program(name, &exe)?;
+    Ok(Glibc { code: Code::of(&exe, name, maps), ..glibc })
 }

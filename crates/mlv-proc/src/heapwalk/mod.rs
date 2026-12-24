@@ -103,6 +103,7 @@ use crate::stop::{Stopped, StoppedThread, TooLong};
 mod arenas;
 mod chunks;
 mod classify;
+mod code;
 mod copied;
 mod layout;
 mod located;
@@ -178,9 +179,10 @@ impl std::fmt::Display for Busy {
 }
 
 /// Walks the heap of process `pid` within `bound`: stops its threads, reads,
-/// resumes them. While a stopped thread holds an arena's lock, the threads are
-/// resumed for a moment and stopped again, up to [`RETRIES`] times, each try
-/// counted against the bound; after that, the arenas still locked are left out.
+/// resumes them. While a stopped thread holds an arena's lock, or is in the middle of
+/// malloc without one (see [`code`]), the threads are resumed for a moment and stopped
+/// again, up to [`RETRIES`] times, each try counted against the bound (see [`tries`]);
+/// after that, the arenas still locked are left out.
 /// Returns the time the threads were stopped at (CLOCK_MONOTONIC) and what was
 /// found.
 pub fn walk_process(pid: u32, bound: WalkBound, clock: fn() -> u64) -> Result<(u64, HeapWalk)> {
@@ -268,6 +270,12 @@ pub fn walk_process_within(
         let crate::target::MapsRead::Live(maps) = crate::target::read_maps(pid)? else {
             bail!("the process has exited");
         };
+        let halfway = is_halfway(stopped.threads(), glibc);
+        if halfway && tries.allow_a_cleaner(&stopped) {
+            tries.let_go(stopped);
+            tries.wait();
+            continue;
+        }
         let mem = crate::ProcessMemory::new(pid);
         let may_wait = || tries.allow_another(&stopped);
         let locked = Locked::Wait(&may_wait);
@@ -278,35 +286,38 @@ pub fn walk_process_within(
         // Without a limit, the program waits for the walk rather than memlive take the
         // memory for a copy.
         let mut result = walk(budget.is_some());
+        let mut copy = None;
         if let Ok(Err(Busy::Large(bytes))) = result {
-            if let Some(copy) = HeapCopy::of(pid, &maps, stopped.threads(), glibc, bytes, deadline) {
-                let threads = stopped.threads().to_vec();
-                tries.let_go(stopped);
-                let mut walk = copy.walk(&maps, &threads, glibc)?;
-                tries.note_in(&mut walk);
-                return Ok((ts, walk));
+            copy = HeapCopy::of(pid, &maps, stopped.threads(), glibc, bytes, deadline)
+                .map(|copy| (copy, stopped.threads().to_vec()));
+            if copy.is_none() {
+                result = walk(false);
             }
-            result = walk(false);
         }
         if let Ok(Ok(unfinished)) = &mut result {
             measure_trim_of(pid, unfinished, deadline);
         }
         tries.let_go(stopped);
-        match result {
+        // The threads go on: what is left to do reads nothing of the program's memory.
+        let mut walk = match (copy, result?) {
+            (Some((copy, threads)), _) => copy.walk(&maps, &threads, glibc)?,
             // What could not be read of a program that was killed meanwhile
             // is no part of its heap left out: the walk failed.
-            Ok(Ok(unfinished)) if !unfinished.walk.complete() && crate::target::is_ending(pid) => {
+            (None, Ok(unfinished)) if !unfinished.walk.complete() && crate::target::is_ending(pid) => {
                 bail!("the program ended during the walk")
             }
-            Ok(Ok(unfinished)) => {
-                // Once the threads go on: it reads nothing of the program.
-                let mut walk = unfinished.finish();
-                tries.note_in(&mut walk);
-                return Ok((ts, walk));
+            (None, Ok(unfinished)) => unfinished.finish(),
+            (None, Err(_)) => {
+                tries.wait();
+                continue;
             }
-            Ok(Err(_)) => tries.wait(),
-            Err(e) => return Err(e),
+        };
+        if halfway && tries.allow_a_repeat(&walk) {
+            tries.wait();
+            continue;
         }
+        tries.note_in(&mut walk);
+        return Ok((ts, walk));
     }
 }
 
@@ -590,10 +601,16 @@ pub fn walk_for_good(
     }
 }
 
-/// Whether a thread of process `pid` holds the lock of one of the program's arenas,
-/// so that a walk would leave that one out. The threads stand still, and the program
-/// has the mappings `maps`. An arena that is not found by `deadline` is not looked at.
-pub(crate) fn is_busy(pid: u32, maps: &[Vma], glibc: &Glibc, deadline: Instant) -> bool {
+/// Whether one of a program's `threads`, which stand still, was in the middle of malloc
+/// and holds no lock that says so (see [`code`]).
+pub(crate) fn is_halfway(threads: &[StoppedThread], glibc: &Glibc) -> bool {
+    glibc.code.is_run_by(threads)
+}
+
+/// Whether a thread of process `pid`, whose threads stand still, holds the lock of an
+/// arena, which a walk would leave out. The program has the mappings `maps`. An arena
+/// that is not found by `deadline` is not looked at.
+pub(crate) fn is_locked(pid: u32, maps: &[Vma], glibc: &Glibc, deadline: Instant) -> bool {
     let mem = crate::ProcessMemory::new(pid);
     let data = writable_data(maps, &glibc.file);
     let mut w = Window::new(&mem, Budget::new(deadline, steps(maps)));

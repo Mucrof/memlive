@@ -229,6 +229,11 @@ pub(super) fn walk_arenas(
     // The arenas a heap of which is damaged, and what the walk leaves out there.
     let mut damaged: HashSet<usize> = HashSet::new();
     let mut left_out: Vec<(u64, u64)> = Vec::new();
+    // What a thread has changed halfway looks the same.
+    let or_not = match glibc.code.is_run_by(threads) {
+        true => ", or the program was just changing it",
+        false => "",
+    };
     let bytes = states.iter().fold(0u64, |sum, s| sum.saturating_add(s.system_mem));
     let or_copy = w.budget.or_copy && scattered.is_none() && copied::fits(bytes, w.budget.deadline);
     let steps_until = w.budget.steps_until;
@@ -279,15 +284,15 @@ pub(super) fn walk_arenas(
                     damaged.insert(p.arena);
                     left_out.push((*at, if p.main { p.heap } else { p.end }));
                     let Some(last) = raws[first..].last() else {
-                        out.skipped.push(format!("{name}: it is damaged at {at:#x} ({why})"));
+                        out.skipped.push(format!("{name}: it is damaged at {at:#x}{or_not} ({why})"));
                         break;
                     };
                     // The commonest damage: the program wrote past the end of
                     // this block.
                     let (block, usable) = (last.addr + CHUNK_HDR, format_size(last.size() - CHUNK_HDR / 2));
                     out.skipped.push(format!(
-                        "{name} from {at:#x} on: it is damaged there ({why}), right after the {}block at {block:#x} \
-                         ({usable})",
+                        "{name} from {at:#x} on: it is damaged there{or_not} ({why}), right after the {}block at \
+                         {block:#x} ({usable})",
                         if last.in_use() { "" } else { "free " }
                     ));
                     Some(*at)

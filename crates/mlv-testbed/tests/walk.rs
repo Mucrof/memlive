@@ -654,6 +654,44 @@ fn a_heap_of_many_small_blocks_is_walked_whole_at_attach() {
     assert!(but_for_the_stop(at_attach) == but_for_the_stop(whole), "the walks found different heaps");
 }
 
+/// The only thread of a program takes no lock in malloc. Stopped in the middle of it, its
+/// heap looks damaged, and a block that the kernel has just resized is not found. The
+/// walk lets the thread go on for a moment, and finds the whole heap. That holds for a
+/// program linked statically too, which has malloc in its own file, and for one that is
+/// in malloc at nearly every stop.
+#[test]
+fn a_program_is_not_walked_in_the_middle_of_malloc() {
+    let _one = one_at_a_time();
+    use mlv_core::walk::WalkBound;
+    use mlv_testkit::programs;
+
+    let (shared, fixed) = (programs::changes_heap(), programs::changes_heap_static());
+    let runs = [(shared, None, 40), (fixed, None, 40), (shared, Some("nothing else"), 20)];
+    for (path, always, walks) in runs.into_iter().filter_map(|(path, always, walks)| Some((path?, always, walks))) {
+        let mut child = Command::new(path);
+        let mut child = Reap(child.args(always).stdout(Stdio::piped()).spawn().expect("starting changes-heap"));
+        let mut blocks = Vec::new();
+        for line in BufReader::new(child.0.stdout.take().expect("piped")).lines() {
+            match line.expect("reading what it says").split_whitespace().collect::<Vec<_>>().as_slice() {
+                ["block", addr, usable] => blocks.push((address(addr), usable.parse::<u64>().expect("a size"))),
+                _ => break,
+            }
+        }
+        assert_eq!(blocks.len(), 100);
+        for _ in 0..walks {
+            let clock = mlv_proc::clock::monotonic_ns;
+            let (_, walk) = mlv_proc::heapwalk::walk_process(child.0.id(), WalkBound::Budget, clock).expect("a walk");
+            assert!(walk.skipped.is_empty(), "{path} {always:?}: {:?}", walk.skipped);
+            let in_use = |c: &&mlv_core::walk::Chunk| c.state == ChunkState::InUse;
+            let found: BTreeMap<u64, u64> =
+                walk.chunks.iter().filter(in_use).map(|c| (c.block(), c.usable())).collect();
+            assert!(blocks.iter().all(|(at, usable)| found.get(at) == Some(usable)), "{path}: {found:x?}");
+            let mapped = walk.chunks.iter().filter(|c| c.state == ChunkState::Mapped).count();
+            assert_eq!(mapped, if always.is_some() { 0 } else { 1 }, "{path}");
+        }
+    }
+}
+
 /// The walk at attach keeps the program still 100 ms at most, from its first
 /// thread stopped to its last let go, however many threads it has. A program of
 /// 1 000 threads that wait for ever, between two threads that note the longest

@@ -261,3 +261,30 @@ fn a_static_program_is_judged_by_the_blocks_that_it_has() {
     let Some(path) = programs::rebuilds_static() else { return };
     names_what_was_lost(path, 3);
 }
+
+/// Nor is a program scanned in the middle of malloc, where a block that the kernel has
+/// just resized is not found, and the heap looks damaged. One that is there at nearly
+/// every stop is scanned where its heap is whole.
+#[test]
+fn a_program_is_not_scanned_in_the_middle_of_malloc() {
+    let Some(path) = programs::changes_heap() else { return };
+    for always in [None, Some("nothing else")] {
+        let mut child = Command::new(path).args(always).stdout(Stdio::piped()).spawn().expect("starting it");
+        let says = BufReader::new(child.stdout.take().unwrap()).lines();
+        let blocks = says.map(|line| line.expect("reading what it says")).take_while(|line| line != "ready").count();
+        let scanner = ProcessPointers::new(child.id()).with_names(Arc::new(ElfSymbols::of_process(child.id())));
+        let scans: Vec<_> = (0..30).map(|_| scanner.reachability(&KnownHeap::default(), None)).collect();
+        let _ = child.kill();
+        let _ = child.wait();
+        for r in scans {
+            let r = r.expect("leak scan");
+            assert!(r.keepers.all_known, "{always:?}: {:#?}", r.keepers);
+            assert_eq!(figures(&r.keepers, "kept").0.blocks, blocks as u64);
+            // The block that malloc is about to give the program may have no pointer yet.
+            if always.is_none() {
+                assert!(r.unreachable.is_empty(), "{:#?}", r.keepers);
+                assert_eq!(figures(&r.keepers, "large").0.blocks, 1);
+            }
+        }
+    }
+}

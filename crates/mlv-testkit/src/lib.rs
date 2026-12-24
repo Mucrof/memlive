@@ -339,6 +339,17 @@ pub mod programs {
         crate::built!("MLV_REBUILDS_STATIC")
     }
 
+    /// `changes_heap.c`: a program with one thread that is in the middle of malloc most
+    /// of the time, for the tests of a heap walk that stops it there, in mlv-testbed.
+    pub fn changes_heap() -> Option<&'static str> {
+        crate::built!("MLV_CHANGES_HEAP")
+    }
+
+    /// The same program linked statically, with malloc in its own file.
+    pub fn changes_heap_static() -> Option<&'static str> {
+        crate::built!("MLV_CHANGES_HEAP_STATIC")
+    }
+
     /// `structures.c`: a program that keeps two lists and a tree, and says how
     /// many blocks each has, for the tests of what a block leads to.
     pub fn structures() -> Option<&'static str> {

@@ -10,6 +10,7 @@ use mlv_core::walk::ChunkState;
 use super::*;
 use crate::clock::thread_time;
 use crate::heapwalk::chunks::{End, walk_chunks, walk_segment};
+use crate::heapwalk::code::Code;
 
 /// A size that wraps around the address space would move the walk back, and
 /// two such chunks would make a loop that never ends, adding a chunk at
@@ -188,6 +189,27 @@ fn a_damaged_heap_is_walked_up_to_the_damage() {
             );
             assert!(walk.skipped.iter().any(|s| s.starts_with(&said)), "{said}: {:?}", walk.skipped);
         }
+    }
+}
+
+/// A heap that the program was just changing can look damaged for that alone. The walk says
+/// so where it found the program's only thread in malloc.
+#[test]
+fn a_heap_that_was_just_being_changed_may_not_be_damaged() {
+    let img = heap_image(&L, 1, false);
+    let at = img.chunks[img.chunks.len() / 4].0;
+    img.mem.put(at, &[0x41; 16]);
+    let mut glibc = Glibc::with_layout("libc.so.6", L);
+    glibc.code = Code::at(0x1000, 0x2000);
+    let left_out = |ip| {
+        let threads = [StoppedThread { ip, ..img.threads[0] }];
+        let walk = walk(&img.mem, &img.maps, &threads, &glibc, false, far()).unwrap().unwrap();
+        walk.skipped.into_iter().find(|part| part.contains(&format!("from {at:#x} on: "))).expect("the damaged part")
+    };
+    let because = "(the chunk's size field 0x4141414141414141 is impossible)";
+    for (ip, or) in [(0x1800, ", or the program was just changing it"), (0x2000, "")] {
+        let part = left_out(ip);
+        assert!(part.contains(&format!(" on: it is damaged there{or} {because}")), "{part}");
     }
 }
 

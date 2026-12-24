@@ -152,7 +152,7 @@ pub struct HeapWalk {
     /// How long the program's threads were stopped.
     pub stopped_ns: u64,
     /// How many times the walk had to start again because a thread was
-    /// stopped while it held an arena's lock.
+    /// stopped in the middle of malloc, or while it held an arena's lock.
     pub retries: u32,
     /// glibc's version, as its library says it, or for a program linked
     /// statically the versions whose layout its records fit

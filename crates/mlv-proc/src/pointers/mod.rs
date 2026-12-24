@@ -178,11 +178,16 @@ impl ProcessPointers {
         let no_walk = |e| format!("memlive could not walk the heap to find the program's blocks: {e:#}");
         let glibc = check_glibc(self.pid, &self.mappings()?).map_err(no_walk)?;
         let mut tries = Tries::within(SCAN_BUDGET);
-        let (read, at_ns, maps, threads) = loop {
+        loop {
             let (stopped, deadline) = self.stop(tries.left().unwrap_or(SCAN_BUDGET))?;
             let at_ns = monotonic_ns();
             let maps = self.mappings()?;
-            if heapwalk::is_busy(self.pid, &maps, &glibc, deadline) && tries.allow_another(&stopped) {
+            let halfway = heapwalk::is_halfway(stopped.threads(), &glibc);
+            let again = match halfway {
+                true => tries.allow_a_cleaner(&stopped),
+                false => heapwalk::is_locked(self.pid, &maps, &glibc, deadline) && tries.allow_another(&stopped),
+            };
+            if again {
                 tries.let_go(stopped);
                 tries.wait();
                 continue;
@@ -194,22 +199,25 @@ impl ProcessPointers {
             let read = self.look(&stopped, &maps, also, deadline, scan);
             let threads = stopped.threads().to_vec();
             tries.let_go(stopped);
-            break (read, at_ns, maps, threads);
-        };
-        self.ended()?;
-        let (read, walk) = read?;
-        let mut walk = match walk {
-            Some(walk) => walk.finish(),
-            None => read.walk(&maps, &threads, &glibc).map_err(no_walk)?,
-        };
-        // What could not be read of a program that was killed meanwhile is no part of
-        // its heap left out.
-        if !walk.complete() && is_ending(self.pid) {
-            return Err("the program has ended".into());
+            self.ended()?;
+            let (read, walk) = read?;
+            let mut walk = match walk {
+                Some(walk) => walk.finish(),
+                None => read.walk(&maps, &threads, &glibc).map_err(no_walk)?,
+            };
+            // What could not be read of a program that was killed meanwhile is no part of
+            // its heap left out.
+            if !walk.complete() && is_ending(self.pid) {
+                return Err("the program has ended".into());
+            }
+            if halfway && tries.allow_a_repeat(&walk) {
+                tries.wait();
+                continue;
+            }
+            tries.note_in(&mut walk);
+            heapwalk::leave_out_others(&mut walk, &(self.others)(self.pid));
+            return Ok((read, walk, at_ns));
         }
-        tries.note_in(&mut walk);
-        heapwalk::leave_out_others(&mut walk, &(self.others)(self.pid));
-        Ok((read, walk, at_ns))
     }
 
     /// Reads what a leak scan needs. Walks the heap as well if that cannot be done in
