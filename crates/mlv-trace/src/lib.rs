@@ -33,6 +33,7 @@ pub mod lastwords;
 mod later;
 mod library;
 mod mapped_array;
+pub mod python;
 mod readable;
 mod ring;
 pub mod sandbox;
@@ -1667,7 +1668,7 @@ impl Tracer {
         let live = HashMap::<_, u64, LiveBlock>::try_from(ebpf.take_map("LIVE").context("LIVE map")?)?;
         // Stacks come with allocations and with changes of the address space.
         let pin = cfg.pin.clone().or_else(|| Pin::new(pid).ok().map(Arc::new));
-        let symbols = Symbols::spawn(pid, pin.clone(), tx.clone(), mlv_core_clock, Source::Ebpf);
+        let symbols = Symbols::spawn(pid, pin.clone(), tx.clone(), mlv_core_clock, Source::Ebpf, Default::default());
         let maps = match mlv_proc::target::read_maps(pid) {
             Ok(MapsRead::Live(vmas)) => vmas,
             _ => Vec::new(),
@@ -1970,7 +1971,7 @@ impl Followed {
             return;
         };
         let pin = Pin::new(child).ok().map(Arc::new);
-        let symbols = Symbols::spawn(child, pin.clone(), tx.clone(), mlv_core_clock, Source::Ebpf);
+        let symbols = Symbols::spawn(child, pin.clone(), tx.clone(), mlv_core_clock, Source::Ebpf, Default::default());
         let translator = match self.procs.get(&parent) {
             Some(p) if copy => p.translator.fork(ts, Some(symbols.sender()), None, None),
             _ => Translator::new(None, resolve_fd)

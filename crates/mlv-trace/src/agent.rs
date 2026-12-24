@@ -49,6 +49,7 @@ use mlv_proc::stored::{self, Stored};
 
 use crate::grace::Grace;
 use crate::keeper::{Keeper, Places};
+use crate::python::Codes;
 use crate::symbols::{Identity, Reading, Symbols};
 use crate::times::Times;
 use crate::translate::{Translator, glibc_usable_size};
@@ -756,7 +757,8 @@ impl Agent {
         // Pinned here when the caller did not: the reader reads its mappings
         // by its pid at the record of its start, and its symbolizer later.
         let pin = self.pin.clone().or_else(|| mlv_proc::target::Pin::new(pid).ok().map(Arc::new));
-        let symbols = Symbols::spawn(pid, pin.clone(), tx.clone(), clock, Source::Agent);
+        let codes = Arc::<Codes>::default();
+        let symbols = Symbols::spawn(pid, pin.clone(), tx.clone(), clock, Source::Agent, codes.clone());
         let translator = Translator::new(None, crate::resolve_fd)
             .with_source(Source::Agent)
             .with_cap(self.shared.cap as usize)
@@ -796,6 +798,7 @@ impl Agent {
             shared: self.shared,
             stop: stop.clone(),
             procs: FastMap::from_iter([(pid, target)]),
+            codes,
             ignored: SetApart::default(),
             refused: SetApart::default(),
             refusals: Vec::new(),
@@ -1793,6 +1796,8 @@ struct Reader {
     stop: Arc<AtomicBool>,
     /// The processes followed, by pid: the target and its children.
     procs: FastMap<u32, Proc>,
+    /// What their Python functions are.
+    codes: Arc<Codes>,
     /// Children that are not followed, whose records are dropped.
     ignored: SetApart,
     /// Processes the agent's memory named as children that the kernel did
@@ -2430,9 +2435,12 @@ impl Reader {
             }
             // After the frames: text for annotations and names.
             let at = RECORD_HEADER_BYTES + frames * 8;
-            let text =
-                if text == 0 { String::new() } else { String::from_utf8_lossy(&raw[at..at + text]).into_owned() };
-            self.translate(i, &h, &stack[..frames], &text);
+            let text = &raw[at..at + text];
+            if h.kind as u32 == kind::PYTHON_CODE {
+                self.codes.take(h.args[0], h.args[1], h.args[2], text);
+            } else {
+                self.translate(i, &h, &stack[..frames], &String::from_utf8_lossy(text));
+            }
             self.round += 1;
             records += 1;
             read += len as u64;
@@ -2662,7 +2670,7 @@ impl Reader {
         // its exit only until this record is handled.
         let pin = mlv_proc::target::Pin::new(child).ok().map(Arc::new);
         let reading = self.start_readings.reading(child, pin.as_deref());
-        let symbols = Symbols::spawn(child, pin.clone(), tx.clone(), self.clock, Source::Agent);
+        let symbols = Symbols::spawn(child, pin.clone(), tx.clone(), self.clock, Source::Agent, self.codes.clone());
         let id = self.procs[&parent].id;
         let translator = self.procs[&parent].translator.fork(h.ts_ns, Some(symbols.sender()), id, reading);
         let mut p = Proc::new(tx, translator, Some(symbols), started, pin.clone());
@@ -2728,7 +2736,7 @@ impl Reader {
         };
         let pin = mlv_proc::target::Pin::new(pid).ok().map(Arc::new);
         let reading = self.start_readings.reading(pid, pin.as_deref());
-        let symbols = Symbols::spawn(pid, pin.clone(), tx.clone(), self.clock, Source::Agent);
+        let symbols = Symbols::spawn(pid, pin.clone(), tx.clone(), self.clock, Source::Agent, self.codes.clone());
         let mut translator = Translator::new(None, crate::resolve_fd)
             .with_source(Source::Agent)
             .with_cap(self.shared.cap as usize)

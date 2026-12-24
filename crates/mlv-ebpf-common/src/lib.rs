@@ -94,6 +94,12 @@ pub mod kind {
     /// returned: the block's address, but for posix_memalign, which returns 0
     /// or an error number.
     pub const ALLOC_LOST: u32 = 27;
+    /// A part of what the code of a Python function is, which the agent gave a
+    /// number (preload agent only; see [`super::python`]): args are the number,
+    /// where the part begins and how many bytes there are in all. The part
+    /// follows, without frames. The thread that met the function first writes
+    /// it, before any record that has the number in its stack is written.
+    pub const PYTHON_CODE: u32 = 28;
     /// A thread of the target ends (a kprobe on `do_exit`): args are the tid
     /// and the status it exits with, as `wait` reports it; the last thread's is
     /// the process's.
@@ -675,7 +681,11 @@ pub mod agent {
     ///   many records the reader has read ([`RingHeader::read`]); and the
     ///   file of the agent's library ([`Header::library`]), with the profiles that
     ///   keep programs from opening it ([`Header::confined`]).
-    pub const VERSION: u32 = 18;
+    /// - 19: the functions of a Python program in its call stacks
+    ///   ([`super::python`]), with records of what they are
+    ///   ([`super::kind::PYTHON_CODE`]) and a counter for their numbers
+    ///   ([`Header::python_codes`]).
+    pub const VERSION: u32 = 19;
 
     /// Environment variable that tells the agent where the memory file is: a
     /// [`Place`], a colon, and the agent's library as LD_PRELOAD names it.
@@ -946,7 +956,13 @@ pub mod agent {
         /// Bumped by a process that asks, which then wakes that thread,
         /// asleep on this word (a futex).
         pub exit_wake: AtomicU32,
-        pub _exit_pad: u32,
+
+        // Written by the agents of all the processes.
+        /// The last number given to the code of a Python function (see
+        /// [`super::python`]). No two have the same, in whatever process.
+        pub python_codes: AtomicU32,
+
+        // For a process that exits.
         pub exits: [ExitPlace; EXIT_PLACES],
 
         // Written by memlive before the program starts.

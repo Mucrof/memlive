@@ -24,7 +24,7 @@ struct header {
     uint64_t stopped_ns, unread, ring_lost;
     uint32_t skipped_slots, foreign_slots;
     uint32_t large_rings, small_ring_bytes, free_hint;
-    uint32_t keeper, exit_wake, exit_pad;
+    uint32_t keeper, exit_wake, python_codes;
     struct exit_place exits[16];
     uint64_t library[3], library_copy[3];
     uint32_t library_glibc, confined_len;

@@ -71,6 +71,7 @@ use blazesym::symbolize::{Input, Symbolized, Symbolizer};
 use mlv_core::heap::StackId;
 use mlv_core::site::is_library_file;
 use mlv_core::{Body, Collector, Event, FrameName, Layer, Layers, Message, Source as EventSource, SourceLine};
+use mlv_ebpf_common::python;
 use mlv_proc::debugfile::Places;
 use mlv_proc::mapped::{self, Mapping};
 use mlv_proc::target::Pin;
@@ -80,6 +81,7 @@ use crate::cut_short::reading;
 use crate::demangle::demangle;
 use crate::fetch::DebugFiles;
 use crate::later::{At, HeldStack, Later};
+use crate::python::{Codes, Patience};
 
 /// What the symbolizer is told, in the order the process did it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,13 +151,15 @@ pub struct Symbols {
 
 impl Symbols {
     /// Names stacks of `pid`, pinned by `pin` if it was; the names go to
-    /// `out` as events from `source`.
+    /// `out` as events from `source`. `codes` says what the Python functions in
+    /// them are.
     pub fn spawn(
         pid: u32,
         pin: Option<Arc<Pin>>,
         out: SyncSender<Message>,
         clock: fn() -> u64,
         source: EventSource,
+        codes: Arc<Codes>,
     ) -> Symbols {
         let (tx, rx) = mpsc::channel();
         let (busy, named) = mpsc::channel();
@@ -170,7 +174,7 @@ impl Symbols {
                 let fault_out = out.clone();
                 let stops = Layers::of(&[Layer::Names]);
                 mlv_core::fault::guard_sending(Collector::Symbols, stops, clock, &fault_out, || {
-                    run(pid, pin.as_deref(), rx, out, clock, source, busy)
+                    run(pid, pin.as_deref(), rx, out, clock, source, Functions::of(codes), busy)
                 });
             })
             .expect("spawning the symbolizer thread");
@@ -318,6 +322,9 @@ pub(crate) fn address(a: u64) -> FrameName {
 /// A library whose functions are no allocation sites, such as the C library
 /// (see `mlv_core::site`). Its functions are told by the file they are in: many
 /// have no name, and the name of others says nothing of whose they are.
+///
+/// In a Python program these are all libraries that were installed, Python's own
+/// extension modules too: the function of Python that called them is the site.
 struct Library {
     path: Arc<str>,
 }
@@ -325,9 +332,15 @@ struct Library {
 impl Library {
     /// The library that `m` maps, if it maps one.
     fn at(m: &Mapping) -> Option<Library> {
-        let path = m.name();
-        let path = path.strip_prefix("/memfd:").unwrap_or(&path);
-        is_library_file(path).then(|| Library { path: path.into() })
+        Library::named(&m.name(), false)
+    }
+
+    /// The library that the file at `path` is, if it is one, in a program that is one of
+    /// Python or not.
+    fn named(path: &str, of_python: bool) -> Option<Library> {
+        let path = path.strip_prefix("/memfd:").unwrap_or(path);
+        let is_library = is_library_file(path) || of_python && mlv_core::python::is_installed(path);
+        is_library.then(|| Library { path: path.into() })
     }
 
     /// `name`, of a frame in the library, with the library in the file of each
@@ -387,6 +400,8 @@ const MAX_OPEN_FILES: usize = 256;
 #[derive(Default)]
 struct Files {
     open: HashMap<FileId, OpenFile>,
+    /// The program is one of Python (see [`Library`]).
+    of_python: bool,
     /// Those whose debug files are on their way.
     later: Later,
 }
@@ -446,10 +461,24 @@ impl Files {
             }
             let code = CodeFile::open(file, m.path(), &places(pid));
             self.later.ask(key, &code);
-            let (path, library) = (m.path().to_path_buf(), Library::at(m));
+            let (path, library) = (m.path().to_path_buf(), Library::named(&m.name(), self.of_python));
             self.open.insert(key, OpenFile { code, path, library, names: HashMap::new() });
         }
         self.open.get_mut(&key)
+    }
+
+    /// Learns whether the program is one of Python. What was named before in a file that
+    /// is a library only in one of the two is named again.
+    fn are_of_python(&mut self, of_python: bool) {
+        if std::mem::replace(&mut self.of_python, of_python) == of_python {
+            return;
+        }
+        for file in self.open.values_mut() {
+            let library = Library::named(&file.path.to_string_lossy(), of_python);
+            if library.is_some() != file.library.is_some() {
+                (file.library, file.names) = (library, HashMap::new());
+            }
+        }
     }
 
     /// Closes the files no longer in `maps`, unless stacks are to be named from
@@ -555,6 +584,33 @@ fn names_elsewhere(
     }
 }
 
+/// How the Python functions in stacks are named. Unlike an address, the word that
+/// stands for one means the same in every program of the process.
+struct Functions {
+    codes: Arc<Codes>,
+    patience: Patience,
+    names: HashMap<u64, FrameName>,
+}
+
+impl Functions {
+    fn of(codes: Arc<Codes>) -> Functions {
+        Functions { codes, patience: Patience::default(), names: HashMap::new() }
+    }
+
+    /// Names the Python functions among `frames`, and says whether there are any.
+    fn name(&mut self, frames: &[u64], names: &mut [Option<FrameName>]) -> bool {
+        let mut any = false;
+        for (&word, name) in frames.iter().zip(names) {
+            let Some(frame) = python::Frame::of(word) else { continue };
+            let Functions { codes, patience, names } = self;
+            *name = Some(names.entry(word).or_insert_with(|| codes.name(frame, patience)).clone());
+            any = true;
+        }
+        any
+    }
+}
+
+#[allow(clippy::too_many_arguments, reason = "what the thread is given as it starts")]
 fn run(
     pid: u32,
     pin: Option<&Pin>,
@@ -562,6 +618,7 @@ fn run(
     out: SyncSender<Message>,
     clock: fn() -> u64,
     source: EventSource,
+    mut functions: Functions,
     busy: Sender<()>,
 ) {
     let symbolizer = symbolizer();
@@ -669,7 +726,8 @@ fn run(
                 })
                 .collect();
             if !stacks.is_empty() {
-                let addrs = || stacks.iter().flat_map(|(_, frames)| frames).map(|a| a.saturating_sub(1));
+                let addresses = stacks.iter().flat_map(|(_, frames)| frames).filter(|&&a| !python::is_frame(a));
+                let addrs = || addresses.clone().map(|a| a.saturating_sub(1));
                 let unknown = addrs().any(|a| !program.outside.contains(&a) && mapping_at(&program.maps, a).is_none());
                 if read(&mut program, &mut files, &mut over, unknown) && unknown {
                     for a in addrs().filter(|&a| mapping_at(&program.maps, a).is_none()) {
@@ -682,6 +740,9 @@ fn run(
                 let now = clock();
                 let mut name = |frames: &[u64], by_pid: bool| {
                     let mut n: Vec<Option<FrameName>> = vec![None; frames.len()];
+                    if functions.name(frames, &mut n) {
+                        files.are_of_python(true);
+                    }
                     names_from_files(&symbolizer, by_pid.then_some(pid), &program.maps, &mut files, frames, &mut n);
                     // blazesym reads the process as it is now, which is this
                     // program's no longer once it has been replaced.
@@ -718,6 +779,7 @@ fn run(
             match asks.next() {
                 Some(Ask::Program(id, reading)) => {
                     later -= 1;
+                    files.are_of_python(false);
                     program = Program::new(id);
                     program.replaced = later > 0;
                     if let Some(Reading { maps, id }) = reading.map(|r| *r)

@@ -13,8 +13,9 @@ use std::sync::mpsc::Sender;
 use mlv_core::heap::{CHUNK_SPARE, StackId};
 use mlv_core::vma::classify;
 use mlv_core::{Body, Event, Loss, PendingChange, Perms, Source, Vma, VmaKind};
+use mlv_ebpf_common::agent::MOST_FRAMES;
 use mlv_ebpf_common::arch::native;
-use mlv_ebpf_common::{AllocRecord, FLAG_IN_ALLOCATOR, NoteRecord, Record, func, kind};
+use mlv_ebpf_common::{AllocRecord, FLAG_IN_ALLOCATOR, NoteRecord, Record, func, kind, python};
 
 use crate::cfi::Walked;
 use crate::symbols::{Ask, Identity, Reading};
@@ -505,9 +506,16 @@ impl Translator {
 
     /// The id of `frames`, announcing a new stack with a `Stack` event. A
     /// stack longer than the frames kept (see [`Translator::with_cap`]) is
-    /// cut there and marked so.
+    /// cut there and marked so. One with functions of Python is kept as far as the agent
+    /// can record it.
     pub fn intern(&mut self, frames: &[u64], ts: u64, out: &mut Vec<Event>) -> StackId {
-        self.intern_capped(frames, self.cap, ts, out)
+        let cap = match frames {
+            // The word for Python itself takes no function's place.
+            [python::ITSELF, ..] => self.cap + 1,
+            [.., last] if python::is_frame(*last) => MOST_FRAMES,
+            _ => self.cap,
+        };
+        self.intern_capped(frames, cap, ts, out)
     }
 
     /// As [`Translator::intern`], keeping at most `cap` frames: for the
@@ -1354,6 +1362,27 @@ mod tests {
         out.clear();
         a.intern(&deep, 6, &mut out);
         assert!(matches!(&out[0].body, Body::Stack { frames, cut: false, .. } if frames.len() == deep.len()));
+    }
+
+    /// The program's own function can lie deep under those of Python's library, so such a
+    /// stack is kept as far as the agent records it. The word for Python itself takes no
+    /// function's place.
+    #[test]
+    fn a_stack_of_python_keeps_its_functions() {
+        let mut t = Translator::new(None, |_, _| None).with_source(Source::Agent).with_cap(3);
+        let mut kept = |frames: Vec<u64>| {
+            let mut out = Vec::new();
+            t.intern(&frames, 1, &mut out);
+            let Body::Stack { frames, cut, .. } = &out[0].body else { panic!("{out:?}") };
+            (frames.len(), *cut)
+        };
+        let functions = |n: u32| (1..=n).map(|code| python::Frame { code, instruction: Some(7) }.word());
+        let c = |n: u64| (0..n).map(|i| 0x40_1000 + i);
+        assert_eq!(kept(c(4).collect()), (3, true));
+        assert_eq!(kept(c(2).chain(functions(20)).collect()), (22, false));
+        assert_eq!(kept(functions(MOST_FRAMES as u32 + 1).collect()), (MOST_FRAMES, true));
+        assert_eq!(kept([python::ITSELF].into_iter().chain(c(3)).collect()), (4, false));
+        assert_eq!(kept([python::ITSELF].into_iter().chain(c(4)).collect()), (4, true));
     }
 
     #[test]
