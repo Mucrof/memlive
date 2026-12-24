@@ -96,8 +96,8 @@ pub enum Ask {
 /// show the program is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reading {
-    maps: Vec<Mapping>,
-    id: Identity,
+    pub(crate) maps: Vec<Mapping>,
+    pub(crate) id: Identity,
 }
 
 impl Reading {
@@ -127,13 +127,13 @@ pub struct Identity {
 impl Identity {
     /// Whether `other` is surely another program: a part known in both
     /// differs. A part either does not know tells nothing.
-    fn differs(&self, other: &Identity) -> bool {
+    pub(crate) fn differs(&self, other: &Identity) -> bool {
         let apart = |a: u64, b: u64| a != 0 && b != 0 && a != b;
         apart(self.vdso, other.vdso) || apart(self.exe_inode, other.exe_inode)
     }
 
     /// This identity, with the parts it does not know taken from `other`.
-    fn or(self, other: Identity) -> Identity {
+    pub(crate) fn or(self, other: Identity) -> Identity {
         let pick = |a: u64, b: u64| if a != 0 { a } else { b };
         Identity { vdso: pick(self.vdso, other.vdso), exe_inode: pick(self.exe_inode, other.exe_inode) }
     }

@@ -14,8 +14,9 @@ use mlv_core::heap::{CHUNK_SPARE, StackId};
 use mlv_core::vma::classify;
 use mlv_core::{Body, Event, Loss, PendingChange, Perms, Source, Vma, VmaKind};
 use mlv_ebpf_common::arch::native;
-use mlv_ebpf_common::{AllocRecord, FLAG_IN_ALLOCATOR, MapRecord, NoteRecord, Record, func, kind};
+use mlv_ebpf_common::{AllocRecord, FLAG_IN_ALLOCATOR, NoteRecord, Record, func, kind};
 
+use crate::cfi::Walked;
 use crate::symbols::{Ask, Identity, Reading};
 
 const PAGE: u64 = 4096;
@@ -86,6 +87,26 @@ fn taken_away(kind: u32, a: &[u64; 6], ret: u64) -> Vec<(u64, u64)> {
         // Made smaller where it is: its end.
         kind::MREMAP => vec![(range(a[0], a[2]).1, range(a[0], a[1]).1)],
         _ => Vec::new(),
+    }
+}
+
+/// The call stack of a call, innermost first; empty if it is not known.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Callers<'a> {
+    pub frames: &'a [u64],
+    /// Nothing tells who called the last function.
+    pub cut: bool,
+}
+
+impl<'a> From<&'a [u64]> for Callers<'a> {
+    fn from(frames: &'a [u64]) -> Self {
+        Callers { frames, cut: false }
+    }
+}
+
+impl<'a> From<&'a Walked> for Callers<'a> {
+    fn from(walked: &'a Walked) -> Self {
+        Callers { frames: &walked.frames, cut: walked.cut }
     }
 }
 
@@ -492,11 +513,24 @@ impl Translator {
     /// As [`Translator::intern`], keeping at most `cap` frames: for the
     /// kernel side's live blocks, which keep fewer.
     pub fn intern_capped(&mut self, frames: &[u64], cap: usize, ts: u64, out: &mut Vec<Event>) -> StackId {
-        if frames.is_empty() || cap == 0 {
+        self.intern_as(&frames[..frames.len().min(cap)], frames.len() > cap, ts, out)
+    }
+
+    /// As [`Translator::intern`], of a stack that may be cut already.
+    fn intern_callers(&mut self, stack: Callers<'_>, ts: u64, out: &mut Vec<Event>) -> StackId {
+        if stack.cut && stack.frames.len() <= self.cap {
+            self.intern_as(stack.frames, true, ts, out)
+        } else {
+            self.intern(stack.frames, ts, out)
+        }
+    }
+
+    /// As [`Translator::intern`], keeping all of `frames`: a stack that is `cut`
+    /// there or not.
+    fn intern_as(&mut self, frames: &[u64], cut: bool, ts: u64, out: &mut Vec<Event>) -> StackId {
+        if frames.is_empty() {
             return mlv_core::heap::NO_STACK;
         }
-        let cut = frames.len() > cap;
-        let frames = &frames[..frames.len().min(cap)];
         let stacks = if cut { &mut self.cut_stacks } else { &mut self.stacks };
         if let Some(&(id, _)) = stacks.get(frames) {
             return id;
@@ -616,14 +650,14 @@ impl Translator {
     pub fn translate_alloc(&mut self, r: &AllocRecord, out: &mut Vec<Event>) {
         let frames = unsigned(&r.frames[..(r.nframes as usize).min(r.frames.len())]);
         let fixed = with_caller(&frames, r.caller);
-        let frames = fixed.as_deref().unwrap_or(&frames);
+        let frames: &[u64] = fixed.as_deref().unwrap_or(&frames);
         self.translate_alloc_parts(r.func, r.tid, r.entry_ns, r.ts_ns, r.args, r.ret, frames, out);
     }
 
     /// An allocation call `func(args) = ret` made by thread `tid`, entered
     /// at `entry_ns` and returned at `ts_ns`.
     #[allow(clippy::too_many_arguments, reason = "the fields of one record")]
-    pub fn translate_alloc_parts(
+    pub fn translate_alloc_parts<'a>(
         &mut self,
         func: u32,
         tid: u32,
@@ -631,7 +665,7 @@ impl Translator {
         ts_ns: u64,
         a: [u64; 3],
         ret: u64,
-        frames: &[u64],
+        stack: impl Into<Callers<'a>>,
         out: &mut Vec<Event>,
     ) {
         self.forget_free(tid);
@@ -657,7 +691,7 @@ impl Translator {
         if old == 0 && !reported {
             return;
         }
-        let stack = self.intern(frames, ts_ns, out);
+        let stack = self.intern_callers(stack.into(), ts_ns, out);
         let (ts_ns, body) = match old {
             0 => (ts_ns, Body::Alloc { addr: ret, size, stack }),
             // Of the block's move into one too small, the end is reported.
@@ -667,31 +701,13 @@ impl Translator {
         out.push(Event { ts_ns, tid, src: self.source, body });
     }
 
-    /// A change of the address space with its call stack, from the kernel
-    /// side: the stack walked through frame pointers, with the caller of a
-    /// C library function that keeps no frame put back in (see
-    /// [`MapRecord::leaf_ret`]).
-    pub fn translate_map(&mut self, m: &MapRecord, out: &mut Vec<Event>) {
-        let frames = unsigned(&m.frames[..(m.nframes as usize).min(m.frames.len())]);
-        let leaf_ret = native::strip_signature(m.leaf_ret);
-        if leaf_ret != 0 && !frames.is_empty() && frames.get(1) != Some(&leaf_ret) {
-            let mut fixed = Vec::with_capacity(frames.len() + 1);
-            fixed.push(frames[0]);
-            fixed.push(leaf_ret);
-            fixed.extend_from_slice(&frames[1..]);
-            self.translate_with_stack(&m.r, &fixed, out);
-        } else {
-            self.translate_with_stack(&m.r, &frames, out);
-        }
-    }
-
     pub fn translate(&mut self, r: &Record, out: &mut Vec<Event>) {
-        self.translate_with_stack(r, &[], out);
+        self.translate_with_stack(r, Callers::default(), out);
     }
 
     /// A record, and for a change of the address space the call stack of
-    /// the system call that made it (innermost first; empty if unknown).
-    pub fn translate_with_stack(&mut self, r: &Record, frames: &[u64], out: &mut Vec<Event>) {
+    /// the system call that made it.
+    pub fn translate_with_stack<'a>(&mut self, r: &Record, stack: impl Into<Callers<'a>>, out: &mut Vec<Event>) {
         let a = r.args;
         if r.kind == kind::FREE && !self.free_reported(a[0], a[1], a[2]) {
             self.forget_free(r.tid);
@@ -756,7 +772,8 @@ impl Translator {
                 | kind::SHMAT
                 | kind::SHMDT
         );
-        let stack = if changes_mappings { self.intern(frames, r.ts_ns, out) } else { mlv_core::heap::NO_STACK };
+        let stack =
+            if changes_mappings { self.intern_callers(stack.into(), r.ts_ns, out) } else { mlv_core::heap::NO_STACK };
         if !self.attached.is_empty() {
             for (s, e) in taken_away(r.kind, &a, r.ret as u64) {
                 self.cut_attached(s, e);
@@ -1356,7 +1373,7 @@ mod tests {
     /// that returned `new` at 6 (`old` 0: a new block).
     fn resized(t: &mut Translator, old: u64, size: u64, new: u64) -> Vec<(u64, Body)> {
         let mut out = Vec::new();
-        t.translate_alloc_parts(func::REALLOC, 11, 5, 6, [old, size, 0], new, &[], &mut out);
+        t.translate_alloc_parts(func::REALLOC, 11, 5, 6, [old, size, 0], new, Callers::default(), &mut out);
         out.into_iter().map(|e| (e.ts_ns, e.body)).collect()
     }
 
@@ -1619,38 +1636,32 @@ mod tests {
         assert_eq!(bodies, vec![Body::unmap(0, u64::MAX), Body::Exec { name: "worker".into() }]);
     }
 
-    fn map_rec(r: Record, frames: &[u64], leaf_ret: u64) -> MapRecord {
-        let mut m = MapRecord { r, leaf_ret, nframes: frames.len() as u32, ..Default::default() };
-        m.frames[..frames.len()].copy_from_slice(frames);
-        m
-    }
-
     #[test]
     fn changes_of_the_address_space_carry_their_call_stack() {
         let mut t = Translator::new(None, |_, _| None);
         let mut out = Vec::new();
-        // mmap keeps a frame: the walk has its caller.
-        let m = map_rec(rec(kind::MMAP, 1, 2, [0, 4096, 3, 0x22, u64::MAX, 0], 0x7000_0000), &[0x7f10, 0x5510], 0);
-        t.translate_map(&m, &mut out);
-        let [Event { body: Body::Stack { id, frames, .. }, .. }, Event { body: Body::Map { stack, .. }, .. }] =
+        let r = rec(kind::MMAP, 1, 2, [0, 4096, 3, 0x22, u64::MAX, 0], 0x7000_0000);
+        let mut walked = Walked { frames: vec![0x7f10, 0x5510], cut: false };
+        t.translate_with_stack(&r, &walked, &mut out);
+        let [Event { body: Body::Stack { id, frames, cut }, .. }, Event { body: Body::Map { stack, .. }, .. }] =
             &out[..]
         else {
             panic!("{out:?}")
         };
-        assert_eq!((id, stack, frames.as_slice()), (&1, &1, &[0x7f10, 0x5510][..]));
-        // munmap keeps none: its caller comes from the top of the stack.
+        assert_eq!((id, stack, frames.as_slice(), cut), (&1, &1, &[0x7f10, 0x5510][..], &false), "odd ids for eBPF");
+        // The same frames where nothing tells who called the last is another stack.
         out.clear();
-        let u = map_rec(rec(kind::MUNMAP, 3, 4, [0x7000_0000, 4096, 0, 0, 0, 0], 0), &[0x7f20, 0x5590], 0x5520);
-        t.translate_map(&u, &mut out);
-        let Body::Stack { id, frames, .. } = &out[0].body else { panic!("{out:?}") };
-        assert_eq!((id, frames.as_slice()), (&3, &[0x7f20, 0x5520, 0x5590][..]), "odd ids for eBPF");
+        walked.cut = true;
+        let r = rec(kind::MUNMAP, 3, 4, [0x7000_0000, 4096, 0, 0, 0, 0], 0);
+        t.translate_with_stack(&r, &walked, &mut out);
+        assert_eq!(out[0].body, Body::Stack { id: 3, frames: vec![0x7f10, 0x5510], cut: true });
         assert_eq!(out[1].body, Body::Unmap { start: 0x7000_0000, len: 4096, stack: 3 });
-        // Unless the walk had it anyway.
+        // Longer than what is kept, it is cut there, once.
         out.clear();
-        let again = map_rec(rec(kind::MUNMAP, 5, 6, [0x7000_1000, 4096, 0, 0, 0, 0], 0), &[0x7f20, 0x5520], 0x5520);
-        t.translate_map(&again, &mut out);
-        let Body::Stack { frames, .. } = &out[0].body else { panic!("{out:?}") };
-        assert_eq!(frames, &[0x7f20, 0x5520]);
+        walked.frames = (1..=1 + mlv_ebpf_common::ALLOC_FRAMES as u64).collect();
+        t.translate_with_stack(&r, &walked, &mut out);
+        let Body::Stack { frames, cut: true, .. } = &out[0].body else { panic!("{out:?}") };
+        assert_eq!(frames.len(), mlv_ebpf_common::ALLOC_FRAMES);
     }
 
     #[test]
@@ -1659,7 +1670,7 @@ mod tests {
         let mut out = Vec::new();
         // sbrk(0x2000) at a break the allocator had moved to 0x55_0001_0000.
         let r = rec(kind::BRK, 1, 2, [0x55_0001_2000, 0x55_0001_0000, 0, 0, 0, 0], 0x55_0001_2000);
-        t.translate_with_stack(&r, &[0x5510], &mut out);
+        t.translate_with_stack(&r, &[0x5510][..], &mut out);
         let Body::Map { vma, stack } = &out[1].body else { panic!("{out:?}") };
         assert_eq!((vma.start, vma.end, vma.display_name(), *stack), (0x55_0001_0000, 0x55_0001_2000, "[heap]", 2));
         assert_eq!(out[1].src, Source::Agent);

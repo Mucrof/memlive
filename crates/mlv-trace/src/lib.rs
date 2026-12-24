@@ -63,7 +63,8 @@ use aya::{Ebpf, EbpfLoader};
 use mlv_core::ledger::UNTRACED;
 use mlv_core::{Body, Collector, Event, Layer, Layers, Loss, Message, Source, Vma};
 use mlv_ebpf_common::{
-    AllocRecord, AllocWindowRecord, Config, LiveBlock, MapRecord, NoteRecord, Record, kind, lost, role, rss,
+    AllocRecord, AllocWindowRecord, Config, LiveBlock, MapRecord, MapWindowRecord, NoteRecord, Record, kind, lost,
+    role, rss,
 };
 
 use mlv_proc::elffile::ElfHeaders;
@@ -77,7 +78,7 @@ use crate::grace::Grace;
 use crate::inherit::InheritedProbes;
 use crate::mapped_array::MappedArray;
 use crate::ring::{Bell, Ring, Waiter};
-use crate::symbols::{Reading, Symbols};
+use crate::symbols::Symbols;
 use crate::translate::{FileInfo, Headers, Translator};
 
 /// Where the events of the target's child processes go when they are
@@ -1381,8 +1382,7 @@ const STATIC_ALLOCATORS: &[(&str, &[Probe])] = &[
 ];
 
 /// The tracepoint layouts this kernel uses, and the offsets in its
-/// structures that lead from a task to who its program is, and that bound a
-/// mapping.
+/// structures (see [`btf::KernelOffsets`]).
 fn layout() -> Config {
     let get = |cat: &str, name: &str, field: &str| tracefs::offset(cat, name, field).unwrap_or(u32::MAX);
     let program = btf::KernelOffsets::kernel();
@@ -1405,6 +1405,11 @@ fn layout() -> Config {
         inode_ino: program.inode_ino,
         vma_start: program.vma_start,
         vma_end: program.vma_end,
+        task_utask: program.task_utask,
+        utask_returns: program.utask_returns,
+        return_stack: program.return_stack,
+        return_address: program.return_address,
+        return_next: program.return_next,
         ..Config::default()
     }
 }
@@ -1690,8 +1695,9 @@ impl Tracer {
         let fault_streams = streams.clone();
         let follows_forks = streams.is_some();
         let launch_exec = cfg.from_start;
+        let unwinder = cfi::Unwinder::pinned(pid, pin.clone(), Default::default());
         let (calls, batch) = (CallCounts::default(), Vec::new());
-        let target = Proc { tx: tx.clone(), pin, translator, calls, batch, symbols: None };
+        let target = Proc { tx: tx.clone(), pin, translator, unwinder, calls, batch, symbols: None };
         let exits = exits::Exits::new(cfg.exit.clone());
         let skips = skips::Skips::new(&ebpf);
         let reader = Reader {
@@ -1725,7 +1731,6 @@ impl Tracer {
             unwinder_files,
             trampolines: Vec::new(),
             trampoline_reads: StdHashMap::new(),
-            unwinders: StdHashMap::new(),
             program_probed: true,
             verify_until,
             launch_exec,
@@ -1804,6 +1809,8 @@ struct Proc {
     /// None if it was gone already: nothing is read by its pid then.
     pin: Option<Arc<Pin>>,
     translator: Translator,
+    /// Walks its threads' stacks.
+    unwinder: cfi::Unwinder,
     calls: CallCounts,
     /// Its events read so far in this round.
     batch: Vec<Event>,
@@ -1847,8 +1854,10 @@ impl Proc {
     /// are read at once: it can end or execute another program while the
     /// symbolizer is still busy with the names of the one before.
     fn started(&mut self, pid: u32, r: &Record) {
-        let reading = Reading::take(pid, self.pin.as_deref());
-        self.translator.program_started(r.ts_ns, translate::exec_identity(&r.args), reading);
+        let program = translate::exec_identity(&r.args);
+        self.unwinder = cfi::Unwinder::pinned(pid, self.pin.clone(), program.unwrap_or_default());
+        let reading = self.unwinder.read();
+        self.translator.program_started(r.ts_ns, program, reading);
     }
 }
 
@@ -1969,12 +1978,16 @@ impl Followed {
                 .with_symbolizer(symbols.sender())
                 .with_min_alloc(self.min_alloc, true),
         };
+        let unwinder = match self.procs.get(&parent) {
+            Some(p) if copy => p.unwinder.copied(child, pin.clone()),
+            _ => cfi::Unwinder::pinned(child, pin.clone(), Default::default()),
+        };
         let mut batch = Vec::new();
         if !copy && self.heap_traced {
             batch.extend(heap_traced(ts, true, self.min_alloc));
         }
         let (calls, symbols) = (CallCounts::default(), Some(symbols));
-        self.procs.insert(child, Proc { tx, pin, translator, calls, batch, symbols });
+        self.procs.insert(child, Proc { tx, pin, translator, unwinder, calls, batch, symbols });
     }
 
     /// Stops following child `pid`: sends what it has, takes it out of the
@@ -2049,9 +2062,6 @@ struct Reader {
     /// Of the others, each one's processor time as its maps were last read
     /// for the page (see [`trampoline_due`]).
     trampoline_reads: StdHashMap<u32, u64>,
-    /// Per process, the call frame information that unwinds allocation
-    /// stacks sent with a window (see `cfi`).
-    unwinders: StdHashMap<u32, cfi::Unwinder>,
     /// The allocators linked into the current program are probed: not yet
     /// after it executed another.
     program_probed: bool,
@@ -2161,7 +2171,7 @@ impl Reader {
             }
             if !self.ended && self.end.load(Ordering::Acquire) != 0 {
                 self.ended = true;
-                stop_reading_by_pid(self.pid, &mut self.followed, &mut self.unwinders, &mut self.verify_until);
+                stop_reading_by_pid(self.pid, &mut self.followed, &mut self.verify_until);
             }
             // The target's execs among the records, handled in their order
             // once they are read (the ring is borrowed meanwhile); their
@@ -2214,7 +2224,7 @@ impl Reader {
                     let end = self.end.load(Ordering::Acquire);
                     if end != 0 && !self.ended {
                         self.ended = true;
-                        stop_reading_by_pid(self.pid, &mut self.followed, &mut self.unwinders, &mut self.verify_until);
+                        stop_reading_by_pid(self.pid, &mut self.followed, &mut self.verify_until);
                     }
                     if end != 0 && stamped(kind, item) > end {
                         self.after_end += 1;
@@ -2233,16 +2243,15 @@ impl Reader {
                     let w: AllocWindowRecord = unsafe { std::ptr::read_unaligned(item.as_ptr().cast()) };
                     p.calls.allocs += 1;
                     let r = &w.a;
-                    let frames = &r.frames[..(r.nframes as usize).min(r.frames.len())];
-                    let frozen = self.ended && r.tgid == self.pid;
-                    let unwinder = self.unwinders.entry(r.tgid).or_insert_with(|| {
-                        let mut u = cfi::Unwinder::new(r.tgid);
-                        if frozen {
-                            u.freeze();
-                        }
-                        u
-                    });
-                    let frames = unwinder.walk(frames, cfi::Window { sp: w.sp, fp: w.bp, words: &w.window });
+                    let stack = cfi::Stack {
+                        frames: &r.frames[..(r.nframes as usize).min(r.frames.len())],
+                        sp: w.sp,
+                        fp: w.bp,
+                        link: None,
+                        words: &w.window,
+                        probed: &[],
+                    };
+                    let walked = p.unwinder.walk(stack);
                     p.translator.translate_alloc_parts(
                         r.func,
                         r.tid,
@@ -2250,7 +2259,7 @@ impl Reader {
                         r.ts_ns,
                         r.args,
                         r.ret,
-                        &frames,
+                        &walked,
                         &mut p.batch,
                     );
                 } else if kind == kind::ALLOC && item.len() >= size_of::<AllocRecord>() {
@@ -2270,7 +2279,12 @@ impl Reader {
                 ) && item.len() >= size_of::<MapRecord>()
                 {
                     let m: MapRecord = unsafe { std::ptr::read_unaligned(item.as_ptr().cast()) };
-                    p.translator.translate_map(&m, &mut p.batch);
+                    let whole = item.len() >= size_of::<MapWindowRecord>();
+                    let w: Option<MapWindowRecord> =
+                        whole.then(|| unsafe { std::ptr::read_unaligned(item.as_ptr().cast()) });
+                    let walked = p.unwinder.walk(map_stack(&m, w.as_ref()));
+                    p.unwinder.changed(&m.r);
+                    p.translator.translate_with_stack(&m.r, &walked, &mut p.batch);
                 } else if matches!(kind, kind::POOL_ALLOC | kind::POOL_FREE | kind::MARK)
                     && item.len() >= size_of::<NoteRecord>()
                 {
@@ -2761,22 +2775,35 @@ impl Reader {
     }
 }
 
+/// The stack of the thread that made the system call of `m`, with as much of it as
+/// the kernel side sent: `w`, the record that `m` is a part of, or the registers
+/// alone.
+fn map_stack<'a>(m: &'a MapRecord, w: Option<&'a MapWindowRecord>) -> cfi::Stack<'a> {
+    let words = match w {
+        Some(w) => &w.window[..(w.words as usize).min(w.window.len())],
+        // x86-64's word at the stack pointer.
+        None if cfg!(target_arch = "x86_64") => std::slice::from_ref(&m.link),
+        None => &[],
+    };
+    cfi::Stack {
+        frames: &m.frames[..(m.nframes as usize).min(m.frames.len())],
+        sp: m.sp,
+        fp: m.bp,
+        link: Some(m.link),
+        words,
+        probed: w.map_or(&[], |w| &w.probed),
+    }
+}
+
 /// The program's end is known (see [`EndWatch`]): nothing more is read by
 /// its pid `pid`, which may name another process by now. Its translator
 /// looks no descriptor up, its unwinder reads no mappings, and the C
 /// library it maps is no longer compared with the one probed. The
 /// symbolizer, which has the pin, stops reading by itself.
-fn stop_reading_by_pid(
-    pid: u32,
-    followed: &mut Followed,
-    unwinders: &mut StdHashMap<u32, cfi::Unwinder>,
-    verify_until: &mut Option<Instant>,
-) {
+fn stop_reading_by_pid(pid: u32, followed: &mut Followed, verify_until: &mut Option<Instant>) {
     if let Some(p) = followed.procs.get_mut(&pid) {
         p.translator.forget_descriptors();
-    }
-    if let Some(u) = unwinders.get_mut(&pid) {
-        u.freeze();
+        p.unwinder.freeze();
     }
     *verify_until = None;
 }

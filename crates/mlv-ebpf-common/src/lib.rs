@@ -270,17 +270,22 @@ pub struct Record {
 /// A system call that changed the address space (a [`Record`] of kind
 /// [`kind::MMAP`], [`kind::MUNMAP`], [`kind::MREMAP`], [`kind::MPROTECT`],
 /// [`kind::BRK`], [`kind::MADVISE`], [`kind::SHMAT`] or [`kind::SHMDT`])
-/// with the user call stack of the thread that made it.
+/// with the user call stack of the thread that made it, as the kernel walks it
+/// by frame pointers. The reader finds out how far that walk holds, and walks
+/// the stack of a [`MapWindowRecord`] itself.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MapRecord {
     pub r: Record,
-    /// The return address at the top of the user stack, when the system
-    /// call instruction is in a function that keeps no frame of its own
-    /// (glibc's `munmap`, `mprotect`, `madvise`, `brk`, `shmat` and `shmdt`
-    /// on x86-64): the frame pointer chain then goes from that function
-    /// straight to its caller's caller, and this is the caller. 0 otherwise.
-    pub leaf_ret: u64,
+    /// The thread's stack pointer and frame pointer registers as it made the call,
+    /// 0 if they are not known.
+    pub sp: u64,
+    pub bp: u64,
+    /// The return address of a function that keeps no frame of its own, as many
+    /// that make a system call do: the word at the stack pointer on x86-64, the
+    /// link register on aarch64. In any other function, the same place holds
+    /// something else.
+    pub link: u64,
     /// How many of `frames` are valid.
     pub nframes: u32,
     pub _pad: u32,
@@ -288,6 +293,31 @@ pub struct MapRecord {
     /// after the system call, in the function that made it. The frames
     /// kept and one more (see [`ALLOC_WALK`]).
     pub frames: [u64; ALLOC_WALK],
+}
+
+/// Words of stack a [`MapWindowRecord`] carries at most. A call of malloc's comes
+/// from deeper than one of the program's own.
+pub const MAP_WINDOW_WORDS: usize = 1024;
+
+/// Functions with a probe on their return that a [`MapWindowRecord`] tells of.
+pub const PROBED_RETURNS: usize = 8;
+
+/// A [`MapRecord`] with what the reader needs to walk the thread's stack itself,
+/// by the call frame information of the program's files. Such a record is large:
+/// while the ring fills up faster than it is read, a [`MapRecord`] is sent alone.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct MapWindowRecord {
+    pub m: MapRecord,
+    /// Of the calls in progress of functions with a probe on their return, the
+    /// innermost first: the stack pointer as each was entered, and its return
+    /// address, which the kernel replaced on the stack with that of its own
+    /// trampoline. Zeros after the last.
+    pub probed: [[u64; 2]; PROBED_RETURNS],
+    /// How many words of `window` are valid.
+    pub words: u64,
+    /// The stack, from the stack pointer on.
+    pub window: [u64; MAP_WINDOW_WORDS],
 }
 
 /// Index into the `RSS` array map of each of the kernel's per-process
@@ -509,10 +539,22 @@ pub struct Config {
     /// bounds of a mapping: of a System V segment as `shmat` maps it.
     pub vma_start: u32,
     pub vma_end: u32,
+    /// Offset of `utask` in `struct task_struct`, where the kernel keeps what it
+    /// knows of the task's probes. With the four offsets after it, it leads to the
+    /// return addresses that the kernel replaced (see
+    /// [`MapWindowRecord::probed`]).
+    pub task_utask: u32,
+    /// Offset of `return_instances` in `struct uprobe_task`, the innermost.
+    pub utask_returns: u32,
+    /// Offsets in `struct return_instance`: of `stack`, the stack pointer as the
+    /// function was entered; of `orig_ret_vaddr`, its return address; and of
+    /// `next`, that of the call around it.
+    pub return_stack: u32,
+    pub return_address: u32,
+    pub return_next: u32,
     /// 1: the word before each block traced is glibc's chunk header, which
     /// gives the block's size. Other allocators keep none.
     pub glibc_headers: u32,
-    pub _pad: u32,
 }
 
 impl Default for Config {
@@ -542,8 +584,12 @@ impl Default for Config {
             inode_ino: u32::MAX,
             vma_start: u32::MAX,
             vma_end: u32::MAX,
+            task_utask: u32::MAX,
+            utask_returns: u32::MAX,
+            return_stack: u32::MAX,
+            return_address: u32::MAX,
+            return_next: u32::MAX,
             glibc_headers: 0,
-            _pad: 0,
         }
     }
 }
@@ -559,6 +605,7 @@ mod user {
     unsafe impl aya::Pod for super::AllocWindowRecord {}
     unsafe impl aya::Pod for super::LiveBlock {}
     unsafe impl aya::Pod for super::MapRecord {}
+    unsafe impl aya::Pod for super::MapWindowRecord {}
     unsafe impl aya::Pod for super::CallSlot {}
 }
 

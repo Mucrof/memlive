@@ -74,7 +74,8 @@ use core::intrinsics::{AtomicOrdering, atomic_xadd};
 use core::ptr::{addr_of, addr_of_mut};
 use mlv_ebpf_common::{
     ALLOC_WALK, AllocRecord, AllocWindowRecord, CallSlot, Config, FLAG_IN_ALLOCATOR, FRAMELESS_ENTRIES, LIVE_WALK,
-    LiveBlock, MapRecord, NoteRecord, Record, WINDOW_WORDS, calls, entered, func, kind, lost, role, rss,
+    LiveBlock, MAP_WINDOW_WORDS, MapRecord, MapWindowRecord, NoteRecord, PROBED_RETURNS, Record, WINDOW_WORDS, calls,
+    entered, func, kind, lost, role, rss,
 };
 
 mod exits;
@@ -179,6 +180,7 @@ const WAKE_ABOVE_BYTES: u64 = 1 << 20;
 const BPF_RB_WAKE_IF_CAUGHT_UP: u64 = 0;
 const BPF_RB_FORCE_WAKEUP: u64 = 2;
 const BPF_RB_AVAIL_DATA: u64 = 0;
+const BPF_RB_RING_SIZE: u64 = 1;
 
 /// Whether submitting a record should wake the reader.
 #[inline(always)]
@@ -645,14 +647,9 @@ fn tell_call(ctx: &TracePointContext, kind: u32, tid: u32, tgid: u32) {
     }
     // A change of the address space, with the stack of the code that made
     // it, written in place in the ring.
-    let Some(mut entry) = EVENTS.reserve::<MapRecord>(0) else {
-        count_lost(lost::RING_MAPS);
-        return;
-    };
-    let m = entry.as_mut_ptr();
-    // SAFETY: `m` points to a reserved, writable record in the ring; the
-    // helper writes at most the given number of bytes.
-    unsafe {
+    // SAFETY (of both closures): `m` points to a reserved, writable record in
+    // the ring.
+    let fill = |m: *mut MapRecord| unsafe {
         (*m).r.kind = kind;
         (*m).r.tid = tid;
         (*m).r.tgid = tgid;
@@ -661,54 +658,59 @@ fn tell_call(ctx: &TracePointContext, kind: u32, tid: u32, tgid: u32) {
         (*m).r.ts_ns = ts_ns;
         (*m).r.args = s.args;
         (*m).r.ret = ret;
-        (*m)._pad = 0;
-        let n = bpf_get_stack(ctx.as_ptr(), (*m).frames.as_mut_ptr().cast(), (8 * ALLOC_WALK) as u32, BPF_F_USER_STACK);
-        (*m).nframes = if n > 0 { (n / 8) as u32 } else { 0 };
-        (*m).leaf_ret = if n > 0 { leaf_return((*m).frames[0]) } else { 0 };
+        fill_stack(ctx, m);
+    };
+    if EVENTS.query(BPF_RB_AVAIL_DATA) < EVENTS.query(BPF_RB_RING_SIZE) / 4
+        && let Some(mut entry) = EVENTS.reserve::<MapWindowRecord>(0)
+    {
+        let w = entry.as_mut_ptr();
+        // SAFETY: as above, of the larger record.
+        unsafe {
+            fill(addr_of_mut!((*w).m));
+            fill_window(w);
+        }
+        entry.submit(wake_flags());
+        return;
     }
+    let Some(mut entry) = EVENTS.reserve::<MapRecord>(0) else {
+        count_lost(lost::RING_MAPS);
+        return;
+    };
+    fill(entry.as_mut_ptr());
     entry.submit(wake_flags());
 }
 
-/// The return address at the top of the user stack, if the system call
-/// instruction before `ip` is the body of a function that keeps no frame:
-/// `endbr64; mov $N, %eax; syscall` from its start, which is how glibc's
-/// `munmap`, `mprotect`, `madvise`, `brk`, `shmat` and `shmdt` look on
-/// x86-64. The frame pointer still holds the caller's frame then, so the
-/// stack walk goes from that function to its caller's caller, and the
-/// caller's return address is only at the stack pointer. 0 for anything
-/// else.
+/// Fills what the record `m` of a system call that returns says of the thread's
+/// stack: the kernel's walk by frame pointers, and the registers that the reader's
+/// own walk starts from.
+///
+/// # Safety
+///
+/// `m` points to a reserved, writable record in the ring.
+#[inline(always)]
+unsafe fn fill_stack(ctx: &TracePointContext, m: *mut MapRecord) {
+    // SAFETY: the caller's. The helpers read the registers that the kernel saved
+    // and user memory, fail safely, and write at most the given number of bytes.
+    unsafe {
+        let n = bpf_get_stack(ctx.as_ptr(), (*m).frames.as_mut_ptr().cast(), (8 * ALLOC_WALK) as u32, BPF_F_USER_STACK);
+        (*m).nframes = if n > 0 { (n / 8) as u32 } else { 0 };
+        (*m)._pad = 0;
+        let regs = bpf_task_pt_regs(bpf_get_current_task_btf()) as *const u8;
+        let known = !regs.is_null();
+        (*m).sp = if known { stack_pointer(regs) } else { 0 };
+        (*m).bp = if known { frame_pointer(regs) } else { 0 };
+        (*m).link = if known { link(regs, (*m).sp) } else { 0 };
+    }
+}
+
+/// The return address of a function that keeps no frame of its own, if the thread
+/// with the saved registers `regs` is in one (see `MapRecord::link`): at the stack
+/// pointer, `sp`, where the call put it.
 #[cfg(bpf_target_arch = "x86_64")]
 #[inline(always)]
-fn leaf_return(ip: u64) -> u64 {
-    let Some(cfg) = config() else { return 0 };
-    if cfg.pt_regs_sp == u32::MAX || ip < 11 {
-        return 0;
-    }
+fn link(_regs: *const u8, sp: u64) -> u64 {
     // SAFETY: reading user memory through the helper, which fails safely.
-    let Ok(code) = (unsafe { bpf_probe_read_user((ip - 11) as *const [u8; 11]) }) else { return 0 };
-    let stub = code[0] == 0xf3
-        && code[1] == 0x0f
-        && code[2] == 0x1e
-        && code[3] == 0xfa
-        && code[4] == 0xb8
-        && code[9] == 0x0f
-        && code[10] == 0x05;
-    if !stub {
-        return 0;
-    }
-    // SAFETY: helpers that return the current task and its saved registers.
-    let regs = unsafe { bpf_task_pt_regs(bpf_get_current_task_btf()) } as *const u8;
-    if regs.is_null() {
-        return 0;
-    }
-    // SAFETY: reading kernel and user memory through the helpers, which
-    // fail safely.
-    let sp: u64 =
-        unsafe { bpf_probe_read_kernel(regs.wrapping_add(cfg.pt_regs_sp as usize) as *const u64) }.unwrap_or(0);
-    if sp == 0 {
-        return 0;
-    }
-    unsafe { bpf_probe_read_user(sp as *const u64) }.unwrap_or(0)
+    if sp == 0 { 0 } else { unsafe { bpf_probe_read_user(sp as *const u64) }.unwrap_or(0) }
 }
 
 /// Where aarch64's `struct pt_regs` holds the link register x30, which
@@ -716,28 +718,58 @@ fn leaf_return(ip: u64) -> u64 {
 #[cfg(bpf_target_arch = "aarch64")]
 const PT_REGS_LR: usize = mlv_ebpf_common::arch::aarch64::PT_REGS_LINK_REGISTER as usize;
 
-/// As on x86-64: glibc's `munmap`, `mprotect`, `madvise` and `brk` are `mov x8,
-/// #N; svc #0` and keep no frame, so the caller's return address is still in
-/// the link register.
+/// As on x86-64, but the call left it in the link register.
 #[cfg(bpf_target_arch = "aarch64")]
 #[inline(always)]
-fn leaf_return(ip: u64) -> u64 {
-    if ip < 8 {
-        return 0;
-    }
-    // SAFETY: reading user memory through the helper, which fails safely.
-    let Ok(code) = (unsafe { bpf_probe_read_user((ip - 8) as *const [u32; 2]) }) else { return 0 };
-    // movz x8, #imm16 and svc #0.
-    if code[0] & 0xffe0_001f != 0xd280_0008 || code[1] != 0xd400_0001 {
-        return 0;
-    }
-    // SAFETY: helpers that return the current task and its saved registers.
-    let regs = unsafe { bpf_task_pt_regs(bpf_get_current_task_btf()) } as *const u8;
-    if regs.is_null() {
-        return 0;
-    }
+fn link(regs: *const u8, _sp: u64) -> u64 {
     // SAFETY: reading kernel memory through the helper, which fails safely.
     unsafe { bpf_probe_read_kernel(regs.wrapping_add(PT_REGS_LR) as *const u64) }.unwrap_or(0)
+}
+
+/// Bytes of a page, on machines with larger ones a part of it.
+const PAGE: u64 = 4096;
+
+/// Fills what `w` has besides its record of the call: the stack from the stack
+/// pointer on, as far as it goes, and the return addresses that the kernel
+/// replaced there.
+///
+/// # Safety
+///
+/// `w` points to a reserved, writable record in the ring, whose stack pointer is
+/// filled in.
+#[inline(always)]
+unsafe fn fill_window(w: *mut MapWindowRecord) {
+    const WINDOW: u64 = 8 * MAP_WINDOW_WORDS as u64;
+    // SAFETY: the caller's. The helpers fail safely, and write at most the given
+    // number of bytes, zeros where they fail.
+    unsafe {
+        let sp = (*w).m.sp;
+        // The stack may end before the window does, or a part of it not be in RAM:
+        // always at the start of a page. To look there costs less than a copy that
+        // fails.
+        let readable = |above: u64| bpf_probe_read_user((sp + above) as *const u64).is_ok();
+        let next_page = PAGE - sp % PAGE;
+        let bytes = if sp == 0 {
+            0
+        } else if !readable(next_page) {
+            next_page
+        } else if next_page < WINDOW - PAGE && !readable(next_page + PAGE) {
+            next_page + PAGE
+        } else {
+            WINDOW
+        };
+        let copied = gen_read_user(addr_of_mut!((*w).window).cast(), bytes as u32, sp as *const _) == 0;
+        (*w).words = if copied { bytes / 8 } else { 0 };
+        let cfg = config();
+        let offset = |of: fn(&Config) -> u32| cfg.map_or(u32::MAX, of);
+        let mut call = kernel_word(bpf_get_current_task(), offset(|c| c.task_utask));
+        call = kernel_word(call, offset(|c| c.utask_returns));
+        for i in 0..PROBED_RETURNS {
+            (*w).probed[i][0] = kernel_word(call, offset(|c| c.return_stack));
+            (*w).probed[i][1] = kernel_word(call, offset(|c| c.return_address));
+            call = kernel_word(call, offset(|c| c.return_next));
+        }
+    }
 }
 
 macro_rules! syscall {
@@ -1164,13 +1196,24 @@ fn alloc_enter_with(ctx: &ProbeContext, f: u32, nargs: usize, slot: bool) {
 /// The stack pointer in the saved registers `regs`, 0 if unknown.
 #[inline(always)]
 fn stack_pointer(regs: *const u8) -> u64 {
-    let Some(cfg) = config() else { return 0 };
-    if cfg.pt_regs_sp == u32::MAX {
+    config().map_or(0, |cfg| saved_register(regs, cfg.pt_regs_sp))
+}
+
+/// The frame pointer in the saved registers `regs`, 0 if unknown.
+#[inline(always)]
+fn frame_pointer(regs: *const u8) -> u64 {
+    config().map_or(0, |cfg| saved_register(regs, cfg.pt_regs_bp))
+}
+
+/// The register at `offset` in the saved registers `regs`, 0 if unknown.
+#[inline(always)]
+fn saved_register(regs: *const u8, offset: u32) -> u64 {
+    if offset == u32::MAX {
         return 0;
     }
     // SAFETY: reading the saved registers through the helper, which fails
     // safely.
-    unsafe { bpf_probe_read_kernel(regs.wrapping_add(cfg.pt_regs_sp as usize) as *const u64) }.unwrap_or(0)
+    unsafe { bpf_probe_read_kernel(regs.wrapping_add(offset as usize) as *const u64) }.unwrap_or(0)
 }
 
 /// At a function's entry: where its return address is, and the address.
@@ -1646,11 +1689,7 @@ fn report_allocation(ctx: &RetProbeContext, tid: u32, st: *const AllocState) {
         // failure) into the record, never onto this program's stack.
         unsafe {
             fill_alloc(ctx, st, addr, &mut (*w).a);
-            (*w).bp = if cfg.pt_regs_bp == u32::MAX {
-                0
-            } else {
-                bpf_probe_read_kernel(regs.wrapping_add(cfg.pt_regs_bp as usize) as *const u64).unwrap_or(0)
-            };
+            (*w).bp = frame_pointer(regs);
             let sp = stack_pointer(regs);
             (*w).sp = sp;
             let window = (*w).window.as_mut_ptr().cast();

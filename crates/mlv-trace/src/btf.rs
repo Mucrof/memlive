@@ -249,8 +249,9 @@ fn word(data: &[u8], at: usize) -> Option<u32> {
 
 /// Where the eBPF programs find what they read in the kernel's structures
 /// (see `mlv_ebpf_common::Config`): who the program a task runs is, by the
-/// pointers they follow from the task, and the bounds of a mapping. Each a
-/// byte offset, `u32::MAX` where unknown.
+/// pointers they follow from the task, the bounds of a mapping, and the return
+/// addresses that the kernel replaced for a task's probes. Each a byte offset,
+/// `u32::MAX` where unknown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KernelOffsets {
     /// `mm` in `struct task_struct`: the task's address space.
@@ -268,6 +269,18 @@ pub struct KernelOffsets {
     /// begins and ends.
     pub vma_start: u32,
     pub vma_end: u32,
+    /// `utask` in `struct task_struct`: what the kernel knows of the task's
+    /// probes, `struct uprobe_task`.
+    pub task_utask: u32,
+    /// `return_instances` in that: the calls in progress of functions with a probe
+    /// on their return, the innermost first.
+    pub utask_returns: u32,
+    /// `stack`, `orig_ret_vaddr` and `next` in `struct return_instance`: the stack
+    /// pointer as such a function was entered, its return address, and the call
+    /// around it.
+    pub return_stack: u32,
+    pub return_address: u32,
+    pub return_next: u32,
 }
 
 impl KernelOffsets {
@@ -280,12 +293,24 @@ impl KernelOffsets {
         inode_ino: u32::MAX,
         vma_start: u32::MAX,
         vma_end: u32::MAX,
+        task_utask: u32::MAX,
+        utask_returns: u32::MAX,
+        return_stack: u32::MAX,
+        return_address: u32::MAX,
+        return_next: u32::MAX,
     };
 
     /// The offsets `btf` gives.
     pub fn of(btf: &Btf) -> KernelOffsets {
-        let [task, mm, file, inode, vma] =
-            btf.named_structs(["task_struct", "mm_struct", "file", "inode", "vm_area_struct"]);
+        let [task, mm, file, inode, vma, utask, ret] = btf.named_structs([
+            "task_struct",
+            "mm_struct",
+            "file",
+            "inode",
+            "vm_area_struct",
+            "uprobe_task",
+            "return_instance",
+        ]);
         let get = |id: Option<u32>, path: &[&str]| id.and_then(|id| btf.field(id, path)).unwrap_or(u32::MAX);
         KernelOffsets {
             task_mm: get(task, &["mm"]),
@@ -295,6 +320,11 @@ impl KernelOffsets {
             inode_ino: get(inode, &["i_ino"]),
             vma_start: get(vma, &["vm_start"]),
             vma_end: get(vma, &["vm_end"]),
+            task_utask: get(task, &["utask"]),
+            utask_returns: get(utask, &["return_instances"]),
+            return_stack: get(ret, &["stack"]),
+            return_address: get(ret, &["orig_ret_vaddr"]),
+            return_next: get(ret, &["next"]),
         }
     }
 
@@ -409,6 +439,11 @@ mod tests {
             (offsets.inode_ino, "inode"),
             (offsets.vma_start, "vm_area_struct"),
             (offsets.vma_end, "vm_area_struct"),
+            (offsets.task_utask, "task_struct"),
+            (offsets.utask_returns, "uprobe_task"),
+            (offsets.return_stack, "return_instance"),
+            (offsets.return_address, "return_instance"),
+            (offsets.return_next, "return_instance"),
         ] {
             assert!(offset != u32::MAX && offset + 8 <= size(of), "{offsets:?}: not in struct {of}");
         }

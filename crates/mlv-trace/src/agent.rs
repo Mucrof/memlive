@@ -1382,7 +1382,7 @@ fn safe_thread(pid: u32, avoid: &[(u64, u64)]) -> Result<mlv_proc::inject::Threa
         Rule::LinkRegister { cfa, fp } => FrameRule::LinkRegister { cfa, fp },
         Rule::Framed { cfa } => FrameRule::Framed { cfa },
         Rule::Outermost => FrameRule::Outermost,
-        Rule::Unknown => FrameRule::Unknown,
+        Rule::Chained | Rule::Go | Rule::Unknown | Rule::NoCode => FrameRule::Unknown,
     };
     // Why a thread could not be stopped, the first time one could not, and
     // whether any could.
