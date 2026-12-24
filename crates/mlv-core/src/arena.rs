@@ -59,6 +59,10 @@ pub struct Arenas<'m> {
     model: &'m Model,
     /// The start of that region, and whether it is an arena.
     last: Cell<Option<(u64, bool)>>,
+    /// The start of the mapping asked of last that is in no such region, and whether
+    /// a known block lies in it: to find that out can take a look at all of a large
+    /// mapping, which the map asks of once per cell.
+    last_own: Cell<Option<(u64, bool)>>,
 }
 
 impl Arenas<'_> {
@@ -75,20 +79,39 @@ impl Arenas<'_> {
         if let Some(base) = self.region_around(vma) {
             return Some(ArenaId::At(base));
         }
-        let blocks = self.model.heap().overlapping(vma.start, vma.end).next().is_some();
-        (vma.kind == VmaKind::Malloc || blocks).then_some(ArenaId::OnTheirOwn)
+        (vma.kind == VmaKind::Malloc || self.has_block(vma)).then_some(ArenaId::OnTheirOwn)
     }
 
     /// The kind of `vma` that is shown everywhere: the one in the model, except
-    /// in the arenas of threads. Their memory is [`VmaKind::Malloc`] whether or
-    /// not tracing saw malloc map it, and the rest that they reserve is
-    /// [`VmaKind::Guard`], as in /proc.
+    /// for the allocator's memory. That is [`VmaKind::Malloc`] whether or not
+    /// tracing saw malloc map it: the arenas of threads, and what holds blocks
+    /// outside of them. The rest that an arena reserves is [`VmaKind::Guard`], as
+    /// in /proc.
     pub fn kind_of(&self, vma: &Vma) -> VmaKind {
         match vma.kind {
             VmaKind::Malloc if vma.perms.is_none() => VmaKind::Guard,
-            VmaKind::Anon if self.region_around(vma).is_some() => VmaKind::Malloc,
+            VmaKind::Anon if self.of(vma).is_some() => VmaKind::Malloc,
             kind => kind,
         }
+    }
+
+    /// What the memory of `vma` is, in words: its kind, except that the mapping of a
+    /// large block is no arena.
+    pub fn label_of(&self, vma: &Vma) -> &'static str {
+        match self.kind_of(vma) {
+            VmaKind::Malloc if self.of(vma) == Some(ArenaId::OnTheirOwn) => "malloc memory",
+            kind => kind.label(),
+        }
+    }
+
+    /// Whether a known block lies in `vma`.
+    fn has_block(&self, vma: &Vma) -> bool {
+        let has = match self.last_own.get() {
+            Some((of, has)) if of == vma.start => has,
+            _ => self.model.heap().overlapping(vma.start, vma.end).next().is_some(),
+        };
+        self.last_own.set(Some((vma.start, has)));
+        has
     }
 
     /// The start of the arena region that `vma`, private anonymous memory,
@@ -107,7 +130,7 @@ impl Arenas<'_> {
 impl Model {
     /// To ask for the arenas of many mappings.
     pub fn arenas(&self) -> Arenas<'_> {
-        Arenas { model: self, last: Cell::new(None) }
+        Arenas { model: self, last: Cell::new(None), last_own: Cell::new(None) }
     }
 
     /// The arena of one mapping (see [`Arenas::of`]).
@@ -118,6 +141,11 @@ impl Model {
     /// The kind of one mapping that is shown (see [`Arenas::kind_of`]).
     pub fn kind_of(&self, vma: &Vma) -> VmaKind {
         self.arenas().kind_of(vma)
+    }
+
+    /// What the memory of one mapping is, in words (see [`Arenas::label_of`]).
+    pub fn label_of(&self, vma: &Vma) -> &'static str {
+        self.arenas().label_of(vma)
     }
 
     /// Whether the region of [`ARENA_SIZE`] bytes at `base` has the shape of
@@ -267,6 +295,23 @@ mod tests {
         let stack = crate::heap::NO_STACK;
         traced.apply(Event::new(2, Source::Ebpf, Body::Protect { start: base, len: 0x21000, perms: usable, stack }));
         assert_eq!(kinds(&traced), [VmaKind::Malloc, VmaKind::Guard]);
+    }
+
+    /// A block too large for an arena has a mapping of its own. The agent, which sees no
+    /// system calls, tells of the block alone.
+    #[test]
+    fn the_mapping_of_a_large_block_is_mallocs() {
+        let mut m = Model::default();
+        let (own, other) = (0x7f12_3450_0000u64, 0x7f12_3560_0000u64);
+        map(&mut m, own, own + 0x80_1000, "rw-p", None);
+        map(&mut m, other, other + 0x80_1000, "rw-p", None);
+        let kinds = |m: &Model| m.vmas().map(|v| m.kind_of(v)).collect::<Vec<_>>();
+        assert_eq!(kinds(&m), [VmaKind::Anon, VmaKind::Anon]);
+        m.apply(Event::new(1, Source::Agent, Body::HeapTraced { from_start: true }));
+        m.apply(Event::new(2, Source::Agent, Body::Alloc { addr: own + 16, size: 8 << 20, stack: 0 }));
+        assert_eq!(kinds(&m), [VmaKind::Malloc, VmaKind::Anon]);
+        let own = m.vma_at(own).unwrap();
+        assert_eq!((m.arena_of(own), m.label_of(own)), (Some(ArenaId::OnTheirOwn), "malloc memory"));
     }
 
     /// The heap of a program written in Go, as /proc showed it. Its regions

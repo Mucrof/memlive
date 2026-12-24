@@ -68,7 +68,7 @@ pub(super) fn draw_mappings(f: &mut Frame, area: Rect, app: &mut App) {
                 Line::from(addr_text(v.end, digits)),
                 Line::from(format_size_short(v.len())),
                 Line::from(v.perms.to_string()),
-                Line::from(Span::styled(kind.label(), Style::new().fg(color))),
+                Line::from(Span::styled(arenas.label_of(v), Style::new().fg(color))),
                 Line::from(num(|u| u.rss)),
                 Line::from(num(|u| u.pss)),
                 Line::from(num(|u| u.swap)),

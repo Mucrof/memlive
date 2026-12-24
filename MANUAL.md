@@ -756,7 +756,9 @@ sharing. In the heap you can also color it by allocation site, thread, arena, bl
 age or block size.
 
 glibc gives most threads a heap of their own. memlive calls the memory of these
-heaps *malloc arena*, and only the heap of the main thread *heap*.
+heaps *malloc arena*, and only the heap of the main thread *heap*. A block of 128 KiB
+or more usually gets a mapping of its own. If memlive knows the block, this mapping
+has the color of a malloc arena too, but it is called *malloc memory*.
 
 If a cell holds several kinds of memory, it gets the color of the kind with the most
 bytes. Reserved memory, which the program cannot access, counts only in a cell that

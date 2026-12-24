@@ -323,7 +323,7 @@ fn a_narrow_terminal_names_what_is_marked() {
         (rows[y].clone(), buf, y as u16)
     };
     let map = border(&mut app).0;
-    assert!(map.contains(" anonymous  • \"user=\"  "), "{map}");
+    assert!(map.contains(" malloc arena  • \"user=\"  "), "{map}");
     press(&mut app, KeyCode::Char('x'));
     let (hex, buf, y) = border(&mut app);
     let at = hex.find("\"user=\"").map(|at| hex[..at].chars().count() as u16).unwrap_or_else(|| panic!("{hex}"));

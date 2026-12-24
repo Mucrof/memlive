@@ -298,7 +298,8 @@ fn the_counts_go_along() {
     assert!(narrow.contains("step 3 of 8: 1 block, 24B · in all 4 blocks, 96B"));
     // The legend names what is lit first.
     assert!(narrow.contains("where the ripples started"));
-    assert!(narrow.contains(" anonymous  ███ no live block  darker: earlier step  +1 (e)"));
+    let legend = narrow.lines().find(|line| line.contains("darker: earlier step  +")).expect("the legend");
+    assert!(legend.contains("███ malloc arena  "), "{legend}");
     press(&mut app, ".....");
     let screen = text(&draw(&mut app, 140, 44));
     for line in ["end     after 8 steps", "in all  9 blocks, 64.2K", "this block and all it leads to"] {
