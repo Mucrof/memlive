@@ -1310,6 +1310,7 @@ pub(super) fn watch_with(
     // quits. The interface reads keys raw: Ctrl-C is a key there, and SIGINT
     // comes from elsewhere, or during the start.
     signals::leave_on(&mlv_tui::LEAVE, &[libc::SIGTERM, libc::SIGHUP, libc::SIGINT]);
+    crate::debuginfod::resume();
     // With -f, the tracer and the agent follow children from their fork.
     let family = session.follow_forks.then(|| Arc::new(Family::default()));
     let mut c = Collectors::start(pid, poll, &mut target, launch, false, family.as_ref(), None)?;

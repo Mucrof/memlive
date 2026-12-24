@@ -92,6 +92,13 @@ pub(super) fn stop() {
     }
 }
 
+/// Goes on for the next session in this process, after the [`stop`] that ended the last.
+pub(super) fn resume() {
+    if let Some(fetcher) = FETCHER.get() {
+        fetcher.resume();
+    }
+}
+
 static FETCHER: OnceLock<Fetcher> = OnceLock::new();
 
 /// The servers to ask; none unless the user said so, by the option, whose value
@@ -293,6 +300,15 @@ impl Fetcher {
         while self.lock().threads > 0 && Instant::now() < until {
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// What the last session was still waiting for is asked for anew, and so is what
+    /// failed.
+    fn resume(&self) {
+        let mut asked = self.lock();
+        asked.stopping = false;
+        asked.queue.clear();
+        asked.outcomes.retain(|_, outcome| matches!(outcome, Some(Outcome::Here | Outcome::None)));
     }
 
     /// Asks the servers in turn for the debug file of build ID `id`.
@@ -669,6 +685,24 @@ mod tests {
         fetcher.ask(b"another");
         assert!(fetcher.lock().queue.is_empty(), "asked after the end");
         let _ = std::fs::remove_dir_all(cache);
+    }
+
+    /// The next session in this process asks again for what failed, and for what was on
+    /// its way. The other answers hold.
+    #[test]
+    fn the_next_session_asks_again() {
+        let cache = std::env::temp_dir().join(format!("mlv-fetch-next-{}", std::process::id()));
+        let fetcher = Fetcher::new(Vec::new(), cache, None, None);
+        let failed = Some(Outcome::Failed("debuginfod cannot be reached".into()));
+        let outcomes =
+            [("failed", failed), ("here", Some(Outcome::Here)), ("none", Some(Outcome::None)), ("sent", None)];
+        fetcher.lock().outcomes = outcomes.map(|(id, outcome)| (id.into(), outcome)).into();
+        fetcher.stop();
+        fetcher.resume();
+        assert!(fetcher.goes_on());
+        let mut answered: Vec<Vec<u8>> = fetcher.lock().outcomes.keys().cloned().collect();
+        answered.sort();
+        assert_eq!(answered, [b"here", b"none"]);
     }
 
     /// The servers asked speak HTTPS, or are this machine.
