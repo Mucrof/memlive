@@ -126,12 +126,17 @@ impl PointerScanner for RemotePointers {
     }
 
     /// Among the blocks that serve's model has, which is nearer to the program
-    /// than this one.
-    fn reachability(&self, _: &KnownHeap, _: Option<&HeapAsker>) -> Result<Reachability, String> {
-        match self.0.call(self.1, |id| Request::Reach { id }, SCAN_TIMEOUT)? {
-            Reply::Reach(r) => r,
-            _ => Err("memlive serve sent an unexpected answer".into()),
+    /// than this one. Where that knows none by the program's calls, serve walks the
+    /// heap, and the walk comes here with the program's events.
+    fn reachability(&self, heap: &KnownHeap, asker: Option<&HeapAsker>) -> Result<Reachability, String> {
+        let found = match self.0.call(self.1, |id| Request::Reach { id }, SCAN_TIMEOUT)? {
+            Reply::Reach(r) => r?,
+            _ => return Err("memlive serve sent an unexpected answer".into()),
+        };
+        if let Some(asker) = asker.filter(|_| !heap.traced) {
+            asker.wait_for_walk(found.at_ns);
         }
+        Ok(found)
     }
 }
 

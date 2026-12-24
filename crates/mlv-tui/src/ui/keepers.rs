@@ -92,6 +92,19 @@ fn explained(row: KeptRow) -> String {
     }
 }
 
+/// Which parts of the heap the scan `r` left out of its own walk, and why, in a
+/// sentence that follows another.
+fn left_out(app: &App, r: &Reachability) -> String {
+    let walk = app.live().heap().malloc.as_ref().filter(|walk| walk.ts_ns == r.at_ns);
+    match walk.map_or(&[][..], |walk| &walk.skipped[..]) {
+        [] => String::new(),
+        [part] => format!(" It left out {part}."),
+        [part, others @ ..] => {
+            format!(" It left out {part} (and {}: see Help).", counted(others.len() as u64, "more part"))
+        }
+    }
+}
+
 /// What makes the figures uncertain, each in a sentence or two.
 fn doubts(app: &App, r: &Reachability) -> Vec<String> {
     let (keepers, mut out) = (&r.keepers, Vec::new());
@@ -103,28 +116,26 @@ fn doubts(app: &App, r: &Reachability) -> Vec<String> {
                 .to_string(),
         );
     }
-    let heap = app.live().heap();
-    if app.core.is_none() && !sees_calls(app.live()) {
-        out.push(
-            "memlive has seen no allocations of this program, so it only knows the blocks that the latest heap walk \
-             found. Press W right before R to bring them up to date."
-                .to_string(),
-        );
-    }
     if !keepers.all_known {
-        // Only glibc's heap can be walked, and that of a core file has been. A walk adds
-        // none of the blocks that are left out.
-        let left_out = heap.omitted();
-        let walk = match heap.last_walk {
-            _ if app.core.is_some() || !keepers.glibcs => "",
-            _ if left_out.is_some() && heap.knows_older_blocks() => "",
-            Some(walk) if walk.skipped > 0 => " Walk the whole heap (A), then press R again.",
-            _ => " Walk the heap (W), then press R again.",
+        let heap = app.live().heap();
+        let (why, what_to_do) = if app.core.is_none() && !sees_calls(app.live()) {
+            // The scan has walked it itself. Another walk would do no better.
+            (String::new(), left_out(app, r))
+        } else {
+            // Only glibc's heap can be walked, and that of a core file has been. A walk adds
+            // none of the blocks that are left out.
+            let left_out = heap.omitted();
+            let walk = match heap.last_walk {
+                _ if app.core.is_some() || !keepers.glibcs => "",
+                _ if left_out.is_some() && heap.knows_older_blocks() => "",
+                Some(walk) if walk.skipped > 0 => " Walk the whole heap (A), then press R again.",
+                _ => " Walk the heap (W), then press R again.",
+            };
+            (left_out.map_or(String::new(), |left_out| format!(" ({left_out})")), walk.to_string())
         };
-        let why = left_out.map_or(String::new(), |left_out| format!(" ({left_out})"));
         out.push(format!(
             "memlive does not know every block of the heap{why}, so a variable can keep more than this list \
-             says.{walk}"
+             says.{what_to_do}"
         ));
     }
     let unknown = if app.core.is_some() { NOT_IN_THE_CORE_FILE } else { "in an unknown state" };
@@ -142,10 +153,10 @@ pub(super) fn draw(f: &mut Frame, area: Rect, app: &App, view: &FindingsView, r:
     let keepers = &r.keepers;
     if view.is_empty() {
         let text = match keepers.all_known {
-            true => "The program had no block in use when memlive looked.",
-            false => "memlive knew of no block in use when it looked.",
+            true => "The program had no block in use when memlive looked.".to_string(),
+            false => format!("memlive knew of no block in use when it looked.{}", left_out(app, r)),
         };
-        return draw_lines(f, area, " what keeps the memory · Esc: back ".into(), message(area, text));
+        return draw_lines(f, area, " what keeps the memory · Esc: back ".into(), message(area, &text));
     }
     let width = area.width.saturating_sub(2);
     let yellow = Style::new().fg(Color::Yellow);

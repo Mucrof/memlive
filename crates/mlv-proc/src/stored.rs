@@ -43,7 +43,7 @@ fn count(functions: &[u64], pid: u32, data: &[Vma], stop: &AtomicBool) -> Stored
     let mut found = Stored::default();
     let (Some(&first), Some(&last)) = (functions.iter().min(), functions.iter().max()) else { return found };
     let Ok(written) = what_it_wrote(pid, data, Also::default(), deadline) else { return found };
-    let whole = written.swapped == 0;
+    let whole = written.swapped.is_empty();
     let mut room = vec![0; PART];
     for ranges in cut(written.ranges, PART as u64) {
         if stop.load(Ordering::Relaxed) || Instant::now() > deadline {

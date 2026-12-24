@@ -104,6 +104,9 @@ pub trait PointerScanner: Send + Sync {
     /// memory it wrote, through pointers to anywhere inside a block (see
     /// `leaks`). `heap` is what is known by now. Of a program that runs,
     /// `asker` is asked for the heap as of the moment it was stopped, which the
-    /// scan then goes by. A scan made elsewhere goes by what is known there.
+    /// scan then goes by. Where nobody sees the program's calls of malloc
+    /// ([`KnownHeap::traced`]), it walks the heap of that moment itself. The model that
+    /// `asker` asks has the walk too by the time that this returns. A scan made
+    /// elsewhere goes by what is known there.
     fn reachability(&self, heap: &KnownHeap, asker: Option<&HeapAsker>) -> Result<Reachability, String>;
 }

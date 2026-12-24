@@ -8,6 +8,11 @@
 //! as of the moment, while the program stands still ([`HeapAsker`]), and
 //! whoever applies the program's events to a model answers once the model has
 //! come to it, before the model goes on ([`HeapAsks`]).
+//!
+//! A scan that walks the heap itself knows the blocks of the moment. It is the
+//! model that gets them later, as the walk's event. What the scan found is shown
+//! together with the model, so the scan waits for that at its end
+//! ([`HeapAsker::wait_for_walk`]).
 
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
@@ -30,11 +35,36 @@ impl HeapAsker {
     /// stands still.
     pub fn ask(&self, ts_ns: u64) -> HeapAnswer {
         let (answer, answered) = sync_channel(1);
-        // With nobody left to answer, waiting for the answer says so.
-        let _ = self.asks.send(Ask { ts_ns, answer, quiet_since: Instant::now() });
+        self.send(ts_ns, Asked::Blocks(answer));
         HeapAnswer { answered, settle: self.settle.clone() }
     }
+
+    /// Waits until the model has the heap walk that was made at `ts_ns` and is on its
+    /// way to it. Not for long: a walk can get lost, as when the program ends.
+    pub fn wait_for_walk(&self, ts_ns: u64) {
+        let (answer, answered) = sync_channel(1);
+        self.send(ts_ns, Asked::Walk(answer));
+        let asked = Instant::now();
+        while asked.elapsed() < WALK_COMES_WITHIN {
+            match answered.recv_timeout(WALK_LOOKED_FOR) {
+                Err(RecvTimeoutError::Timeout) => (self.settle)(),
+                Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    }
+
+    fn send(&self, ts_ns: u64, what: Asked) {
+        // With nobody left to answer, waiting for the answer says so.
+        let _ = self.asks.send(Ask { ts_ns, what, quiet_since: Instant::now() });
+    }
 }
+
+/// How long a scan waits for the model to get its walk. An event is held for a small
+/// part of this to be put in order.
+const WALK_COMES_WITHIN: Duration = Duration::from_secs(3);
+
+/// How often it has the model looked at meanwhile.
+const WALK_LOOKED_FOR: Duration = Duration::from_millis(20);
 
 /// The heap asked for, once the model has come to its moment.
 pub struct HeapAnswer {
@@ -57,15 +87,32 @@ impl HeapAnswer {
 
 struct Ask {
     ts_ns: u64,
-    answer: SyncSender<KnownHeap>,
+    what: Asked,
     /// When it was asked, or when an event from before its moment came last.
     quiet_since: Instant,
 }
 
+/// What is asked about a moment.
+enum Asked {
+    /// Which blocks the heap had.
+    Blocks(SyncSender<KnownHeap>),
+    /// Whether the model has the heap walk made then, or a later one.
+    Walk(SyncSender<()>),
+}
+
 impl Ask {
-    fn tell(&self, heap: &Heap) {
+    /// Answers if it can be told from `heap`, the model's by now: about its blocks if
+    /// the model has `come` to the moment. Returns whether it did.
+    fn answer(&self, heap: &Heap, come: bool) -> bool {
         // Whoever asked may have gone.
-        let _ = self.answer.try_send(KnownHeap::of(heap));
+        match &self.what {
+            Asked::Blocks(answer) if come => _ = answer.try_send(KnownHeap::of(heap)),
+            Asked::Walk(answer) if heap.last_walk.is_some_and(|walk| walk.ts_ns >= self.ts_ns) => {
+                _ = answer.try_send(())
+            }
+            _ => return false,
+        }
+        true
     }
 }
 
@@ -103,11 +150,10 @@ impl HeapAsks {
     pub fn before(&mut self, ts_ns: u64, heap: &Heap) {
         self.waiting.retain_mut(|ask| {
             let later = ts_ns > ask.ts_ns;
-            match later {
-                true => ask.tell(heap),
-                false => ask.quiet_since = Instant::now(),
+            if !later {
+                ask.quiet_since = Instant::now();
             }
-            !later
+            !ask.answer(heap, later)
         });
     }
 
@@ -116,13 +162,7 @@ impl HeapAsks {
     /// program rests.
     pub fn settle(&mut self, heap: &Heap) {
         if self.any() {
-            self.waiting.retain(|ask| {
-                let settled = ask.quiet_since.elapsed() >= settled_after();
-                if settled {
-                    ask.tell(heap);
-                }
-                !settled
-            });
+            self.waiting.retain(|ask| !ask.answer(heap, ask.quiet_since.elapsed() >= settled_after()));
         }
     }
 }
@@ -188,5 +228,32 @@ mod tests {
         model.lock().unwrap().0 = HeapAsks::default();
         assert!(unanswered.wait().is_none());
         assert!(asker.ask(40).wait().is_none());
+        asker.wait_for_walk(50);
+    }
+
+    /// Whoever waits for a heap walk hears of it once the model has it, or a later
+    /// one, and not by an event that comes before.
+    #[test]
+    fn a_walk_is_waited_for() {
+        let (mut asks, mut model) = (HeapAsks::default(), Model::default());
+        let walk = |ts| Event::new(ts, Source::Walker, Body::HeapWalk(Arc::default()));
+        let (here, waiter) = channel();
+        let asker = asks.asker(move || _ = here.send(()));
+        for (after, comes) in [(20, 20), (30, 35)] {
+            // Those of the one before, which has ended.
+            waiter.try_iter().for_each(drop);
+            let asker = asker.clone();
+            let waits = std::thread::spawn(move || asker.wait_for_walk(after));
+            waiter.recv().expect("it has the model looked at");
+            assert!(asks.any());
+            for e in [alloc(after - 5, 0x1000), alloc(after + 1, 0x2000), walk(comes)] {
+                asks.before(e.ts_ns, model.heap());
+                assert!(asks.any());
+                model.apply(e);
+            }
+            asks.settle(model.heap());
+            assert!(!asks.any());
+            waits.join().unwrap();
+        }
     }
 }

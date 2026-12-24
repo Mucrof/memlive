@@ -409,7 +409,7 @@ impl Process {
             let Stream { model, asks, .. } = &mut *lock(&p.stream);
             asks.settle(model.heap());
         });
-        (KnownHeap::of(s.model.heap()), asker)
+        (KnownHeap::of_model(&s.model), asker)
     }
 
     /// The process exited: its handles go, which act on it by its pid, a

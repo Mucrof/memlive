@@ -46,13 +46,17 @@ const RED_ZONE: u64 = 128;
 
 /// Which pages a scan reads besides those in RAM that the program wrote.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Also {
+pub(crate) struct Also<'a> {
     /// Those that are swapped out. The kernel brings them back for it.
     pub swapped: bool,
     /// Where the program maps a file for itself alone and can write there, the
-    /// pages it has read and not written: they hold what the file does.
-    pub files: bool,
+    /// pages it has read and not written, in any of these ranges (`[start, end)`):
+    /// they hold what the file does.
+    pub files: &'a [(u64, u64)],
 }
+
+/// All of the program's memory, for [`Also::files`].
+pub(crate) const EVERYWHERE: &[(u64, u64)] = &[(0, u64::MAX)];
 
 /// What a program can have written.
 #[derive(Debug, Default)]
@@ -63,8 +67,8 @@ pub(crate) struct Written {
     pub guards: Vec<(u64, u64)>,
     /// The pages of them to read, in address order and apart.
     pub ranges: Vec<(u64, u64)>,
-    /// Bytes of them that are swapped out, in `ranges` or not.
-    pub swapped: u64,
+    /// Those of them that are swapped out, in `ranges` or not, in address order.
+    pub swapped: Vec<(u64, u64)>,
     /// Bytes the program can have written whose contents are not known: in a
     /// core file.
     pub unknown: u64,
@@ -73,7 +77,7 @@ pub(crate) struct Written {
 impl Written {
     /// Bytes to read.
     pub fn bytes(&self) -> u64 {
-        self.ranges.iter().map(|r| r.1 - r.0).sum()
+        size(&self.ranges)
     }
 
     /// The pages to read of one of the mappings.
@@ -83,6 +87,11 @@ impl Written {
         ranges.map(|&(start, end)| (start.max(a.start), end.min(a.end))).collect()
     }
 
+    /// Whether any page of the mapping is swapped out.
+    pub fn is_swapped(&self, a: &Area) -> bool {
+        self.swapped.get(self.swapped.partition_point(|r| r.1 <= a.start)).is_some_and(|r| r.0 < a.end)
+    }
+
     /// Takes in `r`, the next pages of mapping `v` that are all alike.
     fn add(&mut self, v: &Vma, r: &PageRun, also: Also) {
         if r.flags.has(PageFlags::GUARD) {
@@ -90,13 +99,12 @@ impl Written {
             return;
         }
         let read = if r.flags.has(PageFlags::SWAPPED) {
-            self.swapped += r.end - r.start;
+            self.swapped.push((r.start, r.end));
             also.swapped
         } else {
             let files_own = r.flags.has(PageFlags::FILE) && !v.perms.shared;
-            r.flags.has(PageFlags::PRESENT)
-                && !r.flags.has(PageFlags::ZERO)
-                && (!files_own || also.files && v.perms.write)
+            let asked_for = || v.perms.write && also.files.iter().any(|f| f.0 <= r.start && r.end <= f.1);
+            r.flags.has(PageFlags::PRESENT) && !r.flags.has(PageFlags::ZERO) && (!files_own || asked_for())
         };
         match self.ranges.last_mut() {
             _ if !read => {}
@@ -104,6 +112,11 @@ impl Written {
             _ => self.ranges.push((r.start, r.end)),
         }
     }
+}
+
+/// The bytes of `ranges`.
+pub(crate) fn size(ranges: &[(u64, u64)]) -> u64 {
+    ranges.iter().map(|r| r.1 - r.0).sum()
 }
 
 /// Why it is not known what a program wrote.
@@ -387,10 +400,14 @@ mod tests {
         let heap = &maps()[1];
         let read = of(heap, &runs, Also::default());
         assert_eq!(read.ranges, [(0x20000, 0x23000), (0x2a000, 0x2b000)]);
-        assert_eq!((read.swapped, &read.guards[..], read.bytes()), (3 * PAGE, &[(0x27000, 0x28000)][..], 4 * PAGE));
-        let read = of(heap, &runs, Also { swapped: true, files: false });
+        assert_eq!((&read.guards[..], read.bytes()), (&[(0x27000, 0x28000)][..], 4 * PAGE));
+        assert_eq!(read.swapped, [(0x24000, 0x27000)]);
+        let swapped = [(0x20000, 0x24000), (0x26000, 0x27000), (0x27000, 0x30000)]
+            .map(|(start, end)| read.is_swapped(&Area { start, end, kind: AreaKind::Brk }));
+        assert_eq!(swapped, [false, true, false]);
+        let read = of(heap, &runs, Also { swapped: true, ..Also::default() });
         assert_eq!(read.ranges, [(0x20000, 0x23000), (0x24000, 0x27000), (0x2a000, 0x2b000)]);
-        assert_eq!(read.swapped, 3 * PAGE);
+        assert_eq!(read.swapped, [(0x24000, 0x27000)]);
     }
 
     /// Pages of a file that the program maps for itself hold what the file
@@ -402,7 +419,9 @@ mod tests {
         let in_file = |v: &Vma| [run(v.start, 1, PageFlags::PRESENT | PageFlags::FILE)];
         for (v, also_files, never) in [(&maps[0], true, false), (&maps[2], true, true), (&maps[3], false, false)] {
             let read = |files| !of(v, &in_file(v), Also { files, swapped: false }).ranges.is_empty();
-            assert_eq!((read(true), read(false)), (also_files, never), "{:?}", v.name);
+            assert_eq!((read(EVERYWHERE), read(&[])), (also_files, never), "{:?}", v.name);
+            let (its, others) = ([(v.start, v.end)], [(v.start + PAGE, v.end), (v.end, u64::MAX)]);
+            assert_eq!((read(&its), read(&others)), (also_files, never), "{:?}", v.name);
         }
     }
 

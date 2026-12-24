@@ -1460,6 +1460,12 @@ impl Model {
         self.execs.last().filter(|(at, _)| *at > since && !by_ebpf && !self.vmas().any(Vma::is_the_agents))
     }
 
+    /// Whether memlive has seen the calls of malloc of the program that the process
+    /// runs. Without them, the blocks are those of the latest heap walk.
+    pub fn sees_calls(&self) -> bool {
+        self.heap.since_ns.is_some() && self.untraced_program().is_none() && self.heap.is_traced()
+    }
+
     /// The descriptions of the memory contents captured up to this
     /// moment, with when, oldest first. They hold no bytes: a recording's
     /// player reads those (`Player::capture`).

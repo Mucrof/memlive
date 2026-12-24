@@ -20,7 +20,9 @@
 //! nor sent.
 //!
 //! A scan of a program that goes on waits for the model instead (see
-//! [`moment`]).
+//! [`moment`]). Where nobody sees the program's calls of malloc, no model knows
+//! its blocks by themselves: the scan then walks the heap in its copy, and goes by
+//! the blocks that it finds there ([`KnownHeap::walked`]).
 //!
 //! # What counts as leaked
 //!
@@ -51,10 +53,12 @@ use crate::leaks::image::{AreaKind, MemoryImage};
 use crate::leaks::index::Index;
 use crate::leaks::keepers::Keeper;
 use crate::leaks::roots::Threads;
+use crate::model::Model;
 use crate::pointers::Reachability;
 use crate::stored;
 use crate::symbols::DataNames;
 use crate::units::format_size;
+use crate::walk::{Chunk, ChunkState, HeapWalk};
 
 mod graph;
 pub mod image;
@@ -261,12 +265,16 @@ pub struct KnownHeap {
     /// Whether these are all blocks: tracing began with the program, or a walk
     /// of its heap found the older ones.
     complete: bool,
+    /// Whether the blocks are kept up to date by the program's calls of malloc.
+    /// Without those they are what an earlier walk of the heap found, if there was
+    /// one: some may have been freed since, and newer ones are missing.
+    pub traced: bool,
 }
 
 /// A heap whose blocks are all known, `[start, end)`, in address order.
 impl From<Vec<(u64, u64)>> for KnownHeap {
     fn from(blocks: Vec<(u64, u64)>) -> KnownHeap {
-        KnownHeap { blocks, complete: true, ..KnownHeap::default() }
+        KnownHeap { blocks, complete: true, traced: true, ..KnownHeap::default() }
     }
 }
 
@@ -292,13 +300,33 @@ impl KnownHeap {
         KnownHeap { free: heap.free_ranges().collect(), ..KnownHeap::but_for_free(heap) }
     }
 
+    /// The heap of the program that `model` is of. `traced` is also false where the
+    /// process has executed another program since, whose calls nobody sees.
+    pub fn of_model(model: &Model) -> KnownHeap {
+        KnownHeap { traced: model.sees_calls(), ..KnownHeap::of(model.heap()) }
+    }
+
+    /// The blocks that a walk of glibc's heap found in use, at the moment of the walk.
+    /// All are known in the memory that it accounts for.
+    pub fn walked(walk: &HeapWalk) -> KnownHeap {
+        let in_use = |c: &&Chunk| matches!(c.state, ChunkState::InUse | ChunkState::Mapped);
+        let blocks = walk.chunks.iter().filter(in_use).map(|c| (c.block(), c.block().saturating_add(c.usable())));
+        KnownHeap {
+            blocks: blocks.collect(),
+            known: Some(walk.regions.clone()),
+            complete: walk.complete(),
+            ..KnownHeap::default()
+        }
+    }
+
     fn but_for_free(heap: &Heap) -> KnownHeap {
         let blocks = blocks_of(heap);
         let mut born = Vec::new();
         born.reserve_exact(blocks.len());
         born.extend(programs(heap).map(|(_, al)| al.born_ns));
         let known = (!heap.all_known()).then(|| heap.known_ranges().collect());
-        KnownHeap { blocks, born, known, free: Vec::new(), complete: heap.every_block_known() }
+        let (complete, traced) = (heap.every_block_known(), heap.is_traced());
+        KnownHeap { blocks, born, known, free: Vec::new(), complete, traced }
     }
 
     fn is_glibcs(&self, image: &MemoryImage) -> bool {
@@ -615,9 +643,7 @@ pub(crate) mod tests {
     use crate::event::Source;
     use crate::heap::WALKED;
     use crate::leaks::image::{Area, ImageThread};
-    use crate::model::Model;
     use crate::pages::PAGE_SIZE;
-    use crate::walk::{Chunk, ChunkState, HeapWalk};
 
     pub const BRK: u64 = 0x5000_0000;
     pub const DATA: u64 = 0x4000_0000;
@@ -834,6 +860,37 @@ pub(crate) mod tests {
         assert_eq!(p.leaked(), [(WALKED, 0x68, 1)]);
         let r = p.reach(&[]);
         assert_eq!((r.unreachable, r.blocks), (vec![(lost, lost + 0x68)], 2));
+    }
+
+    /// The blocks that a walk found are all there are in the memory that it went
+    /// through. What lies between them there is malloc's, and keeps nothing. In the
+    /// part of the heap that it left out every word counts.
+    #[test]
+    fn a_scan_goes_by_the_blocks_of_a_walk() {
+        let mut p = Program::new(false);
+        let [kept, lost, freed, by_rest] = [100; 4].map(|size| p.chunk(size));
+        let upto = p.top;
+        let rest = p.chunk(100);
+        p.write(DATA, kept);
+        p.write(freed + 32, lost);
+        p.write(rest + 32, by_rest);
+        let chunk = |block, state| Chunk { addr: block - roots::CHUNK_HEADER, size: 0x70, state };
+        let mut chunks: Vec<Chunk> = [kept, lost, freed, by_rest].map(|block| chunk(block, ChunkState::InUse)).into();
+        chunks[2].state = ChunkState::Binned;
+        let mut walk = HeapWalk { regions: vec![(BRK, upto)], chunks, ..HeapWalk::default() };
+        walk.skipped.push("the rest of the main arena".into());
+        let scan = |walk: &HeapWalk| {
+            reach(&p.image(), Elsewhere::default(), &KnownHeap::walked(walk), |_| DataNames::default())
+        };
+        let r = scan(&walk);
+        assert_eq!((r.unreachable, r.blocks), (vec![(lost, lost + 0x68)], 3));
+        assert!(!r.keepers.all_known && r.keepers.glibcs);
+        // With all of it walked, that memory is known to be free.
+        walk.regions = vec![(BRK, BRK + 0x21000)];
+        walk.skipped.clear();
+        let r = scan(&walk);
+        assert_eq!(r.unreachable.iter().map(|b| b.0).collect::<Vec<_>>(), [lost, by_rest]);
+        assert!(r.keepers.all_known);
     }
 
     /// A scan that the user asks for goes by the same words. Those in a mapping

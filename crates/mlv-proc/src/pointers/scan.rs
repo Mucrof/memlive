@@ -16,6 +16,10 @@
 //! this module to say (see `mlv_core::leaks`). It copies the memory that takes
 //! more than one look, and of the rest hands on the words that may point at
 //! blocks, with where they are: what keeps a block alive is named after that.
+//!
+//! Where nobody knows the blocks, the memory that malloc has them in is copied, or can
+//! have them in if that cannot be told. malloc's own records are copied too, and the
+//! heap is walked in the copy.
 
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,10 +33,12 @@ use mlv_core::search::LeftOut;
 use mlv_core::symbols::{MappedFile, VariableFinder};
 use mlv_core::units::format_size;
 use mlv_core::vma::Vma;
+use mlv_core::walk::HeapWalk;
 
 use crate::exit_copy::MAX_COPY_BYTES;
+use crate::heapwalk::{Glibc, walk_copied};
 use crate::stop::StoppedThread;
-use crate::written::{Bytes, PART, Progress, Written, enough_memory_for, fill, share, thread};
+use crate::written::{Bytes, PART, Progress, Written, enough_memory_for, fill, share, size, thread};
 
 /// A mapping without blocks is copied for a leak scan up to this much of it in
 /// RAM: more than malloc's own records, or a thread's stack, take as a rule.
@@ -54,6 +60,25 @@ pub(crate) struct Scan<'a> {
     pub threads: &'a [StoppedThread],
     /// When it has to end, if the program waits for it.
     pub deadline: Option<Instant>,
+}
+
+/// Which mappings a leak scan copies as those that hold the blocks.
+#[derive(Clone, Copy)]
+pub(crate) enum Heap<'a> {
+    /// Those with any of these ranges in them, `[start, end)`, in address order: the
+    /// blocks, or where they are.
+    In(&'a [(u64, u64)]),
+    /// All that glibc's malloc can have blocks in, and those with these ranges in them,
+    /// where it keeps its records: a walk of the copy finds the blocks.
+    Unknown(&'a [(u64, u64)]),
+}
+
+impl Heap<'_> {
+    fn is_in(&self, a: &Area) -> bool {
+        let (Heap::In(ranges) | Heap::Unknown(ranges)) = self;
+        let may_have_blocks = matches!((self, a.kind), (Heap::Unknown(_), AreaKind::Brk | AreaKind::Anonymous));
+        may_have_blocks || ranges.get(ranges.partition_point(|r| r.1 <= a.start)).is_some_and(|r| r.0 < a.end)
+    }
 }
 
 /// Why a leak scan was not made.
@@ -107,10 +132,31 @@ impl Scan<'_> {
         }
     }
 
-    /// Reads what a leak scan needs, with `blocks` (`[start, end)`, in address
-    /// order) as those known: they tell where the heap is. What is made of it
-    /// ([`LeakScan::reachability`]) reads nothing of the program, which may go
-    /// on by then.
+    /// Whether an anonymous mapping has more in RAM than is copied of one without blocks:
+    /// then it is worth to know which of them have some.
+    pub fn may_spare_a_copy(&self) -> bool {
+        let anonymous = self.written.areas.iter().filter(|a| a.kind == AreaKind::Anonymous);
+        anonymous.map(|a| size(&self.written.of(a))).any(|bytes| bytes > SMALL_AREA)
+    }
+
+    /// Whether there is room for the copy that [`Scan::leaks`] makes of `heap`.
+    pub fn has_room_for(&self, heap: Heap) -> bool {
+        let bytes = self.areas_of(heap).map(|a| size(&self.written.of(a))).sum();
+        bytes <= MAX_COPY_BYTES && enough_memory_for(bytes).is_ok()
+    }
+
+    /// Whether a part of `heap` is swapped out, which that copy lacks.
+    pub fn is_swapped(&self, heap: Heap) -> bool {
+        self.areas_of(heap).any(|a| self.written.is_swapped(a))
+    }
+
+    fn areas_of<'b>(&'b self, heap: Heap<'b>) -> impl Iterator<Item = &'b Area> {
+        self.written.areas.iter().filter(move |a| heap.is_in(a))
+    }
+
+    /// Reads what a leak scan needs, `heap` telling where the blocks are. What is
+    /// made of it ([`LeakScan::reachability`]) reads nothing of the program, which
+    /// may go on by then.
     ///
     /// The mappings that hold blocks are copied, to follow the pointers in the
     /// blocks that are reached. So is what shows which words the program left
@@ -118,14 +164,9 @@ impl Scan<'_> {
     /// them. Of other memory, which can be far more than there is room for, every
     /// word counts, and those that point at none of the mappings with blocks are
     /// not kept.
-    pub fn leaks(&self, blocks: &[(u64, u64)]) -> Result<LeakScan, NotMade> {
-        let size = |ranges: &[(u64, u64)]| ranges.iter().map(|r| r.1 - r.0).sum::<u64>();
-        let holds_blocks = |a: &Area| {
-            let first = blocks.partition_point(|b| b.1 <= a.start);
-            blocks.get(first).is_some_and(|b| b.0 < a.end)
-        };
-        let (heap, others): (Vec<&Area>, Vec<&Area>) = self.written.areas.iter().partition(|a| holds_blocks(a));
-        let heap_bytes: u64 = heap.iter().map(|a| size(&self.written.of(a))).sum();
+    pub fn leaks(&self, heap: Heap) -> Result<LeakScan, NotMade> {
+        let (in_heap, others): (Vec<&Area>, Vec<&Area>) = self.written.areas.iter().partition(|a| heap.is_in(a));
+        let heap_bytes: u64 = in_heap.iter().map(|a| size(&self.written.of(a))).sum();
         if heap_bytes > MAX_COPY_BYTES {
             return Err(NotMade::Failed(format!(
                 "its heap has {} in RAM, and memlive can copy {} at most to look for leaks",
@@ -133,7 +174,8 @@ impl Scan<'_> {
                 format_size(MAX_COPY_BYTES)
             )));
         }
-        let mut copied: Vec<(u64, u64)> = heap.iter().flat_map(|a| self.written.of(a)).collect();
+        let mut copied: Vec<(u64, u64)> = in_heap.iter().flat_map(|a| self.written.of(a)).collect();
+        let mut whole: Vec<(u64, u64)> = in_heap.iter().map(|a| (a.start, a.end)).collect();
         // What is read through: where variables can be, and other memory.
         let (mut copy_bytes, mut data, mut others_ranges) = (heap_bytes, Vec::new(), Vec::new());
         for a in others {
@@ -145,12 +187,14 @@ impl Scan<'_> {
             if may_have_records && copy_bytes + bytes <= MAX_COPY_BYTES {
                 copy_bytes += bytes;
                 copied.extend(ranges);
+                whole.push((a.start, a.end));
             } else if may_have_variables(self.maps, a) {
                 data.extend(ranges);
             } else {
                 others_ranges.extend(ranges);
             }
         }
+        whole.sort_unstable();
         copied.sort_unstable();
         enough_memory_for(copy_bytes).map_err(NotMade::Failed)?;
         let root_bytes = size(&data) + size(&others_ranges);
@@ -160,7 +204,7 @@ impl Scan<'_> {
         image.guards = self.written.guards.clone();
         image.threads = self.threads.iter().map(thread).collect();
         let mut unread = fill(&mut image, self.memory, PART, &progress);
-        let heap = Mappings(heap.iter().map(|a| (a.start, a.end)).collect());
+        let heap = Mappings(in_heap.iter().map(|a| (a.start, a.end)).collect());
         let (span, data) = (heap.span(), Mappings(data));
         let parts = [&data.0, &others_ranges].into_iter().flat_map(|ranges| cut(ranges.iter().copied(), PART as u64));
         let found = Mutex::new(Elsewhere::default());
@@ -176,12 +220,12 @@ impl Scan<'_> {
         }
         let elsewhere = found.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
         let files = self.maps.iter().filter(|v| v.is_file_backed()).cloned().collect();
-        Ok(LeakScan { image, elsewhere, root_bytes, heap, files, left_out: self.left_out(unread) })
+        Ok(LeakScan { image, whole, elsewhere, root_bytes, heap, files, left_out: self.left_out(unread) })
     }
 
     /// What a scan did not look at, of which so many bytes could not be read.
     fn left_out(&self, unreadable: u64) -> LeftOut {
-        LeftOut { swapped: self.written.swapped, unreadable, unknown: self.written.unknown }
+        LeftOut { swapped: size(&self.written.swapped), unreadable, unknown: self.written.unknown }
     }
 
     /// Reads `parts` of the memory and hands each to `f`, with its size, on
@@ -301,11 +345,13 @@ pub(crate) struct LeakScan {
     /// The mappings that hold blocks, and those that tell what the program left
     /// behind.
     image: MemoryImage,
+    /// Where these mappings are, `[start, end)`, in address order.
+    whole: Vec<(u64, u64)>,
     /// The words of its other memory that point into the mappings with blocks,
     /// and the bytes of that memory.
     elsewhere: Elsewhere,
     root_bytes: u64,
-    /// The mappings that held blocks as far as was known by then.
+    /// The mappings that held blocks, or could, as far as was known by then.
     heap: Mappings,
     /// The mappings of files.
     files: Vec<Vma>,
@@ -313,6 +359,12 @@ pub(crate) struct LeakScan {
 }
 
 impl LeakScan {
+    /// Walks the heap in what was read, which must have all of it
+    /// ([`Scan::has_room_for`]). The program had the mappings `maps` and `threads` then.
+    pub fn walk(&self, maps: &[Vma], threads: &[StoppedThread], glibc: &Glibc) -> anyhow::Result<HeapWalk> {
+        walk_copied(&self.image, &self.whole, maps, threads, glibc)
+    }
+
     /// Which blocks of `heap` the program can still reach, and what keeps them,
     /// `heap` being that of the moment the memory was read. The program's
     /// variables are named by `finder`.
@@ -377,7 +429,7 @@ mod tests {
         Written {
             areas: vec![area(data.0, data.1, AreaKind::Other), area(heap.0, heap.1, AreaKind::Brk)],
             ranges: vec![data, heap],
-            swapped: 3 * PAGE_SIZE,
+            swapped: vec![(HEAP + (2 << 20), HEAP + (2 << 20) + 3 * PAGE_SIZE)],
             ..Written::default()
         }
     }
@@ -419,12 +471,12 @@ mod tests {
         assert!(found.late >= 60 << 20 && found.late < 65 << 20, "{}", found.late);
         assert!(!found.more);
         let blocks = [(HEAP + 0x40, HEAP + 0x80), (HEAP + 0x100, HEAP + 0x140)];
-        match scan.leaks(&blocks) {
+        match scan.leaks(Heap::In(&blocks)) {
             Err(NotMade::TooSlow(bytes)) => assert_eq!(bytes, 65 << 20),
             other => panic!("{:?}", other.err()),
         }
         let scan = Scan { deadline: Some(Instant::now() + Duration::from_secs(600)), ..scan };
-        let found = scan.leaks(&blocks).expect("there is time").reachability(&blocks.to_vec().into(), None);
+        let found = scan.leaks(Heap::In(&blocks)).expect("there is time").reachability(&blocks.to_vec().into(), None);
         assert_eq!((found.unreachable, found.left_out.swapped), (vec![blocks[1]], 3 * PAGE_SIZE));
     }
 
@@ -450,12 +502,46 @@ mod tests {
         let memory = Fake { words: words.into(), refused: Vec::new() };
         let maps = parse_maps(&format!("{DATA:x}-{:x} rw-p 0 08:01 7 /usr/bin/app\n", DATA + (64 << 20))).unwrap();
         let scan = Scan { maps: &maps, written: &written, memory: &memory, threads: &[], deadline: None };
-        let found = scan.leaks(&blocks).unwrap().reachability(&blocks.to_vec().into(), Some(&Table(table)));
+        let read = scan.leaks(Heap::In(&blocks)).unwrap();
+        let found = read.reachability(&blocks.to_vec().into(), Some(&Table(table)));
         let path: Arc<str> = "/usr/bin/app".into();
         let table = Keeper::Variable { name: "table".into(), path: path.clone(), start: table, end: table + 256 };
         let mut kept: Vec<_> = found.keepers.kept.iter().map(|k| (k.keeper.clone(), k.at, k.all.blocks)).collect();
         kept.sort_by_key(|k| k.2);
         assert_eq!(kept, [(table, Some(words[0].0), 1), (Keeper::Data { path }, Some(words[2].0), 2)]);
+    }
+
+    /// Where nobody knows the blocks, the copy has all the memory that malloc can have
+    /// them in, and what it keeps its records in. Whether it can have all of that is
+    /// known before.
+    #[test]
+    fn a_heap_that_nobody_knows_is_copied_whole() {
+        const MIB: u64 = 1 << 20;
+        let (data, large, heap) =
+            ((DATA, DATA + 64 * MIB), (DATA + 128 * MIB, DATA + 160 * MIB), (HEAP, HEAP + 8 * MIB));
+        let written = |large: (u64, u64), swapped: Vec<(u64, u64)>| {
+            let area = |(start, end), kind| Area { start, end, kind };
+            let kinds = [(data, AreaKind::Other), (large, AreaKind::Anonymous), (heap, AreaKind::Brk)];
+            let areas = kinds.map(|(range, kind)| area(range, kind)).to_vec();
+            Written { areas, ranges: vec![data, large, heap], swapped, ..Written::default() }
+        };
+        let memory = Fake::default();
+        let (block, records) = ([(HEAP + 0x40, HEAP + 0x80)], [(DATA + MIB, DATA + 2 * MIB)]);
+        let wrote = written(large, Vec::new());
+        let scan = |written| Scan { maps: &[], written, memory: &memory, threads: &[], deadline: None };
+        let whole = |heap| scan(&wrote).leaks(heap).unwrap().whole;
+        assert_eq!(whole(Heap::In(&block)), [heap]);
+        assert_eq!(whole(Heap::Unknown(&[])), [large, heap]);
+        assert_eq!(whole(Heap::Unknown(&records)), [data, large, heap]);
+        let asked = |large, swapped: Vec<(u64, u64)>| {
+            let written = &written(large, swapped);
+            let scan = Scan { maps: &[], written, memory: &memory, threads: &[], deadline: None };
+            (scan.has_room_for(Heap::Unknown(&[])), scan.is_swapped(Heap::Unknown(&[])))
+        };
+        let page = |at| vec![(at, at + PAGE_SIZE)];
+        assert_eq!([DATA, large.0, HEAP + 7 * MIB].map(|at| asked(large, page(at)).1), [false, true, true]);
+        assert_eq!(asked(large, Vec::new()), (true, false));
+        assert_eq!(asked((large.0, large.0 + MAX_COPY_BYTES), Vec::new()), (false, false));
     }
 
     /// Where each word is takes room, which has its limit. Beyond it, each piece of

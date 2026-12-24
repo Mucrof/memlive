@@ -132,6 +132,18 @@ impl MemoryImage {
         self.bytes.is_empty()
     }
 
+    /// The bytes copied from `at` on, to the end of the copied range that holds it.
+    /// Where `at` was not copied: where the next copied range starts, if there is one.
+    pub fn bytes_from(&self, at: u64) -> Result<&[u8], Option<u64>> {
+        match self.pieces.get(self.pieces.partition_point(|p| p.1 <= at)) {
+            Some(&(start, end, from)) if start <= at => {
+                let bytes = &self.bytes[from..from + (end - start) as usize];
+                Ok(&bytes[(at - start) as usize..])
+            }
+            next => Err(next.map(|p| p.0)),
+        }
+    }
+
     /// The word at `at`, a multiple of 8: 0 where nothing was copied.
     pub fn word(&self, at: u64) -> u64 {
         let i = self.pieces.partition_point(|p| p.1 <= at);
@@ -180,6 +192,12 @@ impl MemoryImage {
     pub fn ranges(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         self.pieces.iter().map(|p| (p.0, p.1))
     }
+
+    /// What was copied of `[start, end)`, in address order.
+    pub fn ranges_in(&self, start: u64, end: u64) -> impl Iterator<Item = (u64, u64)> + '_ {
+        let first = self.pieces.partition_point(|p| p.1 <= start);
+        self.pieces[first..].iter().take_while(move |p| p.0 < end).map(move |p| (p.0.max(start), p.1.min(end)))
+    }
 }
 
 #[cfg(test)]
@@ -217,5 +235,13 @@ mod tests {
         }
         assert!(seen.is_empty(), "{seen:x?}");
         assert_eq!(image.find_word(0x4000, 0x7000, |w| (w > 0x5000).then_some(())), Some(((), 0x5010)));
+        // And the bytes themselves, with where there are more.
+        let bytes = |at| image.bytes_from(at).map(|bytes| (bytes.len(), bytes[0]));
+        assert_eq!([bytes(0x1000), bytes(0x4fff)], [Ok((0x1000, 0)), Ok((0x2001, 0))]);
+        assert_eq!([bytes(0xfff), bytes(0x2000), bytes(0x7000)], [Err(Some(0x1000)), Err(Some(0x4000)), Err(None)]);
+        assert_eq!(image.bytes_from(0x1ff9).unwrap(), [0x1f, 0, 0, 0, 0, 0, 0]);
+        let ranges = |start, end| image.ranges_in(start, end).collect::<Vec<_>>();
+        assert_eq!(ranges(0x1800, 0x4800), [(0x1800, 0x2000), (0x4000, 0x4800)]);
+        assert_eq!((ranges(0x2000, 0x4000), ranges(0, 0x9000)), (vec![], image.ranges().collect()));
     }
 }

@@ -1126,7 +1126,8 @@ impl Collectors {
         });
         let pointers = can_stop.then(|| {
             let symbols = Arc::new(mlv_trace::inspect::ElfSymbols::of_process(pid));
-            Arc::new(mlv_proc::pointers::ProcessPointers::new(pid).with_pin(pin.clone()).with_names(symbols))
+            let scans = mlv_proc::pointers::ProcessPointers::new(pid).with_pin(pin.clone()).with_names(symbols);
+            Arc::new(scans.with_walks(tx.clone(), mlv_trace::allocators_beside_glibc))
         });
         // Copies of memory contents stop the threads too.
         let capturer = can_stop.then(|| mlv_proc::capture::Capturer::spawn(pid, pin.clone(), tx.clone(), monotonic_ns));
@@ -1268,6 +1269,10 @@ impl Collectors {
             family.close(pid);
         }
         drop(self.walker.take());
+        // Someone may still hold it: a scan that has not ended.
+        if let Some(pointers) = self.pointers.take() {
+            pointers.end_walks();
+        }
         drop(self.capturer.take());
         drop(self.computer.take());
         self.release_target();

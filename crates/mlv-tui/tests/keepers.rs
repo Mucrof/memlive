@@ -292,27 +292,61 @@ fn the_list_says_what_another_allocator_can_hide() {
     assert!(text.contains(note), "{screen}");
 }
 
-/// Where memlive cannot trace the allocations, it knows the blocks of the latest
-/// heap walk, however long ago that was.
-#[test]
-fn the_list_says_that_the_blocks_are_those_of_a_walk() {
+/// The shop where memlive does not see its calls of malloc, after a heap walk at
+/// `ts_ns` that left the parts of the heap in `skipped` out.
+fn walked(ts_ns: u64, skipped: &[&str]) -> App {
     let mut app = shop_with(Scans { left_out: LeftOut::default(), glibcs: true }, None);
     let chunk =
         |(block, size): (u64, u64)| Chunk { addr: block - 16, size: (size + 23) & !15, state: ChunkState::InUse };
     let nodes = (0..NODES).flat_map(|i| [(node(i), 48), (session(i), 2048)]);
     let mut chunks: Vec<Chunk> = nodes.chain([(TABLE, 4096)]).map(chunk).collect();
     chunks.sort_by_key(|c| c.addr);
-    let walk = HeapWalk { regions: vec![(HEAP, HEAP + 0x2_1000)], chunks, ..HeapWalk::default() };
-    app.ingest(Message::Events(vec![Event::new(11 * S, Source::ProcPoll, Body::HeapWalk(Arc::new(walk)))]));
-    let screen = scanned(&mut app, 120, 40);
-    let of_a_walk = "memlive has seen no allocations of this program, so it only knows the blocks";
-    assert!(screen.contains(of_a_walk) && !screen.contains("does not know every block"), "{screen}");
-    assert!(screen.contains("in 41 blocks, nothing leaked"), "{screen}");
-    assert!(rows(&screen)[0].ends_with("41 sessions shop"), "{screen}");
-    // While they are traced, a program without any has no newer blocks.
-    app.ingest(Message::Events(vec![Event::new(12 * S, Source::Agent, Body::HeapTraced { from_start: false })]));
-    let screen = scanned(&mut app, 120, 40);
-    assert!(rows(&screen)[0].ends_with("41 sessions shop") && !screen.contains(of_a_walk), "{screen}");
+    let skipped = skipped.iter().map(|part| part.to_string()).collect();
+    let walk = HeapWalk { regions: vec![(HEAP, HEAP + 0x2_1000)], chunks, skipped, ..HeapWalk::default() };
+    app.ingest(Message::Events(vec![Event::new(ts_ns, Source::Walker, Body::HeapWalk(Arc::new(walk)))]));
+    app
+}
+
+/// Where memlive does not see the calls of malloc, the scan walks the heap itself. Its
+/// list needs no walk before it, and says what its own walk left out.
+#[test]
+fn the_list_says_what_the_scans_own_walk_left_out() {
+    let said = |skipped: &[&str], width| {
+        let screen = scanned(&mut walked(10 * S, skipped), width, 24);
+        assert!(rows(&screen)[0].ends_with("41 sessions shop") && !screen.contains("press R again"), "{screen}");
+        screen.replace(['│', '\n'], " ").split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let whole = said(&[], 120);
+    assert!(whole.contains("in 41 blocks, nothing leaked") && !whole.contains("does not know"), "{whole}");
+    let (part, unknown) =
+        ("the arena at 0x7f0000000030: a thread is using it", "does not know every block of the heap");
+    let less = said(&[part], 80);
+    assert!(less.contains(unknown) && less.contains(&format!("this list says. It left out {part}. ")), "{less}");
+    let less = said(&[part, "a chunk"], 80);
+    assert!(less.contains(&format!("It left out {part} (and 1 more part: see Help). ")), "{less}");
+    // That is not said of the parts that another walk left out.
+    let screen = scanned(&mut walked(9 * S, &[part]), 120, 24);
+    assert!(screen.contains(unknown) && !screen.contains("It left out"), "{screen}");
+    // Without a block there is no list.
+    let mut app = shop_with(Scans { left_out: LeftOut::default(), glibcs: true }, None);
+    let screen = scanned(&mut app, 120, 24);
+    assert!(screen.contains("memlive knew of no block in use when it looked."), "{screen}");
+}
+
+/// Nobody asked for the walk that a scan makes for itself, so the status line does not
+/// tell of it. It tells of the one that comes next.
+#[test]
+fn the_walk_of_a_scan_is_not_announced() {
+    let mut app = shop_with(Scans { left_out: LeftOut::default(), glibcs: true }, None);
+    let walk = |ts_ns| {
+        let walk = HeapWalk { stopped_ns: 2_000_000, ..HeapWalk::default() };
+        Message::Events(vec![Event::new(ts_ns, Source::Walker, Body::HeapWalk(Arc::new(walk)))])
+    };
+    scanned(&mut app, 120, 24);
+    app.ingest(walk(10 * S));
+    assert_eq!(app.status(), None);
+    app.ingest(walk(11 * S));
+    assert!(app.status().is_some_and(|text| text.starts_with("heap walk: ")), "{:?}", app.status());
 }
 
 /// Enter goes to a variable, to the thread that has the pointer in a register, or

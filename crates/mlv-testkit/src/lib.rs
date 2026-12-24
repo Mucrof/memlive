@@ -327,6 +327,13 @@ pub mod programs {
         crate::built!("MLV_VARIABLES_CPP")
     }
 
+    /// `rebuilds.c`: a program that takes its data apart and builds more of it when
+    /// it is told to, for the tests of what the leak scan finds where nobody sees
+    /// its calls of malloc.
+    pub fn rebuilds() -> Option<&'static str> {
+        crate::built!("MLV_REBUILDS")
+    }
+
     /// `structures.c`: a program that keeps two lists and a tree, and says how
     /// many blocks each has, for the tests of what a block leads to.
     pub fn structures() -> Option<&'static str> {

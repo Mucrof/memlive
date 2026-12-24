@@ -133,7 +133,7 @@ fn copy(
         return Err(why);
     }
     let State { vmas, .. } = state.insert(State { started_ns: ts_ns, read_ns: clock(), vmas, counters });
-    let written = what_it_wrote(pid, vmas, Also { swapped: true, files: false }, deadline).map_err(|e| match e {
+    let written = what_it_wrote(pid, vmas, Also { swapped: true, ..Also::default() }, deadline).map_err(|e| match e {
         Unknown::TooLarge(size) => format!(
             "searching its {} of mappings for pages with data takes longer than memlive may stop it for at its exit",
             format_size(size)
@@ -156,7 +156,7 @@ fn copy(
     (image.areas, image.guards) = (written.areas, written.guards);
     image.threads = stopped.threads().iter().map(|t| thread(t, exiting, &image.areas)).collect();
     let memory = ByThread(stopped.threads().first().map_or(pid, |t| t.tid));
-    let part = if written.swapped > 0 { SWAPPED_PART } else { PART };
+    let part = if written.swapped.is_empty() { PART } else { SWAPPED_PART };
     let progress = Progress::new(total, Some(deadline));
     fill(&mut image, &memory, part, &progress);
     if !progress.all_read() {

@@ -56,10 +56,9 @@ pub fn is_traced(model: &Model) -> bool {
     model.heap().since_ns.is_some() && untraced_program(model).is_none()
 }
 
-/// Whether memlive has seen the program's own calls of malloc. Without them, the
-/// blocks are those of the latest heap walk.
+/// See [`Model::sees_calls`].
 pub fn sees_calls(model: &Model) -> bool {
-    is_traced(model) && model.heap().is_traced()
+    model.sees_calls()
 }
 
 /// What the latest heap walk read of malloc's records: none where it walked the

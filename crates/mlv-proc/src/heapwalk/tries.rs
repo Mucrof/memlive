@@ -13,7 +13,7 @@ use crate::stop::Stopped;
 pub(super) const RETRIES: u32 = 50;
 
 /// How long the program stood still for the tries so far, and may for the rest.
-pub(super) struct Tries {
+pub(crate) struct Tries {
     /// In all; `None` for as long as it takes.
     budget: Option<Duration>,
     /// How many tries may come to nothing.
@@ -25,6 +25,11 @@ pub(super) struct Tries {
 impl Tries {
     pub(super) fn new(budget: Option<Duration>, retries: u32) -> Tries {
         Tries { budget, retries, spent: Duration::ZERO, failed: 0 }
+    }
+
+    /// The tries of a walk for which the program may stand still for `budget` in all.
+    pub fn within(budget: Duration) -> Tries {
+        Tries::new(Some(budget), RETRIES)
     }
 
     /// How long the program stood still so far.

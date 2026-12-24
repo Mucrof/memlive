@@ -6,14 +6,15 @@
 //! root. Needs gcc; without it the tests say that they skip, and pass.
 
 use std::collections::BTreeSet;
-use std::io::{BufRead, BufReader};
-use std::process::{Child, Command, Stdio};
+use std::io::{BufRead, BufReader, Lines};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::Arc;
 
 use mlv_core::leaks::keepers::{Keeper, Keepers};
 use mlv_core::leaks::{Held, KnownHeap};
 use mlv_core::pointers::PointerScanner;
 use mlv_core::walk::{ChunkState, WalkBound};
+use mlv_core::{Body, Event, Model, Source};
 use mlv_proc::clock::monotonic_ns;
 use mlv_proc::heapwalk::walk_process;
 use mlv_proc::pointers::ProcessPointers;
@@ -177,4 +178,73 @@ fn a_program_without_symbols_has_the_data_of_its_file() {
     let keepers = compare(&program, |name| if variables.contains(&name) { data.clone() } else { name.to_string() });
     let all = held(208_000 + 2168 + 320 + 40, 400 + 5 + 8 + 1);
     assert_eq!(figures(&keepers, &data), (all, all));
+}
+
+/// A program that builds more when it is told to, and what it says.
+struct Rebuilds {
+    child: Child,
+    says: Lines<BufReader<ChildStdout>>,
+    /// The blocks and bytes that its list keeps, and the blocks that it lost.
+    kept: Held,
+    lost: BTreeSet<u64>,
+}
+
+impl Drop for Rebuilds {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Rebuilds {
+    fn start(path: &str) -> Rebuilds {
+        let mut child = Command::new(path).stdout(Stdio::piped()).spawn().expect("starting it");
+        let says = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut program = Rebuilds { child, says, kept: Held::default(), lost: BTreeSet::new() };
+        program.listen();
+        program
+    }
+
+    /// Takes in what the program says of its blocks, up to "ready".
+    fn listen(&mut self) {
+        self.lost.clear();
+        for line in self.says.by_ref().map(|line| line.expect("reading what it says")) {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            match words[..] {
+                ["pid", _] => {}
+                ["kept", blocks, bytes] => self.kept = held(bytes.parse().unwrap(), blocks.parse().unwrap()),
+                ["lost", at] => _ = self.lost.insert(hex(at)),
+                ["ready"] => return,
+                _ => panic!("{line}"),
+            }
+        }
+        panic!("the program ended")
+    }
+
+    /// Has the program free a part of its list and build more.
+    fn rebuild(&mut self) {
+        // SAFETY: a signal to the test's own child, which has not been waited for.
+        assert_eq!(unsafe { libc::kill(self.child.id() as i32, libc::SIGUSR1) }, 0);
+        self.listen();
+    }
+}
+
+/// Where nobody sees the program's calls of malloc, what is known of its blocks can be
+/// old: some are freed, and new ones lead to others. The scan walks the heap itself. It
+/// names the blocks that the program lost, and no other. All others hang on the list,
+/// and only on that.
+#[test]
+fn a_program_that_is_not_traced_is_judged_by_the_blocks_that_it_has() {
+    let Some(path) = programs::rebuilds() else { return };
+    let mut program = Rebuilds::start(path);
+    let pid = program.child.id();
+    let mut model = Model::default();
+    let (ts, walk) = walk_process(pid, WalkBound::Budget, monotonic_ns).expect("walking the heap");
+    model.apply(Event::new(ts, Source::Walker, Body::HeapWalk(Arc::new(walk))));
+    program.rebuild();
+    let scanner = ProcessPointers::new(pid).with_names(Arc::new(ElfSymbols::of_process(pid)));
+    let r = scanner.reachability(&KnownHeap::of(model.heap()), None).expect("leak scan");
+    let leaked: BTreeSet<u64> = r.unreachable.iter().map(|b| b.0).collect();
+    assert_eq!(leaked, program.lost);
+    assert_eq!(figures(&r.keepers, "list"), (program.kept, program.kept), "{:#?}", r.keepers.kept);
 }

@@ -70,7 +70,7 @@ use self::notes::{AT_ENTRY, AT_EXECFN, AT_PAGESZ, AT_PHDR, AT_RANDOM, AT_SYSINFO
 pub use self::signal::{Cause, Signal};
 use crate::heapwalk::{self, Glibc};
 use crate::mapped::{self, MappedFile};
-use crate::pointers::scan::{NotMade, Scan};
+use crate::pointers::scan::{Heap, NotMade, Scan};
 use crate::search::CoreContents;
 use crate::stop::StoppedThread;
 use crate::written::{Written, areas};
@@ -344,7 +344,7 @@ impl PointerScanner for CorePointers {
     }
 
     fn reachability(&self, heap: &KnownHeap, _: Option<&HeapAsker>) -> Result<Reachability, String> {
-        match self.scan(|scan| scan.leaks(&heap.blocks)) {
+        match self.scan(|scan| scan.leaks(Heap::In(&heap.blocks))) {
             Ok(read) => Ok(Reachability { at_ns: u64::MAX, ..read.reachability(heap, self.names.as_deref()) }),
             Err(NotMade::Failed(why)) => Err(why),
             Err(NotMade::TooSlow(_)) => unreachable!("nothing waits for the scan of a core file"),

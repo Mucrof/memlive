@@ -19,7 +19,9 @@ use crate::stop::{REGISTER_NAMES, StoppedThread};
 
 mod budget;
 mod caches;
+mod copied;
 mod damage;
+mod located;
 mod records;
 mod stills;
 mod walks;

@@ -20,7 +20,7 @@ use mlv_format::biography::{self, Biography};
 use crate::app::keepers::{self, KeptThen};
 use crate::app::playback::tell;
 use crate::app::{App, HEX_ROW_BYTES, Tab};
-use crate::heapview::untraced_program;
+use crate::heapview::{sees_calls, untraced_program};
 use crate::history::Mode;
 
 /// An address range's biography, being read from the recording or read.
@@ -221,6 +221,9 @@ impl App {
             return;
         }
         self.walk_announced = Some(w.ts_ns);
+        if self.is_of_a_scan(w.ts_ns) {
+            return;
+        }
         if self.core.is_some() {
             let of = self.live.heap().total();
             let mut text =
@@ -264,6 +267,18 @@ impl App {
             }
         }
         self.set_status(text);
+    }
+
+    /// Whether the heap walk made at `ts_ns` is one that a leak scan made for itself.
+    /// Nobody asked for that one, and the scan's list says what there is to say.
+    fn is_of_a_scan(&self, ts_ns: u64) -> bool {
+        match self.findings.as_ref().map(|view| (view.what, &view.state)) {
+            Some((FindingsKind::Keepers | FindingsKind::Leaks, FindingsState::Working(_))) => {
+                self.core.is_none() && !sees_calls(&self.live)
+            }
+            Some((_, FindingsState::Done(Found::Leaks(r)))) => r.at_ns == ts_ns,
+            _ => false,
+        }
     }
 
     /// Whether the model shown knows any of the program's blocks: from the calls
@@ -410,10 +425,12 @@ impl App {
             return;
         };
         let heap = match what {
-            FindingsKind::Keepers | FindingsKind::Leaks => KnownHeap::of(self.live.heap()),
+            FindingsKind::Keepers | FindingsKind::Leaks => KnownHeap::of_model(&self.live),
             FindingsKind::WhoPoints { .. } => KnownHeap::default(),
         };
-        if !matches!(what, FindingsKind::WhoPoints { .. }) {
+        // Of a program whose calls of malloc memlive does not see, the scan finds the
+        // blocks itself.
+        if !matches!(what, FindingsKind::WhoPoints { .. }) && (heap.traced || self.core.is_some()) {
             if heap.blocks.is_empty() && self.core.is_some() {
                 self.set_status(
                     "memlive does not know any blocks: it is still reading the heap, or could not read \
@@ -423,8 +440,8 @@ impl App {
             }
             if heap.blocks.is_empty() {
                 self.set_status(
-                    "memlive does not know any live blocks. A leak scan needs traced allocations or a \
-                                 heap walk (W)",
+                    "memlive has not seen the program allocate any block that it still has. A heap walk (W) finds \
+                     those from before tracing started",
                 );
                 return;
             }

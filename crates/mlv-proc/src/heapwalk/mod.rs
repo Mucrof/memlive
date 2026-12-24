@@ -69,6 +69,8 @@
 //!   chunks.
 //! - `mapped`: the blocks malloc mapped on their own.
 //! - `trim`: what `malloc_trim` would give back.
+//! - `copied`: walking the heap in a copy of the program's memory.
+//! - `located`: in which memory the heap is, told without a walk.
 //! - `tries`: stopping the program again where it was changing its heap.
 
 use std::collections::{HashMap, HashSet};
@@ -86,20 +88,23 @@ use mlv_core::walk::{Chunk, ChunkState, DOES_NOT_FIT, HeapWalk, WalkBound};
 use mlv_core::{Body, Event, Message, Source};
 
 use crate::heapwalk::arenas::{
-    Arenas, HeapRecords, anonymous_areas, find_arenas, find_brk_heap, heap_records, struct_sized, writable_data,
+    Arenas, HeapRecords, anonymous_areas, find_arenas, find_brk_heap, find_states, heap_records, struct_sized,
+    writable_data,
 };
 use crate::heapwalk::chunks::{ChunkSet, Raw};
 use crate::heapwalk::classify::walk_arenas;
 use crate::heapwalk::layout::{FIT_ALL, fit};
 use crate::heapwalk::memory::Window;
-use crate::heapwalk::tries::{RETRIES, Tries};
+use crate::heapwalk::tries::RETRIES;
 use crate::heapwalk::trim::measure_trim_of;
 use crate::stop::{Stopped, StoppedThread, TooLong};
 
 mod arenas;
 mod chunks;
 mod classify;
+mod copied;
 mod layout;
+mod located;
 mod mapped;
 mod memory;
 #[cfg(test)]
@@ -107,8 +112,11 @@ mod tests;
 mod tries;
 mod trim;
 
+pub(crate) use copied::walk_copied;
 pub use layout::{GLIBC, Glibc, Layout, check_glibc, glibc_version, layout_for};
 pub(crate) use layout::{OTHER_C_LIBRARY, uses_musl};
+pub(crate) use located::heap_lies_in;
+pub(crate) use tries::Tries;
 
 /// Reserved size and alignment of a heap of a thread arena
 /// (`HEAP_MAX_SIZE`: twice the largest mmap threshold, 32 MiB).
@@ -372,13 +380,13 @@ impl Drop for HeapWalker {
 
 /// Notes in `walk` that it left out what the program's allocators gave it that are
 /// not glibc's malloc, and that `others` names.
-fn leave_out_others(walk: &mut HeapWalk, others: &[String]) {
+pub(crate) fn leave_out_others(walk: &mut HeapWalk, others: &[String]) {
     let left_out = |name| format!("what {name} allocated: memlive can only walk the heap of glibc's malloc");
     walk.skipped.extend(others.iter().map(left_out));
 }
 
 /// What tells a model of `walk`, for which the program was stopped at `ts`.
-fn told(ts: u64, walk: HeapWalk) -> Message {
+pub(crate) fn told(ts: u64, walk: HeapWalk) -> Message {
     Message::Events(vec![Event::new(ts, Source::Walker, Body::HeapWalk(Arc::new(walk)))])
 }
 
@@ -537,6 +545,45 @@ pub fn walk_for_good(
     }
 }
 
+/// Whether a thread of process `pid` holds the lock of one of the program's arenas,
+/// so that a walk would leave that one out. The threads stand still, and the program
+/// has the mappings `maps`. An arena that is not found by `deadline` is not looked at.
+pub(crate) fn is_busy(pid: u32, maps: &[Vma], glibc: &Glibc, deadline: Instant) -> bool {
+    let mem = crate::ProcessMemory::new(pid);
+    let data = writable_data(maps, &glibc.file);
+    let mut w = Window::new(&mem, Budget::new(deadline, steps(maps)));
+    let found = heap_records(&mem, maps, w.budget.steps_until);
+    let mut states = |l| find_states(&mem, &mut w, maps, &data, &found, l, &Locked::Wait(&|| true));
+    glibc.layouts.iter().find_map(|l| states(l).ok()).is_some_and(|found| found.is_err())
+}
+
+/// Reads the heap of process `pid`, whose `threads` stand still already, until
+/// `deadline`. The program has the mappings `maps`, and may stand still for `limit`
+/// in all. An arena whose lock a thread holds is left out.
+pub(crate) fn walk_stopped(
+    pid: u32,
+    maps: &[Vma],
+    threads: &[StoppedThread],
+    glibc: &Glibc,
+    deadline: Instant,
+    limit: Duration,
+) -> Result<Unfinished> {
+    let mem = crate::ProcessMemory::new(pid);
+    match walk_unfinished(&mem, maps, threads, glibc, &Locked::Wait(&|| false), deadline, Some(limit))? {
+        Ok(mut unfinished) => {
+            measure_trim_of(pid, &mut unfinished, deadline);
+            Ok(unfinished)
+        }
+        Err(Busy::Arena(at)) => bail!("the arena at {at:#x} is locked"),
+    }
+}
+
+/// Where malloc keeps its records outside the heap, `[start, end)`: in the data of the
+/// C library, or in that of a program linked statically.
+pub(crate) fn records(maps: &[Vma], glibc: &Glibc) -> Vec<(u64, u64)> {
+    writable_data(maps, &glibc.file)
+}
+
 /// Where the brk heap of a program is whose memory map does not name it, as a
 /// core file's does not: `[start, end)`, from glibc's records, looked for until
 /// `deadline`. `None` when they do not say.
@@ -673,7 +720,7 @@ fn choose(
 /// threads go on. The chunks read then become the result's in the memory they
 /// take (see [`Raw`]), so that a walk takes about 24 bytes a chunk, not the 80
 /// it took when they were copied.
-struct Unfinished {
+pub(crate) struct Unfinished {
     walk: HeapWalk,
     /// The arenas of `walk` a heap of which is damaged.
     damaged: HashSet<usize>,
@@ -717,9 +764,14 @@ impl Unfinished {
         }
     }
 
+    /// The memory that the walk accounts for, `[start, end)`, in address order.
+    pub fn regions(&self) -> &[(u64, u64)] {
+        &self.walk.regions
+    }
+
     /// The walk's result: every chunk kept, with its state, in address
     /// order.
-    fn finish(self) -> HeapWalk {
+    pub fn finish(self) -> HeapWalk {
         let Unfinished { mut walk, mut raws, keep, cached, unknown, mapped, l, structs, owner, cached_by, .. } = self;
         raws.truncate(keep);
         // The memory of the chunks left unknown, runs of them joined.
