@@ -424,11 +424,15 @@ impl PageScanner {
             if n < 0 {
                 return Err(io::Error::last_os_error());
             }
-            for r in &self.regions[..n as usize] {
+            let found = &self.regions[..n as usize];
+            for r in found {
                 reported += (r.end - r.start) / PAGE_SIZE;
                 push_run(out, PageRun { start: r.start, end: r.end, flags: flags_from_categories(r.categories) });
             }
-            let walk_end = arg.walk_end.min(end);
+            // The kernel collects 512 runs, hands them over and goes on. If it then
+            // comes to the end, `walk_end` still says where it handed over the last,
+            // which lies before runs that it has found since.
+            let walk_end = found.last().map_or(0, |last| last.end).max(arg.walk_end).min(end);
             if walk_end <= pos {
                 return Ok(pos);
             }
@@ -520,6 +524,39 @@ mod tests {
         assert_eq!(flags_from_entry((1 << 62) | (1 << 58) | (1 << 55), true), guard);
         assert_eq!(flags_from_categories(PAGE_IS_GUARD | PAGE_IS_SWAPPED | PAGE_IS_SOFT_DIRTY), guard);
         assert_eq!(flags_from_categories(PAGE_IS_SWAPPED), PageFlags(PageFlags::SWAPPED));
+    }
+
+    /// Every second page of a mapping is one run each, far more than the kernel
+    /// collects before it hands them over.
+    #[test]
+    fn a_scan_finds_each_of_many_runs_once() {
+        const ALL: usize = 3000;
+        let (size, access) = (ALL * PAGE_SIZE as usize, libc::PROT_READ | libc::PROT_WRITE);
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+        // SAFETY: a new mapping of this test's own, which is unmapped at its end.
+        let mapping = unsafe { libc::mmap(std::ptr::null_mut(), size, access, flags, -1, 0) };
+        assert_ne!(mapping, libc::MAP_FAILED);
+        // SAFETY: that mapping. A huge page would be one run.
+        unsafe { libc::madvise(mapping, size, libc::MADV_NOHUGEPAGE) };
+        for page in (0..ALL).step_by(2) {
+            // SAFETY: inside that mapping.
+            unsafe { mapping.cast::<u8>().add(page * PAGE_SIZE as usize).write_volatile(1) };
+        }
+        let (start, end) = (mapping as u64, mapping as u64 + size as u64);
+        let mut scanner = PageScanner::open(std::process::id()).unwrap();
+        // All at once, in three parts, and with a limit that is reached at the end.
+        for most in [0, 700, 1500] {
+            let (mut runs, mut at) = (Vec::new(), start);
+            while at < end {
+                let stopped = scanner.scan(at, end, most, &mut runs).unwrap();
+                assert!(stopped > at, "{stopped:x} {at:x}");
+                at = stopped;
+            }
+            let found: Vec<u64> = runs.iter().map(|run| (run.start - start) / PAGE_SIZE).collect();
+            assert_eq!(found, (0..ALL as u64).step_by(2).collect::<Vec<u64>>(), "{most} at a time");
+        }
+        // SAFETY: the mapping made above, which nothing uses any more.
+        unsafe { libc::munmap(mapping, size) };
     }
 
     #[test]
