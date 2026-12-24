@@ -139,6 +139,7 @@ only this build works.
 | `attach NAME` | Watches the process whose program or program file has this name, for example `firefox`. If there is none, an argument with this name counts, for example the script in `python3 server.py`. If several processes match, or if the name is only a part of a command line, you can pick the process from a list. As root, memlive looks at the processes of all users. |
 | `top` | Lists your processes (or all processes, as root) with their memory and how much it grew in the last ten seconds. `s` sorts by memory or by growth, `/` filters the list, Enter watches the selected process. |
 | `show PID`, `show NAME` | Prints the map of a process once, with its main figures, and ends (see [The map in the shell](#the-map-in-the-shell-show)). |
+| `ram` | Shows the RAM of the whole computer, with a color for each of the programs that use the most of it. Enter watches the program that has the most of the cell under the cursor. This needs root (see [The RAM of the computer](#the-ram-of-the-computer)). |
 | `run -- CMD ARGS` | Starts a program and watches it from the beginning. The program gets no input, and what it prints is thrown away unless you use `--program-output FILE`. When you quit memlive, the program ends, but not the processes that it started. |
 | `record` | Records without the interface (see [Recording](#recording-replay-and-export)). |
 | `serve PID`, `serve CMD ARGS` | Collects data for a viewer in another terminal (see [serve and view](#serve-and-view)). |
@@ -843,6 +844,26 @@ processor for it. So the picture is not of one moment: its title says how old
 the oldest part on the screen is. That can be 10 to 20 seconds with 12 GB of
 RAM, and some minutes with 256 GB. When you zoom in, the part on the screen
 comes first, and the legend says how old its amounts are.
+
+`sudo memlive ram` shows the same without a program to watch. Here the programs
+are told apart:
+
+- Each of the six programs that use the most RAM has a color of its own. The
+  others share one. All processes of a program count together, for example
+  "firefox, 12 processes".
+- *Shared by several programs* is memory that none of them has alone, above all
+  the code of libraries.
+- *Programs, not known which yet* is memory that programs took since memlive last
+  looked at the memory of them all. That can be 10 to 20 seconds ago.
+- The legend begins with the program that uses the most. The amounts are smaller
+  than those of tools such as `top`, which count shared memory for every program
+  that uses it.
+
+The inspector says which programs lie in the cell under the cursor. Enter
+watches the one that has the most of it, as `memlive top` does.
+
+To look at the memory of all programs takes longer than to look at one, so
+`memlive ram` takes about 6% of one processor.
 
 ### Allocations
 
