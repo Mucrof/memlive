@@ -152,9 +152,9 @@ impl Hasher for FrameHasher {
     }
 }
 
-/// How long before a fork a stack may have been announced and still be
-/// named only after it (see [`Translator::fork`]): the symbolizer names
-/// stacks within milliseconds, and a busy machine may take much longer.
+/// How long before a fork the names of a stack must have been sent for the parent's model
+/// to have them at the fork (see [`Translator::fork`]). Events wait a while until they are
+/// put in order, and a child's first record can come some time after its fork.
 const NAMES_LATE_NS: u64 = 2_000_000_000;
 
 /// Which of the blocks traced have glibc's chunk header before them. Other
@@ -456,8 +456,9 @@ impl Translator {
     /// the same in it, with the same ids: the child's model starts as a copy of
     /// the parent's, which knows them (`Model::inherit`). It knows only those
     /// announced before the fork, though, so only those are kept; and the names
-    /// of those announced shortly before it may reach the parent's model only
-    /// after the fork, so the child's symbolizer is asked for them again.
+    /// of some of these reach the parent's model only after the fork, so the
+    /// child's symbolizer is asked for them again. Naming can take long, however early
+    /// a stack was announced: the debug information of a large program is read first.
     ///
     /// New stacks take new ids in each process, which never meet in one model. A
     /// record of another thread of the parent, made just before the fork, can be read
@@ -483,11 +484,13 @@ impl Translator {
         let (stacks, cut_stacks) = (before(&self.stacks), before(&self.cut_stacks));
         let mut to_name = Vec::new();
         if let Some(asker) = &symbolize {
-            let reading = reading.or_else(|| self.symbolize.as_ref()?.last_read());
+            let parent = self.symbolize.as_ref();
+            let reading = reading.or_else(|| parent?.last_read());
             // The program first: the stacks asked for again are its.
             to_name.push((0, asker.program(id, reading)));
+            let named = asker.named_before(parent, fork_ns.saturating_sub(NAMES_LATE_NS));
             for (frames, &(stack, ts)) in stacks.iter().chain(&cut_stacks) {
-                if fork_ns - ts < NAMES_LATE_NS {
+                if !named.contains_key(&stack) {
                     to_name.push((ts, Ask::Stack(stack, frames.clone())));
                 }
             }
@@ -1152,9 +1155,11 @@ mod tests {
 
     #[test]
     fn a_forked_child_keeps_the_stacks_known_before_the_fork() {
-        let mut t = Translator::new(Some(0x55_0000_9000), |_, _| None);
+        let parents = Asker::from(std::sync::mpsc::channel().0);
+        let mut t = Translator::new(Some(0x55_0000_9000), |_, _| None).with_symbolizer(parents.clone());
         let mut out = Vec::new();
         let old = t.intern(&[0x401000, 0x402000], 10, &mut out);
+        parents.named.sent([(old, 20)]);
         let late = t.intern(&[0x403000], 3_000_000_010, &mut out);
         let (tx, rx) = std::sync::mpsc::channel();
         // Forked between the two: the second stack is not in the child's
@@ -1167,7 +1172,7 @@ mod tests {
         let again = c.intern(&[0x403000], 3_000_000_100, &mut out);
         assert!(again != late && again > late, "a new id, announced to the child");
         assert!(matches!(out[0].body, Body::Stack { id, .. } if id == again));
-        // The first stack was announced long before the fork: its names
+        // The names of the first stack were sent long before the fork: they
         // reached the parent's model in time and are not asked for again.
         // The child's symbolizer is told of the program first.
         c.send_names(None);
@@ -1179,6 +1184,36 @@ mod tests {
         // A stack of the parent from before the fork, whose record is read only now.
         let from_before = t.intern(&[0x404000], 2_999_999_999, &mut out);
         assert_ne!(from_before, again, "two stacks in the child's model");
+    }
+
+    /// The child's model has the names that its parent's had at the fork. It asks for the
+    /// others, however long ago their stacks were announced: naming one can take many seconds.
+    /// The child's own children go by what it has.
+    #[test]
+    fn a_forked_child_asks_for_the_names_that_its_parent_lacked() {
+        const SEC: u64 = 1_000_000_000;
+        let parents = Asker::from(std::sync::mpsc::channel().0);
+        let mut t = Translator::new(None, |_, _| None).with_symbolizer(parents.clone());
+        let mut out = Vec::new();
+        let [early, just_now, never] = [0x401000, 0x402000, 0x403000].map(|a| t.intern(&[a], 10, &mut out));
+        let cut = t.intern_capped(&[0x404000, 0x405000], 1, 10, &mut out);
+        parents.named.sent([(early, 3 * SEC), (just_now, 59 * SEC)]);
+        let asked = |t: &mut Translator, rx: std::sync::mpsc::Receiver<Ask>| {
+            t.send_names(None);
+            let stack = |ask| match ask {
+                Ask::Stack(id, _) => Some(id),
+                Ask::Program(..) => None,
+            };
+            rx.try_iter().filter_map(stack).collect::<std::collections::BTreeSet<StackId>>()
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let childs = Asker::from(tx);
+        let mut child = t.fork(60 * SEC, Some(childs.clone()), None, None);
+        assert_eq!(asked(&mut child, rx), [just_now, never, cut].into());
+        childs.named.sent([(just_now, 61 * SEC), (cut, 61 * SEC)]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut grandchild = child.fork(90 * SEC, Some(tx.into()), None, None);
+        assert_eq!(asked(&mut grandchild, rx), [never].into());
     }
 
     /// An exec record says who the program is in args 4 and 5, a part the

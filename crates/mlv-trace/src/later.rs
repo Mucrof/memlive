@@ -5,7 +5,7 @@
 //! then it is held here, with where its code lay as it was named. The program may
 //! map other files at the same addresses meanwhile, or be another program.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use mlv_core::FrameName;
@@ -127,10 +127,16 @@ impl Later {
     }
 
     /// Holds those of `stacks`, which got `names` in a program of the mappings
-    /// `maps`, that go through a file whose debug file is on its way.
-    pub(crate) fn hold(&mut self, stacks: &[(StackId, Vec<u64>)], names: &[Vec<FrameName>], maps: &[Mapping]) {
+    /// `maps`, that go through a file whose debug file is on its way. Returns which.
+    pub(crate) fn hold(
+        &mut self,
+        stacks: &[(StackId, Vec<u64>)],
+        names: &[Vec<FrameName>],
+        maps: &[Mapping],
+    ) -> HashSet<StackId> {
+        let mut held = HashSet::new();
         if self.is_over() {
-            return;
+            return held;
         }
         let layout = Layout::of(maps);
         if *self.layout != layout {
@@ -142,9 +148,11 @@ impl Later {
             let (id, frames, layout) = (*id, frames[..].into(), self.layout.clone());
             let stack = HeldStack { id, frames, layout, elsewhere };
             if stack.goes_through(|file| self.awaits(file)) {
+                held.insert(stack.id);
                 self.stacks.push(stack);
             }
         }
+        held
     }
 
     /// The files whose debug files have come since this was last asked.
@@ -174,12 +182,15 @@ impl Later {
         self.lacking.entry("not downloaded in time".into()).or_default().extend(names);
     }
 
-    /// The stacks held that go through one of `files`. Those that wait for
-    /// another file still are held on.
-    pub(crate) fn stacks_through(&mut self, files: &[FileId]) -> Vec<HeldStack> {
+    /// The stacks held that go through one of `files`, and those that wait for no file any
+    /// more. The others are held on.
+    pub(crate) fn stacks_through(&mut self, files: &[FileId]) -> (Vec<HeldStack>, Vec<StackId>) {
         let through = self.stacks.iter().filter(|s| s.goes_through(|file| files.contains(file))).cloned().collect();
-        self.stacks.retain(|s| s.goes_through(|file| self.waiting.contains_key(file)));
-        through
+        let waits = |s: &HeldStack| s.goes_through(|file| self.waiting.contains_key(file));
+        let (held, settled): (Vec<HeldStack>, Vec<HeldStack>) =
+            std::mem::take(&mut self.stacks).into_iter().partition(waits);
+        self.stacks = held;
+        (through, settled.iter().map(|s| s.id).collect())
     }
 
     /// Which debug files did not come, and why, once nothing is on its way any
@@ -282,9 +293,10 @@ mod tests {
         let maps = [mapping(0x10000, 77), mapping(0x40000, 78), mapping(0x70000, 0)];
         let stacks = [(1, vec![0x10000 + offset + 5, 0x70010]), (2, vec![0x40010])];
         let names = [vec![name("0x1"), name("made at run time")], vec![name("other")]];
-        later.hold(&stacks, &names, &maps);
+        assert_eq!(later.hold(&stacks, &names, &maps), HashSet::from([1]));
         assert!(later.arrived().is_empty());
-        assert!(later.stacks_through(&[]).is_empty() && later.report().is_empty());
+        let (through, settled) = later.stacks_through(&[]);
+        assert!(through.is_empty() && settled.is_empty() && later.report().is_empty());
 
         let debug = format!("{}.debug", programs::split_code_stripped().unwrap());
         let place: PathBuf = dir.join(id.iter().map(|b| format!("{b:02x}")).collect::<String>());
@@ -296,15 +308,16 @@ mod tests {
         code = code.again();
         later.ask(FILE, &code);
         assert!(later.is_over(), "nothing is missing any more");
-        let stacks = later.stacks_through(&arrived);
-        assert_eq!(stacks.iter().map(|s| s.id).collect::<Vec<_>>(), [1]);
+        let (stacks, settled) = later.stacks_through(&arrived);
+        assert_eq!((stacks.iter().map(|s| s.id).collect(), settled), (vec![1], vec![1]));
         let names = stacks[0].frames().map(|(_, at)| match at {
             At::File(FILE, offset) => code.name(&symbolizer(), offset).expect("named").function().to_string(),
             At::File(..) => panic!("another file"),
             At::Named(name) => name.function().to_string(),
         });
         assert_eq!(names.collect::<Vec<_>>(), ["split_work", "made at run time"]);
-        assert!(later.stacks_through(&arrived).is_empty(), "given back once");
+        let (through, settled) = later.stacks_through(&arrived);
+        assert!(through.is_empty() && settled.is_empty(), "given back once");
         assert!(later.report().is_empty(), "nothing is lacking");
         let _ = std::fs::remove_dir_all(dir);
     }

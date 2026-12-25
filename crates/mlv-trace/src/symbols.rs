@@ -152,16 +152,34 @@ impl LastRead {
     }
 }
 
+/// The stacks of a process that have their names, each with the time of the event that
+/// brought them. A stack that waits for a debug file is not among them: better names are to
+/// come.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Named(Arc<Mutex<HashMap<StackId, u64>>>);
+
+impl Named {
+    fn lock(&self) -> MutexGuard<'_, HashMap<StackId, u64>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The names of `stacks` were sent, in events of the times given with them.
+    pub(crate) fn sent(&self, stacks: impl IntoIterator<Item = (StackId, u64)>) {
+        self.lock().extend(stacks);
+    }
+}
+
 /// How a process's translator asks its symbolizer for names, and what the two share.
 #[derive(Clone, Debug)]
 pub struct Asker {
     tx: Sender<Ask>,
     last: LastRead,
+    pub(crate) named: Named,
 }
 
 impl From<Sender<Ask>> for Asker {
     fn from(tx: Sender<Ask>) -> Asker {
-        Asker { tx, last: LastRead::default() }
+        Asker { tx, last: LastRead::default(), named: Named::default() }
     }
 }
 
@@ -181,6 +199,18 @@ impl Asker {
     /// starts as a copy of. None if nothing was read yet.
     pub(crate) fn last_read(&self) -> Option<Reading> {
         self.last.get()
+    }
+
+    /// The stacks that a child which the process of `parent` forked starts with, and that
+    /// had their names sent before `ns`. The copy of the parent's model has these names too:
+    /// neither the child nor its own children ask for them again.
+    pub(crate) fn named_before(&self, parent: Option<&Asker>, ns: u64) -> MutexGuard<'_, HashMap<StackId, u64>> {
+        let mut named = self.named.lock();
+        if let Some(parent) = parent {
+            named.clone_from(&parent.named.lock());
+        }
+        named.retain(|_, sent| *sent < ns);
+        named
     }
 }
 
@@ -236,7 +266,7 @@ impl Symbols {
     ) -> Symbols {
         let (tx, rx) = mpsc::channel();
         let asker = Asker::from(tx);
-        let last = asker.last.clone();
+        let (last, told) = (asker.last.clone(), asker.named.clone());
         let (busy, named) = mpsc::channel();
         // A process the caller did not pin (a child) is pinned here.
         // Without a pin, the process was gone already: nothing is read by
@@ -249,7 +279,7 @@ impl Symbols {
                 let fault_out = out.clone();
                 let stops = Layers::of(&[Layer::Names]);
                 mlv_core::fault::guard_sending(Collector::Symbols, stops, clock, &fault_out, || {
-                    run(pid, pin.as_deref(), rx, last, out, clock, source, Functions::of(codes), busy)
+                    run(pid, pin.as_deref(), rx, last, told, out, clock, source, Functions::of(codes), busy)
                 });
             })
             .expect("spawning the symbolizer thread");
@@ -572,9 +602,9 @@ impl Files {
         }
     }
 
-    /// Takes the debug files that have come since, and gives the stacks that are
-    /// to be named again with them.
-    fn take_arrived(&mut self) -> Vec<HeldStack> {
+    /// Takes the debug files that have come since. Gives the stacks that are to be named
+    /// again with them, and those that wait for no debug file any more.
+    fn take_arrived(&mut self) -> (Vec<HeldStack>, Vec<StackId>) {
         let arrived = self.later.arrived();
         for &id in &arrived {
             let Some(file) = self.open.get_mut(&id) else { continue };
@@ -699,6 +729,7 @@ fn run(
     pin: Option<&Pin>,
     rx: Receiver<Ask>,
     last: LastRead,
+    told: Named,
     out: SyncSender<Message>,
     clock: fn() -> u64,
     source: EventSource,
@@ -757,13 +788,18 @@ fn run(
     // Sends what came since it was last sent: names from debug files that
     // were fetched, and what there is to say of debug files.
     let come = |files: &mut Files| {
-        for stacks in files.take_arrived().chunks(NAMED_AT_ONCE) {
+        let (again, settled) = files.take_arrived();
+        for stacks in again.chunks(NAMED_AT_ONCE) {
             let now = clock();
             let name = |stack: &HeldStack| Body::StackNames { id: stack.id, names: files.names_of(&symbolizer, stack) };
             let names = stacks.iter().map(name).map(|body| Event::new(now, source, body)).collect();
             if out.send(Message::Events(names)).is_err() {
                 return false;
             }
+        }
+        if !settled.is_empty() {
+            let now = clock();
+            told.sent(settled.into_iter().map(|id| (id, now)));
         }
         let said = files.said().into_iter().map(|text| Event::warning(clock(), Collector::Symbols, text));
         let said: Vec<Event> = said.collect();
@@ -802,7 +838,8 @@ fn run(
         let asks: Vec<Ask> = std::iter::once(first).chain(rx.try_iter()).collect();
         let mut later = asks.iter().filter(|a| matches!(a, Ask::Program(..))).count();
         let mut asks = asks.into_iter().peekable();
-        let mut events = Vec::new();
+        // The names, and the stacks that wait for no better ones.
+        let (mut events, mut settled) = (Vec::new(), Vec::new());
         loop {
             let stacks: Vec<(StackId, Vec<u64>)> =
                 std::iter::from_fn(|| match asks.next_if(|a| matches!(a, Ask::Stack(..)))? {
@@ -850,7 +887,8 @@ fn run(
                     over = true;
                     named = stacks.iter().map(|(_, frames)| name(frames, false)).collect();
                 }
-                files.later.hold(&stacks, &named, &program.maps);
+                let held = files.later.hold(&stacks, &named, &program.maps);
+                settled.extend(stacks.iter().filter(|(id, _)| !held.contains(id)).map(|&(id, _)| (id, now)));
                 let names = stacks.into_iter().zip(named);
                 events.extend(names.map(|((id, _), names)| Event::new(now, source, Body::StackNames { id, names })));
             }
@@ -876,8 +914,11 @@ fn run(
                 None => break,
             }
         }
-        if !events.is_empty() && out.send(Message::Events(events)).is_err() {
-            return;
+        if !events.is_empty() {
+            if out.send(Message::Events(events)).is_err() {
+                return;
+            }
+            told.sent(settled);
         }
     }
 }
@@ -1148,6 +1189,32 @@ mod tests {
         });
         let named = named.expect("the names of the stack");
         assert!(named[0].function().contains("children_that_ended_at_once"), "{named:?}");
+    }
+
+    /// A stack counts as named once its names were sent, at the time of their event. The
+    /// copy that a child starts with leaves out what was sent too late for the model.
+    #[test]
+    fn a_stack_is_named_once_its_names_were_sent() {
+        let this = std::process::id();
+        let pin = Some(Arc::new(Pin::new(this).unwrap()));
+        // Room for nothing: the names are sent as they are received.
+        let (out, events) = mpsc::sync_channel(0);
+        let symbols = Symbols::spawn(this, pin, out, || 50, EventSource::Agent, Default::default());
+        let (asker, childs) = (symbols.asker(), Asker::from(mpsc::channel().0));
+        let here = a_stack_is_named_once_its_names_were_sent as fn() as usize as u64 + 1;
+        asker.ask(Ask::Stack(7, vec![here]));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(asker.named.lock().is_empty(), "nobody took the names yet");
+        assert!(matches!(events.recv(), Ok(Message::Events(_))));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while asker.named.lock().is_empty() {
+            assert!(Instant::now() < deadline, "the names were taken");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(childs.named_before(Some(&asker), 50).is_empty());
+        assert_eq!(*childs.named_before(Some(&asker), 51), HashMap::from([(7, 50)]));
+        drop(asker);
+        drop(symbols);
     }
 
     /// Two identities differ only where both know a part.
