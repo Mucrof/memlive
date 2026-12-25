@@ -175,6 +175,7 @@ fn follow_and_check_with(
                 "child" => truth.entry("child").or_default().push(numbers),
                 "grandchild" => truth.entry("grandchild").or_default().push(numbers),
                 "after" => truth.entry("after").or_default().push(numbers),
+                "others" => truth.entry("others").or_default().push(numbers),
                 _ => {}
             }
         }
@@ -204,7 +205,8 @@ fn follow_and_check_with(
     assert_eq!(parent.model.heap().frees_of_unknown, 0);
     let (child_truth, grand) = (&truth["child"], &truth["grandchild"]);
     assert_eq!((child_truth.len(), grand.len()), (3, 1), "three children and a grandchild reported");
-    assert_eq!(children.len(), 4);
+    let others = truth.get("others").map_or(0, |n| n[0][0] as usize);
+    assert_eq!(children.len(), 4 + others);
     let check = |pid: u32, want: BTreeMap<&'static str, (u64, u64)>| {
         let p = children[&pid].2.as_ref().unwrap();
         let model = &p.model;
@@ -262,6 +264,14 @@ fn children_that_ended_before_memlive_looked_are_followed_from_their_fork() {
 #[test]
 fn a_child_whose_parent_has_ended_is_followed_from_its_fork() {
     follow_with_ebpf(&["orphan"]);
+}
+
+/// The last child waits for each child of its own on the processor that both share. The
+/// kernel switches from one to the other, which may exchange their perf events, and frees
+/// those of the process that ends. The other one is traced all the same.
+#[test]
+fn a_child_is_followed_after_the_end_of_its_own_children() {
+    follow_with_ebpf(&["one-processor"]);
 }
 
 fn follow_with_ebpf(args: &[&str]) {

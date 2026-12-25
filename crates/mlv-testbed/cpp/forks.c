@@ -13,10 +13,12 @@
  * before it exits. The last child first forks a grandchild, which frees
  * every block its parent allocated itself (known only from a copy of that
  * child's model), allocates GRAND_BLOCKS of its own from grand_block, and
- * prints "grandchild <pid> <own live> <their bytes>". Once all have
- * exited, the parent frees every other of its own blocks (it is still
- * traced after its children), prints "after <live> <their bytes>" and
- * "done", and waits for another line or the end of stdin.
+ * prints "grandchild <pid> <own live> <their bytes>". Once that has ended,
+ * the last child allocates MORE_BLOCKS more from child_block: it is still
+ * traced after its child. Once all have exited, the parent frees every other
+ * of its own blocks (it is still traced after its children), prints
+ * "after <live> <their bytes>" and "done", and waits for another line or the
+ * end of stdin.
  *
  * Each process goes on for a while after its work, which the tracer reads
  * meanwhile. With the argument "at-once" it calls _exit at once, and its parent
@@ -24,7 +26,10 @@
  * which no library sees, and its parent waits a while before it reaps it: the
  * process is there still, but nothing of its memory. With "orphan" the last
  * child ends as soon as it has forked the grandchild, as a program does that
- * becomes a daemon: the kernel gives the grandchild another parent.
+ * becomes a daemon: the kernel gives the grandchild another parent. With
+ * "one-processor" they end at once, and all share a processor, which goes from
+ * a process straight to the one that it waits for. The last child has more
+ * children here, which do nothing: "others <number>".
  *
  * With "bursts" it does something else: for each line that it reads, it reaps the
  * children that it has, and forks BURST new ones. Each allocates a block from
@@ -32,6 +37,8 @@
  *
  * Its stdout must be a pipe or a file: it is flushed before each fork, so
  * that a child does not print what the parent buffered. */
+#define _GNU_SOURCE
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,11 +49,13 @@
 #define INHERITED 64
 #define CHILDREN 3
 #define CHILD_BLOCKS 200
+#define MORE_BLOCKS 20
 #define GRAND_BLOCKS 10
+#define OTHERS 8
 #define BURST 8
 
 static void *keep[INHERITED + CHILDREN];
-static int at_once, unseen, orphan;
+static int at_once, unseen, orphan, one_processor;
 
 /* Time for the tracer to read what a process did: 200 ms, times MLV_STORM_SCALE on a
  * slow computer. */
@@ -112,6 +121,25 @@ static void grandchild(void **mine, int count) {
     end();
 }
 
+static void say_child(long freed, long freed_bytes, long live, long live_bytes) {
+    printf("child %d %ld %ld %ld %ld\n", getpid(), freed, freed_bytes, live, live_bytes);
+    fflush(stdout);
+}
+
+/* Children that end at once, one after the other, and time for the tracer to read of
+ * them. */
+static void others(void) {
+    for (int i = 0; i < OTHERS; i++) {
+        pid_t p = fork();
+        if (p == 0)
+            _exit(0);
+        waitpid(p, 0, 0);
+    }
+    printf("others %d\n", OTHERS);
+    fflush(stdout);
+    a_while();
+}
+
 static void child(int k) {
     long freed = 0, freed_bytes = 0;
     for (int i = k % 2; i < INHERITED; i += 2) {
@@ -133,21 +161,28 @@ static void child(int k) {
             live_bytes += 64 + i + 100 * k;
         }
     }
-    printf("child %d %ld %ld %ld %ld\n", getpid(), freed, freed_bytes, live, live_bytes);
-    fflush(stdout);
     if (k == CHILDREN - 1) {
         void *own[CHILD_BLOCKS];
         int n = 0;
         for (int i = 0; i < CHILD_BLOCKS; i++)
             if (mine[i])
                 own[n++] = mine[i];
+        if (orphan)
+            say_child(freed, freed_bytes, live, live_bytes);
         pid_t g = fork();
         if (g == 0)
             grandchild(own, n);
         if (orphan)
             _exit(0);
         reap(g);
+        if (one_processor)
+            others();
+        for (int i = 0; i < MORE_BLOCKS; i++) {
+            live += child_block(2000 + i) != 0;
+            live_bytes += 2000 + i;
+        }
     }
+    say_child(freed, freed_bytes, live, live_bytes);
     end();
 }
 
@@ -170,9 +205,17 @@ static int bursts(void) {
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "bursts"))
         return bursts();
-    at_once = argc > 1 && !strcmp(argv[1], "at-once");
+    one_processor = argc > 1 && !strcmp(argv[1], "one-processor");
+    at_once = one_processor || (argc > 1 && !strcmp(argv[1], "at-once"));
     unseen = argc > 1 && !strcmp(argv[1], "unseen");
     orphan = argc > 1 && !strcmp(argv[1], "orphan");
+    if (one_processor) {
+        cpu_set_t one;
+        CPU_ZERO(&one);
+        CPU_SET(sched_getcpu(), &one);
+        if (sched_setaffinity(0, sizeof one, &one))
+            return 1;
+    }
     /* Nobody writes into it: it ends once each process that has it has ended. */
     int running[2];
     if (pipe(running))

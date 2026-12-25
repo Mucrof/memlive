@@ -68,6 +68,22 @@
 //! context switch. Measured with 21 events on each thread of a program, a
 //! context switch cost 4.4 µs more with them enabled, and 0.8 µs disabled.
 //!
+//! # Events that stay with their threads
+//!
+//! When the kernel switches from a thread to one that inherited its events, it
+//! may have the two exchange their events, which is faster than to put away
+//! the one's and take up the other's (`perf_event_context_sched_out`). But an
+//! event stands in the filter for the thread that it was made for, whoever
+//! has it. So the end of one of the two takes the other's events with it: a
+//! process that still runs is no longer in the filter, and loses its probes.
+//! That befalls a shell once a child of it has ended, and a daemon once its
+//! parent has. Measured: one daemon of five.
+//!
+//! The kernel does not exchange events that are inherited and read with each
+//! sample (`PERF_SAMPLE_READ`, for each thread: `PERF_SAMPLE_TID`). It takes
+//! such events since Linux 6.12. These have no samples: only the exchange is
+//! ruled out.
+//!
 //! # Cleaning up
 //!
 //! The tracefs events are named after memlive's process and removed when
@@ -116,7 +132,11 @@ pub(crate) struct PerfEventAttr {
 const PERF_TYPE_SOFTWARE: u32 = 1;
 const PERF_TYPE_TRACEPOINT: u32 = 2;
 const PERF_COUNT_SW_DUMMY: u64 = 9;
+const PERF_SAMPLE_TID: u64 = 1 << 1;
+const PERF_SAMPLE_READ: u64 = 1 << 4;
 const PERF_SAMPLE_RAW: u64 = 1 << 10;
+/// Has the kernel leave an inherited event with its thread.
+const STAY: u64 = PERF_SAMPLE_TID | PERF_SAMPLE_READ;
 const FLAG_DISABLED: u64 = 1;
 const FLAG_INHERIT: u64 = 1 << 1;
 const FLAG_INHERIT_THREAD: u64 = 1 << 35;
@@ -242,6 +262,7 @@ impl InheritedProbes {
         if !self.processes {
             inherit |= FLAG_INHERIT_THREAD;
         }
+        let sample_type = PERF_SAMPLE_RAW | if stay_with_their_threads() { STAY } else { 0 };
         for pending in std::mem::take(&mut self.pending) {
             let id_path = format!("{}/events/{}/{}/id", self.root, self.group, pending.name);
             let id: u64 = std::fs::read_to_string(&id_path)
@@ -254,7 +275,7 @@ impl InheritedProbes {
                 size: size_of::<PerfEventAttr>() as u32,
                 config: id,
                 sample_period: 1,
-                sample_type: PERF_SAMPLE_RAW,
+                sample_type,
                 flags: FLAG_DISABLED | inherit,
                 wakeup_events: 1,
                 ..PerfEventAttr::default()
@@ -324,6 +345,20 @@ fn passes_to_threads_alone() -> bool {
         size: size_of::<PerfEventAttr>() as u32,
         config: PERF_COUNT_SW_DUMMY,
         flags: FLAG_DISABLED | FLAG_INHERIT | FLAG_INHERIT_THREAD,
+        ..PerfEventAttr::default()
+    };
+    open(&attr, Whose::Thread(0)).is_ok()
+}
+
+/// Whether the kernel can leave inherited events with their threads ([`STAY`], Linux
+/// 6.12), tried as [`passes_to_threads_alone`] does.
+fn stay_with_their_threads() -> bool {
+    let attr = PerfEventAttr {
+        kind: PERF_TYPE_SOFTWARE,
+        size: size_of::<PerfEventAttr>() as u32,
+        config: PERF_COUNT_SW_DUMMY,
+        sample_type: STAY,
+        flags: FLAG_DISABLED | FLAG_INHERIT,
         ..PerfEventAttr::default()
     };
     open(&attr, Whose::Thread(0)).is_ok()
