@@ -1750,7 +1750,13 @@ impl Tracer {
         let rss = MappedArray::new(ebpf.take_map("RSS").context("RSS map")?).context("RSS map")?;
         let lost = MappedArray::new(ebpf.take_map("LOST").context("LOST map")?).context("LOST map")?;
         let ebpf_calls = ebpf.take_map("CALLS").context("CALLS map")?;
-        let live = HashMap::<_, u64, LiveBlock>::try_from(ebpf.take_map("LIVE").context("LIVE map")?)?;
+        let state_mode = allocator.is_ok() && cfg.alloc == AllocMode::State;
+        // Where nobody reads it, it stays open in `ebpf`: the kernel takes no program with a
+        // map that is closed, and some programs are loaded later.
+        let live = match state_mode {
+            true => Some(HashMap::<_, u64, LiveBlock>::try_from(ebpf.take_map("LIVE").context("LIVE map")?)?),
+            false => None,
+        };
         // Stacks come with allocations and with changes of the address space.
         let pin = cfg.pin.clone().or_else(|| Pin::new(pid).ok().map(Arc::new));
         let symbols = Symbols::spawn(pid, pin.clone(), tx.clone(), mlv_core_clock, Source::Ebpf, Default::default());
@@ -1775,7 +1781,6 @@ impl Tracer {
 
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(TraceStats::default());
-        let state_mode = allocator.is_ok() && cfg.alloc == AllocMode::State;
         // The reader's fault stops the heap it traced; polling takes over
         // the address space and the threads.
         let stops =
@@ -1806,7 +1811,7 @@ impl Tracer {
             rss,
             lost,
             skips,
-            live: state_mode.then_some(live),
+            live,
             known: StdHashMap::new(),
             followed: Followed {
                 pid,
