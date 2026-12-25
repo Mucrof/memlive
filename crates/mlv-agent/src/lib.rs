@@ -1003,7 +1003,7 @@ unsafe fn write(
     (waited, true)
 }
 
-/// Stamps a record that waited for room until `t` (see [`write`]).
+/// Stamps a record that waited for room until `t` (see [`write()`]).
 fn stamp_again(rec: &mut Local, t: u64) {
     // A change of the address space is written after the system call:
     // memory it released may already be another thread's, so it keeps

@@ -2,7 +2,7 @@
 //! have no memlive at hand: the screen as a picture ([`screen`]), a replay as
 //! a cast that plays in a terminal ([`cast`]), and a report of a recording as
 //! a page ([`report`]). And `memlive show` prints it as lines in the shell
-//! ([`print`]).
+//! ([`mod@print`]).
 //!
 //! # Text from the program
 //!

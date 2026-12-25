@@ -72,7 +72,7 @@ struct Scattered {
 /// memory, while its threads stand still. Making the chunks read into the
 /// walk's result is left to [`Unfinished::finish`], once they go on.
 ///
-/// Where the budget says so ([`Budget::or_copy`]), it ends instead once the chunks of
+/// Where the budget says so ([`super::Budget::or_copy`]), it ends instead once the chunks of
 /// the arenas took longer to follow than their memory to copy.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn walk_arenas(

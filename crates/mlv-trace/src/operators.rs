@@ -102,7 +102,7 @@ pub fn lockdown() -> Option<String> {
     chosen(&std::fs::read_to_string("/sys/kernel/security/lockdown").ok()?).map(String::from)
 }
 
-/// The level that is on, of the kernel's list, such as "none [integrity] confidentiality".
+/// The level that is on, of the kernel's list, such as `none [integrity] confidentiality`.
 fn chosen(levels: &str) -> Option<&str> {
     levels.split_whitespace().find_map(|level| level.strip_prefix('[')?.strip_suffix(']'))
 }
