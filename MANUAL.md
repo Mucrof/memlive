@@ -1274,6 +1274,8 @@ them.
   see its mappings, but not its blocks, and the child's session says why.
 - A child that memlive cannot follow at all is counted among the losses in Help (`?`).
 - memlive shows at most 16 processes. New children replace the ones that ended first.
+- If the program becomes a daemon, the process that memlive started ends at once, and the
+  daemon goes on as a child process.
 - When you quit, memlive ends a program that it started, but not the processes that this
   program started. What memlive prints then names those that still run.
 - All processes share one clock. If you pause, go back or play, all of them do, and `P`

@@ -121,8 +121,9 @@ sudo. So memlive treats it as data from the program:
 - nobody can change the size of the memory files;
 - memlive checks the file descriptors that it copies when it attaches;
 - the agent checks that a file is memlive's before it writes to it;
-- memlive only follows a child process if the kernel confirms that it is a child
-  of the program.
+- memlive only follows a child process if the kernel confirms that it belongs to
+  the program: it is a child of a process that memlive follows, or it has this
+  memory, which a process gets from its parent.
 
 ### Recordings from others
 

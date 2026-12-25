@@ -22,7 +22,9 @@
  * meanwhile. With the argument "at-once" it calls _exit at once, and its parent
  * reaps it at once. With "unseen" it ends at once by a system call of its own,
  * which no library sees, and its parent waits a while before it reaps it: the
- * process is there still, but nothing of its memory.
+ * process is there still, but nothing of its memory. With "orphan" the last
+ * child ends as soon as it has forked the grandchild, as a program does that
+ * becomes a daemon: the kernel gives the grandchild another parent.
  *
  * Its stdout must be a pipe or a file: it is flushed before each fork, so
  * that a child does not print what the parent buffered. */
@@ -39,7 +41,7 @@
 #define GRAND_BLOCKS 10
 
 static void *keep[INHERITED + CHILDREN];
-static int at_once, unseen;
+static int at_once, unseen, orphan;
 
 /* The end of a child that has done its work. */
 static void end(void) {
@@ -130,6 +132,8 @@ static void child(int k) {
         pid_t g = fork();
         if (g == 0)
             grandchild(own, n);
+        if (orphan)
+            _exit(0);
         reap(g);
     }
     end();
@@ -138,6 +142,11 @@ static void child(int k) {
 int main(int argc, char **argv) {
     at_once = argc > 1 && !strcmp(argv[1], "at-once");
     unseen = argc > 1 && !strcmp(argv[1], "unseen");
+    orphan = argc > 1 && !strcmp(argv[1], "orphan");
+    /* Nobody writes into it: it ends once each process that has it has ended. */
+    int running[2];
+    if (pipe(running))
+        return 1;
     char line[16];
     if (!fgets(line, sizeof line, stdin))
         return 1;
@@ -155,6 +164,10 @@ int main(int argc, char **argv) {
         if (p == 0)
             child(k);
         reap(p);
+    }
+    /* An orphan is not this process's to wait for. */
+    close(running[1]);
+    while (read(running[0], line, sizeof line) > 0) {
     }
     long live = 0, live_bytes = 0;
     for (int i = 0; i < INHERITED + CHILDREN; i++) {

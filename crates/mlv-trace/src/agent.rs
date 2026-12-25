@@ -43,10 +43,12 @@ use mlv_ebpf_common::agent::{
 use mlv_ebpf_common::{Record, kind};
 use mlv_proc::inject::{Arg, Thread, copy_fd};
 use mlv_proc::limits;
+use mlv_proc::mapped;
 use mlv_proc::poller::AgentPresence;
 use mlv_proc::stand_in::StandIn;
 use mlv_proc::stored::{self, Stored};
 
+use crate::FileId;
 use crate::grace::Grace;
 use crate::keeper::{Keeper, Places};
 use crate::python::Codes;
@@ -171,6 +173,8 @@ pub(crate) struct Shared {
     made: u64,
     /// The same, by memlive's clock: every record is newer.
     made_ns: u64,
+    /// The memory's file, and where the programs find it.
+    place: Place,
 }
 
 // SAFETY: the memory is only accessed through atomics (control fields) or
@@ -200,6 +204,19 @@ impl Shared {
     /// Per-thread rings; the fallback ring is ring `slots`.
     fn slots(&self) -> u32 {
         self.layout.slots
+    }
+
+    /// Whether the kernel says that process `pid`, which is none of memlive's own, has
+    /// this memory. A forked child has it mapped, as its parent has. A program that it
+    /// executes gets the descriptor first, and then maps it.
+    fn is_shared_with(&self, pid: u32) -> bool {
+        let Place { dev, ino, inherited, pid: holder, .. } = self.place;
+        if [std::process::id(), holder as u32].contains(&pid) {
+            return false;
+        }
+        let file = FileId { dev: (libc::major(dev), libc::minor(dev)), inode: ino };
+        FileId::of(&format!("/proc/{pid}/fd/{inherited}")) == Some(file)
+            || mapped::read(pid).is_ok_and(|maps| maps.iter().any(|m| (m.dev, m.inode) == (file.dev, file.inode)))
     }
 
     /// Ring `i`; the fallback ring is `i == slots`.
@@ -555,6 +572,7 @@ impl Agent {
             cap: cfg.max_frames.min(MOST_FRAMES as u32),
             made: boot_ticks(),
             made_ns: mlv_proc::clock::monotonic_ns(),
+            place,
         };
         // SAFETY: the file is new, zero-filled and at least a header long;
         // nobody else maps it yet.
@@ -2543,6 +2561,18 @@ impl Reader {
         self.procs.contains_key(&pid)
     }
 
+    /// Reads the first records of the children that processes which `ended` have left
+    /// behind. A child starts as a copy of its parent, so this comes before the parent
+    /// is let go.
+    fn adopt_children_of(&mut self, ended: &[u32]) {
+        for i in (0..self.used()).chain(std::iter::once(self.shared.slots())) {
+            let first = self.next_record(i).filter(|(h, _)| matches!(h.kind as u32, kind::FORK | kind::IMAGE));
+            if first.is_some_and(|(h, _)| ended.contains(&(h.args[1] as u32))) {
+                self.drain_ring(i, self.round + 1);
+            }
+        }
+    }
+
     /// Turns one record into events.
     fn translate(&mut self, ring: u32, h: &RecordHeader, frames: &[u64], text: &str) {
         let pid = h.pid;
@@ -2726,6 +2756,8 @@ impl Reader {
             return;
         }
         self.ignored.remove(pid);
+        // Its parent's first record can be unread, as in `forked`.
+        self.drain_rings_of(parent, ring, h.ts_ns);
         if self.is_refused(parent) {
             return self.refuse(pid, format!("memlive did not follow its parent, process {parent}, either"));
         }
@@ -2777,18 +2809,23 @@ impl Reader {
     /// began, unless the target's were root's. That owner is the process's
     /// effective user while that user may read it, and root once it may not (it
     /// executed a setuid program, say): memlive never follows a process its
-    /// program could not read itself. A child whose parent ended before
-    /// memlive read its first record has another parent by then, and is
-    /// refused too.
+    /// program could not read itself.
+    ///
+    /// The kernel gives a child another parent once its own has ended. A program that
+    /// becomes a daemon ends right after the fork, before memlive reads the child's
+    /// first record. Such a child is confirmed by the agent's memory: a process gets
+    /// that from its parent. The program could also hand the memory's descriptor to
+    /// another process. That one would still have to be of the same user, to have
+    /// started after the memory was made, and to have taken the descriptor.
     fn unconfirmed(&self, child: u32, parent: u32, writer: u32) -> Option<String> {
         if writer != child {
             return Some(format!("the record about it comes from process {writer}"));
         }
         let Some(kin) = kin(child) else { return Some("there is no such process".into()) };
-        if kin.parent != parent {
+        if kin.parent != parent && !self.shared.is_shared_with(child) {
             return Some(format!("its parent is process {}, not {parent}", kin.parent));
         }
-        if !self.alive(parent) {
+        if kin.parent == parent && !self.alive(parent) {
             return Some(format!("memlive does not follow its parent, process {parent}"));
         }
         if kin.started < self.shared.made {
@@ -2857,6 +2894,9 @@ impl Reader {
         }
         let gone: Vec<u32> =
             self.procs.keys().copied().filter(|&p| p != self.pid && (dead.contains(&p) || !self.alive(p))).collect();
+        if !gone.is_empty() {
+            self.adopt_children_of(&gone);
+        }
         // What a copy at its exit came to is there before a process goes on.
         self.take_copies();
         for pid in gone {

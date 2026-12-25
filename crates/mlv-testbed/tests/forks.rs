@@ -252,6 +252,11 @@ fn children_that_ended_before_memlive_looked_are_followed_from_their_fork() {
     follow_with_ebpf(&["unseen"]);
 }
 
+#[test]
+fn a_child_whose_parent_has_ended_is_followed_from_its_fork() {
+    follow_with_ebpf(&["orphan"]);
+}
+
 fn follow_with_ebpf(args: &[&str]) {
     let Some(forks) = built!("MLV_FORKS") else { return };
     if !common::is_root() {
@@ -290,6 +295,13 @@ fn children_that_end_at_once_are_followed_by_the_agent() {
 #[test]
 fn children_that_ended_before_memlive_looked_are_followed_by_the_agent() {
     follow_with_agent(&["unseen"]);
+}
+
+/// A process that becomes a daemon has no parent any more by the time that memlive
+/// reads of its fork, but the one that the kernel gave it.
+#[test]
+fn a_child_whose_parent_has_ended_is_followed_by_the_agent() {
+    follow_with_agent(&["orphan"]);
 }
 
 fn follow_with_agent(args: &[&str]) {
