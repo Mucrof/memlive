@@ -19,6 +19,10 @@ use mlv_ebpf_common::{AllocRecord, FLAG_IN_ALLOCATOR, NoteRecord, Record, func, 
 use crate::cfi::Walked;
 use crate::symbols::{Ask, Asker, Identity, Reading};
 
+/// How many numbers a forked child leaves free for stacks of its parent (see
+/// [`Translator::fork`]).
+const LEFT_TO_THE_PARENT: StackId = 1024;
+
 const PAGE: u64 = 4096;
 const PROT_READ: u64 = 1;
 const PROT_WRITE: u64 = 2;
@@ -453,8 +457,14 @@ impl Translator {
     /// the parent's, which knows them (`Model::inherit`). It knows only those
     /// announced before the fork, though, so only those are kept; and the names
     /// of those announced shortly before it may reach the parent's model only
-    /// after the fork, so the child's symbolizer is asked for them again. New
-    /// stacks take new ids in each process, which never meet in one model.
+    /// after the fork, so the child's symbolizer is asked for them again.
+    ///
+    /// New stacks take new ids in each process, which never meet in one model. A
+    /// record of another thread of the parent, made just before the fork, can be read
+    /// after this. Its stack is in the child's model too, so the child's own ids begin
+    /// some way past the parent's. If they met, blocks from before the fork would show
+    /// the functions of the child's stack.
+    ///
     /// The child runs its parent's program, of identity `id` when known,
     /// until it executes another; `reading` holds the child's mappings when
     /// they were read as its fork was taken. Otherwise it can have ended already:
@@ -490,7 +500,7 @@ impl Translator {
             stacks,
             cut_stacks,
             cap: self.cap,
-            next_stack: self.next_stack,
+            next_stack: self.next_stack + 2 * LEFT_TO_THE_PARENT,
             symbolize,
             to_name,
             source: self.source,
@@ -1166,6 +1176,9 @@ mod tests {
             vec![Ask::Program(Some(id), None), Ask::Stack(again, vec![0x403000])]
         );
         assert_eq!(c.brk, Some(0x55_0000_9000));
+        // A stack of the parent from before the fork, whose record is read only now.
+        let from_before = t.intern(&[0x404000], 2_999_999_999, &mut out);
+        assert_ne!(from_before, again, "two stacks in the child's model");
     }
 
     /// An exec record says who the program is in args 4 and 5, a part the

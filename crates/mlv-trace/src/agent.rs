@@ -2538,7 +2538,7 @@ impl Reader {
     fn translate(&mut self, ring: u32, h: &RecordHeader, frames: &[u64], text: &str) {
         let pid = h.pid;
         match h.kind as u32 {
-            kind::FORK => return self.forked(h, text),
+            kind::FORK => return self.forked(ring, h, text),
             kind::IMAGE => return self.image(ring, h, text),
             _ => {}
         }
@@ -2629,10 +2629,14 @@ impl Reader {
     /// it, and when children are followed and its parent is, it gets a
     /// stream of its own, and a translator that starts as a copy of its
     /// parent's.
-    fn forked(&mut self, h: &RecordHeader, name: &str) {
+    fn forked(&mut self, ring: u32, h: &RecordHeader, name: &str) {
         let (child, parent, forking) = (h.args[0] as u32, h.args[1] as u32, h.args[2] as u32);
         // A fork makes a new process, also where an earlier one had its pid.
         self.ignored.remove(child);
+        // What the parent wrote before the fork comes first. The rings are read in
+        // turn, and the child's can come before its parent's. The copy of the parent's
+        // translator would then lack the latest stacks, which blocks of the child have.
+        self.drain_rings_of(parent, ring, h.ts_ns);
         if self.procs.contains_key(&child) {
             return;
         }

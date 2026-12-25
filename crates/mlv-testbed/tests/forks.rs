@@ -3,10 +3,11 @@
 //! model starts as a copy of its parent's. A program that forks three children,
 //! which free blocks their parent allocated and allocate their own, and a
 //! grandchild, which frees the blocks its parent allocated, then shows in each
-//! process exactly the blocks its own accounting says it holds, and every free
-//! a process makes finds its block: none is "from before tracing". The parent
-//! is still traced once its children have exited. The same holds for children
-//! that end at once, before memlive reads anything of them.
+//! process exactly the blocks its own accounting says it holds, each under the
+//! function that allocated it, and every free a process makes finds its block:
+//! none is "from before tracing". The parent is still traced once its children
+//! have exited. The same holds for children that end at once, before memlive
+//! reads anything of them.
 //!
 //! How a process ends: as root, the end of a process memlive attached to,
 //! which only its parent learns from `wait`, is told by eBPF, with what no
@@ -191,7 +192,6 @@ fn follow_and_check_with(
     }
     assert_eq!(parent.model.lost_events(), 0, "the parent's events were lost");
 
-    let (blocks, bytes) = (truth["parent"][0][1], truth["parent"][0][2]);
     let after = (truth["after"][0][0], truth["after"][0][1]);
     assert_eq!(live_by_site(&parent.model).get("parent_block"), Some(&after), "the parent, traced after its children");
     assert_eq!(parent.model.heap().frees_of_unknown, 0);
@@ -215,7 +215,8 @@ fn follow_and_check_with(
             model.event_log().iter().filter(|e| matches!(e.body, mlv_core::Body::ThreadExit { tid } if tid != pid));
         assert_eq!(exits.count(), 0, "process {pid}'s threads");
     };
-    for c in child_truth {
+    for (c, before) in child_truth.iter().zip(&truth["parent"]) {
+        let (blocks, bytes) = (before[1], before[2]);
         let (child, freed, freed_bytes, live, live_bytes) = (c[0] as u32, c[1], c[2], c[3], c[4]);
         assert_eq!(children[&child].0, pid);
         check(

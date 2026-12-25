@@ -1,12 +1,14 @@
 /* A program that forks, for the tests that follow child processes from their
  * fork.
  *
- * It waits for a line on stdin (the tracer is ready), allocates INHERITED
- * blocks from parent_block and prints "parent <pid> <blocks> <bytes>". Then
- * it forks CHILDREN children, one after the other. Child k frees every
- * other inherited block (those it did not allocate, which only a model
- * copied from its parent knows), allocates CHILD_BLOCKS blocks of its own
- * from child_block, frees a third of them, and prints
+ * It waits for a line on stdin (the tracer is ready), and allocates INHERITED
+ * blocks from parent_block. Then it forks CHILDREN children, one after the
+ * other. Right before each it allocates one more block, from a call stack that
+ * no other block has, and says how many it has then:
+ * "parent <pid> <blocks> <bytes>". Child k frees every other one of the first
+ * INHERITED blocks (it did not allocate them: only a model copied from its
+ * parent knows them), allocates CHILD_BLOCKS blocks of its own from
+ * child_block, frees a third of them, and prints
  * "child <pid> <inherited freed> <their bytes> <own live> <their bytes>"
  * before it exits. The last child first forks a grandchild, which frees
  * every block its parent allocated itself (known only from a copy of that
@@ -36,7 +38,7 @@
 #define CHILD_BLOCKS 200
 #define GRAND_BLOCKS 10
 
-static void *keep[INHERITED];
+static void *keep[INHERITED + CHILDREN];
 static int at_once, unseen;
 
 /* The end of a child that has done its work. */
@@ -58,6 +60,14 @@ static void reap(pid_t pid) {
 __attribute__((noinline)) static void *parent_block(size_t n) {
     void *p = malloc(n);
     memset(p, 1, n);
+    return p;
+}
+
+/* A block of parent_block with `depth` calls of this function on its stack. */
+__attribute__((noinline)) static void *from_depth(int depth, size_t n) {
+    void *p = depth > 1 ? from_depth(depth - 1, n) : parent_block(n);
+    /* The call is not the last thing here: it does not become a jump. */
+    __asm__ volatile("" : : "r"(p) : "memory");
     return p;
 }
 
@@ -136,18 +146,18 @@ int main(int argc, char **argv) {
         keep[i] = parent_block(1000 + i);
         bytes += 1000 + i;
     }
-    printf("parent %d %d %ld\n", getpid(), INHERITED, bytes);
-    fflush(stdout);
-    /* Lets the parent's stacks be named before the first fork. */
-    usleep(300000);
     for (int k = 0; k < CHILDREN; k++) {
+        bytes += 1000 + INHERITED + k;
+        printf("parent %d %d %ld\n", getpid(), INHERITED + k + 1, bytes);
+        fflush(stdout);
+        keep[INHERITED + k] = from_depth(k + 1, 1000 + INHERITED + k);
         pid_t p = fork();
         if (p == 0)
             child(k);
         reap(p);
     }
     long live = 0, live_bytes = 0;
-    for (int i = 0; i < INHERITED; i++) {
+    for (int i = 0; i < INHERITED + CHILDREN; i++) {
         if (i % 2) {
             free(keep[i]);
         } else {
