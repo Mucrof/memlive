@@ -84,7 +84,7 @@ use crate::inherit::{InheritedProbes, Opened};
 use crate::mapped_array::MappedArray;
 use crate::operators::{Harm, ProbeNew};
 use crate::ring::{Bell, Ring, Waiter};
-use crate::symbols::Symbols;
+use crate::symbols::{Reading, Symbols};
 use crate::translate::{FileInfo, Headers, Translator};
 use crate::unwinders::Throws;
 
@@ -2012,6 +2012,15 @@ impl Proc {
         self.translator.program_started(r.ts_ns, program, reading);
     }
 
+    /// The mappings that process `child`, pinned by `pin`, started with, as this one, of
+    /// process `pid`, forked it. Usually they were read before, for the names of this one's
+    /// stacks. But right after an attach, its symbolizer may not have come to that yet. If
+    /// the child has ended by now, this process still shows what it was a copy of.
+    fn mappings_at_fork(&self, pid: u32, child: u32, pin: Option<&Pin>) -> Option<Reading> {
+        let last = self.translator.last_read();
+        last.or_else(|| Reading::take(child, pin)).or_else(|| Reading::take(pid, self.pin.as_deref()))
+    }
+
     /// Its program started at `ts`: whether the operators new that it uses were left
     /// alone is not known yet.
     fn look_for_new(&mut self, ts: u64) {
@@ -2170,7 +2179,10 @@ impl Followed {
         let pin = Pin::new(child).ok().map(Arc::new);
         let symbols = Symbols::spawn(child, pin.clone(), tx.clone(), mlv_core_clock, Source::Ebpf, Default::default());
         let translator = match self.procs.get(&parent) {
-            Some(p) if copy => p.translator.fork(ts, Some(symbols.asker()), None, None),
+            Some(p) if copy => {
+                let reading = p.mappings_at_fork(parent, child, pin.as_deref());
+                p.translator.fork(ts, Some(symbols.asker()), None, reading)
+            }
             _ => Translator::new(None, resolve_fd)
                 .with_segments(mlv_proc::segments::attached_segment)
                 .with_symbolizer(symbols.asker())

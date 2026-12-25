@@ -455,6 +455,12 @@ impl Translator {
         self
     }
 
+    /// The mappings last read of this one's process, if any were (see
+    /// [`Asker::last_read`]).
+    pub(crate) fn last_read(&self) -> Option<Reading> {
+        self.symbolize.as_ref()?.last_read()
+    }
+
     /// The translator of a child process this one's process forked at
     /// `fork_ns`, whose stacks go to `symbolize`. The child's memory is a copy
     /// of its parent's, so the program break and the stacks seen so far mean
@@ -490,7 +496,7 @@ impl Translator {
         let mut to_name = Vec::new();
         if let Some(asker) = &symbolize {
             let parent = self.symbolize.as_ref();
-            let reading = reading.or_else(|| parent?.last_read());
+            let reading = reading.or_else(|| self.last_read());
             // The program first: the stacks asked for again are its.
             to_name.push((0, asker.program(id, reading)));
             let named = asker.named_before(parent, fork_ns.saturating_sub(NAMES_LATE_NS));
