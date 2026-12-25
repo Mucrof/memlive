@@ -155,6 +155,9 @@ fn follow_and_check_with(
             let entry = children.get_mut(&child).expect("a stream was opened before the fork was reported");
             let mut p = Pipeline::from_model(model);
             p.snapshot_forks = true;
+            if !probes_stay() {
+                p.expected.push(mlv_trace::PROBES_GONE);
+            }
             entry.2 = Some(p);
         }
         for (_, crx, pipeline) in children.values_mut() {
@@ -263,7 +266,15 @@ fn children_that_ended_before_memlive_looked_are_followed_from_their_fork() {
 
 #[test]
 fn a_child_whose_parent_has_ended_is_followed_from_its_fork() {
-    follow_with_ebpf(&["orphan"]);
+    // Else it does its work once memlive has read of its fork.
+    follow_with_ebpf(if probes_stay() { &["orphan"] } else { &["orphan", "late"] });
+}
+
+/// Whether the probes stay in a process whatever other processes end, as since Linux 6.12.
+/// On an older kernel they can be gone until memlive has read of the process's fork.
+fn probes_stay() -> bool {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
+    mlv_proc::doctor::kernel_version(&release).is_some_and(|version| version >= (6, 12))
 }
 
 /// The last child waits for each child of its own on the processor that both share. The

@@ -572,7 +572,9 @@ pub struct Config {
     /// is the code whose address the kernel puts in place of return addresses.
     pub mm_xol: u32,
     pub xol_address: u32,
-    pub _pad: u32,
+    /// 1: wake the reader as soon as a child process that is watched is created. It
+    /// has to open perf events for the process then (see mlv-trace's `inherit`).
+    pub wake_at_forks: u32,
 }
 
 impl Default for Config {
@@ -611,7 +613,7 @@ impl Default for Config {
             from_start: 0,
             mm_xol: u32::MAX,
             xol_address: u32::MAX,
-            _pad: 0,
+            wake_at_forks: 0,
         }
     }
 }

@@ -901,7 +901,12 @@ pub fn task_newtask(ctx: TracePointContext) -> u32 {
         }
     }
     let [c0, c1] = comm(&ctx, cfg.newtask_comm);
-    emit_thread(&simple(kind::TASK_NEW, tid, tgid, [child as u64, flags, c0, c1, 0, 0]));
+    let r = simple(kind::TASK_NEW, tid, tgid, [child as u64, flags, c0, c1, 0, 0]);
+    if cfg.wake_at_forks != 0 && flags & CLONE_THREAD == 0 {
+        emit_thread_now(&r);
+    } else {
+        emit_thread(&r);
+    }
     0
 }
 

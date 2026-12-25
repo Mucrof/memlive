@@ -1281,6 +1281,9 @@ them.
 - The agent cannot start in every child: not in one that is statically linked, or that
   runs with other rights than the program. memlive then follows the child in `/proc`: you
   see its mappings, but not its blocks, and the child's session says why.
+- Where memlive uses uprobes instead of the agent, on a kernel older than Linux 6.12, it
+  can miss some of the first blocks of a child if another process ends right after the
+  fork. The child's session says so.
 - A child that memlive cannot follow at all is counted among the losses in Help (`?`).
 - memlive shows at most 16 processes. New children replace the ones that ended first.
 - If the program becomes a daemon, the process that memlive started ends at once, and the

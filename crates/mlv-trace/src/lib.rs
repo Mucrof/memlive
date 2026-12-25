@@ -1228,6 +1228,21 @@ impl ProbeSet {
         self.inherited.as_ref().is_some_and(InheritedProbes::follows_children)
     }
 
+    /// Keeps the probes of process `pid`, a child that is to be followed (see
+    /// [`InheritedProbes::hold`]).
+    fn hold(&mut self, pid: u32) {
+        if let Some(probes) = self.inherited.as_mut().filter(|p| p.follows_children()) {
+            probes.hold(pid);
+        }
+    }
+
+    /// Process `pid` is not followed any more.
+    fn let_go(&mut self, pid: u32) {
+        if let Some(probes) = &mut self.inherited {
+            probes.let_go(pid);
+        }
+    }
+
     /// The warning to give as thread `tid` of the target ends while others
     /// run on, if probes were tied to it.
     fn thread_ended(&mut self, tid: u32) -> Option<String> {
@@ -1634,6 +1649,9 @@ impl Tracer {
         layout.glibc_headers = (headers == Headers::All) as u32;
         layout.alloc_state_mode = (cfg.alloc == AllocMode::State) as u32;
         layout.follow_forks = streams.is_some() as u32;
+        let follow = streams.is_some() && cfg.alloc == AllocMode::Events;
+        let stay = inherit::stay_with_their_threads();
+        layout.wake_at_forks = (follow && !stay) as u32;
         exits::configure(&mut layout);
         Array::<_, Config>::try_from(ebpf.map_mut("CONFIG").context("CONFIG map")?)?.set(0, &layout, 0)?;
 
@@ -1677,7 +1695,6 @@ impl Tracer {
         // target's threads runs, and which followed children inherit (see
         // `inherit`). Without tracefs, they are tied to one thread, and only
         // the target's allocations are traced.
-        let follow = streams.is_some() && cfg.alloc == AllocMode::Events;
         let mut probes = ProbeSet::new(follow, &cfg);
         if follow && let Some(why) = &probes.why_not {
             missing.push(format!("allocations of child processes: {why}"));
@@ -1806,6 +1823,8 @@ impl Tracer {
             symbols: None,
             without_new,
             mapped_code: None,
+            family: pid,
+            held: 0,
         };
         let exits = exits::Exits::new(cfg.exit.clone());
         let skips = skips::Skips::new(&ebpf);
@@ -1826,6 +1845,8 @@ impl Tracer {
                 heap_traced: allocator.is_ok(),
                 min_alloc: cfg.min_alloc,
                 unwatch: Vec::new(),
+                probes_stay: stay || !probes.children(),
+                let_go: Vec::new(),
             },
             probes,
             tx,
@@ -1908,6 +1929,12 @@ impl Drop for Tracer {
     }
 }
 
+/// Said of a child process if the end of another may have taken its probes out until it had
+/// events of its own (see [`inherit`]).
+pub const PROBES_GONE: &str = "memlive may have missed some of the first allocations of this process. Another process \
+                               or thread ended right after the fork, and Linux before 6.12 can then remove memlive's \
+                               probes for a moment";
+
 /// A process whose records the reader turns into events: the target, or
 /// a child process followed from its fork, with an address space of its own and
 /// so a translator of its own.
@@ -1931,6 +1958,13 @@ struct Proc {
     /// When its program first mapped code since its mappings were last looked through
     /// for a file whose operators new were left alone.
     mapped_code: Option<u64>,
+    /// The process that its family began with: those that inherited their events from one
+    /// another, and can exchange them (see [`inherit`]). A child of the target's first
+    /// thread begins one: that thread has events which none inherits.
+    family: u32,
+    /// When it had events of its own, which keep its probes. 0 once it was said that they
+    /// may have been gone before that.
+    held: u64,
 }
 
 /// That a program's allocations are traced from `ts` on, `from_start` if that is from
@@ -1960,6 +1994,11 @@ struct Followed {
     min_alloc: u64,
     /// Processes to take out of the kernel side's targets.
     unwatch: Vec<u32>,
+    /// Whether the probes stay in a process whatever other processes end (see
+    /// [`inherit`]).
+    probes_stay: bool,
+    /// Processes that are not followed any more, and need no events of their own.
+    let_go: Vec<u32>,
 }
 
 impl Proc {
@@ -2039,15 +2078,15 @@ impl Followed {
                 if flags & CLONE_VM != 0 {
                     self.owners.insert(child, owner);
                 } else {
-                    self.follow(owner, child, r.ts_ns, true);
+                    self.follow(owner, r.tid, child, r.ts_ns, true);
                 }
             }
             kind::EXEC if a[1] != 0 => {
                 // It shared `owner`'s memory and now has its own, with the
                 // program it executed: a child process (reported in the
-                // owner's stream already).
+                // owner's stream already). Which thread created it is not known.
                 self.owners.remove(&r.tgid);
-                self.follow(owner, r.tgid, r.ts_ns, false);
+                self.follow(owner, owner, r.tgid, r.ts_ns, false);
                 if let Some(p) = self.procs.get_mut(&r.tgid) {
                     p.started(r.tgid, r);
                     let name = translate::comm_name([a[2], a[3]]);
@@ -2077,6 +2116,9 @@ impl Followed {
             }
             kind::TASK_EXIT => {
                 let (tid, last) = (a[0] as u32, a[1] != 0);
+                if !self.probes_stay {
+                    self.say_probes_gone(owner, tid, r.ts_ns);
+                }
                 if r.tgid != owner && (last || tid == r.tgid) {
                     self.owners.remove(&r.tgid);
                 } else if last && owner != self.pid {
@@ -2089,13 +2131,41 @@ impl Followed {
         }
     }
 
-    /// Follows `child`, a child process of `parent` created at `ts`, as a
-    /// copy of it or (`copy` false) with a program of its own.
-    fn follow(&mut self, parent: u32, child: u32, ts: u64, copy: bool) {
+    /// Thread `tid` of `owner`'s address space ended at `ts`. Says of each other process of
+    /// its family that did not have events of its own by then that its probes may have been
+    /// gone (see [`inherit`]).
+    fn say_probes_gone(&mut self, owner: u32, tid: u32, ts: u64) {
+        let Some(family) = self.procs.get(&owner).map(|p| p.family).filter(|_| tid != self.pid) else { return };
+        for (&pid, p) in &mut self.procs {
+            if pid != self.pid && pid != tid && p.family == family && ts < p.held {
+                p.held = 0;
+                p.batch.push(Event::warning(ts, Collector::Ebpf, PROBES_GONE));
+            }
+        }
+    }
+
+    /// The process that `r` tells of if it is to be followed as a new one: a child process
+    /// from its fork, or one that shared another's memory and executed a program.
+    fn new_process(r: &Record) -> Option<u32> {
+        match r.kind {
+            kind::TASK_NEW => (r.args[1] & (CLONE_THREAD | CLONE_VM) == 0).then_some(r.args[0] as u32),
+            kind::EXEC => (r.args[1] != 0).then_some(r.tgid),
+            _ => None,
+        }
+    }
+
+    /// Follows `child`, a child process of `parent` that its thread `creator` created at
+    /// `ts`, as a copy of it or (`copy` false) with a program of its own.
+    fn follow(&mut self, parent: u32, creator: u32, child: u32, ts: u64, copy: bool) {
         let Some(streams) = &self.streams else { return };
         let Some(tx) = streams.open(parent, child, copy, Source::Ebpf) else {
             self.unwatch(child);
+            self.let_go.push(child);
             return;
+        };
+        let family = match self.procs.get(&parent) {
+            Some(p) if creator != self.pid => p.family,
+            _ => child,
         };
         let pin = Pin::new(child).ok().map(Arc::new);
         let symbols = Symbols::spawn(child, pin.clone(), tx.clone(), mlv_core_clock, Source::Ebpf, Default::default());
@@ -2115,8 +2185,19 @@ impl Followed {
             batch.extend(heap_traced(ts, true, self.min_alloc));
         }
         let (calls, symbols) = (CallCounts::default(), Some(symbols));
-        let mut p =
-            Proc { tx, pin, translator, unwinder, calls, batch, symbols, without_new: None, mapped_code: Some(ts) };
+        let mut p = Proc {
+            tx,
+            pin,
+            translator,
+            unwinder,
+            calls,
+            batch,
+            symbols,
+            without_new: None,
+            mapped_code: Some(ts),
+            family,
+            held: mlv_core_clock(),
+        };
         // The copy runs the same program, and its stream has none of the messages.
         if let Some(harm) = self.procs.get(&parent).filter(|_| copy).and_then(|p| p.without_new) {
             p.say_without_new(ts, harm);
@@ -2135,6 +2216,7 @@ impl Followed {
             let _ = p.tx.send(Message::Events(std::mem::take(&mut p.batch)));
         }
         self.owners.retain(|_, o| *o != pid);
+        self.let_go.push(pid);
         if !exited {
             self.unwatch(pid);
         }
@@ -2446,6 +2528,10 @@ impl Reader {
                         if kind == kind::EXEC && owner == self.pid && r.args[1] == 0 {
                             execs.push(r.ts_ns);
                         }
+                        // Before all else: its probes are not safe until then.
+                        if let Some(child) = Followed::new_process(&r) {
+                            self.probes.hold(child);
+                        }
                         f.lifecycle(owner, &r);
                         // The uprobes opened through perf on a thread of the
                         // target stop firing once it ends (see `inherit`).
@@ -2608,6 +2694,11 @@ impl Reader {
             }
             if let Some(Ok(mut targets)) = self.ebpf.map_mut("TARGETS").map(HashMap::<_, u32, u32>::try_from) {
                 let _ = targets.remove(&pid);
+            }
+        }
+        for pid in std::mem::take(&mut self.followed.let_go) {
+            if !self.followed.procs.contains_key(&pid) {
+                self.probes.let_go(pid);
             }
         }
         alive

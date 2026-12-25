@@ -14,11 +14,11 @@
  * every block its parent allocated itself (known only from a copy of that
  * child's model), allocates GRAND_BLOCKS of its own from grand_block, and
  * prints "grandchild <pid> <own live> <their bytes>". Once that has ended,
- * the last child allocates MORE_BLOCKS more from child_block: it is still
- * traced after its child. Once all have exited, the parent frees every other
- * of its own blocks (it is still traced after its children), prints
- * "after <live> <their bytes>" and "done", and waits for another line or the
- * end of stdin.
+ * the last child waits a while and allocates MORE_BLOCKS more from child_block:
+ * it is still traced after its child. Once all have exited, the parent frees
+ * every other of its own blocks (it is still traced after its children),
+ * prints "after <live> <their bytes>" and "done", and waits for another line
+ * or the end of stdin.
  *
  * Each process goes on for a while after its work, which the tracer reads
  * meanwhile. With the argument "at-once" it calls _exit at once, and its parent
@@ -27,6 +27,7 @@
  * process is there still, but nothing of its memory. With "orphan" the last
  * child ends as soon as it has forked the grandchild, as a program does that
  * becomes a daemon: the kernel gives the grandchild another parent. With
+ * "orphan late" the grandchild waits a while before it does its work. With
  * "one-processor" they end at once, and all share a processor, which goes from
  * a process straight to the one that it waits for. The last child has more
  * children here, which do nothing: "others <number>".
@@ -55,7 +56,7 @@
 #define BURST 8
 
 static void *keep[INHERITED + CHILDREN];
-static int at_once, unseen, orphan, one_processor;
+static int at_once, unseen, orphan, late, one_processor;
 
 /* Time for the tracer to read what a process did: 200 ms, times MLV_STORM_SCALE on a
  * slow computer. */
@@ -107,6 +108,8 @@ __attribute__((noinline)) static void *grand_block(size_t n) {
 }
 
 static void grandchild(void **mine, int count) {
+    if (late)
+        a_while();
     for (int i = 0; i < count; i++)
         free(mine[i]);
     long bytes = 0;
@@ -126,8 +129,7 @@ static void say_child(long freed, long freed_bytes, long live, long live_bytes) 
     fflush(stdout);
 }
 
-/* Children that end at once, one after the other, and time for the tracer to read of
- * them. */
+/* Children that end at once, one after the other. */
 static void others(void) {
     for (int i = 0; i < OTHERS; i++) {
         pid_t p = fork();
@@ -137,7 +139,6 @@ static void others(void) {
     }
     printf("others %d\n", OTHERS);
     fflush(stdout);
-    a_while();
 }
 
 static void child(int k) {
@@ -177,6 +178,7 @@ static void child(int k) {
         reap(g);
         if (one_processor)
             others();
+        a_while();
         for (int i = 0; i < MORE_BLOCKS; i++) {
             live += child_block(2000 + i) != 0;
             live_bytes += 2000 + i;
@@ -209,6 +211,7 @@ int main(int argc, char **argv) {
     at_once = one_processor || (argc > 1 && !strcmp(argv[1], "at-once"));
     unseen = argc > 1 && !strcmp(argv[1], "unseen");
     orphan = argc > 1 && !strcmp(argv[1], "orphan");
+    late = argc > 2 && !strcmp(argv[2], "late");
     if (one_processor) {
         cpu_set_t one;
         CPU_ZERO(&one);

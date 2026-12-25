@@ -86,6 +86,14 @@
 //! such events since Linux 6.12. These have no samples: only the exchange is
 //! ruled out.
 //!
+//! On an older kernel, memlive opens every event once more for each process that
+//! it follows, for that process alone ([`InheritedProbes::hold`]). Whichever
+//! thread has such an event as it ends, the event stays in the filter until
+//! memlive closes it. And the kernel exchanges no events of a thread that has
+//! some which no other thread inherits. Only what happens before memlive has read
+//! of the process can still take its probes out, until they come back with these
+//! events. memlive says so then.
+//!
 //! # The order at the end
 //!
 //! As long as the return of a function is probed, an exception that passes it needs the
@@ -107,7 +115,7 @@
 //! process that does are left alone, whatever its name: a memlive can have
 //! been renamed.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -210,6 +218,11 @@ pub struct InheritedProbes {
     /// The perf events, each with its event's place in `events`: one per event and
     /// thread, and each event's carrier.
     opened: Opened,
+    /// Whether the kernel leaves the events with their threads.
+    stay: bool,
+    /// Where it does not: the perf events opened for each process that is followed, for
+    /// it alone.
+    held: HashMap<u32, Opened>,
 }
 
 /// An event that is defined, but not opened yet.
@@ -241,12 +254,36 @@ impl InheritedProbes {
             pending: Vec::new(),
             covered: Default::default(),
             opened: Opened::default(),
+            stay: stay_with_their_threads(),
+            held: HashMap::new(),
         })
     }
 
     /// Whether the processes the threads create inherit the events too.
     pub fn follows_children(&self) -> bool {
         self.processes
+    }
+
+    /// Opens every event for `pid` alone, a process that inherited them, if they do not
+    /// stay with their threads.
+    pub fn hold(&mut self, pid: u32) {
+        if self.stay {
+            return;
+        }
+        let mut opened = Vec::with_capacity(self.attrs.len());
+        for &(event, attr) in &self.attrs {
+            // It fails for a process that has ended.
+            let Ok(fd) = open(&PerfEventAttr { flags: FLAG_DISABLED, ..attr }, Whose::Thread(pid)) else { break };
+            opened.push((event, fd));
+        }
+        let mut held = Opened::default();
+        held.add(opened, |event| unwinders::go_last(&self.events[event]));
+        self.held.insert(pid, held);
+    }
+
+    /// Closes the events opened for `pid` alone.
+    pub fn let_go(&mut self, pid: u32) {
+        self.held.remove(&pid);
     }
 
     fn write_events(&self, line: &str) -> std::io::Result<()> {
@@ -291,7 +328,9 @@ impl InheritedProbes {
     /// the target, the latest first.
     pub fn close(&mut self, events: Range<usize>) {
         self.attrs.retain(|(event, _)| !events.contains(event));
-        self.opened.close(|event| events.contains(&event));
+        for opened in self.held.values_mut().chain([&mut self.opened]) {
+            opened.close(|event| events.contains(&event));
+        }
     }
 
     /// Opens the events defined since the last batch for each thread of
@@ -310,7 +349,7 @@ impl InheritedProbes {
         // Their programs' descriptors are closed at the end: each event gets a higher number
         // than the one before.
         let pending = std::mem::take(&mut self.pending);
-        let sample_type = PERF_SAMPLE_RAW | if stay_with_their_threads() { STAY } else { 0 };
+        let sample_type = PERF_SAMPLE_RAW | if self.stay { STAY } else { 0 };
         for pending in &pending {
             let event = pending.event;
             let inherit = FLAG_INHERIT | if pending.processes { 0 } else { FLAG_INHERIT_THREAD };
@@ -452,7 +491,7 @@ fn passes_to_threads_alone() -> bool {
 
 /// Whether the kernel can leave inherited events with their threads ([`STAY`], Linux
 /// 6.12), tried as [`passes_to_threads_alone`] does.
-fn stay_with_their_threads() -> bool {
+pub fn stay_with_their_threads() -> bool {
     let attr = PerfEventAttr {
         kind: PERF_TYPE_SOFTWARE,
         size: size_of::<PerfEventAttr>() as u32,
@@ -523,6 +562,7 @@ pub(crate) fn open(attr: &PerfEventAttr, whose: Whose) -> std::io::Result<OwnedF
 impl Drop for InheritedProbes {
     fn drop(&mut self) {
         // The perf events first: an event in use cannot be removed.
+        self.held.clear();
         self.opened.close(|_| true);
         let mut left = std::mem::take(&mut self.events);
         for _ in 0..20 {
