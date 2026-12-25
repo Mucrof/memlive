@@ -21,7 +21,8 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd)
 kernels=("$@")
 [ ${#kernels[@]} -eq 0 ] && kernels=(host v6.12 v6.6)
-tests=${TESTS:-"access allocators annotations drift forks heap launch mappings pointers sharing threads unwind walk"}
+tests=${TESTS:-"access allocators annotations callers drift exceptions forks heap inject launch mappings pointers sharing
+threads unwind walk"}
 binaries=""
 for t in $tests; do
     b=$(ls -t "$here"/../../target/release/build/mlv-testbed/*/out/"$t"-[0-9a-f]* 2>/dev/null | grep -v '\.d$' |

@@ -7,7 +7,8 @@
 # --release`, as the user who runs the script. root builds the tests that
 # need root, then runs each test binary under sudo, from its package's
 # directory, one test at a time (they share the machine's eBPF and tracing).
-# TEST names the binaries root runs, as listed below (default: all).
+# TEST names the binaries root runs, as listed below (default: all), each with
+# a filter if one is given (BINARY:FILTER).
 #
 # A test that cannot run here passes, since libtest has no other result,
 # and writes a line saying why to the file MLV_TEST_SKIPS names
@@ -29,12 +30,17 @@ here=$(cd "$(dirname "$0")" && pwd)
 top=$(cd "$here/../.." && pwd)
 
 # The tests that need root, or whose behaviour differs as root, by binary:
-# mlv-testbed's, the root package's, the unit tests of mlv-proc and mlv-trace,
-# and mlv-proc's tests of a live process.
-root_tests="access allocators annotations computer contents doctor drift exceptions forks heap inject launch leaks mappings
-names pointers sharing threads unwind untrusted wakeups walk again attach attach_name capabilities demo environment
-exit_report exits faults find_serve foreground leak_scan loader messages ordinary pages printable python record run_as
-serve signals stalled_terminal view mlv_proc mlv_trace live_process residency"
+# mlv-testbed's, the root package's, the unit tests of mlv-proc, mlv-trace and
+# memlive itself, and mlv-proc's tests of a live process. A test that skips for
+# want of root as a user, and whose binary is not named here, never runs.
+#
+# BINARY:FILTER runs only the tests with FILTER in their names. Of memlive's own unit
+# tests, only one needs root. Others cannot run under sudo: memlive works for the user
+# who ran sudo then, and refuses the files that these tests made as root.
+root_tests="access allocators annotations callers computer contents doctor drift exceptions forks heap inject launch leaks
+mappings names pointers sharing threads unwind untrusted wakeups walk again attach attach_name bits32 capabilities demo
+environment exit_report exits faults find_serve foreground leak_scan loader messages ordinary pages printable python
+record run_as serve signals stalled_terminal view mlv_proc mlv_trace memlive:socket_of_another_user live_process residency"
 
 # Lists the skip lines of FILE, by need, with their counts.
 skipped() {
@@ -91,8 +97,8 @@ if [ "$mode" = user ]; then
 else
     names=${*:-$root_tests}
     # The test binaries cargo builds, by name, with the directory of their
-    # package, from its messages: each test's name (heap), and a library's
-    # unit tests by the library's (mlv_proc).
+    # package, from its messages: each test's name (heap), and the unit tests of
+    # a library or a program by its name (mlv_proc, memlive).
     list=$(cargo test -p mlv-testbed -p memlive -p mlv-proc -p mlv-trace --release --no-run --message-format=json |
         python3 -I -c '
 import json, os, sys
@@ -104,7 +110,7 @@ for line in sys.stdin:
     if m.get("reason") != "compiler-artifact" or not m.get("executable"):
         continue
     kind = m["target"]["kind"]
-    if "test" in kind or ("lib" in kind and m["profile"]["test"]):
+    if "test" in kind or (m["profile"]["test"] and ("lib" in kind or "bin" in kind)):
         print(m["target"]["name"], m["executable"], os.path.dirname(m["manifest_path"]))
 ')
     [ -n "$list" ] || { echo "the tests could not be built"; exit 1; }
@@ -114,7 +120,8 @@ for line in sys.stdin:
         vars+=("$name=${!name}")
     done
     for t in $names; do
-        bin="" dir=""
+        bin="" dir="" filter=()
+        case $t in *:*) filter=("${t#*:}"); t=${t%%:*} ;; esac
         read -r bin dir < <(echo "$list" | awk -v t="$t" '$1 == t { print $2, $3; exit }')
         if [ -z "${bin:-}" ]; then
             echo "== $t: no such test binary"
@@ -124,7 +131,7 @@ for line in sys.stdin:
         log=$work/$t.log
         start=$(date +%s)
         (cd "$dir" && sudo env "${vars[@]}" timeout --kill-after=30s "${TEST_TIMEOUT:-15m}" "$bin" \
-            --test-threads=1 </dev/null >"$log" 2>&1) || status=1
+            --test-threads=1 "${filter[@]}" </dev/null >"$log" 2>&1) || status=1
         result=$(grep -E '^test result' "$log" | tail -1)
         echo "== $t: ${result:-no result} ($(($(date +%s) - start)) s)"
         [ -n "$result" ] || status=1
