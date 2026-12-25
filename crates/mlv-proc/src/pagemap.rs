@@ -42,6 +42,7 @@ use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -298,6 +299,21 @@ fn settle(
     }
 }
 
+/// Opens the page map at `path` for scans with `PAGEMAP_SCAN`. Fails with ESRCH if its process
+/// has ended.
+///
+/// Such a process has no memory, and only newer kernels refuse to open its page map for root.
+/// In the older ones that have the ioctl, a scan of it follows a null pointer: the kernel kills
+/// the thread that asked, and it stops the whole computer where it is told to stop at its first
+/// fault (`kernel.panic_on_oops`). Reading the file is safe everywhere, and gives nothing then.
+/// A page map with something to read keeps the memory that it was opened for, so a scan is safe
+/// even once the process has ended.
+fn open_page_map(path: &Path) -> io::Result<File> {
+    let file = File::open(path)?;
+    read_entries(&file, 0, &mut [0; 8])?;
+    Ok(file)
+}
+
 /// Reads the entries of `pagemap` from page `first` on, eight bytes each, of
 /// pages below the top of user space. Fails with ESRCH once nothing uses the
 /// memory it was opened for.
@@ -405,7 +421,7 @@ impl PageScanner {
     pub fn open(pid: u32) -> Result<PageScanner> {
         let tid = crate::target::memory_thread(pid);
         let path = crate::target::thread_path(pid, tid, "pagemap");
-        let file = File::open(&path).with_context(|| format!("cannot open {}", path.display()))?;
+        let file = open_page_map(&path).with_context(|| format!("cannot open {}", path.display()))?;
         let mut scanner = PageScanner {
             file,
             tid,
@@ -573,6 +589,26 @@ mod tests {
         assert_eq!(PAGEMAP_SCAN, 0xc060_6610);
         assert_eq!(std::mem::size_of::<PmScanArg>(), 96);
         assert_eq!(std::mem::size_of::<PageRegion>(), 24);
+    }
+
+    /// The page map of a process that has ended is never scanned: in Linux 6.12 the kernel
+    /// has a fault there. The process is not reaped yet, so its files in `/proc` still exist.
+    #[test]
+    fn a_process_that_has_ended_is_not_scanned() {
+        let mut child = std::process::Command::new("true").spawn().expect("starting true");
+        let pid = child.id();
+        // SAFETY: `info` is written by the kernel, and the child stays there to be waited for.
+        let ended = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT)
+        };
+        assert_eq!(ended, 0, "{}", io::Error::last_os_error());
+        let opened = PageScanner::open(pid).err().expect("a process without memory was scanned");
+        let why = opened.root_cause().downcast_ref::<io::Error>().and_then(io::Error::raw_os_error);
+        // Such files in `/proc` belong to root.
+        let expected = if mlv_testkit::is_root() { libc::ESRCH } else { libc::EACCES };
+        assert_eq!(why, Some(expected), "{opened:#}");
+        child.wait().expect("waiting for true");
     }
 
     /// A kernel that has the ioctl, but no category for guard pages, refuses
