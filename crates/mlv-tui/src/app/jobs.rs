@@ -4,11 +4,12 @@
 //! recording's curves.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
 use mlv_core::contents::{Capture, CaptureRequest, MAX_CAPTURE_BYTES};
+use mlv_core::heap::StackId;
 use mlv_core::leaks::KnownHeap;
 use mlv_core::pages::PAGE_SIZE;
 use mlv_core::pointers::{Pointers, Reachability};
@@ -20,7 +21,7 @@ use mlv_format::biography::{self, Biography};
 use crate::app::keepers::{self, KeptThen};
 use crate::app::playback::tell;
 use crate::app::{App, HEX_ROW_BYTES, Tab};
-use crate::heapview::{sees_calls, untraced, untraced_program};
+use crate::heapview::{sees_calls, untraced_program};
 use crate::history::Mode;
 
 /// An address range's biography, being read from the recording or read.
@@ -53,8 +54,8 @@ pub struct FindingsView {
     pub what: FindingsKind,
     pub state: FindingsState,
     pub selected: usize,
-    /// Whether memlive saw one of the blocks that leaked allocated, and so knows its age.
-    pub ages: bool,
+    /// The call stacks that allocated the blocks that leaked, each once.
+    pub stacks: BTreeSet<StackId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -405,7 +406,7 @@ impl App {
         if let Ok(Found::Leaks(r)) = &result {
             let heap = self.live.heap();
             let leaked = r.unreachable.iter().filter_map(|&(a, _)| heap.at(a));
-            let leaked = leaked.inspect(|(_, al)| view.ages |= !untraced(al.stack));
+            view.stacks = leaked.clone().map(|(_, al)| al.stack).collect();
             self.leaks = Some((self.live.last_ts_ns(), leaked.map(|(at, al)| (at, al.born_ns)).collect()));
             self.kept = Some(KeptThen { at_ns: r.at_ns, keepers: r.keepers.clone() });
         }
@@ -481,7 +482,7 @@ impl App {
             return;
         }
         let state = FindingsState::Working(rx);
-        self.list_in_events(Some(FindingsView { what, state, selected: 0, ages: false }), None);
+        self.list_in_events(Some(FindingsView { what, state, selected: 0, stacks: BTreeSet::new() }), None);
     }
 
     /// `p`: who points into the block, the cell or the row that is selected.

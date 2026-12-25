@@ -422,7 +422,7 @@ fn a_lost_block_has_an_age_if_it_was_seen_allocated() {
 /// The blocks that leaked are listed with the text in each.
 #[test]
 fn a_lost_block_shows_its_text() {
-    for (width, height, site_width) in [(80, 24, 16), (120, 40, 28)] {
+    for (width, height) in [(80, 24), (120, 40)] {
         let mut app = shop();
         scanned(&mut app, width, height);
         press(&mut app, "j⏎");
@@ -434,7 +434,7 @@ fn a_lost_block_shows_its_text() {
             ["55555558a600", "700B", "audit", "8.0s", "+0x8 \"customer-12\""],
         ];
         let expected = expected.map(|[address, size, site, age, text]| {
-            let row = format!("{address:<12} {size:<7} {site:<site_width$} {age:<8} {text}");
+            let row = format!("{address:<12} {size:<7} {site:<12} {age:<8} {text}");
             row.trim_end().to_string()
         });
         assert_eq!(table(&screen), expected, "{screen}");

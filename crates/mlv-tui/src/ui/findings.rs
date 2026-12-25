@@ -275,7 +275,7 @@ mod tests {
             let mut app = App::new(TargetSummary::default());
             let what = FindingsKind::WhoPoints { start: 0x1000, end: 0x1040 };
             let state = FindingsState::Done(Found::Pointers(found));
-            app.findings = Some(FindingsView { what, state, selected: 0, ages: false });
+            app.findings = Some(FindingsView { what, state, selected: 0, stacks: Default::default() });
             let mut term = Terminal::new(TestBackend::new(80, 12)).unwrap();
             term.draw(|f| draw_findings(f, f.area(), &app)).unwrap();
             let rows: Vec<String> = (0..12)
@@ -325,7 +325,7 @@ mod tests {
                     ..Pointers::default()
                 })),
                 selected: 0,
-                ages: false,
+                stacks: Default::default(),
             });
             let mut term = Terminal::new(TestBackend::new(80, 5)).unwrap();
             term.draw(|f| draw_findings(f, f.area(), &app)).unwrap();
