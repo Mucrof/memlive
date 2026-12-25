@@ -316,7 +316,7 @@ pub fn read_thread_ids(pid: u32) -> Result<Vec<u32>> {
 /// returns how many bytes that was: one open, reads until the end, one close.
 /// Unlike `fs::read`, it does not ask for the file's size, which `/proc`
 /// files do not tell (they say 0), nor allocate.
-fn read_small(path: &str, buf: &mut [u8]) -> io::Result<usize> {
+fn read_small(path: impl AsRef<Path>, buf: &mut [u8]) -> io::Result<usize> {
     use std::io::Read;
     let mut file = fs::File::open(path)?;
     let mut n = 0;
@@ -337,7 +337,7 @@ fn read_small(path: &str, buf: &mut [u8]) -> io::Result<usize> {
 pub fn read_thread_name(pid: u32, tid: u32) -> Option<Arc<str>> {
     // A name is at most 15 bytes, and a newline.
     let mut buf = [0u8; 64];
-    let n = read_small(&format!("/proc/{pid}/task/{tid}/comm"), &mut buf).ok()?;
+    let n = read_small(format!("/proc/{pid}/task/{tid}/comm"), &mut buf).ok()?;
     Some(Arc::from(String::from_utf8_lossy(&buf[..n]).trim_end()))
 }
 
@@ -379,8 +379,39 @@ fn parse_pids(text: &[u8]) -> Vec<u32> {
 /// The name of process `pid` (`/proc/<pid>/comm`), empty if it has gone.
 pub fn read_name(pid: u32) -> Arc<str> {
     let mut buf = [0u8; 64];
-    let n = read_small(&format!("/proc/{pid}/comm"), &mut buf).unwrap_or(0);
+    let n = read_small(format!("/proc/{pid}/comm"), &mut buf).unwrap_or(0);
     Arc::from(String::from_utf8_lossy(&buf[..n]).trim_end())
+}
+
+/// Where the kernel put the vdso of the program that process `pid` runs, as it told the
+/// program at its start (`/proc/<pid>/auxv`), also when the program moved it since.
+/// `None` if there is none, or if that cannot be read.
+pub fn vdso(pid: u32) -> Option<u64> {
+    let read = |path: PathBuf| {
+        let mut buf = [0u8; 1024];
+        let n = read_small(path, &mut buf).ok()?;
+        vdso_in(&buf[..n])
+    };
+    // The file of a main thread that has ended is empty.
+    read(proc_path(pid, "auxv")).or_else(|| {
+        let tid = memory_thread(pid);
+        (tid != pid).then(|| read(thread_path(pid, tid, "auxv"))).flatten()
+    })
+}
+
+/// Where the vdso lies by the auxiliary vector `auxv`: pairs of a kind and a value, of 64
+/// bits each, or of 32 in a 32-bit program.
+fn vdso_in(auxv: &[u8]) -> Option<u64> {
+    let of_64 = auxv.as_chunks::<16>().0.iter().map(|pair| {
+        let (kind, value) = pair.split_at(8);
+        (u64::from_ne_bytes(kind.try_into().unwrap()), u64::from_ne_bytes(value.try_into().unwrap()))
+    });
+    let of_32 = auxv.as_chunks::<8>().0.iter().map(|pair| {
+        let (kind, value) = pair.split_at(4);
+        let word = |bytes: &[u8]| u64::from(u32::from_ne_bytes(bytes.try_into().unwrap()));
+        (word(kind), word(value))
+    });
+    of_64.chain(of_32).find(|&(kind, at)| kind == libc::AT_SYSINFO_EHDR && at != 0).map(|(_, at)| at)
 }
 
 /// The child processes of `pid` that are still there (zombies included),
@@ -935,6 +966,19 @@ pub(crate) mod tests {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
+    }
+
+    /// The words of a 32-bit program are shorter, and its kinds the same.
+    #[test]
+    fn the_vdso_is_found_as_the_kernel_told_it() {
+        let long = |words: &[u64]| words.iter().flat_map(|w| w.to_ne_bytes()).collect::<Vec<u8>>();
+        let short = |words: &[u32]| words.iter().flat_map(|w| w.to_ne_bytes()).collect::<Vec<u8>>();
+        assert_eq!(vdso_in(&long(&[33, 0x7ffc_1234_5000, 16, 5, 0, 0])), Some(0x7ffc_1234_5000));
+        assert_eq!(vdso_in(&short(&[32, 0xf7f0_0550, 33, 0xf7f0_0000, 0, 0])), Some(0xf7f0_0000));
+        assert_eq!((vdso_in(&long(&[16, 33, 0, 0])), vdso_in(&[])), (None, None));
+        let pid = std::process::id();
+        let Ok(MapsRead::Live(vmas)) = read_maps(pid) else { panic!("this program has mappings") };
+        assert_eq!(vdso(pid), vmas.iter().find(|v| v.name.as_deref() == Some("[vdso]")).map(|v| v.start));
     }
 
     /// A list of mappings is read whole or not at all. The kernel ends it

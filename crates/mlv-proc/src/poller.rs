@@ -421,7 +421,7 @@ struct Reading {
     /// When reading them began, and how often the agent had started then.
     started: u64,
     agent_starts: u32,
-    /// The program, and the process's name then. None if it is not known.
+    /// The program, and its name. None if it is not known.
     image: Option<(Image, Arc<str>)>,
     maps: anyhow::Result<MapsRead>,
     /// See [`read_maps_and_calls`].
@@ -436,18 +436,19 @@ const READ_AGAIN: u32 = 5;
 /// can mix the two: taken for what the program before did to its memory, they
 /// would have all its blocks freed. They are read again then. None if the process
 /// goes on executing programs.
+///
+/// The process runs the same program before and after, also if that is the file it
+/// ran before: a shell can execute `env`, and `env` the shell again, in less time
+/// than the mappings take to read.
 fn read_program(pid: u32, cfg: &PollConfig, pending: Option<&dyn PendingCalls>) -> Option<Reading> {
     (0..READ_AGAIN).find_map(|_| {
         let started = monotonic_ns();
         let agent_starts = cfg.agent.as_ref().map_or(0, |agent| agent.starts());
-        let exe = target::exe_id(pid);
-        let name = target::read_name(pid);
+        let before = Image::of(pid);
         let (maps, calls) = read_maps_and_calls(pid, pending);
-        let image = match &maps {
-            Ok(MapsRead::Live(vmas)) => Image::of(pid, vmas),
-            _ => None,
-        };
-        let whole = image.is_none() || exe == image.as_ref().map(|image| image.exe);
+        let name = target::read_name(pid);
+        let image = if matches!(maps, Ok(MapsRead::Live(_))) { Image::of(pid) } else { None };
+        let whole = image.is_none() || before == image;
         let image = image.map(|image| (image, name));
         whole.then(|| Reading { started, agent_starts, image, maps, calls })
     })
@@ -460,14 +461,14 @@ fn own_exe() -> Option<FileId> {
 }
 
 impl Image {
-    fn of(pid: u32, vmas: &[Vma]) -> Option<Image> {
-        let exe = target::exe_id(pid)?;
-        Some(Image { exe, vdso: vmas.iter().find(|v| v.name.as_deref() == Some("[vdso]")).map(|v| v.start) })
+    fn of(pid: u32) -> Option<Image> {
+        Some(Image { exe: target::exe_id(pid)?, vdso: target::vdso(pid) })
     }
 
-    /// Whether `now` is another program than `self`. Without a vdso in
-    /// both (randomization off, or a snapshot torn at the wrong place),
-    /// only a change of executable tells.
+    /// Whether `now` is another program than `self`. Only a change of
+    /// executable tells where the vdso is at the same place in every program
+    /// (randomization off), or not known in both (a program that the kernel is
+    /// just starting).
     fn replaced_by(&self, now: &Image) -> bool {
         self.exe != now.exe || matches!((self.vdso, now.vdso), (Some(a), Some(b)) if a != b)
     }
