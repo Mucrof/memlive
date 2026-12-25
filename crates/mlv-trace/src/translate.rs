@@ -632,10 +632,19 @@ impl Translator {
     }
 
     /// The free of a block that the kernel side has not in its list of the live ones: one
-    /// from before tracing started. No record tells of the thread's other calls there, so
-    /// two such frees in a row say nothing.
+    /// from before tracing started, or one smaller than the minimum, which is left out. No
+    /// record tells of the thread's other calls there, so two such frees in a row say nothing.
     pub fn translate_unlisted_free(&mut self, r: &Record, out: &mut Vec<Event>) {
-        out.push(Event { ts_ns: r.entry_ns, tid: r.tid, src: self.source, body: self.free_of(&r.args) });
+        let [addr, header, given, moved, ..] = r.args;
+        // The kernel side tells of a block that a realloc gave up only if it may have been
+        // large enough. It cannot see that a program was executed since.
+        let reported = match moved {
+            0 => self.free_reported(addr, header, given),
+            _ => self.min_alloc == 0 || !self.from_start,
+        };
+        if reported {
+            out.push(Event { ts_ns: r.entry_ns, tid: r.tid, src: self.source, body: self.free_of(&r.args) });
+        }
     }
 
     /// An annotation from the program's USDT probes: the same events the
@@ -1463,6 +1472,33 @@ mod tests {
         assert_eq!(resized(&mut child, 0, 5000, 0xa000).len(), 1);
         child.program_started(60, None, None);
         assert_eq!(run(&mut child, rec_free(0xa000, 0x1011)), []);
+    }
+
+    /// In state mode, the kernel side tells of a free if its list does not have the block. The
+    /// block can then also be one that is left out for its size: no free of an unknown block,
+    /// which would be a wrong one in a program traced from its start.
+    #[test]
+    fn a_minimum_size_leaves_out_small_blocks_in_state_mode_too() {
+        let tells = |t: &mut Translator, r: Record| {
+            let mut out = Vec::new();
+            t.translate_unlisted_free(&r, &mut out);
+            !out.is_empty()
+        };
+        let moved = |ptr| rec(kind::FREE, 9, 9, [ptr, 0, 0, 1, 0, 0], 0);
+        let mut t = Translator::new(None, |_, _| None).with_min_alloc(4096, true);
+        assert!(!tells(&mut t, rec_free(0x7000, 0x1011)), "4095 bytes take a chunk of 0x1010");
+        assert!(!tells(&mut t, rec_free(0x7000, 0)), "a block of unknown size");
+        assert!(tells(&mut t, rec_free(0x6000, 0x2341)), "a wrong free of a block that was large");
+        // A block from before tracing started may have been large enough, and a heap walk
+        // may have found it.
+        let mut t = Translator::new(None, |_, _| None).with_min_alloc(4096, false);
+        assert!(tells(&mut t, rec_free(0x6000, 0x2341)));
+        assert!(!tells(&mut t, rec_free(0x7000, 0x71)));
+        assert!(tells(&mut t, moved(0x8000)));
+        t.program_started(60, None, None);
+        assert!(!tells(&mut t, moved(0x8000)), "a program executed since has no older blocks");
+        let mut t = Translator::new(None, |_, _| None);
+        assert!(tells(&mut t, rec_free(0x7000, 0x71)) && tells(&mut t, moved(0x8000)), "without a minimum");
     }
 
     #[test]

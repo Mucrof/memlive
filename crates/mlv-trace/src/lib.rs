@@ -1546,6 +1546,7 @@ impl Tracer {
         let mut layout = layout(&mut missing);
         layout.sp_interval_ns = cfg.sp_interval.as_nanos() as u64;
         layout.min_alloc = cfg.min_alloc;
+        layout.from_start = cfg.from_start as u32;
         layout.glibc_headers = (headers == Headers::All) as u32;
         layout.alloc_state_mode = (cfg.alloc == AllocMode::State) as u32;
         layout.follow_forks = streams.is_some() as u32;

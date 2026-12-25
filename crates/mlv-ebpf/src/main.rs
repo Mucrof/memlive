@@ -1776,15 +1776,28 @@ fn comes_twice(ptr: u64) -> bool {
     }
 }
 
+/// State mode: whether a block that a realloc gave up, and that `LIVE` does not have, can
+/// be one from before tracing started that is large enough to be told of. `LIVE` does not
+/// have the blocks that were too small either. One that the realloc made small (`small`)
+/// most likely was small before.
+#[inline(always)]
+fn may_be_older(small: bool) -> bool {
+    let Some(cfg) = config() else { return false };
+    cfg.min_alloc == 0 || (cfg.from_start == 0 && !small)
+}
+
 /// State mode: forgets the block a realloc replaced and records the new
-/// one, if any, in `LIVE`. A block that cannot be recorded counts as lost.
+/// one in `LIVE`, if there is one (`addr` 0: there is none, or, with a `size`, it is
+/// too small). A block that cannot be recorded counts as lost.
 #[inline(always)]
 fn live_update(ctx: &RetProbeContext, tid: u32, st: *const AllocState, addr: u64, size: u64, realloc: bool) {
     if realloc {
         // SAFETY: the calling thread's own `ALLOC_STATE` entry.
-        let (old, entry_ns) = unsafe { (&(*st).args[0], (*st).entry_ns) };
-        if *old != 0 && LIVE.remove(old).is_err() {
-            tell_free(*old, 0, 0, entry_ns);
+        let old = unsafe { &(*st).args[0] };
+        if *old != 0 && LIVE.remove(old).is_err() && may_be_older(addr == 0 && size != 0) {
+            // SAFETY: as above. The time is read only here, so that the program does not
+            // have to keep it on its stack.
+            tell_free(*old, 0, 0, true, unsafe { (*st).entry_ns });
         }
     }
     if addr == 0 {
@@ -1824,7 +1837,8 @@ fn free_enter(ptr: u64, given: u64) {
         return;
     }
     let Some(cfg) = config() else { return };
-    if cfg.alloc_state_mode != 0 {
+    let state_mode = cfg.alloc_state_mode != 0;
+    if state_mode {
         // The reader finds in `LIVE` that a block is gone. One from before tracing
         // started was never there, so its free is told.
         let again = comes_twice(ptr);
@@ -1839,16 +1853,19 @@ fn free_enter(ptr: u64, given: u64) {
     // The most the block can hold, 0 if not known: a header on a page that
     // is swapped out cannot be read here.
     let size = if cfg.glibc_headers != 0 { header & !7 } else { given };
-    if size != 0 && size < cfg.min_alloc {
+    // A block that is not in `LIVE` was too small for it, if every block was seen allocated.
+    let unknown_is_small = state_mode && cfg.from_start != 0;
+    if size < cfg.min_alloc && (size != 0 || unknown_is_small) {
         return;
     }
-    tell_free(ptr, header, given, unsafe { bpf_ktime_get_ns() });
+    tell_free(ptr, header, given, false, unsafe { bpf_ktime_get_ns() });
 }
 
 /// Sends the record of a free of `ptr` at `now` by this thread: with the word before the
-/// block, `header`, and the size that the call gave, each 0 if it is not known.
+/// block, `header`, and the size that the call gave, each 0 if it is not known; and whether
+/// a realloc gave the block up (`moved`).
 #[inline(always)]
-fn tell_free(ptr: u64, header: u64, given: u64, now: u64) {
+fn tell_free(ptr: u64, header: u64, given: u64, moved: bool, now: u64) {
     let Some(mut entry) = EVENTS.reserve::<Record>(0) else {
         count_lost(lost::RING_HEAP);
         return;
@@ -1866,7 +1883,7 @@ fn tell_free(ptr: u64, header: u64, given: u64, now: u64) {
         (*r).args[0] = ptr;
         (*r).args[1] = header;
         (*r).args[2] = given;
-        (*r).args[3] = 0;
+        (*r).args[3] = moved as u64;
         (*r).args[4] = 0;
         (*r).args[5] = 0;
         (*r).ret = 0;

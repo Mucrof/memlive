@@ -517,7 +517,8 @@ pub struct Config {
     /// known to be of such blocks (0: all are). What else the kernel side
     /// cannot tell is reported, and left to the reader, which knows the
     /// blocks it was told of: every realloc, and a free whose block's size
-    /// is not known.
+    /// is not known. In state mode, `LIVE` has the blocks, and only the end of
+    /// one that it does not have is reported, if it may have been large enough.
     pub min_alloc: u64,
     /// 0: report every allocation and free; 1: state mode, only keep the
     /// live blocks in the `LIVE` map, which the user side reads.
@@ -562,6 +563,11 @@ pub struct Config {
     /// 1: the word before each block traced is glibc's chunk header, which
     /// gives the block's size. Other allocators keep none.
     pub glibc_headers: u32,
+    /// 1: memlive traces the program from its start. A block that `LIVE` does not
+    /// have was then smaller than `min_alloc`, or is gone already. 0: it can also be
+    /// one from before.
+    pub from_start: u32,
+    pub _pad: u32,
 }
 
 impl Default for Config {
@@ -597,6 +603,8 @@ impl Default for Config {
             return_address: u32::MAX,
             return_next: u32::MAX,
             glibc_headers: 0,
+            from_start: 0,
+            _pad: 0,
         }
     }
 }
