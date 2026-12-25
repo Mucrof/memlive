@@ -567,6 +567,11 @@ pub struct Config {
     /// have was then smaller than `min_alloc`, or is gone already. 0: it can also be
     /// one from before.
     pub from_start: u32,
+    /// Offsets of `uprobes_state.xol_area` in `struct mm_struct` and of `vaddr` in
+    /// `struct xol_area`, the page that the kernel maps for its probes: at its start
+    /// is the code whose address the kernel puts in place of return addresses.
+    pub mm_xol: u32,
+    pub xol_address: u32,
     pub _pad: u32,
 }
 
@@ -604,6 +609,8 @@ impl Default for Config {
             return_next: u32::MAX,
             glibc_headers: 0,
             from_start: 0,
+            mm_xol: u32::MAX,
+            xol_address: u32::MAX,
             _pad: 0,
         }
     }

@@ -4,23 +4,29 @@
 // exception thrown through such a probe must not end the program, and
 // allocating must still be traced afterwards.
 //
-// throwing [PARKED | room]: prints "ready", waits for a line, throws three
-// times, allocates 100 blocks of 64 bytes (new long[8]) and prints "caught N";
-// waits for a line, frees them and prints "done". With PARKED, that many
-// threads first ask for too much too, and wait in the new handler, inside
+// throwing [PARKED | room | again | fork | always]: prints "ready", waits for a line,
+// throws three times, allocates 100 blocks of 64 bytes (new long[8]) and prints
+// "caught N"; waits for a line, frees them and prints "done". With PARKED, that
+// many threads first ask for too much too, and wait in the new handler, inside
 // operator new, until the throws are done: they hold the states of their
 // calls, and a table of fewer has no room left for the throwing ones. With
 // room, it first limits its address space to what it maps and 16 MiB more,
 // and asks for 64 MiB: the new handler lifts the limit, throws and catches an
 // exception of its own, and returns, inside operator new, which tries again
-// and returns the block ("got ADDRESS").
+// and returns the block ("got ADDRESS"). With again, the new handler throws,
+// catches that itself, allocates, and throws it again. With fork, the new
+// handler makes a child, which throws first, and has to catch that where the
+// program does. With always, the program does as with again from its first
+// initializer on, five times a millisecond, also while it waits for a line.
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <poll.h>
 #include <stdexcept>
 #include <sys/resource.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -55,6 +61,27 @@ static void make_room() {
     }
 }
 
+// The new handler of again and always.
+static void throw_again() {
+    try {
+        throw std::bad_alloc();
+    } catch (...) {
+        std::free(std::malloc(48));
+        throw;
+    }
+}
+
+// The new handler of fork.
+static bool child = false;
+static void fork_and_throw() {
+    pid_t pid = fork();
+    int status = 0;
+    if (pid < 0 || (pid > 0 && (waitpid(pid, &status, 0) != pid || status != 0)))
+        std::printf("the child did not go on: %#x\n", status);
+    child = pid == 0;
+    throw std::bad_alloc();
+}
+
 static void limit_address_space() {
     // What it maps, in pages, is statm's first field.
     unsigned long pages = 0;
@@ -77,13 +104,49 @@ static void park() {
     }
 }
 
+static int throws(int times) {
+    int caught = 0;
+    for (int i = 0; i < times; i++) {
+        try {
+            char *p = too_much();
+            std::printf("got %p\n", (void *)p);
+        } catch (const std::bad_alloc &) {
+            if (child) _exit(0);
+            caught++;
+        }
+    }
+    return caught;
+}
+
+static bool always = false;
+
+// Waits for a line, if always is set with a throw each 0.2 ms.
+static bool a_line_came() {
+    struct pollfd in = {0, POLLIN, 0};
+    while (always && poll(&in, 1, 0) == 0) {
+        throws(1);
+        usleep(200);
+    }
+    char line[16];
+    return std::fgets(line, sizeof line, stdin) != nullptr;
+}
+
+// An initializer: it runs before main, with the arguments.
+__attribute__((constructor)) static void first(int argc, char **argv) {
+    always = argc > 1 && std::strcmp(argv[1], "always") == 0;
+    if (always || (argc > 1 && std::strcmp(argv[1], "again") == 0)) {
+        std::set_new_handler(throw_again);
+        throws(1);
+    }
+}
+
 int main(int argc, char **argv) {
     bool room = argc > 1 && std::strcmp(argv[1], "room") == 0;
+    if (argc > 1 && std::strcmp(argv[1], "fork") == 0) std::set_new_handler(fork_and_throw);
     int parkers = argc > 1 && !room ? std::atoi(argv[1]) : 0;
-    char line[16];
     std::puts("ready");
     std::fflush(stdout);
-    if (!std::fgets(line, sizeof line, stdin)) return 1;
+    if (!a_line_came()) return 1;
     if (room) {
         std::set_new_handler(make_room);
         limit_address_space();
@@ -97,22 +160,14 @@ int main(int argc, char **argv) {
         for (int i = 0; i < parkers; i++) threads.emplace_back(park);
         while (parked < parkers) usleep(1000);
     }
-    int caught = 0;
-    for (int i = 0; i < 3; i++) {
-        try {
-            char *p = too_much();
-            std::printf("got %p\n", (void *)p);
-        } catch (const std::bad_alloc &) {
-            caught++;
-        }
-    }
+    int caught = throws(3);
     released = true;
     for (auto &t : threads) t.join();
     long *kept[100];
     for (auto &k : kept) k = keep_one();
     std::printf("caught %d\n", caught);
     std::fflush(stdout);
-    if (!std::fgets(line, sizeof line, stdin)) return 1;
+    if (!a_line_came()) return 1;
     for (auto k : kept) delete[] k;
     std::puts("done");
     return 0;

@@ -188,6 +188,13 @@ impl ElfHeaders {
         load.address.checked_add(offset - load.offset)
     }
 
+    /// The offset in the file of the byte that is loaded at `address`, as the file counts
+    /// addresses.
+    pub fn offset_of(&self, address: u64) -> Option<u64> {
+        let load = self.loads.iter().find(|l| address.checked_sub(l.address).is_some_and(|at| at < l.size))?;
+        load.offset.checked_add(address - load.address)
+    }
+
     /// Where the program has the file's data, for each time that it has loaded the
     /// file. `maps` are its mappings of the file: where each starts and ends, and
     /// at which offset of the file. A place counts only if all of the data is
@@ -318,6 +325,8 @@ pub(crate) mod tests {
         let text = stripped.section(".text").unwrap().offset;
         assert!(stripped.address_of(text).is_some_and(|a| Some(a) == whole.address_of(text)));
         assert_eq!(stripped.address_of(u64::MAX), None);
+        assert_eq!(whole.address_of(text).and_then(|address| whole.offset_of(address)), Some(text));
+        assert_eq!(whole.offset_of(u64::MAX), None);
         // It has the code's addresses too. What says who compiled the code has none.
         let code = whole.section(".text").unwrap().loaded.unwrap();
         assert_eq!(debug.sections().iter().find(|s| s.name == ".text").unwrap().loaded, Some(code));

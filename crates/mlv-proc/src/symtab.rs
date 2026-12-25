@@ -53,22 +53,61 @@ pub fn for_each(
     each: &mut dyn FnMut(&Symbol<'_>) -> ControlFlow<()>,
 ) -> io::Result<()> {
     for (table, names) in [(".symtab", ".strtab"), (".dynsym", ".dynstr")] {
-        let (Some(table), Some(names)) = (headers.section(table), headers.section(names)) else { continue };
-        let mut text = Vec::new();
-        text.try_reserve_exact(names.size as usize)?;
-        Contents::of(names, file).read_to_end(&mut text)?;
-        let mut entries = BufReader::with_capacity(ENTRY << 10, Contents::of(table, file));
-        for _ in 0..table.size / ENTRY as u64 {
-            let mut entry = [0; ENTRY];
-            entries.read_exact(&mut entry)?;
-            if let Some(symbol) = symbol(&entry, &text)
-                && each(&symbol).is_break()
-            {
-                return Ok(());
-            }
+        let done = entries(file, headers, (table, names), |entry, text| match symbol(entry, text) {
+            Some(symbol) => each(&symbol),
+            None => ControlFlow::Continue(()),
+        });
+        if done?.is_break() {
+            break;
         }
     }
     Ok(())
+}
+
+/// Whether `file` with these `headers` wants a symbol with one of these `names` from
+/// another file.
+pub fn wants_one_of(file: &MappedFile, headers: &ElfHeaders, names: &[&str]) -> bool {
+    exchanges(file, headers, names, true)
+}
+
+/// Whether `file` with these `headers` has a symbol with one of these `names` for other
+/// files to use.
+pub fn gives_one_of(file: &MappedFile, headers: &ElfHeaders, names: &[&str]) -> bool {
+    exchanges(file, headers, names, false)
+}
+
+fn exchanges(file: &MappedFile, headers: &ElfHeaders, names: &[&str], wanted: bool) -> bool {
+    let done = entries(file, headers, (".dynsym", ".dynstr"), |entry, text| {
+        let found =
+            (u16_at(entry, 6) == UNDEFINED) == wanted && name(entry, text).is_some_and(|n| names.contains(&&*n));
+        if found { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+    });
+    done.is_ok_and(|done| done.is_break())
+}
+
+/// Gives `each` the entries of a table of symbols, named by its section and that of
+/// its names, each with the text of the names, until it breaks off.
+fn entries(
+    file: &MappedFile,
+    headers: &ElfHeaders,
+    (table, names): (&str, &str),
+    mut each: impl FnMut(&[u8; ENTRY], &[u8]) -> ControlFlow<()>,
+) -> io::Result<ControlFlow<()>> {
+    let (Some(table), Some(names)) = (headers.section(table), headers.section(names)) else {
+        return Ok(ControlFlow::Continue(()));
+    };
+    let mut text = Vec::new();
+    text.try_reserve_exact(names.size as usize)?;
+    Contents::of(names, file).read_to_end(&mut text)?;
+    let mut entries = BufReader::with_capacity(ENTRY << 10, Contents::of(table, file));
+    for _ in 0..table.size / ENTRY as u64 {
+        let mut entry = [0; ENTRY];
+        entries.read_exact(&mut entry)?;
+        if each(&entry, &text).is_break() {
+            return Ok(ControlFlow::Break(()));
+        }
+    }
+    Ok(ControlFlow::Continue(()))
 }
 
 /// The symbol of an `entry` of a table with its names in `text`, unless it is of
@@ -83,14 +122,18 @@ fn symbol<'a>(entry: &[u8; ENTRY], text: &'a [u8]) -> Option<Symbol<'a>> {
     if u16_at(entry, 6) == UNDEFINED {
         return None;
     }
-    let name = CStr::from_bytes_until_nul(text.get(u32_at(entry, 0) as usize..)?).ok()?;
     Some(Symbol {
-        name: name.to_string_lossy(),
+        name: name(entry, text)?,
         kind,
         address: u64_at(entry, 8),
         size: u64_at(entry, 16),
         global: entry[4] >> 4 != STB_LOCAL,
     })
+}
+
+/// The name of an `entry` in `text`, if it is there.
+fn name<'a>(entry: &[u8; ENTRY], text: &'a [u8]) -> Option<Cow<'a, str>> {
+    Some(CStr::from_bytes_until_nul(text.get(u32_at(entry, 0) as usize..)?).ok()?.to_string_lossy())
 }
 
 #[cfg(test)]
@@ -130,6 +173,11 @@ mod tests {
         assert!(!(work.address..work.address + work.size).contains(&cold.address));
         assert!(!all.iter().any(|s| s.name.starts_with("fprintf")), "{all:?}");
         assert!(!functions(stripped).iter().any(|s| s.name == "main"));
+        for path in [whole, stripped] {
+            let file = file_of(&std::fs::read(path).unwrap());
+            let wants = |name| wants_one_of(&file, &ElfHeaders::read(&file).unwrap(), &["nothing", name]);
+            assert_eq!([wants("__libc_start_main"), wants("main")], [true, false], "{path}");
+        }
     }
 
     /// Whatever a tool left behind in the table, all other symbols are there.

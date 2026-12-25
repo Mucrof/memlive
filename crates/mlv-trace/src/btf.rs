@@ -281,6 +281,10 @@ pub struct KernelOffsets {
     pub return_stack: u32,
     pub return_address: u32,
     pub return_next: u32,
+    /// `uprobes_state.xol_area` in `struct mm_struct` and `vaddr` in `struct
+    /// xol_area`: the page that the kernel maps for its probes, and its address.
+    pub mm_xol: u32,
+    pub xol_address: u32,
     /// `kprobe_multi.missed` in `struct bpf_link_info`, which the eBPF programs do not
     /// read: it says what the kernel counts (see [`crate::skips::are_counted`]).
     pub link_missed: u32,
@@ -301,12 +305,30 @@ impl KernelOffsets {
         return_stack: u32::MAX,
         return_address: u32::MAX,
         return_next: u32::MAX,
+        mm_xol: u32::MAX,
+        xol_address: u32::MAX,
         link_missed: u32::MAX,
     };
 
+    /// Whether the eBPF programs can find the return addresses that the kernel
+    /// replaced, and put them back.
+    pub fn tell_return_addresses(&self) -> bool {
+        let needed = [
+            self.task_mm,
+            self.mm_xol,
+            self.xol_address,
+            self.task_utask,
+            self.utask_returns,
+            self.return_stack,
+            self.return_address,
+            self.return_next,
+        ];
+        !needed.contains(&u32::MAX)
+    }
+
     /// The offsets `btf` gives.
     pub fn of(btf: &Btf) -> KernelOffsets {
-        let [task, mm, file, inode, vma, utask, ret, link] = btf.named_structs([
+        let [task, mm, file, inode, vma, utask, ret, xol, link] = btf.named_structs([
             "task_struct",
             "mm_struct",
             "file",
@@ -314,6 +336,7 @@ impl KernelOffsets {
             "vm_area_struct",
             "uprobe_task",
             "return_instance",
+            "xol_area",
             "bpf_link_info",
         ]);
         let get = |id: Option<u32>, path: &[&str]| id.and_then(|id| btf.field(id, path)).unwrap_or(u32::MAX);
@@ -330,6 +353,8 @@ impl KernelOffsets {
             return_stack: get(ret, &["stack"]),
             return_address: get(ret, &["orig_ret_vaddr"]),
             return_next: get(ret, &["next"]),
+            mm_xol: get(mm, &["uprobes_state", "xol_area"]),
+            xol_address: get(xol, &["vaddr"]),
             link_missed: get(link, &["kprobe_multi", "missed"]),
         }
     }
@@ -450,6 +475,8 @@ mod tests {
             (offsets.return_stack, "return_instance"),
             (offsets.return_address, "return_instance"),
             (offsets.return_next, "return_instance"),
+            (offsets.mm_xol, "mm_struct"),
+            (offsets.xol_address, "xol_area"),
         ] {
             assert!(offset != u32::MAX && offset + 8 <= size(of), "{offsets:?}: not in struct {of}");
         }

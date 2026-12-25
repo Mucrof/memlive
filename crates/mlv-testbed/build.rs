@@ -342,6 +342,30 @@ fn main() {
             programs.push(Program { var, file, cxx: true, flags, source, libraries, lacks: Some((name, package)) });
         }
     }
+    // throwing on the first and the last of them the other way round, linked in or shared,
+    // and with the C++ library in the program itself: there, only its symbols say which
+    // functions raise its exceptions, and without them nothing does.
+    let throwing: [(&str, &[&str], (&str, &str)); 4] = [
+        (
+            "jemalloc-linked",
+            &["-Wl,-Bstatic", "-ljemalloc", "-Wl,-Bdynamic"],
+            ("jemalloc", "libjemalloc-dev's static library"),
+        ),
+        ("tcmalloc-shared", &["-ltcmalloc_minimal"], ("tcmalloc", "libgoogle-perftools-dev")),
+        ("own", &["-ljemalloc", "-static-libstdc++", "-static-libgcc"], ("jemalloc", "libjemalloc-dev")),
+        ("own-stripped", &["-ljemalloc", "-static-libstdc++", "-static-libgcc", "-s"], ("jemalloc", "libjemalloc-dev")),
+    ];
+    for (name, libraries, lacks) in throwing {
+        programs.push(Program {
+            var: format!("MLV_THROWING_{}", name.to_uppercase().replace('-', "_")),
+            file: format!("throwing-{name}"),
+            cxx: true,
+            flags: THROWING,
+            source: "cpp/throwing.cpp",
+            libraries,
+            lacks: Some(lacks),
+        });
+    }
     for p in &programs {
         build(p, &out);
     }

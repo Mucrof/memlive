@@ -302,7 +302,7 @@ fn blocks_from_new_are_left_out_where_its_operators_have_no_probes() {
         let (mut t, tracer, rx) = launch_probed(name, program, cfg.clone());
         assert!(t.line().starts_with("early "));
         let mut p = Pipeline::new();
-        p.expected = Some(WITHOUT_NEW);
+        p.expected = vec![WITHOUT_NEW];
         phases_through(&mut p, name, &mut t, &rx, false, true);
         assert_eq!((said(&p), p.model.heap().omitted()), (Some(1), Some(Omitted::FromNew)), "{name}");
         drop(t);
@@ -366,18 +366,10 @@ fn a_launched_program_is_compared_once_it_has_executed() {
 
 /// Launches `program` with uprobes on its allocators, as `cfg` has the rest.
 fn launch_probed(name: &str, program: &str, cfg: TraceConfig) -> (Testbed, Tracer, Receiver<Message>) {
-    let objects = mlv_proc::launch::loaded_objects(std::path::Path::new(program));
-    let path = |p: &std::path::PathBuf| p.to_string_lossy().into_owned();
-    let mut files: Vec<String> =
-        objects.iter().map(|(_, p)| path(p)).filter(|p| mlv_trace::is_malloc_library(p)).collect();
-    files.extend(objects.iter().find(|(n, _)| n.starts_with("libc.so")).map(|(_, p)| path(p)));
-    let held = mlv_proc::launch::spawn_held(command(program), Vec::new()).expect("forking the program");
-    let (tx, rx) = mpsc::sync_channel(1 << 16);
-    let cfg = TraceConfig { allocator_objects: files, program: Some(program.to_string()), from_start: true, ..cfg };
-    let tracer = Tracer::start(held.pid(), cfg, tx, None).expect("starting eBPF tracing");
+    let (child, tracer, rx) = common::launch_traced(program, &[], cfg);
     let probed = tracer.allocator.clone().unwrap_or_else(|e| panic!("{name}: {e}"));
     eprintln!("{name}: probed {probed}");
-    (Testbed::new(held.release().expect("starting the program")), tracer, rx)
+    (Testbed::new(child), tracer, rx)
 }
 
 /// Told to report no blocks under 4096 bytes (`--min-alloc 4K`), uprobes

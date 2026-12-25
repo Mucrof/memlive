@@ -55,7 +55,9 @@ One thing is missing then: if memlive has to use uprobes on a program with jemal
 tcmalloc or mimalloc, it doesn't trace the memory that the program allocates with C++'s
 `new`, because an exception from `new` would end the program. memlive tells you when it
 leaves this memory out. `--alloc-via uprobes` traces it all the same. The same holds on
-arm64 processors that sign return addresses (pointer authentication).
+arm64 processors that sign return addresses (pointer authentication), on a kernel that
+was built without BTF, and for a program that was linked with its own copy of the C++
+library (`-static-libstdc++`) and then stripped.
 
 Linux 6.11, 6.12 before 6.12.14 and 6.13 before 6.13.3 have an error: they end a
 program with a seccomp filter, as in a container, if memlive puts uprobes on it.

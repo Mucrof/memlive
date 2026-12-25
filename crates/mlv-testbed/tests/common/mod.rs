@@ -4,7 +4,8 @@
 //! trace a testbed program with eBPF (they need root).
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Receiver;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
 use mlv_core::reconcile::Reconciler;
@@ -13,6 +14,7 @@ use mlv_core::{Body, Event, Message, Model, Source, VmaSnapshot};
 use mlv_proc::clock::monotonic_ns;
 use mlv_proc::poller::{PendingCalls, read_maps_and_calls};
 use mlv_proc::target::MapsRead;
+use mlv_trace::{TraceConfig, Tracer};
 
 pub fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
@@ -42,6 +44,25 @@ pub fn shell_to_execute(program: &std::path::Path, args: &[&str]) -> std::proces
     shell
 }
 
+/// Starts `program` with `args` and traces it with `cfg` from its first instruction, as
+/// memlive does: the files it will map are known before. Its input and output are pipes.
+pub fn launch_traced(program: &str, args: &[&str], cfg: TraceConfig) -> (Child, Tracer, Receiver<Message>) {
+    let objects = mlv_proc::launch::loaded_objects(Path::new(program));
+    let path = |p: &Path| p.to_string_lossy().into_owned();
+    let mut allocator_objects: Vec<String> =
+        objects.iter().map(|(_, p)| path(p)).filter(|p| mlv_trace::is_malloc_library(p)).collect();
+    allocator_objects.extend(objects.iter().find(|(n, _)| n.starts_with("libc.so")).map(|(_, p)| path(p)));
+    let code_to_map = std::iter::once(program.to_string()).chain(objects.iter().map(|(_, p)| path(p))).collect();
+    let mut cmd = Command::new(program);
+    cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let held = mlv_proc::launch::spawn_held(cmd, Vec::new()).expect("forking the program");
+    let (tx, rx) = mpsc::sync_channel(1 << 16);
+    let cfg =
+        TraceConfig { allocator_objects, code_to_map, program: Some(program.to_string()), from_start: true, ..cfg };
+    let tracer = Tracer::start(held.pid(), cfg, tx, None).expect("starting eBPF tracing");
+    (held.release().expect("starting the program"), tracer, rx)
+}
+
 /// Sequencer, reconciler and model, as in memlive.
 pub struct Pipeline {
     seq: Sequencer,
@@ -62,8 +83,8 @@ pub struct Pipeline {
     /// Where what reaches the model is recorded too, if asked (see
     /// [`Pipeline::record`]).
     recording: Option<(PathBuf, mlv_format::Writer)>,
-    /// Begins the one message that the test expects.
-    pub expected: Option<&'static str>,
+    /// Begin the messages that the test expects.
+    pub expected: Vec<&'static str>,
 }
 
 impl Pipeline {
@@ -84,7 +105,7 @@ impl Pipeline {
             snapshot_forks: false,
             forks: Vec::new(),
             recording: None,
-            expected: None,
+            expected: Vec::new(),
         }
     }
 
@@ -204,7 +225,7 @@ impl Pipeline {
         while let Some(left) = end.checked_duration_since(std::time::Instant::now()) {
             match rx.recv_timeout(left) {
                 Ok(Message::Events(batch)) => {
-                    if let Some(w) = said_besides(&batch, self.expected) {
+                    if let Some(w) = said_besides(&batch, &self.expected) {
                         panic!("tracer warning: {w}");
                     }
                     self.feed(batch, false)
@@ -223,16 +244,16 @@ impl Pipeline {
 /// kernel that the tests run on is left out, and so is one that memlive gives
 /// for every C++ program on a processor that signs return addresses.
 pub fn said(batch: &[Event]) -> Option<String> {
-    said_besides(batch, None)
+    said_besides(batch, &[])
 }
 
-/// As [`said`], besides the message that begins with `expected`.
-fn said_besides(batch: &[Event], expected: Option<&str>) -> Option<String> {
+/// As [`said`], besides the messages that begin with one of `expected`.
+fn said_besides(batch: &[Event], expected: &[&str]) -> Option<String> {
     let of_the_machine = |text: &str| {
         mlv_trace::sandbox::warning().as_deref() == Some(text)
             || mlv_trace::signs_return_addresses() && text.starts_with(mlv_trace::operators::WOULD_END)
     };
-    let is_expected = |text: &str| expected.is_some_and(|expected| text.starts_with(expected));
+    let is_expected = |text: &str| expected.iter().any(|expected| text.starts_with(expected));
     batch.iter().find_map(|e| match &e.body {
         Body::Warning { text, .. } if of_the_machine(text) || is_expected(text) => None,
         Body::Warning { text, .. } | Body::Fault { text, .. } => Some(text.to_string()),

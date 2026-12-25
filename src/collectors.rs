@@ -396,6 +396,7 @@ fn start_tracer(
         },
         min_alloc: poll.min_alloc.unwrap_or(0),
         allocator_objects: launch.map(|l| l.allocator_objects.clone()).unwrap_or_default(),
+        code_to_map: launch.map(|l| l.code_to_map.clone()).unwrap_or_default(),
         program: launch.and_then(|l| l.program.clone()),
         from_start: launch.is_some(),
         agent_allocs: injected,
@@ -463,6 +464,8 @@ pub(super) struct Launch {
     /// For uprobes: the files whose allocator is probed before the program
     /// runs (its C library and malloc libraries, or a static executable).
     allocator_objects: Vec<String>,
+    /// For uprobes: the files whose code it will map, its own and its libraries.
+    code_to_map: Vec<String>,
     /// For uprobes: the program's file, for the allocators linked into it.
     program: Option<String>,
     /// Whether it is a 32-bit program, which nothing traces.
@@ -713,6 +716,8 @@ pub(super) fn prepare_launch(
         }
         _ => Vec::new(),
     };
+    let files = std::iter::once(&path).chain(objects.iter().map(|(_, object)| object));
+    let code_to_map = files.map(|p| p.to_string_lossy().into_owned()).collect();
     // Allocators linked into the program are probed in its file, which
     // /proc does not show as the program's until it has executed.
     let program_file = (!use_agent).then(|| path.to_string_lossy().into_owned());
@@ -770,6 +775,7 @@ pub(super) fn prepare_launch(
         held,
         agent,
         allocator_objects,
+        code_to_map,
         program,
         of_32_bits,
         notes,
