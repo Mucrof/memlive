@@ -2228,8 +2228,8 @@ impl Reader {
     }
 
     /// Stops following child `pid`: its events go nowhere from now on, and
-    /// its symbolizer stops in the background (it may wait for room in the
-    /// child's stream).
+    /// its symbolizer stops in the background, once it has named every stack
+    /// (it may wait for room in the child's stream).
     fn unfollow(&mut self, pid: u32) {
         if let Some(places) = &self.places {
             places.leave(pid);
@@ -2237,6 +2237,8 @@ impl Reader {
         let mut started = None;
         if let Some(mut p) = self.procs.remove(&pid) {
             started = p.started;
+            // The stacks read in this round, for whose names nobody has asked yet.
+            p.translator.send_names(None);
             if let Some(symbols) = p.symbols.take() {
                 let _ = thread::Builder::new().name("mlv-symbols-end".into()).spawn(move || drop(symbols));
             }

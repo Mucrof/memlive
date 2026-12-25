@@ -18,7 +18,7 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -31,22 +31,29 @@ use mlv_proc::exit::ExitWatch;
 use mlv_proc::target::Pin;
 use mlv_proc::{PollConfig, Poller};
 use mlv_testkit::{Need, built, skip};
-use mlv_trace::agent::{Agent, AgentConfig};
+use mlv_trace::agent::{Agent, AgentConfig, AgentReader};
 use mlv_trace::{AllocMode, Streams, TraceConfig, Tracer};
 
 /// A stream the tracer opened: parent, child, whether it is a fork, and
 /// the child's events.
 type Opened = (u32, u32, bool, Receiver<Message>);
 
-/// The streams the tracer opens for children, kept for the test to read.
-#[derive(Default)]
+/// The streams the tracer opens for children, kept for the test to read. Each has
+/// `room` for so many messages.
 struct TestStreams {
     opened: Mutex<Vec<Opened>>,
+    room: usize,
+}
+
+impl Default for TestStreams {
+    fn default() -> TestStreams {
+        TestStreams { opened: Mutex::default(), room: 1 << 16 }
+    }
 }
 
 impl Streams for TestStreams {
     fn open(&self, parent: u32, child: u32, copy: bool, _source: Source) -> Option<SyncSender<Message>> {
-        let (tx, rx) = mpsc::sync_channel(1 << 16);
+        let (tx, rx) = mpsc::sync_channel(self.room);
         self.opened.lock().unwrap().push((parent, child, copy, rx));
         Some(tx)
     }
@@ -304,10 +311,72 @@ fn a_child_whose_parent_has_ended_is_followed_by_the_agent() {
     follow_with_agent(&["orphan"]);
 }
 
+/// Once a second, memlive lets go of the processes that have ended. These children have
+/// ended by the time that memlive reads their first records, and around each full second
+/// it reads one burst of them after the other. So it lets some go right after it has
+/// read of their stacks, and these get names all the same.
+#[test]
+fn a_child_that_is_let_go_at_once_has_its_functions_named() {
+    const BURST: usize = 8;
+    let streams = Arc::new(TestStreams { room: 64, ..TestStreams::default() });
+    let start = Instant::now();
+    let Some((mut program, rx, reader)) = run_with_agent(&["bursts"], &streams) else { return };
+    // Nobody looks at what the parent does, but it must not wait for that.
+    std::thread::spawn(move || rx.iter().for_each(drop));
+    let mut made = 0;
+    for second in 1..=4 {
+        let full = start + Duration::from_secs(second);
+        std::thread::sleep((full - Duration::from_millis(20)).saturating_duration_since(Instant::now()));
+        while Instant::now() < full + Duration::from_millis(100) {
+            writeln!(program.stdin, "go").unwrap();
+            made += BURST;
+            // The program keeps them until the next line, so that memlive finds them.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while streams.opened.lock().unwrap().len() < made {
+                assert!(Instant::now() < deadline, "memlive does not follow all of {made} children");
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        }
+    }
+    drop(reader);
+    let children = std::mem::take(&mut *streams.opened.lock().unwrap());
+    let mut unnamed = Vec::new();
+    for (_, child, _, events) in children {
+        let (mut stacks, mut named) = (BTreeSet::new(), BTreeSet::new());
+        loop {
+            match events.recv_timeout(Duration::from_secs(30)) {
+                Ok(Message::Events(events)) => events.into_iter().for_each(|e| match e.body {
+                    Body::Stack { id, .. } => drop(stacks.insert(id)),
+                    Body::StackNames { id, .. } => drop(named.insert(id)),
+                    _ => {}
+                }),
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => panic!("the events of process {child} never ended"),
+            }
+        }
+        assert!(!stacks.is_empty(), "process {child} allocated a block, but there is no stack of it");
+        if !stacks.is_subset(&named) {
+            unnamed.push(child);
+        }
+    }
+    assert!(unnamed.is_empty(), "of {made} children, these have stacks without names: {unnamed:?}");
+}
+
 fn follow_with_agent(args: &[&str]) {
-    let Some(forks) = built!("MLV_FORKS") else { return };
+    let streams = Arc::new(TestStreams::default());
+    let Some((program, rx, reader)) = run_with_agent(args, &streams) else { return };
+    follow_and_check_with(program, rx, &streams, None);
+    drop(reader);
+}
+
+/// Starts the program with the agent and follows it, and its children through
+/// `streams`: the program, its events, and what reads them until it is dropped.
+fn run_with_agent(args: &[&str], streams: &Arc<TestStreams>) -> Option<(Program, Receiver<Message>, AgentReader)> {
+    let forks = built!("MLV_FORKS")?;
     if !mlv_trace::agent::built_in() {
-        return skip(Need::Agent, "memlive was built without the preload agent");
+        skip(Need::Agent, "memlive was built without the preload agent");
+        return None;
     }
     let agent = Agent::create(&AgentConfig::default()).expect("creating the agent");
     let mut cmd = Command::new(forks);
@@ -320,14 +389,11 @@ fn follow_with_agent(args: &[&str]) {
     agent.set_target(pid);
     agent.report_mappings();
     agent.follow_forks();
-    let streams = Arc::new(TestStreams::default());
     let (tx, rx) = mpsc::sync_channel(1 << 16);
     let reader = agent
         .start(pid, tx, mlv_proc::clock::monotonic_ns, Some(streams.clone() as Arc<dyn Streams>))
         .expect("starting the agent reader");
-    let program = Program::run(held.release().expect("starting the program"));
-    follow_and_check_with(program, rx, &streams, None);
-    drop(reader);
+    Some((Program::run(held.release().expect("starting the program")), rx, reader))
 }
 
 /// python3, in a scope of its own whose memory is held to 64 MiB so that

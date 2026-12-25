@@ -26,6 +26,10 @@
  * child ends as soon as it has forked the grandchild, as a program does that
  * becomes a daemon: the kernel gives the grandchild another parent.
  *
+ * With "bursts" it does something else: for each line that it reads, it reaps the
+ * children that it has, and forks BURST new ones. Each allocates a block from
+ * child_block and ends at once by a system call of its own.
+ *
  * Its stdout must be a pipe or a file: it is flushed before each fork, so
  * that a child does not print what the parent buffered. */
 #include <stdio.h>
@@ -39,6 +43,7 @@
 #define CHILDREN 3
 #define CHILD_BLOCKS 200
 #define GRAND_BLOCKS 10
+#define BURST 8
 
 static void *keep[INHERITED + CHILDREN];
 static int at_once, unseen, orphan;
@@ -139,7 +144,25 @@ static void child(int k) {
     end();
 }
 
+static int bursts(void) {
+    char line[16];
+    pid_t children[BURST];
+    int n = 0;
+    while (fgets(line, sizeof line, stdin)) {
+        while (n > 0)
+            waitpid(children[--n], 0, 0);
+        for (; n < BURST; n++) {
+            children[n] = fork();
+            if (children[n] == 0)
+                syscall(SYS_exit_group, child_block(64) == 0);
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "bursts"))
+        return bursts();
     at_once = argc > 1 && !strcmp(argv[1], "at-once");
     unseen = argc > 1 && !strcmp(argv[1], "unseen");
     orphan = argc > 1 && !strcmp(argv[1], "orphan");
