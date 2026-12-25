@@ -194,6 +194,9 @@ impl Threads {
 /// lies right below its descriptor, on aarch64 right above. Of a thread whose
 /// stack is not known, only that table tells that it is one of glibc's. The main
 /// thread is one: its table is made before there is a heap, and lies outside it.
+///
+/// On aarch64 the descriptor lies between the stack and the thread pointer. Where
+/// nothing tells its start ([`Sign::Locks`]), it counts as part of the stack.
 fn storage_of(image: &MemoryImage, tp: u64, own: Option<(u64, u64)>) -> Vec<(u64, u64)> {
     let Some(area) = area_of(image, tp) else { return Vec::new() };
     let below = cfg!(target_arch = "x86_64");
@@ -202,7 +205,7 @@ fn storage_of(image: &MemoryImage, tp: u64, own: Option<(u64, u64)>) -> Vec<(u64
     let (low, end) = own.unwrap_or((area.start, area.end));
     let near = if below { low..tp } else { tp..end };
     let first = (1..=entries).map(|i| image.word(table.wrapping_add(16 * i))).filter(|at| near.contains(at)).min();
-    let start = first.unwrap_or(tp).min(tp);
+    let start = first.unwrap_or(tp).min(Sign::of(image, tp).map_or(tp, |sign| sign.descriptor(tp)));
     if own.is_some() {
         return vec![(start, end)];
     }
@@ -287,11 +290,21 @@ impl Sign {
             }
             Sign::Locks(behind) => {
                 let tp = at.checked_add(behind)?;
-                // Before the list are only links to other descriptors. The two words at the
-                // thread pointer are glibc's too: the first leads to the table of the
-                // thread's storage. Behind them lies the storage itself, which is gone.
-                is_empty_list(image, at).then_some((tp, (at - 8, tp.saturating_add(16))))
+                // The two words at the thread pointer are glibc's too: the first leads to the
+                // table of the thread's storage. Behind them lies the storage itself, which is
+                // gone.
+                is_empty_list(image, at).then_some((tp, (self.descriptor(tp), tp.saturating_add(16))))
             }
+        }
+    }
+
+    /// Where the descriptor starts of the thread with this sign whose thread pointer is `tp`,
+    /// as far as it can point to a block.
+    fn descriptor(self, tp: u64) -> u64 {
+        match self {
+            Sign::Guards(..) => tp,
+            // Before the list are only links to other descriptors.
+            Sign::Locks(behind) => tp.saturating_sub(behind + 8),
         }
     }
 }
