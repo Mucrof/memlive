@@ -219,6 +219,31 @@ fn a_bad_alloc_thrown_with_the_table_of_calls_full_is_caught() {
     throws_and_catches("8", &[Start::Attached], config);
 }
 
+/// The probes come one after another, or go, while the program allocates without a pause.
+/// All that it allocates after that is traced. No call counts as one inside another that
+/// memlive saw begin, but not return, and none as one whose state was lost.
+#[test]
+fn a_program_that_allocates_while_its_probes_come_or_go_is_traced_from_then_on() {
+    if !common::is_root() {
+        return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
+    }
+    mlv_proc::launch::raise_open_files_limit();
+    let started = programs().into_iter().filter_map(|(name, program)| {
+        let start = match name {
+            // The probes come: to a library that the shell does not have, and to the
+            // program's own malloc.
+            "jemalloc" | "tcmalloc, linked in" => Start::Executed,
+            // They go from the operators, which the shell's library has too.
+            UNNAMED => Start::ExecutedOnIt,
+            _ => return None,
+        };
+        Some(Traced::start(name, program, "busy", start, TraceConfig::default()))
+    });
+    let traced = started.collect();
+    wait_for_open_probes();
+    at_once(traced, |traced: Traced| traced.goes_on("busy", &TraceConfig::default()));
+}
+
 /// Without probes on the operators, as where the kernel refuses the program that puts a
 /// return address back, a std::bad_alloc passes them as if there was no memlive.
 #[test]
@@ -420,17 +445,19 @@ impl Traced {
         Traced { throwing, tracer, rx, p, left_alone }
     }
 
-    /// The program throws and goes on, as `throws_and_catches` says.
+    /// The program throws, unless it is `busy`, and goes on, as `throws_and_catches` says.
     fn goes_on(self, arg: &str, config: &TraceConfig) {
         let Traced { mut throwing, tracer, rx, mut p, left_alone } = self;
         let name = throwing.name.clone();
         throwing.goes_on();
-        throwing.says("caught 3");
+        throwing.says(if arg == "busy" { "caught 0" } else { "caught 3" });
         // The 100 blocks made after the throws are traced.
         let kept = if left_alone { 0 } else { 100 };
         wait(&mut p, &rx, &|p| made_in(p, 64, "keep_one") == kept && without_new(p) == left_alone as u64);
         p.settle(&rx, Duration::from_millis(300));
         assert_eq!(made_in(&p, 64, "keep_one"), kept, "{name}: blocks of keep_one traced after the throws");
+        let by_malloc = p.model.heap().allocations().filter(|(_, al)| al.size == 1234).count();
+        assert_eq!(by_malloc, if arg == "busy" { 100 } else { 0 }, "{name}: blocks of by_malloc traced");
         if config.alloc_state_entries.is_none() {
             // Also where one operator new jumps to another, as in the jemalloc that is linked in.
             let lost = p.model.ledger().count(Loss::EbpfState(Layer::Heap));

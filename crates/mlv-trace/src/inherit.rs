@@ -94,6 +94,17 @@
 //! of the process can still take its probes out, until they come back with these
 //! events. memlive says so then.
 //!
+//! # The order on a program that runs
+//!
+//! A program that a shell executes runs while the probes on its malloc come, one after
+//! another, and each sees the calls from then on. An allocation function gets the one on
+//! its return first. A call that begins before the one on the entry has no state then as
+//! it returns, and nothing else comes of it. The other way round, nothing would see a call
+//! return that began between the two: its state would stay, and each later call of its
+//! thread would count as one inside it. The functions that free come last: a free looks
+//! wrong if the allocation of its block was not seen. Probes that go while the program
+//! runs on go in the opposite order.
+//!
 //! # The order at the end
 //!
 //! As long as the return of a function is probed, an exception that passes it needs the

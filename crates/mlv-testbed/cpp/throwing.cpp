@@ -4,7 +4,7 @@
 // exception thrown through such a probe must not end the program, and
 // allocating must still be traced afterwards.
 //
-// throwing [PARKED | room | again | fork | always]: prints "ready", waits for a line,
+// throwing [PARKED | room | again | fork | always | busy]: prints "ready", waits for a line,
 // throws three times, allocates 100 blocks of 64 bytes (new long[8]) and prints
 // "caught N"; waits for a line, frees them and prints "done". With PARKED, that
 // many threads first ask for too much too, and wait in the new handler, inside
@@ -18,6 +18,9 @@
 // handler makes a child, which throws first, and has to catch that where the
 // program does. With always, the program does as with again from its first
 // initializer on, five times a millisecond, also while it waits for a line.
+// With busy, it throws nothing. While it waits for a line, it allocates every
+// 0.1 ms, with new and with malloc, and calls malloc from deeper in the stack.
+// So it makes 100 blocks of 1234 bytes too.
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -34,6 +37,14 @@
 __attribute__((noinline)) char *too_much() { return new char[(size_t)1 << 62]; }
 __attribute__((noinline)) long *keep_one() { return new long[8]; }
 __attribute__((noinline)) char *roomy() { return new char[64 << 20]; }
+__attribute__((noinline)) char *for_a_moment() { return new char[100]; }
+
+// Calls malloc from deeper in the stack than the functions above call new.
+__attribute__((noinline)) void *by_malloc(size_t size) {
+    volatile char deeper[1024];
+    deeper[0] = 0;
+    return std::malloc(size);
+}
 
 static std::atomic<int> parked{0};
 static std::atomic<bool> released{false};
@@ -118,14 +129,22 @@ static int throws(int times) {
     return caught;
 }
 
-static bool always = false;
+static bool always = false, busy = false;
 
-// Waits for a line, if always is set with a throw each 0.2 ms.
+// Waits for a line. Until it comes, the program throws every 0.2 ms if always is
+// set, and allocates every 0.1 ms if busy is.
 static bool a_line_came() {
     struct pollfd in = {0, POLLIN, 0};
-    while (always && poll(&in, 1, 0) == 0) {
-        throws(1);
-        usleep(200);
+    while ((always || busy) && poll(&in, 1, 0) == 0) {
+        if (busy) {
+            delete[] for_a_moment();
+            // Of another size, so never at the same place: where the operators have no
+            // probes but free does, two frees in a row of one place count as one told twice.
+            std::free(by_malloc(200));
+        } else {
+            throws(1);
+        }
+        usleep(busy ? 50 : 200);
     }
     char line[16];
     return std::fgets(line, sizeof line, stdin) != nullptr;
@@ -143,6 +162,7 @@ __attribute__((constructor)) static void first(int argc, char **argv) {
 int main(int argc, char **argv) {
     bool room = argc > 1 && std::strcmp(argv[1], "room") == 0;
     if (argc > 1 && std::strcmp(argv[1], "fork") == 0) std::set_new_handler(fork_and_throw);
+    busy = argc > 1 && std::strcmp(argv[1], "busy") == 0;
     int parkers = argc > 1 && !room ? std::atoi(argv[1]) : 0;
     std::puts("ready");
     std::fflush(stdout);
@@ -160,15 +180,20 @@ int main(int argc, char **argv) {
         for (int i = 0; i < parkers; i++) threads.emplace_back(park);
         while (parked < parkers) usleep(1000);
     }
-    int caught = throws(3);
+    int caught = busy ? 0 : throws(3);
     released = true;
     for (auto &t : threads) t.join();
     long *kept[100];
     for (auto &k : kept) k = keep_one();
+    void *made[100] = {};
+    for (auto &m : made)
+        if (busy) m = by_malloc(1234);
     std::printf("caught %d\n", caught);
     std::fflush(stdout);
     if (!a_line_came()) return 1;
     for (auto k : kept) delete[] k;
+    for (auto m : made)
+        if (m) std::free(m);
     std::puts("done");
     return 0;
 }

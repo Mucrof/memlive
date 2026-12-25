@@ -1080,15 +1080,9 @@ fn probe_program(ebpf: &mut Ebpf, sink: &mut Sink, program: &str, own_malloc: bo
         let symbols: Vec<&str> = set.iter().map(|p| p.0).collect();
         let at = sink.locate(program, &symbols);
         let mut n = 0;
-        for (&(symbol, prog, ret), at) in set.iter().zip(at) {
-            let Some(at) = at else { continue };
-            // An entry without its return would report nothing: both or
-            // neither (the entry alone records no event).
-            if sink.put(ebpf, program, prog, symbol, at, false).is_ok()
-                && (!ret || sink.put(ebpf, program, "alloc_return", symbol, at, true).is_ok())
-            {
-                n += 1;
-            }
+        for (&probe, at) in set.iter().zip(at) {
+            let put = at.is_some_and(|at| sink.put_function(ebpf, program, probe, at) == Ok(true));
+            n += u32::from(put);
         }
         if n > 0 {
             shown.push_str(&format!(" and {name} in the program ({n} functions)"));
@@ -1152,6 +1146,8 @@ struct ProbeSet {
     /// The files whose operators new are probed, each with those probes among the events
     /// of `inherited`.
     operators: Vec<(FileId, Range<usize>)>,
+    /// How often a function that allocates got its probes, or lost them.
+    changes: usize,
     /// The files whose functions that raise and catch exceptions are probed, each with
     /// how it throws them (see [`probe_unwinder`]).
     unwinders: Vec<(FileId, Throws)>,
@@ -1181,6 +1177,7 @@ impl ProbeSet {
             left_alone: None,
             would_end: None,
             operators: Vec::new(),
+            changes: 0,
             unwinders: Vec::new(),
             code_to_map: cfg.code_to_map.clone(),
         }
@@ -1215,6 +1212,7 @@ impl ProbeSet {
         }
         for (_, events) in self.operators.extract_if(.., |(probed, _)| *probed == file) {
             if let Some(probes) = &mut self.inherited {
+                self.changes += 1;
                 probes.close(events);
             }
         }
@@ -1348,6 +1346,28 @@ impl<'a> Sink<'a> {
         Ok(())
     }
 
+    /// Puts `probe` on its function of `file`, at offset `at` (see [`Sink::put`]), on the
+    /// return of one that allocates first (see "The order on a program that runs" in
+    /// [`inherit`]). False if there is no such function, or if the kernel refuses the
+    /// program for its entry. Fails if only its return could be probed.
+    fn put_function(
+        &mut self,
+        ebpf: &mut Ebpf,
+        file: &str,
+        (symbol, prog, ret): Probe,
+        at: u64,
+    ) -> Result<bool, String> {
+        if !ret {
+            return Ok(self.put(ebpf, file, prog, symbol, at, false).is_ok());
+        }
+        loaded(ebpf, "alloc_return")?;
+        if loaded(ebpf, prog).is_err() || self.put(ebpf, file, "alloc_return", symbol, at, true).is_err() {
+            return Ok(false);
+        }
+        self.set.changes += 1;
+        self.put(ebpf, file, prog, symbol, at, false).map(|()| true)
+    }
+
     /// Opens the batch's tracefs events on the threads listed. Threads made
     /// meanwhile have only some of them: opens them all for those, until no
     /// new thread turns up.
@@ -1386,10 +1406,7 @@ fn probe_family(ebpf: &mut Ebpf, sink: &mut Sink, file: &str, cxx: bool) -> Resu
         // reallocarray, aligned_alloc and the rest exist in every glibc of
         // the last ten years, but other C libraries may lack some.
         match at {
-            Some(at) if !first(at) => {}
-            Some(at) if sink.put(ebpf, file, prog, symbol, at, false).is_ok() => {
-                sink.put(ebpf, file, "alloc_return", symbol, at, true)?
-            }
+            Some(at) if !first(at) || sink.put_function(ebpf, file, (symbol, prog, true), at)? => {}
             _ if symbol == "malloc" => {
                 let why = || format!("cannot probe malloc in {}", shown_path(file));
                 return Err(nothing_to_trace(file).map_or_else(why, String::from));
@@ -1397,31 +1414,26 @@ fn probe_family(ebpf: &mut Ebpf, sink: &mut Sink, file: &str, cxx: bool) -> Resu
             _ => {}
         }
     }
-    // free_sized and free_aligned_sized are new in glibc 2.43.
-    let mut frees = 0;
-    for (&(symbol, prog), &at) in FREE_FUNCTIONS.iter().zip(&at[ALLOC_FUNCTIONS.len()..]) {
-        if let Some(at) = at
-            && first(at)
-            && sink.put(ebpf, file, prog, symbol, at, false).is_ok()
-        {
-            frees += 1;
-        }
-    }
-    if frees == 0 {
-        return Err(format!("cannot probe free in {}", shown_path(file)));
-    }
+    // free_sized and free_aligned_sized are new in glibc 2.43. An operator delete at the
+    // place of one of these is not probed; these get their probes after the operators (see
+    // "The order on a program that runs" in [`inherit`]).
+    let frees = FREE_FUNCTIONS.iter().zip(&at[ALLOC_FUNCTIONS.len()..]);
+    let frees: Vec<_> = frees.filter_map(|(f, at)| Some((f, at.filter(|&at| first(at))?))).collect();
     let start = sink.set.defined();
-    let put = operators.iter().try_for_each(|&((symbol, prog, ret), at)| {
-        // Both the entry and the return, or neither: the entry alone
-        // records nothing.
-        match first(at) && sink.put(ebpf, file, prog, symbol, at, false).is_ok() && ret {
-            true => sink.put(ebpf, file, "alloc_return", symbol, at, true),
-            false => Ok(()),
-        }
+    let put = operators.iter().filter(|(_, at)| first(*at)).try_for_each(|&(probe, at)| {
+        sink.put_function(ebpf, file, probe, at)?;
+        Ok(())
     });
     if !operators.is_empty() {
         let events = start..sink.set.defined();
         sink.set.operators.extend(FileId::of(file).map(|id| (id, events)));
+    }
+    let mut probed_frees = 0;
+    for (&(symbol, prog), at) in frees {
+        probed_frees += u32::from(sink.put(ebpf, file, prog, symbol, at, false).is_ok());
+    }
+    if probed_frees == 0 {
+        return Err(format!("cannot probe free in {}", shown_path(file)));
     }
     put
 }
@@ -2578,7 +2590,14 @@ impl Reader {
                 last_verify = Instant::now();
                 // It may leave the operators of a file alone that is mapped already.
                 self.target().mapped_code.get_or_insert(mlv_core_clock());
+                // While probes come or go, a return without a state is of a call that began
+                // before the probe on its entry came, or after it went. memlive does not trace
+                // such a call, so this is no loss. At any other time it is one.
+                let (before, changes) = (self.lost.get(lost::STATE_HEAP), self.probes.changes);
                 self.verify_allocator(until);
+                if self.probes.changes != changes {
+                    lost_seen[lost::STATE_HEAP as usize] += self.lost.get(lost::STATE_HEAP) - before;
+                }
             }
             self.look_at_new_code();
             if self.live.is_some() && last_scan.elapsed() >= Duration::from_secs(1) {
