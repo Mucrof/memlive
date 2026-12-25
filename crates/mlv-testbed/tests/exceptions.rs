@@ -435,6 +435,9 @@ impl Traced {
             // Also where one operator new jumps to another, as in the jemalloc that is linked in.
             let lost = p.model.ledger().count(Loss::EbpfState(Layer::Heap));
             assert_eq!(lost, 0, "{name}: calls whose state was lost");
+            // The catch frees the memory of the exception, which the operator allocated.
+            let heap = p.model.heap();
+            assert_eq!(heap.error_count(), 0, "{name}: {:?}", heap.errors());
         }
         let omitted = left_alone.then_some(Omitted::FromNew);
         assert_eq!((without_new(&p), p.model.heap().omitted()), (left_alone as u64, omitted), "{name}");

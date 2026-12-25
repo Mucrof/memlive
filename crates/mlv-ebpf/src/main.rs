@@ -70,6 +70,7 @@ use aya_ebpf::helpers::{
 use aya_ebpf::macros::{kprobe, map, tracepoint, uprobe, uretprobe};
 use aya_ebpf::maps::{Array, HashMap, LruHashMap, PerCpuArray, RingBuf};
 use aya_ebpf::programs::{ProbeContext, RetProbeContext, TracePointContext};
+use core::ffi::c_void;
 use core::intrinsics::{AtomicOrdering, atomic_xadd};
 use core::ptr::{addr_of, addr_of_mut};
 use mlv_ebpf_common::{
@@ -1049,6 +1050,8 @@ struct AllocState {
     depth: u32,
     func: u32,
     entry_ns: u64,
+    /// The call's arguments. An operator new has only one: the others hold the size and the
+    /// result of the latest call of malloc inside it (see `report_exception`).
     args: [u64; 3],
     /// For a C++ operator new whose return is probed: the stack pointer at its
     /// entry, else 0 (see `exception_raised`).
@@ -1146,6 +1149,9 @@ fn alloc_enter_with(ctx: &ProbeContext, f: u32, nargs: usize, slot: bool) {
                 let (regs, pending) = (ctx.as_ptr() as *const u8, (*st).ret_slot);
                 let inside = pending == 0 || stack_pointer(regs) < pending;
                 if (*st).depth > 0 && (inside || jumped_from(regs, pending)) {
+                    if inside && pending != 0 && (*st).depth as u64 == 1 + (*st).jumps {
+                        (*st).args[1] = if f == func::MALLOC { ctx.arg(0).unwrap_or(0) } else { 0 };
+                    }
                     (*st).depth += 1;
                     (*st).jumps += !inside as u64;
                     return;
@@ -1272,12 +1278,33 @@ pub fn exception_raised(ctx: ProbeContext) -> u32 {
     // Before anything is asked about the thread.
     let outermost = put_back_all();
     let Some((tid, _, _)) = tracked() else { return 0 };
+    let exception = ctx.arg(0).unwrap_or(0);
+    report_exception(&ctx, tid, exception);
     let entry_ns = give_up_calls(tid);
     if outermost != 0 {
-        let put = PutBack { exception: ctx.arg(0).unwrap_or(0), outermost, entry_ns };
+        let put = PutBack { exception, outermost, entry_ns };
         let _ = PUT_BACK.insert(&tid, &put, 0);
     }
     0
+}
+
+/// Reports the memory of `exception` as an allocation, if thread `tid`'s operator new in
+/// progress called malloc for it. What it calls inside is not reported otherwise, but this
+/// block outlives the operator, and whoever catches the exception frees it. Not inlined,
+/// as `trampoline`.
+#[inline(never)]
+fn report_exception(ctx: &ProbeContext, tid: u32, exception: u64) {
+    let Some(st) = ALLOC_STATE.get_ptr_mut(&tid) else { return };
+    // SAFETY: this thread's own entry; nothing else writes it.
+    unsafe {
+        let args = &mut (*st).args;
+        if (*st).depth == 0 || (*st).ret_slot == 0 || exception.wrapping_sub(args[2]) >= args[1] {
+            return;
+        }
+        args.swap(0, 1);
+        report_allocation(ctx.as_ptr(), tid, st, args[2]);
+        *args = [args[1], 0, 0];
+    }
 }
 
 /// The 8 bytes at `at` in the kernel's memory, 0 if they cannot be read (the helper
@@ -1559,10 +1586,13 @@ pub fn alloc_return(ctx: RetProbeContext) -> u32 {
         }
         (*st).depth -= 1;
         if (*st).depth > 0 {
+            if (*st).ret_slot != 0 && (*st).depth as u64 == 1 + (*st).jumps {
+                (*st).args[2] = ctx.ret();
+            }
             return 0;
         }
     }
-    report_allocation(&ctx, tid, st);
+    report_allocation(ctx.as_ptr(), tid, st, ctx.ret());
     // The outermost call returned: its entry goes, so that the table holds
     // the calls in progress, and the entries exceptions left at depth 0.
     let _ = ALLOC_STATE.remove(&tid);
@@ -1570,10 +1600,11 @@ pub fn alloc_return(ctx: RetProbeContext) -> u32 {
 }
 
 /// Reports the allocation whose outermost call returns, from its state
-/// `st` and its result: a record, or in state mode a block of `LIVE`.
-#[inline(always)]
-fn report_allocation(ctx: &RetProbeContext, tid: u32, st: *const AllocState) {
-    let (size, addr) = size_and_addr(st, ctx.ret());
+/// `st` and its result `ret`: a record, or in state mode a block of `LIVE`. Not inlined,
+/// as `returned_stateless`: two programs call it.
+#[inline(never)]
+fn report_allocation(ctx: *mut c_void, tid: u32, st: *const AllocState, ret: u64) {
+    let (size, addr) = size_and_addr(st, ret);
     // SAFETY: the calling thread's own `ALLOC_STATE` entry.
     let realloc = matches!(unsafe { (*st).func }, func::REALLOC | func::REALLOCARRAY);
     if addr == 0 && !(realloc && size == 0) {
@@ -1596,7 +1627,7 @@ fn report_allocation(ctx: &RetProbeContext, tid: u32, st: *const AllocState) {
             return;
         };
         let w = entry.as_mut_ptr();
-        let regs = ctx.as_ptr() as *const u8;
+        let regs = ctx as *const u8;
         // SAFETY: `w` points to a reserved, writable record in the ring;
         // the helpers read the saved registers and user memory, fail
         // safely, and write at most the given number of bytes (zeros on a
@@ -1627,7 +1658,7 @@ fn report_allocation(ctx: &RetProbeContext, tid: u32, st: *const AllocState) {
 /// Fills the record `r` of the allocation that returns `addr`, as
 /// `alloc_return` sends it.
 #[inline(always)]
-unsafe fn fill_alloc(ctx: &RetProbeContext, st: *const AllocState, addr: u64, r: *mut AllocRecord) {
+unsafe fn fill_alloc(ctx: *mut c_void, st: *const AllocState, addr: u64, r: *mut AllocRecord) {
     // SAFETY: the caller's: `r` is a reserved record in the ring, and `st`
     // this thread's own entry.
     unsafe {
@@ -1645,7 +1676,7 @@ unsafe fn fill_alloc(ctx: &RetProbeContext, st: *const AllocState, addr: u64, r:
         (*r)._pad = 0;
         // At the return the frame pointer chain starts in the caller, so the
         // first frame is the call site itself.
-        let n = bpf_get_stack(ctx.as_ptr(), (*r).frames.as_mut_ptr().cast(), (8 * ALLOC_WALK) as u32, BPF_F_USER_STACK);
+        let n = bpf_get_stack(ctx, (*r).frames.as_mut_ptr().cast(), (8 * ALLOC_WALK) as u32, BPF_F_USER_STACK);
         (*r).nframes = if n > 0 { (n / 8) as u32 } else { 0 };
         (*r).caller = if n > 0 { frameless_caller(ctx, (*r).frames[0]) } else { 0 };
     }
@@ -1656,14 +1687,14 @@ unsafe fn fill_alloc(ctx: &RetProbeContext, st: *const AllocState, addr: u64, r:
 /// function's own return address, read where it keeps it above the stack
 /// pointer; else 0.
 #[inline(always)]
-fn frameless_caller(ctx: &RetProbeContext, ip: u64) -> u64 {
+fn frameless_caller(ctx: *mut c_void, ip: u64) -> u64 {
     // SAFETY: a lookup in a map whose values are plain numbers.
     let Some(&above) = (unsafe { FRAMELESS.get(&ip) }) else { return 0 };
     let Some(cfg) = config() else { return 0 };
     if cfg.pt_regs_sp == u32::MAX {
         return 0;
     }
-    let regs = ctx.as_ptr() as *const u8;
+    let regs = ctx as *const u8;
     // SAFETY: reading the saved registers and user memory through the
     // helpers, which fail safely.
     let sp: u64 =
@@ -1704,7 +1735,7 @@ fn may_be_older(small: bool) -> bool {
 /// one in `LIVE`, if there is one (`addr` 0: there is none, or, with a `size`, it is
 /// too small). A block that cannot be recorded counts as lost.
 #[inline(always)]
-fn live_update(ctx: &RetProbeContext, tid: u32, st: *const AllocState, addr: u64, size: u64, realloc: bool) {
+fn live_update(ctx: *mut c_void, tid: u32, st: *const AllocState, addr: u64, size: u64, realloc: bool) {
     if realloc {
         // SAFETY: the calling thread's own `ALLOC_STATE` entry.
         let old = unsafe { &(*st).args[0] };
@@ -1735,7 +1766,7 @@ fn live_update(ctx: &RetProbeContext, tid: u32, st: *const AllocState, addr: u64
         (*b).size = size;
         (*b).ts_ns = bpf_ktime_get_ns();
         (*b).tid = tid;
-        let n = bpf_get_stack(ctx.as_ptr(), (*b).frames.as_mut_ptr().cast(), (8 * LIVE_WALK) as u32, BPF_F_USER_STACK);
+        let n = bpf_get_stack(ctx, (*b).frames.as_mut_ptr().cast(), (8 * LIVE_WALK) as u32, BPF_F_USER_STACK);
         (*b).nframes = if n > 0 { (n / 8) as u32 } else { 0 };
         (*b).caller = if n > 0 { frameless_caller(ctx, (*b).frames[0]) } else { 0 };
         if LIVE.insert(&addr, &*b, 0).is_err() {
