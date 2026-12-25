@@ -382,13 +382,14 @@ fn a_large_heap_is_walked_within_the_budget_and_says_what_it_left() {
         );
         assert!(walk.stopped_ns <= budget.as_nanos() as u64, "budget {ms} ms: threads stopped {} ns", walk.stopped_ns);
         let walked = heaps(&walk);
+        // On a slow machine, stopping the threads alone can take longer than the budget. Then
+        // nothing is walked, and one line says so of the whole heap.
+        let does_not_fit =
+            |name: &str| walk.skipped.iter().any(|m| m.starts_with(name) && m.contains(mlv_core::walk::DOES_NOT_FIT));
+        let none = walked.is_empty() && does_not_fit("the heap: ");
         for &(main, (start, _)) in all.iter().filter(|h| !walked.contains(h)) {
             let name = if main { "the main arena".to_string() } else { format!("the heap at {start:#x}") };
-            assert!(
-                walk.skipped.iter().any(|m| m.starts_with(&name) && m.contains(mlv_core::walk::DOES_NOT_FIT)),
-                "budget {ms} ms: {name} not walked and not named: {:?}",
-                walk.skipped
-            );
+            assert!(none || does_not_fit(&name), "budget {ms} ms: {name} not walked and not named: {:?}", walk.skipped);
         }
         cut += (walked.len() < all.len()) as u32;
     }
