@@ -18,13 +18,16 @@
  *
  * Each process goes on for a while after its work, which the tracer reads
  * meanwhile. With the argument "at-once" it calls _exit at once, and its parent
- * reaps it at once.
+ * reaps it at once. With "unseen" it ends at once by a system call of its own,
+ * which no library sees, and its parent waits a while before it reaps it: the
+ * process is there still, but nothing of its memory.
  *
  * Its stdout must be a pipe or a file: it is flushed before each fork, so
  * that a child does not print what the parent buffered. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -34,13 +37,22 @@
 #define GRAND_BLOCKS 10
 
 static void *keep[INHERITED];
-static int at_once;
+static int at_once, unseen;
 
 /* The end of a child that has done its work. */
 static void end(void) {
+    if (unseen)
+        syscall(SYS_exit_group, 0);
     if (!at_once)
         usleep(200000);
     _exit(0);
+}
+
+/* Waits for the end of the child `pid`. */
+static void reap(pid_t pid) {
+    if (unseen)
+        usleep(200000);
+    waitpid(pid, 0, 0);
 }
 
 __attribute__((noinline)) static void *parent_block(size_t n) {
@@ -108,13 +120,14 @@ static void child(int k) {
         pid_t g = fork();
         if (g == 0)
             grandchild(own, n);
-        waitpid(g, 0, 0);
+        reap(g);
     }
     end();
 }
 
 int main(int argc, char **argv) {
     at_once = argc > 1 && !strcmp(argv[1], "at-once");
+    unseen = argc > 1 && !strcmp(argv[1], "unseen");
     char line[16];
     if (!fgets(line, sizeof line, stdin))
         return 1;
@@ -131,7 +144,7 @@ int main(int argc, char **argv) {
         pid_t p = fork();
         if (p == 0)
             child(k);
-        waitpid(p, 0, 0);
+        reap(p);
     }
     long live = 0, live_bytes = 0;
     for (int i = 0; i < INHERITED; i++) {

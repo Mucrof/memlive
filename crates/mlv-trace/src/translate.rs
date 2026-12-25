@@ -8,7 +8,6 @@ use std::sync::Arc;
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::mpsc::Sender;
 
 use mlv_core::heap::{CHUNK_SPARE, StackId};
 use mlv_core::vma::classify;
@@ -18,7 +17,7 @@ use mlv_ebpf_common::arch::native;
 use mlv_ebpf_common::{AllocRecord, FLAG_IN_ALLOCATOR, NoteRecord, Record, func, kind, python};
 
 use crate::cfi::Walked;
-use crate::symbols::{Ask, Identity, Reading};
+use crate::symbols::{Ask, Asker, Identity, Reading};
 
 const PAGE: u64 = 4096;
 const PROT_READ: u64 = 1;
@@ -197,7 +196,7 @@ pub struct Translator {
     cap: usize,
     next_stack: StackId,
     /// Where new stacks go to be named.
-    symbolize: Option<Sender<Ask>>,
+    symbolize: Option<Asker>,
     /// What waits to go to the symbolizer, with when the process did it:
     /// new stacks, at their first use, and the programs it started. It goes
     /// in that order (see [`Translator::send_names`]).
@@ -371,8 +370,8 @@ impl Translator {
         self.cut_stacks.retain(|_, &mut (_, first)| first >= exec_ns);
         self.kept.clear();
         self.from_start = true;
-        if self.symbolize.is_some() {
-            self.to_name.push((exec_ns, Ask::Program(id, reading.map(Box::new))));
+        if let Some(asker) = &self.symbolize {
+            self.to_name.push((exec_ns, asker.program(id, reading)));
         }
     }
 
@@ -383,7 +382,7 @@ impl Translator {
     /// new program's first stacks can be read before its start: what is not
     /// before `until`, the oldest record still unread, waits.
     pub fn send_names(&mut self, until: Option<u64>) {
-        let Some(tx) = &self.symbolize else { return };
+        let Some(asker) = &self.symbolize else { return };
         if self.to_name.is_empty() {
             return;
         }
@@ -392,7 +391,7 @@ impl Translator {
         self.to_name.sort_by_key(|(ts, ask)| (*ts, matches!(ask, Ask::Stack(..))));
         let ready = until.map_or(self.to_name.len(), |h| self.to_name.partition_point(|&(ts, _)| ts < h));
         for (_, ask) in self.to_name.drain(..ready) {
-            let _ = tx.send(ask);
+            asker.ask(ask);
         }
     }
 
@@ -442,8 +441,8 @@ impl Translator {
     }
 
     /// Sends each new stack to the symbolizer (see [`Translator::send_names`]).
-    pub fn with_symbolizer(mut self, tx: Sender<Ask>) -> Translator {
-        self.symbolize = Some(tx);
+    pub fn with_symbolizer(mut self, asker: impl Into<Asker>) -> Translator {
+        self.symbolize = Some(asker.into());
         self
     }
 
@@ -458,11 +457,12 @@ impl Translator {
     /// stacks take new ids in each process, which never meet in one model.
     /// The child runs its parent's program, of identity `id` when known,
     /// until it executes another; `reading` holds the child's mappings when
-    /// they were read as its fork was taken.
+    /// they were read as its fork was taken. Otherwise it can have ended already:
+    /// it had the mappings last read of its parent.
     pub fn fork(
         &self,
         fork_ns: u64,
-        symbolize: Option<Sender<Ask>>,
+        symbolize: Option<Asker>,
         id: Option<Identity>,
         reading: Option<Reading>,
     ) -> Translator {
@@ -472,9 +472,10 @@ impl Translator {
         };
         let (stacks, cut_stacks) = (before(&self.stacks), before(&self.cut_stacks));
         let mut to_name = Vec::new();
-        if symbolize.is_some() {
+        if let Some(asker) = &symbolize {
+            let reading = reading.or_else(|| self.symbolize.as_ref()?.last_read());
             // The program first: the stacks asked for again are its.
-            to_name.push((0, Ask::Program(id, reading.map(Box::new))));
+            to_name.push((0, asker.program(id, reading)));
             for (frames, &(stack, ts)) in stacks.iter().chain(&cut_stacks) {
                 if fork_ns - ts < NAMES_LATE_NS {
                     to_name.push((ts, Ask::Stack(stack, frames.clone())));
@@ -1149,7 +1150,7 @@ mod tests {
         // Forked between the two: the second stack is not in the child's
         // model (it comes after the fork in the parent's stream).
         let id = Identity { vdso: 0x7000, exe_inode: 42 };
-        let mut c = t.fork(3_000_000_000, Some(tx), Some(id), None);
+        let mut c = t.fork(3_000_000_000, Some(tx.into()), Some(id), None);
         out.clear();
         assert_eq!(c.intern(&[0x401000, 0x402000], 3_000_000_100, &mut out), old, "the same id, announced already");
         assert!(out.is_empty());

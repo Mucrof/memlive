@@ -6,7 +6,7 @@
 //! process exactly the blocks its own accounting says it holds, and every free
 //! a process makes finds its block: none is "from before tracing". The parent
 //! is still traced once its children have exited. The same holds for children
-//! that end at once, which their parent reaps at once.
+//! that end at once, before memlive reads anything of them.
 //!
 //! How a process ends: as root, the end of a process memlive attached to,
 //! which only its parent learns from `wait`, is told by eBPF, with what no
@@ -236,12 +236,29 @@ fn follow_and_check_with(
 
 #[test]
 fn forked_children_are_followed_from_their_fork() {
+    follow_with_ebpf(&[]);
+}
+
+#[test]
+fn children_that_end_at_once_are_followed_from_their_fork() {
+    follow_with_ebpf(&["at-once"]);
+}
+
+/// The memory of these children is gone by the time that memlive reads of their
+/// fork. The functions in their stacks have names all the same.
+#[test]
+fn children_that_ended_before_memlive_looked_are_followed_from_their_fork() {
+    follow_with_ebpf(&["unseen"]);
+}
+
+fn follow_with_ebpf(args: &[&str]) {
     let Some(forks) = built!("MLV_FORKS") else { return };
     if !common::is_root() {
         return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
     }
-    let program =
-        Program::run(Command::new(forks).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("starting forks"));
+    let mut cmd = Command::new(forks);
+    cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped());
+    let program = Program::run(cmd.spawn().expect("starting forks"));
     let pid = program.pid;
     let streams = Arc::new(TestStreams::default());
     let (tx, rx) = mpsc::sync_channel(1 << 16);
@@ -265,6 +282,13 @@ fn forked_children_are_followed_by_the_agent() {
 #[test]
 fn children_that_end_at_once_are_followed_by_the_agent() {
     follow_with_agent(&["at-once"]);
+}
+
+/// The agent does not see the end of these children, and their memory is gone by
+/// the time that memlive reads of their fork.
+#[test]
+fn children_that_ended_before_memlive_looked_are_followed_by_the_agent() {
+    follow_with_agent(&["unseen"]);
 }
 
 fn follow_with_agent(args: &[&str]) {

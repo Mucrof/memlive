@@ -1693,7 +1693,7 @@ impl Tracer {
         let mut translator = Translator::new(current_brk(pid, &maps), resolve_fd)
             .with_segments(mlv_proc::segments::attached_segment)
             .with_attached(&maps)
-            .with_symbolizer(symbols.sender())
+            .with_symbolizer(symbols.asker())
             .with_min_alloc(cfg.min_alloc, cfg.from_start);
         translator.headers = headers;
         if allocator.is_ok() {
@@ -1990,10 +1990,10 @@ impl Followed {
         let pin = Pin::new(child).ok().map(Arc::new);
         let symbols = Symbols::spawn(child, pin.clone(), tx.clone(), mlv_core_clock, Source::Ebpf, Default::default());
         let translator = match self.procs.get(&parent) {
-            Some(p) if copy => p.translator.fork(ts, Some(symbols.sender()), None, None),
+            Some(p) if copy => p.translator.fork(ts, Some(symbols.asker()), None, None),
             _ => Translator::new(None, resolve_fd)
                 .with_segments(mlv_proc::segments::attached_segment)
-                .with_symbolizer(symbols.sender())
+                .with_symbolizer(symbols.asker())
                 .with_min_alloc(self.min_alloc, true),
         };
         let unwinder = match self.procs.get(&parent) {

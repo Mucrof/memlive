@@ -39,6 +39,9 @@
 //!   that is gone by the time the symbolizer looks, which can be busy with the
 //!   names of the one before, is named from it. The agent holds a program at
 //!   its exit until its reader has taken that record.
+//! - A forked child runs its parent's program, with the same mappings, and can
+//!   have ended before anything is read of it. So it starts with the mappings
+//!   last read of its parent ([`LastRead`]), until its own are read.
 //! - A reading that shows another program means that the process has
 //!   executed one, whose start the translator has not passed on yet. The
 //!   stacks of the program before are still to come: they are named from its
@@ -59,8 +62,8 @@
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -98,7 +101,7 @@ pub enum Ask {
 /// show the program is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reading {
-    pub(crate) maps: Vec<Mapping>,
+    pub(crate) maps: Arc<Vec<Mapping>>,
     pub(crate) id: Identity,
 }
 
@@ -107,7 +110,77 @@ impl Reading {
     /// has ended, or without a pin, since its pid may then name another
     /// process.
     pub fn take(pid: u32, pin: Option<&Pin>) -> Option<Reading> {
-        refresh(pid, pin, &mut false).map(|(maps, id)| Reading { maps, id })
+        refresh(pid, pin, &mut false)
+    }
+}
+
+/// The last reading of the program that a process runs, whoever made it: the
+/// collector's reader as it took the program's start, or the symbolizer since.
+#[derive(Clone, Debug, Default)]
+struct LastRead(Arc<Mutex<Last>>);
+
+#[derive(Debug, Default)]
+struct Last {
+    /// How many programs the process was seen to start. The symbolizer can still be
+    /// busy with an earlier one, whose readings are not kept then.
+    programs: u64,
+    reading: Option<Reading>,
+}
+
+impl LastRead {
+    fn lock(&self) -> MutexGuard<'_, Last> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The process started another program, read already as `reading` or not yet.
+    fn started(&self, reading: Option<Reading>) {
+        let mut last = self.lock();
+        *last = Last { programs: last.programs + 1, reading };
+    }
+
+    /// `reading` shows the program that was the process's `number`th to start: 0 is
+    /// the one it ran before.
+    fn read(&self, number: u64, reading: Reading) {
+        let mut last = self.lock();
+        if last.programs == number {
+            last.reading = Some(reading);
+        }
+    }
+
+    fn get(&self) -> Option<Reading> {
+        self.lock().reading.clone()
+    }
+}
+
+/// How a process's translator asks its symbolizer for names, and what the two share.
+#[derive(Clone, Debug)]
+pub struct Asker {
+    tx: Sender<Ask>,
+    last: LastRead,
+}
+
+impl From<Sender<Ask>> for Asker {
+    fn from(tx: Sender<Ask>) -> Asker {
+        Asker { tx, last: LastRead::default() }
+    }
+}
+
+impl Asker {
+    pub(crate) fn ask(&self, ask: Ask) {
+        let _ = self.tx.send(ask);
+    }
+
+    /// What to ask when the process starts the program `id`, read already as
+    /// `reading`, each if known.
+    pub(crate) fn program(&self, id: Option<Identity>, reading: Option<Reading>) -> Ask {
+        self.last.started(reading.clone());
+        Ask::Program(id, reading.map(Box::new))
+    }
+
+    /// The last reading of the program the process runs, which a child that it forks
+    /// starts as a copy of. None if nothing was read yet.
+    pub(crate) fn last_read(&self) -> Option<Reading> {
+        self.last.get()
     }
 }
 
@@ -142,7 +215,7 @@ impl Identity {
 }
 
 pub struct Symbols {
-    tx: Option<Sender<Ask>>,
+    asker: Option<Asker>,
     /// Closes once every stack asked for has names, though better ones may
     /// still come.
     named: Receiver<()>,
@@ -162,6 +235,8 @@ impl Symbols {
         codes: Arc<Codes>,
     ) -> Symbols {
         let (tx, rx) = mpsc::channel();
+        let asker = Asker::from(tx);
+        let last = asker.last.clone();
         let (busy, named) = mpsc::channel();
         // A process the caller did not pin (a child) is pinned here.
         // Without a pin, the process was gone already: nothing is read by
@@ -174,21 +249,21 @@ impl Symbols {
                 let fault_out = out.clone();
                 let stops = Layers::of(&[Layer::Names]);
                 mlv_core::fault::guard_sending(Collector::Symbols, stops, clock, &fault_out, || {
-                    run(pid, pin.as_deref(), rx, out, clock, source, Functions::of(codes), busy)
+                    run(pid, pin.as_deref(), rx, last, out, clock, source, Functions::of(codes), busy)
                 });
             })
             .expect("spawning the symbolizer thread");
-        Symbols { tx: Some(tx), named, thread: Some(thread) }
+        Symbols { asker: Some(asker), named, thread: Some(thread) }
     }
 
-    pub fn sender(&self) -> Sender<Ask> {
-        self.tx.clone().expect("present until dropped")
+    pub fn asker(&self) -> Asker {
+        self.asker.clone().expect("present until dropped")
     }
 }
 
 impl Drop for Symbols {
     fn drop(&mut self) {
-        self.tx = None;
+        self.asker = None;
         // Nothing is sent: it closes. The thread may go on for names that come
         // later. It keeps the session's events from ending, and nothing else
         // waits for it, least of all the program.
@@ -249,11 +324,14 @@ const MAX_OUTSIDE: usize = 4096;
 /// was read of it.
 #[derive(Default)]
 struct Program {
+    /// How many programs the process was seen to start, up to this one.
+    number: u64,
     /// Who it is: as its start said it, with the parts the start did not
     /// know taken from the first reading of the program.
     id: Identity,
-    /// Its mappings, as last read while it ran; none before.
-    maps: Vec<Mapping>,
+    /// Its mappings, as last read while it ran, or as its parent's were last read
+    /// before it was forked; none before.
+    maps: Arc<Vec<Mapping>>,
     /// A reading showed another program: the process has executed one
     /// since. Nothing more is read for this one.
     replaced: bool,
@@ -265,13 +343,14 @@ struct Program {
 }
 
 impl Program {
-    fn new(id: Option<Identity>) -> Program {
-        Program { id: id.unwrap_or_default(), ..Program::default() }
+    /// The one that the process started after this one, of identity `id` when known.
+    fn next(&self, id: Option<Identity>) -> Program {
+        Program { number: self.number + 1, id: id.unwrap_or_default(), ..Program::default() }
     }
 
-    /// Keeps `maps`, read from a program of identity `id`, if that is this
-    /// one; false if it is another, which replaced this one.
-    fn take(&mut self, maps: Vec<Mapping>, id: Identity) -> bool {
+    /// Keeps what was read, if it is of this program; false if it is of another,
+    /// which replaced this one.
+    fn take(&mut self, Reading { maps, id }: Reading) -> bool {
         if self.id.differs(&id) {
             self.replaced = true;
             return false;
@@ -280,6 +359,10 @@ impl Program {
         self.maps = maps;
         true
     }
+
+    fn reading(&self) -> Reading {
+        Reading { maps: self.maps.clone(), id: self.id }
+    }
 }
 
 /// The mappings of process `pid`, and the identity of the program they
@@ -287,12 +370,12 @@ impl Program {
 /// mappings hold that file. The executable is looked up apart from the
 /// mappings, so an exec in between gives a file the mappings do not hold,
 /// whose inode is then left out.
-fn read_identified(pid: u32) -> Option<(Vec<Mapping>, Identity)> {
+fn read_identified(pid: u32) -> Option<Reading> {
     let maps = mapped::read(pid).ok().filter(|m| !m.is_empty())?;
     let vdso = maps.iter().find(|m| m.path == b"[vdso]").map_or(0, |m| m.start);
     let exe = std::fs::metadata(mlv_proc::target::memory_file(pid, "exe")).map_or(0, |m| m.ino());
     let exe_inode = if exe != 0 && maps.iter().any(|m| m.inode == exe) { exe } else { 0 };
-    Some((maps, Identity { vdso, exe_inode }))
+    Some(Reading { maps: Arc::new(maps), id: Identity { vdso, exe_inode } })
 }
 
 /// Names for `frames`, which are return addresses: the call instruction is
@@ -615,6 +698,7 @@ fn run(
     pid: u32,
     pin: Option<&Pin>,
     rx: Receiver<Ask>,
+    last: LastRead,
     out: SyncSender<Message>,
     clock: fn() -> u64,
     source: EventSource,
@@ -657,8 +741,9 @@ fn run(
         }
         let start = Instant::now();
         read_cpu.set(mlv_proc::target::cpu_time(pid));
-        let fresh = refresh(pid, pin, over).is_some_and(|(maps, id)| program.take(maps, id));
+        let fresh = refresh(pid, pin, over).is_some_and(|reading| program.take(reading));
         if fresh {
+            last.read(program.number, program.reading());
             files.keep(&program.maps);
             // blazesym's own reading of the process, for the frames in no
             // file, keeps them too, instead of reading them for each stack.
@@ -773,18 +858,16 @@ fn run(
             // stacks may reach the symbolizer only after it has executed
             // another program in turn. Unless a program it started is known
             // already: the process runs that one, or a later one, by now.
-            // The mappings read as its start was taken, if they show it,
-            // stand until a reading of its own: the process may have
-            // ended since.
+            // The mappings read as its start was taken, or last read of its
+            // parent, if they show it, stand until a reading of its own: the
+            // process may have ended since.
             match asks.next() {
                 Some(Ask::Program(id, reading)) => {
                     later -= 1;
                     files.are_of_python(false);
-                    program = Program::new(id);
+                    program = program.next(id);
                     program.replaced = later > 0;
-                    if let Some(Reading { maps, id }) = reading.map(|r| *r)
-                        && program.take(maps, id)
-                    {
+                    if reading.is_some_and(|reading| program.take(*reading)) {
                         files.keep(&program.maps);
                     }
                     read(&mut program, &mut files, &mut over, true);
@@ -804,7 +887,7 @@ fn run(
 /// own only if it had not ended once the reading was over, since until then
 /// no other process can have its pid. Once it has (`over`), or with no pin
 /// (it was gone already), nothing more is read by the pid.
-fn refresh(pid: u32, pin: Option<&Pin>, over: &mut bool) -> Option<(Vec<Mapping>, Identity)> {
+fn refresh(pid: u32, pin: Option<&Pin>, over: &mut bool) -> Option<Reading> {
     let ended = || pin.is_none_or(Pin::ended);
     *over = *over || ended();
     if *over {
@@ -821,6 +904,7 @@ mod tests {
     use object::{Object, ObjectSegment};
 
     use super::*;
+    use crate::translate::Translator;
 
     #[test]
     fn functions_of_this_test_binary_are_named_from_its_file() {
@@ -966,7 +1050,7 @@ mod tests {
     /// executable.
     #[test]
     fn a_reading_names_the_program_it_shows() {
-        let (maps, id) = read_identified(std::process::id()).expect("reading this process");
+        let Reading { maps, id } = read_identified(std::process::id()).expect("reading this process");
         // SAFETY: getauxval has no preconditions.
         let vdso = unsafe { libc::getauxval(libc::AT_SYSINFO_EHDR) };
         let exe = std::fs::metadata("/proc/self/exe").unwrap().ino();
@@ -980,31 +1064,90 @@ mod tests {
     /// the identity of its first reading, and the parts it did not know.
     #[test]
     fn a_program_keeps_only_readings_of_itself() {
-        let one = mapped::read(std::process::id()).unwrap();
+        let one = Arc::new(mapped::read(std::process::id()).unwrap());
         let id = |vdso, exe_inode| Identity { vdso, exe_inode };
-        let mut p = Program::new(Some(id(0x7000, 42)));
-        assert!(p.take(one.clone(), id(0x7000, 42)));
+        let one_of = |id| Reading { maps: one.clone(), id };
+        let none_of = |id| Reading { maps: Arc::default(), id };
+        let start = |id| Program::default().next(id);
+        let mut p = start(Some(id(0x7000, 42)));
+        assert!(p.take(one_of(id(0x7000, 42))));
         assert_eq!(p.maps, one);
         // Not the executable known, or no executable in the mappings read:
         // the vDSO's address tells.
-        assert!(p.take(one.clone(), id(0x7000, 0)));
+        assert!(p.take(one_of(id(0x7000, 0))));
         assert!(!p.replaced);
         // Another vDSO: another program, whose mappings are not kept.
-        assert!(!p.take(Vec::new(), id(0x9000, 42)));
+        assert!(!p.take(none_of(id(0x9000, 42))));
         assert!(p.replaced);
         assert_eq!(p.maps, one, "the program's own mappings are kept");
         // Without randomized addresses, the same vDSO: the executable tells.
-        let mut p = Program::new(Some(id(0x7000, 42)));
-        assert!(!p.take(Vec::new(), id(0x7000, 43)));
+        let mut p = start(Some(id(0x7000, 42)));
+        assert!(!p.take(none_of(id(0x7000, 43))));
         // A program the agent did not name: its first reading names it.
-        let mut p = Program::new(None);
-        assert!(p.take(one.clone(), id(0x7000, 42)));
-        assert!(!p.take(Vec::new(), id(0x9000, 42)));
+        let mut p = start(None);
+        assert!(p.take(one_of(id(0x7000, 42))));
+        assert!(!p.take(none_of(id(0x9000, 42))));
         // What the agent did not know is learnt.
-        let mut p = Program::new(Some(id(0x7000, 0)));
-        assert!(p.take(one, id(0x7000, 42)));
+        let mut p = start(Some(id(0x7000, 0)));
+        assert!(p.take(one_of(id(0x7000, 42))));
         assert_eq!(p.id, id(0x7000, 42));
-        assert!(!p.take(Vec::new(), id(0x7000, 43)));
+        assert!(!p.take(none_of(id(0x7000, 43))));
+    }
+
+    /// What was last read of the program that runs is kept, and nothing of the one
+    /// that it replaced, whose readings can still come.
+    #[test]
+    fn the_last_reading_is_of_the_program_that_runs() {
+        let of = |vdso| Reading { maps: Arc::default(), id: Identity { vdso, exe_inode: 42 } };
+        let last = LastRead::default();
+        assert_eq!(last.get(), None);
+        last.read(0, of(1));
+        assert_eq!(last.get(), Some(of(1)), "the program that ran before memlive followed the process");
+        last.started(None);
+        last.read(0, of(1));
+        assert_eq!(last.get(), None, "of the program that was replaced");
+        last.read(1, of(2));
+        assert_eq!(last.get(), Some(of(2)));
+        last.started(Some(of(3)));
+        last.read(1, of(2));
+        assert_eq!(last.get(), Some(of(3)));
+    }
+
+    /// A forked child that ended before anything was read of it has its parent's
+    /// mappings, and so has a child of that child: the functions in their stacks get
+    /// their names.
+    #[test]
+    fn children_that_ended_at_once_have_their_functions_named() {
+        let pin = |pid| Some(Arc::new(Pin::new(pid).unwrap()));
+        let this = std::process::id();
+        let mut ended = std::process::Command::new("true").spawn().expect("starting true");
+        let gone = pin(ended.id());
+        ended.wait().unwrap();
+        let (out, events) = mpsc::sync_channel(16);
+        let of_ended =
+            || Symbols::spawn(ended.id(), gone.clone(), out.clone(), || 0, EventSource::Agent, Default::default());
+        let of_this = Symbols::spawn(this, pin(this), out.clone(), || 0, EventSource::Agent, Default::default());
+        let mut parent = Translator::new(None, |_, _| None).with_symbolizer(of_this.asker());
+        parent.program_started(10, None, Reading::take(this, pin(this).as_deref()));
+        let (childs, grandchilds) = (of_ended(), of_ended());
+        let child = parent.fork(20, Some(childs.asker()), None, None);
+        let mut grandchild = child.fork(30, Some(grandchilds.asker()), None, None);
+        // As a return address: one byte past the start of the function.
+        let here = children_that_ended_at_once_have_their_functions_named as fn() as usize as u64 + 1;
+        let stack = grandchild.intern(&[here], 40, &mut Vec::new());
+        grandchild.send_names(None);
+        // Nobody can ask any more: each symbolizer ends once it has told every name.
+        drop((parent, child, grandchild));
+        drop((childs, grandchilds, of_this));
+        let named = events.try_iter().find_map(|message| match message {
+            Message::Events(events) => events.into_iter().find_map(|event| match event.body {
+                Body::StackNames { id, names } if id == stack => Some(names),
+                _ => None,
+            }),
+            _ => None,
+        });
+        let named = named.expect("the names of the stack");
+        assert!(named[0].function().contains("children_that_ended_at_once"), "{named:?}");
     }
 
     /// Two identities differ only where both know a part.

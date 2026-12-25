@@ -762,7 +762,7 @@ impl Agent {
         let translator = Translator::new(None, crate::resolve_fd)
             .with_source(Source::Agent)
             .with_cap(self.shared.cap as usize)
-            .with_symbolizer(symbols.sender());
+            .with_symbolizer(symbols.asker());
         // From here on every allocation is seen: from the start when the
         // program has not run yet; loaded into it, from now on.
         let from_start = self.injected.is_none();
@@ -2667,7 +2667,7 @@ impl Reader {
         let reading = self.start_readings.reading(child, pin.as_deref());
         let symbols = Symbols::spawn(child, pin.clone(), tx.clone(), self.clock, Source::Agent, self.codes.clone());
         let id = self.procs[&parent].id;
-        let translator = self.procs[&parent].translator.fork(h.ts_ns, Some(symbols.sender()), id, reading);
+        let translator = self.procs[&parent].translator.fork(h.ts_ns, Some(symbols.asker()), id, reading);
         let mut p = Proc::new(tx, translator, Some(symbols), started, pin.clone());
         p.id = id;
         if h.func != 0 {
@@ -2735,7 +2735,7 @@ impl Reader {
         let mut translator = Translator::new(None, crate::resolve_fd)
             .with_source(Source::Agent)
             .with_cap(self.shared.cap as usize)
-            .with_symbolizer(symbols.sender());
+            .with_symbolizer(symbols.asker());
         translator.program_started(h.ts_ns, id, reading);
         let started = process_state(pid).map(|(t, _)| t);
         let mut p = Proc::new(tx, translator, Some(symbols), started, pin.clone());
