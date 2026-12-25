@@ -28,6 +28,7 @@ pub mod frameless;
 mod grace;
 pub mod inherit;
 pub mod inspect;
+mod jumps;
 mod keeper;
 pub mod lastwords;
 mod later;
@@ -1359,9 +1360,13 @@ fn probe_family(ebpf: &mut Ebpf, sink: &mut Sink, file: &str, cxx: bool) -> Resu
     // handler that this calls throws one.
     let has_malloc = at[0].is_some_and(|at| at != 0);
     let operators = if cxx && has_malloc { operators_to_probe(ebpf, sink, file) } else { Vec::new() };
-    // Offsets probed already: an alias is probed once.
+    let deletes = operators.iter().filter(|((_, prog, _), _)| *prog == "free_entry").map(|&(_, at)| at);
+    let frees: Vec<u64> = deletes.chain(at[ALLOC_FUNCTIONS.len()]).collect();
+    let jumps = if operators.is_empty() { Vec::new() } else { jumps::to_one_another(file, &frees) };
+    // Offsets probed already: an alias is probed once, and a function that only jumps to
+    // a probed one is not (see [`jumps`]).
     let mut probed = std::collections::HashSet::new();
-    let mut first = |at: u64| at == 0 || probed.insert(at);
+    let mut first = |at: u64| at == 0 || (!jumps.contains(&at) && probed.insert(at));
     for (&(symbol, prog), &at) in ALLOC_FUNCTIONS.iter().zip(&at) {
         // reallocarray, aligned_alloc and the rest exist in every glibc of
         // the last ten years, but other C libraries may lack some.

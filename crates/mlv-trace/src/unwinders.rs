@@ -98,7 +98,7 @@ pub(crate) fn raises(path: &str) -> bool {
     open(path).is_some_and(|(file, headers)| symtab::gives_one_of(&file, &headers, &[RAISE]))
 }
 
-fn open(path: &str) -> Option<(MappedFile, ElfHeaders)> {
+pub(crate) fn open(path: &str) -> Option<(MappedFile, ElfHeaders)> {
     let file = mapped::open_in(None, Path::new(path), 0, mapped::MAX_FILE_BYTES).ok()?;
     let headers = ElfHeaders::read(&file)?;
     Some((file, headers))

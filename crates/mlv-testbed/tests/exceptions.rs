@@ -454,6 +454,10 @@ impl Traced {
         } else {
             throwing.goes_on();
             throwing.says("done");
+            // Each delete[] is one free, also where it jumps to another function.
+            wait(&mut p, &rx, &|p| made_in(p, 64, "keep_one") == 0);
+            let repeated = p.model.ledger().count(Loss::RepeatedFree);
+            assert_eq!((made_in(&p, 64, "keep_one"), repeated), (0, 0), "{name}: blocks left, frees dropped");
             drop(tracer);
         }
         assert!(throwing.child.wait().unwrap().success(), "{name}");
