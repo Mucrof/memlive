@@ -15,6 +15,8 @@ use mlv_testkit::{Need, skip, skip_part};
 const MEMLIVE: &str = env!("CARGO_BIN_EXE_memlive");
 const PATIENCE: Duration = Duration::from_secs(60);
 const BASH_COMPLETION: &str = "/usr/share/bash-completion/bash_completion";
+/// What the tests call a bash that has not read this package.
+const PLAIN_BASH: &str = "plain bash";
 
 /// A directory of the test's own, removed when dropped.
 struct Dir(PathBuf);
@@ -97,6 +99,8 @@ impl Shell {
     /// `name`, with the home directory and the working directory in `dir`. None if it is not
     /// installed.
     fn start(name: &str, dir: &Dir) -> Option<Shell> {
+        let is_plain = name == PLAIN_BASH;
+        let name = if is_plain { "bash" } else { name };
         if Command::new(name).arg("--version").output().is_err() {
             skip(Need::Shells, format!("{name} is not installed"));
             return None;
@@ -108,8 +112,8 @@ impl Shell {
         fs::set_permissions(bin.join("sudo"), fs::Permissions::from_mode(0o755)).unwrap();
         let _ = symlink(MEMLIVE, bin.join("memlive"));
 
-        let completes_after_sudo = name != "bash" || Path::new(BASH_COMPLETION).exists();
-        if !completes_after_sudo {
+        let completes_after_sudo = name != "bash" || !is_plain && Path::new(BASH_COMPLETION).exists();
+        if !completes_after_sudo && !is_plain {
             skip_part(Need::Shells, "bash-completion is not installed, which completes what follows sudo");
         }
 
@@ -300,6 +304,12 @@ fn the_rest_is_completed(shell: &str) {
 #[test]
 fn bash_completes_the_rest() {
     the_rest_is_completed("bash");
+}
+
+/// Without the package, memlive's script has bash complete the program and its arguments.
+#[test]
+fn plain_bash_completes_the_rest() {
+    the_rest_is_completed(PLAIN_BASH);
 }
 
 #[test]

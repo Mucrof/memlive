@@ -49,7 +49,11 @@ _memlive() {
     _command_offset "$from"
   else
     compopt -o bashdefault -o default
-    ((COMP_CWORD == from)) && mapfile -t COMPREPLY < <(compgen -c -- "$2")
+    if ((COMP_CWORD == from)); then
+      # The name of a program with its directory. bash then quotes the blanks in it.
+      [[ $2 == */* ]] && compopt -o filenames
+      mapfile -t COMPREPLY < <(compgen -c -- "$2")
+    fi
   fi
 }
 
