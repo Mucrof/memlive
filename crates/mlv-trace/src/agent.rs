@@ -2824,11 +2824,13 @@ impl Reader {
             return Some(format!("the record about it comes from process {writer}"));
         }
         let Some(kin) = kin(child) else { return Some("there is no such process".into()) };
-        if kin.parent != parent && !self.shared.is_shared_with(child) {
-            return Some(format!("its parent is process {}, not {parent}", kin.parent));
-        }
-        if kin.parent == parent && !self.alive(parent) {
-            return Some(format!("memlive does not follow its parent, process {parent}"));
+        // The parent may have ended just now, after the kernel still named it.
+        let orphan = kin.parent != parent || !self.alive(parent);
+        if orphan && !self.shared.is_shared_with(child) {
+            return Some(match kin.parent {
+                now if now == parent => format!("memlive does not follow its parent, process {parent}"),
+                now => format!("its parent is process {now}, not {parent}"),
+            });
         }
         if kin.started < self.shared.made {
             return Some("it started before the program's agent".into());
