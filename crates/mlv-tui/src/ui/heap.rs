@@ -56,7 +56,7 @@ pub(super) fn draw_heap(f: &mut Frame, area: Rect, app: &mut App) {
     let whose = if arenas.chunks { "malloc" } else { "the allocator" };
 
     // From the top down, each part gets its rows while those below keep a few.
-    let said_height = (said.len() as u16).min((area.height / 2).max(1));
+    let said_height = (said.len() as u16).min((area.height / 2).max(1)).min(area.height);
     let mut left = area.height - said_height;
     let least = settings.as_ref().map_or(0, |settings| LEAST_CHUNKS + settings.len().min(1) as u16);
     let table_height = match arenas.rows.len() as u16 {

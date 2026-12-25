@@ -234,13 +234,13 @@ fn stack_of(image: &MemoryImage, tp: u64) -> Option<(u64, u64)> {
     let from = if cfg!(target_arch = "x86_64") { tp } else { tp.saturating_sub(DESCRIPTOR) };
     (from.next_multiple_of(8)..from.saturating_add(DESCRIPTOR)).step_by(8).find_map(|at| {
         let [start, size, guard] = std::array::from_fn(|i| image.word(at + 8 * i as u64));
-        let end = start.checked_add(size)?;
+        let (low, end) = (start.checked_add(guard)?, start.checked_add(size)?);
         let sound = start != 0
             && [start, size, guard].iter().all(|v| v.is_multiple_of(PAGE_SIZE))
             && guard < size
-            && (start + guard..end).contains(&tp)
+            && (low..end).contains(&tp)
             && end - tp <= 2 * DESCRIPTOR;
-        sound.then_some((start + guard, end))
+        sound.then_some((low, end))
     })
 }
 
