@@ -1685,14 +1685,13 @@ struct Kin {
     /// Who owns its files in /proc: its effective user while it may be
     /// read by that user, root once it is not dumpable (it executed a
     /// setuid or setgid program, or a program with file capabilities, or
-    /// said so itself), or the root of its user namespace there. A zombie,
-    /// which has no memory left, by its effective user (the owner of its
-    /// directory).
+    /// said so itself), or the root of its user namespace there. One that is
+    /// ending or a zombie, which has no memory left, by its effective user (the
+    /// owner of its directory).
     owner: Option<u32>,
 }
 
 fn kin(pid: u32) -> Option<Kin> {
-    use std::os::unix::fs::MetadataExt;
     let stat = crate::read_text(format!("/proc/{pid}/stat")).ok()?;
     // Fields after the command name, which is in parentheses and may hold
     // spaces: field 3 (the state) is the first one after ")".
@@ -1703,11 +1702,7 @@ fn kin(pid: u32) -> Option<Kin> {
     // process that runs, whose files are root's: other threads tell (see
     // `mlv_proc::target::is_alive` and `mlv_proc::target::owner`).
     let running = !matches!(state, "Z" | "X") || mlv_proc::target::is_alive(pid);
-    let owner = match running {
-        true => mlv_proc::target::owner(pid),
-        false => std::fs::metadata(format!("/proc/{pid}")).ok().map(|md| md.uid()),
-    };
-    Some(Kin { parent, started, running, owner })
+    Some(Kin { parent, started, running, owner: mlv_proc::target::owner_to_the_end(pid) })
 }
 
 /// Clock ticks since boot now, the unit of a process's start time in its

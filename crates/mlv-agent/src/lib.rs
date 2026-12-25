@@ -363,6 +363,30 @@ extern "C" fn on_exit() {
 #[unsafe(link_section = ".fini_array")]
 static ON_EXIT: extern "C" fn() = on_exit;
 
+/// Ends the process without its exit handlers, [`on_exit`] among them. Children that
+/// a program forks for a moment's work end so: the subshells of dash, and what
+/// Python's `multiprocessing` starts. memlive follows a child only if the kernel says
+/// whose child it is, and once its parent has reaped it, the kernel no longer does. So
+/// the process is held here too, until memlive has handled its first record. In a
+/// child that has its parent's memory (`vfork`), that is its parent's.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _exit(status: c_int) -> ! {
+    hold_for_reader();
+    if let Some(f) = real(EXIT) {
+        // SAFETY: the C library's _exit has this signature.
+        core::mem::transmute::<usize, unsafe extern "C" fn(c_int) -> !>(f)(status)
+    }
+    loop {
+        libc::syscall(libc::SYS_exit_group, status);
+    }
+}
+
+/// Another name of [`_exit`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _Exit(status: c_int) -> ! {
+    _exit(status)
+}
+
 /// Waits, as the process exits, until memlive has handled its first record
 /// ([`RingHeader::handled`]). memlive reads the program's mappings as it
 /// handles that record, and names the program's stacks from them, also
@@ -376,8 +400,8 @@ static ON_EXIT: extern "C" fn() = on_exit;
 /// records, memlive is attached and its heartbeat moved in the last
 /// [`MEMLIVE_THERE_NS`]; and on the ring's `waiting` word, which the reader
 /// clears and wakes once it has handled what it read. A ring given back
-/// since was read whole. A process that ends otherwise, through `_exit`, a
-/// signal or by executing another program, is not held.
+/// since was read whole. A process that ends by a signal or by executing
+/// another program is not held.
 unsafe fn hold_for_reader() {
     if STATE.load(Ordering::Acquire) != ACTIVE {
         return;
@@ -1816,8 +1840,18 @@ fn changes_mappings(k: u32) -> bool {
 /// `brk` goes through `__sbrk`, which keeps the C library's record of the
 /// break up to date. `dlclose` too, or on its first call if it was not
 /// found then.
-const REAL_NAMES: [&core::ffi::CStr; 9] =
-    [c"mmap", c"munmap", c"mprotect", c"pkey_mprotect", c"mremap", c"madvise", c"brk", c"dlclose", c"mlockall"];
+const REAL_NAMES: [&core::ffi::CStr; 10] = [
+    c"mmap",
+    c"munmap",
+    c"mprotect",
+    c"pkey_mprotect",
+    c"mremap",
+    c"madvise",
+    c"brk",
+    c"dlclose",
+    c"mlockall",
+    c"_exit",
+];
 const MMAP: usize = 0;
 const MUNMAP: usize = 1;
 const MPROTECT: usize = 2;
@@ -1827,6 +1861,7 @@ const MADVISE: usize = 5;
 const BRK: usize = 6;
 const DLCLOSE: usize = 7;
 const MLOCKALL: usize = 8;
+const EXIT: usize = 9;
 static REAL: [AtomicUsize; REAL_NAMES.len()] = [const { AtomicUsize::new(0) }; REAL_NAMES.len()];
 
 unsafe fn find_real_functions() {

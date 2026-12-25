@@ -5,7 +5,8 @@
 //! grandchild, which frees the blocks its parent allocated, then shows in each
 //! process exactly the blocks its own accounting says it holds, and every free
 //! a process makes finds its block: none is "from before tracing". The parent
-//! is still traced once its children have exited.
+//! is still traced once its children have exited. The same holds for children
+//! that end at once, which their parent reaps at once.
 //!
 //! How a process ends: as root, the end of a process memlive attached to,
 //! which only its parent learns from `wait`, is told by eBPF, with what no
@@ -258,13 +259,22 @@ fn forked_children_are_followed_from_their_fork() {
 /// goes on recording in rings of its own from its fork, and the grandchild too.
 #[test]
 fn forked_children_are_followed_by_the_agent() {
+    follow_with_agent(&[]);
+}
+
+#[test]
+fn children_that_end_at_once_are_followed_by_the_agent() {
+    follow_with_agent(&["at-once"]);
+}
+
+fn follow_with_agent(args: &[&str]) {
     let Some(forks) = built!("MLV_FORKS") else { return };
     if !mlv_trace::agent::built_in() {
         return skip(Need::Agent, "memlive was built without the preload agent");
     }
     let agent = Agent::create(&AgentConfig::default()).expect("creating the agent");
     let mut cmd = Command::new(forks);
-    cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+    cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped());
     for (k, v) in agent.env() {
         cmd.env(k, v);
     }

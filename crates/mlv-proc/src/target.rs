@@ -684,6 +684,14 @@ pub fn owner(pid: u32) -> Option<u32> {
     owner_or_ending(pid).unwrap_or(None)
 }
 
+/// As [`owner`], and also of a process that is ending, or that has ended and was not
+/// reaped yet: the user it runs or ran as (its effective user), who owns its directory.
+/// It has no memory left that anyone may or may not read.
+pub fn owner_to_the_end(pid: u32) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    owner_or_ending(pid).unwrap_or_else(|Ending| fs::metadata(proc_path(pid, "")).ok().map(|m| m.uid()))
+}
+
 /// Every thread of the process read had begun to exit: it is ending.
 struct Ending;
 

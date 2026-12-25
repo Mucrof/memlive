@@ -16,6 +16,10 @@
  * traced after its children), prints "after <live> <their bytes>" and
  * "done", and waits for another line or the end of stdin.
  *
+ * Each process goes on for a while after its work, which the tracer reads
+ * meanwhile. With the argument "at-once" it calls _exit at once, and its parent
+ * reaps it at once.
+ *
  * Its stdout must be a pipe or a file: it is flushed before each fork, so
  * that a child does not print what the parent buffered. */
 #include <stdio.h>
@@ -30,6 +34,14 @@
 #define GRAND_BLOCKS 10
 
 static void *keep[INHERITED];
+static int at_once;
+
+/* The end of a child that has done its work. */
+static void end(void) {
+    if (!at_once)
+        usleep(200000);
+    _exit(0);
+}
 
 __attribute__((noinline)) static void *parent_block(size_t n) {
     void *p = malloc(n);
@@ -61,8 +73,7 @@ static void grandchild(void **mine, int count) {
     __asm__ volatile("" : : "r"(own) : "memory");
     printf("grandchild %d %d %ld\n", getpid(), GRAND_BLOCKS, bytes);
     fflush(stdout);
-    usleep(200000);
-    _exit(0);
+    end();
 }
 
 static void child(int k) {
@@ -99,12 +110,11 @@ static void child(int k) {
             grandchild(own, n);
         waitpid(g, 0, 0);
     }
-    /* Still running while the tracer reads what it did. */
-    usleep(200000);
-    _exit(0);
+    end();
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    at_once = argc > 1 && !strcmp(argv[1], "at-once");
     char line[16];
     if (!fgets(line, sizeof line, stdin))
         return 1;
