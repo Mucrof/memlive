@@ -1868,7 +1868,7 @@ fn memlive_in_a_container() {
     };
     let program = dir.path("allocates");
     let [_, said] = inside(&["record", "-o", &dir.path("inside.mlvr"), "--", &program], 5);
-    assert!(said.contains("no eBPF in a container") && allocations(&said) >= 1000, "{said}");
+    assert!(said.contains("no eBPF in a container or WSL 2") && allocations(&said) >= 1000, "{said}");
     // The agent cannot trace a static program, and here nothing else can.
     if dir.build("gcc", &["-O1", "-static", "-o", "static", &source]) {
         let [_, said] = inside(&["record", "-o", &dir.path("static.mlvr"), "--", &dir.path("static")], 5);

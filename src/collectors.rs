@@ -377,7 +377,8 @@ fn start_tracer(
         Via::Auto => {
             if let Some(why) = mlv_trace::unusable() {
                 untraced(&format!("memlive needs eBPF for this, but {why}"));
-                let short = if mlv_trace::built_in() { "no eBPF in a container" } else { "built without eBPF" };
+                let short =
+                    if mlv_trace::built_in() { "no eBPF in a container or WSL 2" } else { "built without eBPF" };
                 return Ok((None, short.into()));
             }
         }
