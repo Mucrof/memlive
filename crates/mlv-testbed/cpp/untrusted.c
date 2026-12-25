@@ -2,7 +2,7 @@
  *
  *   untrusted rings
  *   untrusted forge SIBLING
- *   untrusted images N
+ *   untrusted images N RINGS
  *   untrusted forks N
  *   untrusted orphan
  *   untrusted setuid PROGRAM
@@ -40,13 +40,13 @@
  * allocates and frees ten blocks of 12345 bytes, prints "done", and waits
  * for its input to close, then ends its children.
  *
- * `images` says, N times over in every ring it can take and in the
- * fallback ring, that it started a program: it finds its ring as above,
- * takes free rings as its own, every one up to 255, writes N records into
- * each that say it started a program (IMAGE, naming itself), and only then
- * moves their heads past them, all at once. It prints "images RINGS N"
- * (RINGS counts the fallback ring), allocates and frees the ten blocks of
- * 12345 bytes, prints "done", and waits for its input to close.
+ * `images` says, N times over in RINGS rings, the fallback ring among them,
+ * that it started a program: it finds its ring as above, takes as many of the
+ * free rings as its own as there are, writes N records into each that say it
+ * started a program (IMAGE, naming itself), and only then moves their heads
+ * past them, all at once. The records of each ring are older than those of
+ * the ring before it. It prints "images TAKEN N", allocates and frees the ten
+ * blocks of 12345 bytes, prints "done", and waits for its input to close.
  *
  * `forks` names a new process as its child in each of N records: it finds
  * its ring as above, then writes into the fallback ring, as fast as the
@@ -134,10 +134,9 @@ _Static_assert(sizeof(struct record) == 64, "the agent's record header");
 /* Above any pid_max Linux allows. */
 #define NO_PID 4194311
 #define FORGED_PIDS 5000000
-/* Most rings `images` takes, the fallback ring among them: each record
- * there has the reader look at every ring taken, so that their number
- * squared bounds the reading. */
-#define TAKEN 256
+/* Most rings `images` takes, the fallback ring among them. Each record
+ * there has the reader look at every ring taken. */
+#define TAKEN 4096
 
 /* Writes `n` bytes that are no record into ring `v` at its head, and moves the
  * head past them. */
@@ -334,7 +333,7 @@ static void finish(void) {
 }
 
 /* See the comment at the top. */
-static void images(int n) {
+static void images(int n, int rings) {
     puts("waiting");
     fflush(stdout);
     struct rings found = find_rings();
@@ -343,7 +342,7 @@ static void images(int n) {
     pid_t me = getpid();
     static struct view taken[TAKEN];
     int count = 0;
-    while (count < TAKEN - 1) {
+    while (count < TAKEN - 1 && count < rings - 1) {
         uint32_t i = __atomic_fetch_add(&h->slots_used, 1, __ATOMIC_ACQ_REL);
         if (i >= l.slots)
             break;
@@ -355,7 +354,7 @@ static void images(int n) {
     }
     taken[count++] = view_of(found.base, l, l.slots);
     static uint64_t ends[TAKEN];
-    for (int k = 0; k < count; k++) {
+    for (int k = count - 1; k >= 0; k--) {
         uint64_t at = taken[k].r->head;
         for (int j = 0; j < n && at + 128 - taken[k].r->tail <= taken[k].size; j++)
             at = put_record(taken[k], at, KIND_IMAGE, me, getppid(), me);
@@ -574,7 +573,7 @@ static void stop(void) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fputs("usage: untrusted rings|forge SIBLING|images N|forks N|orphan|setuid PROGRAM|idle|dlmopen|stop|times\n", stderr);
+        fputs("usage: untrusted rings|forge SIBLING|images N RINGS|forks N|orphan|setuid PROGRAM|idle|dlmopen|stop|times\n", stderr);
         return 2;
     }
     if (strcmp(argv[1], "rings") == 0)
@@ -585,8 +584,8 @@ int main(int argc, char **argv) {
         times();
     else if (strcmp(argv[1], "forge") == 0 && argc == 3)
         forge(atoi(argv[2]));
-    else if (strcmp(argv[1], "images") == 0 && argc == 3)
-        images(atoi(argv[2]));
+    else if (strcmp(argv[1], "images") == 0 && argc == 4)
+        images(atoi(argv[2]), atoi(argv[3]));
     else if (strcmp(argv[1], "forks") == 0 && argc == 3)
         forks(strtoull(argv[2], NULL, 10));
     else if (strcmp(argv[1], "orphan") == 0)

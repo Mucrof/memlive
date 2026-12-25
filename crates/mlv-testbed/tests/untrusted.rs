@@ -361,15 +361,25 @@ impl Tally {
 }
 
 /// `untrusted images`: 64 records that say the program started a program
-/// in each of the rings it can take (all but its thread's own) and in the
-/// fallback ring. Reading such a record reads the process's other rings
-/// first, for what the program before wrote; holding such records too,
-/// each ring read led into the next, one inside another for every record,
-/// until memlive's stack overflowed and it aborted. Now no ring is read inside
-/// its own reading: every record is read, each a program started anew, and the
-/// program's blocks after them.
+/// in each of 255 rings and in the fallback ring. Reading such a record reads
+/// the process's other rings first, for what the program before wrote. If a ring
+/// could be read inside its own reading, each record would lead into the next,
+/// until memlive's stack overflowed and it aborted. Every record is read, each a
+/// program started anew, and the program's blocks after them.
 #[test]
 fn records_that_the_program_started_anew_in_every_ring_leave_run_going() {
+    started_anew(64, 256);
+}
+
+/// The same with one record in every ring that there is. Each record is older than
+/// that of the ring before it, so that each ring leads into the next.
+#[test]
+fn records_that_lead_from_ring_to_ring_leave_run_going() {
+    started_anew(1, 4096);
+}
+
+/// `untrusted images` with so many `records` in each of so many rings, at most.
+fn started_anew(records: u64, most: u64) {
     if built!("MLV_UNTRUSTED").is_none() {
         return;
     }
@@ -377,10 +387,11 @@ fn records_that_the_program_started_anew_in_every_ring_leave_run_going() {
         return skip(Need::Agent, "memlive was built without the preload agent");
     }
     let _alone = alone_with_the_memory();
-    let (mut child, stdin, lines, reader, rx) = launched(&["images", "64"], None);
+    let (records_of_each, most) = (records.to_string(), most.to_string());
+    let (mut child, stdin, lines, reader, rx) = launched(&["images", &records_of_each, &most], None);
     let (mut rings, mut done, mut seen) = (0u64, false, Tally::default());
     let deadline = Instant::now() + Duration::from_secs(60);
-    while !(done && seen.markers >= 10 && seen.traced >= rings * 64) {
+    while !(done && seen.markers >= 10 && seen.traced >= rings * records) {
         assert!(Instant::now() < deadline, "the program or the reader stopped short: {rings} rings, {seen:?}");
         while let Ok(line) = lines.try_recv() {
             assert!(!line.starts_with("no "), "the program said {line}");
@@ -391,7 +402,7 @@ fn records_that_the_program_started_anew_in_every_ring_leave_run_going() {
         }
         assert!(seen.take(&rx), "the reader stopped: {seen:?}");
     }
-    eprintln!("{rings} rings of 64 records each: {seen:?}");
+    eprintln!("{rings} rings of {records} records each: {seen:?}");
     assert!(rings > 2, "the program took no ring");
     assert_eq!((seen.markers, seen.lost(Loss::AgentDamaged)), (10, 0), "{seen:?}");
     drop(rx);

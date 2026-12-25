@@ -1733,6 +1733,15 @@ fn started_by(started: u64) -> u64 {
     mlv_proc::clock::monotonic_ns().saturating_sub(ago)
 }
 
+/// How many rings are read one inside another at most (see [`Reader::draining`]). A
+/// record can need what another ring holds first, as a child's first record needs what
+/// its parent wrote, whose own first record can be unread too. That takes a few levels.
+/// Each takes 4 to 8 KiB of the reader's stack of 2 MiB. A program that writes the
+/// records itself could make each ring lead to the next, through all 4096 of them,
+/// until the stack overflowed and memlive ended. Past this level, a ring is read when
+/// its turn comes.
+const MOST_NESTED: usize = 64;
+
 /// The processes refused that a report names, each by its pid and why;
 /// the others it counts.
 const NAMED: usize = 8;
@@ -2369,7 +2378,7 @@ impl Reader {
         let shared = self.shared.clone();
         let size = shared.size(i);
         let r = shared.ring(i);
-        if self.draining.contains(&i) {
+        if self.draining.contains(&i) || self.draining.len() == MOST_NESTED {
             return 0;
         }
         if broken(&shared, i) {
