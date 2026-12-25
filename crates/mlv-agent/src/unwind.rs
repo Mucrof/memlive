@@ -104,26 +104,52 @@ const KIND_OUTSIDE: u64 = 3;
 const KIND_UNKNOWN: u64 = 4;
 const KIND_SIGNAL: u64 = 5;
 
+// The bits of a rule in the table: whether the CFA is counted from the frame pointer, whether
+// the caller's frame pointer is saved, and whether the place of the return address is counted
+// from the register that the CFA is counted from.
+const FROM_FP: u64 = 1 << 3;
+const HAS_FP: u64 = 1 << 4;
+const RA_FROM_REGISTER: u64 = 1 << 5;
+
+/// Where a distance lies in a rule: its first bit, and how many it has. Distances count
+/// words of eight bytes.
+type Bits = (u32, u32);
+/// From the return address to the saved frame pointer.
+const TO_FP: Bits = (6, 14);
+/// To the return address, from the CFA or from the register.
+const TO_RA: Bits = (20, 15);
+/// From the register to the CFA.
+const TO_CFA: Bits = (35, 29);
+
+/// The distance in `bits` of the rule `v`, in bytes, to be added to an address.
+#[inline(always)]
+const fn distance(v: u64, (first, count): Bits) -> u64 {
+    ((v << (64 - first - count)) as i64 >> (64 - count) << 3) as u64
+}
+
 impl Rule {
-    /// The rule in one word, for the table: the kind in bits 0 to 2 (0
-    /// never is one), whether the CFA comes from the frame pointer in bit 3
-    /// and whether the frame pointer is saved in bit 4, the distances of
-    /// the return address and of the saved frame pointer in words, as
-    /// 12-bit numbers, in bits 8 to 19 and 20 to 31, and the CFA's offset
-    /// in bits 32 to 63. A frame whose numbers do not fit is `Unknown`.
+    /// The rule in one word, for the table: the kind in bits 0 to 2 (0 never is one), then the
+    /// bits and the distances above. A frame whose numbers do not fit is `Unknown`.
+    ///
+    /// A function can have megabytes of variables. The return address is always close to one
+    /// end of the frame: on x86-64 and in code of LLVM's to the CFA, and in GCC's code for
+    /// aarch64, where it lies below the variables, to the stack pointer.
     fn pack(self) -> u64 {
-        let word = |v: i32| (v % 8 == 0 && (-2048..2048).contains(&(v / 8))).then_some((v / 8) as u64 & 0xfff);
+        let put = |v: i32, (first, count): Bits| {
+            let most = 1 << (count - 1);
+            let fits = v % 8 == 0 && (-most..most).contains(&(v / 8));
+            fits.then_some(((v / 8) as u64 & ((1 << count) - 1)) << first)
+        };
         match self {
             Rule::Frame { from_fp, cfa, ra, fp } => {
-                let (Some(ra), Some(fp_word)) = (word(ra), word(fp.unwrap_or(0))) else {
+                let from_register = || put(cfa.checked_add(ra)?, TO_RA).map(|ra| ra | RA_FROM_REGISTER);
+                let to_fp = fp.map_or(Some(0), |fp| Some(put(fp.checked_sub(ra)?, TO_FP)? | HAS_FP));
+                let (Some(cfa), Some(ra), Some(to_fp)) =
+                    (put(cfa, TO_CFA), put(ra, TO_RA).or_else(from_register), to_fp)
+                else {
                     return KIND_UNKNOWN;
                 };
-                KIND_FRAME
-                    | (from_fp as u64) << 3
-                    | (fp.is_some() as u64) << 4
-                    | ra << 8
-                    | fp_word << 20
-                    | (cfa as u32 as u64) << 32
+                KIND_FRAME | if from_fp { FROM_FP } else { 0 } | to_fp | ra | cfa
             }
             Rule::End => KIND_END,
             Rule::Signal => KIND_SIGNAL,
@@ -133,14 +159,13 @@ impl Rule {
     }
 
     fn unpack(v: u64) -> Option<Rule> {
-        let signed = |bits: u64| (((bits as i32) << 20) >> 20) * 8;
         match v & 7 {
-            KIND_FRAME => Some(Rule::Frame {
-                from_fp: v & 1 << 3 != 0,
-                cfa: (v >> 32) as u32 as i32,
-                ra: signed(v >> 8 & 0xfff),
-                fp: (v & 1 << 4 != 0).then(|| signed(v >> 20 & 0xfff)),
-            }),
+            KIND_FRAME => {
+                let cfa = distance(v, TO_CFA) as i32;
+                let ra = distance(v, TO_RA) as i32 - if v & RA_FROM_REGISTER != 0 { cfa } else { 0 };
+                let fp = (v & HAS_FP != 0).then(|| ra + distance(v, TO_FP) as i32);
+                Some(Rule::Frame { from_fp: v & FROM_FP != 0, cfa, ra, fp })
+            }
             KIND_END => Some(Rule::End),
             KIND_SIGNAL => Some(Rule::Signal),
             KIND_OUTSIDE => Some(Rule::Outside),
@@ -446,10 +471,12 @@ unsafe fn above(table: &[Entry], at: At, generation: u64, stack: &Reach) -> Resu
     let v = rule_word(table, if at.returned { at.pc.wrapping_sub(1) } else { at.pc }, generation);
     let (cfa, ra, fp) = if v & 7 == KIND_FRAME {
         // The fields of `Rule::pack`, read straight from the word.
-        let cfa = if v & 1 << 3 != 0 { at.fp } else { at.sp }.wrapping_add((v >> 32) as i32 as i64 as u64);
-        let ra = read(cfa.wrapping_add((((v << 44) as i64 >> 52) << 3) as u64))?;
-        let saved = v & 1 << 4 != 0;
-        (cfa, ra, if saved { read(cfa.wrapping_add((((v << 32) as i64 >> 52) << 3) as u64))? } else { at.fp })
+        let register = if v & FROM_FP != 0 { at.fp } else { at.sp };
+        let cfa = register.wrapping_add(distance(v, TO_CFA));
+        let ra_at = if v & RA_FROM_REGISTER != 0 { register } else { cfa }.wrapping_add(distance(v, TO_RA));
+        let ra = read(ra_at)?;
+        let fp = if v & HAS_FP != 0 { read(ra_at.wrapping_add(distance(v, TO_FP)))? } else { at.fp };
+        (cfa, ra, fp)
     } else if cfg!(target_arch = "x86_64") && v & 7 == KIND_OUTSIDE {
         // Code made at run time keeps a frame pointer, or nothing can
         // walk it: its frame record holds the caller's frame pointer
@@ -589,7 +616,12 @@ mod tests {
             Rule::Frame { from_fp: true, cfa: 16, ra: -8, fp: Some(-16) },
             Rule::Frame { from_fp: false, cfa: 1 << 20, ra: -8, fp: Some(-48) },
             Rule::Frame { from_fp: true, cfa: -32, ra: 8, fp: Some(0) },
-            Rule::Frame { from_fp: false, cfa: 64, ra: -16376, fp: Some(16368) },
+            // Functions with large variables, whose return address is close to the stack
+            // pointer or to the CFA.
+            Rule::Frame { from_fp: false, cfa: 69_728, ra: -69_720, fp: Some(-69_728) },
+            Rule::Frame { from_fp: true, cfa: 2_000_000_000, ra: -1_999_990_000, fp: Some(-1_999_990_008) },
+            Rule::Frame { from_fp: false, cfa: 2_000_000_000, ra: -8, fp: Some(-65_544) },
+            Rule::Frame { from_fp: false, cfa: 8, ra: -(128 << 10), fp: None },
             Rule::End,
             Rule::Signal,
             Rule::Outside,
@@ -598,10 +630,19 @@ mod tests {
         for r in rules {
             assert_eq!(Rule::unpack(r.pack()), Some(r), "{r:?}");
         }
-        // Offsets that are not whole words, or too far, do not fit.
-        assert_eq!(Rule::unpack(Rule::Frame { from_fp: false, cfa: 8, ra: -4, fp: None }.pack()), Some(Rule::Unknown));
-        let far = Rule::Frame { from_fp: false, cfa: 8, ra: -8, fp: Some(-1 << 15) };
-        assert_eq!(Rule::unpack(far.pack()), Some(Rule::Unknown));
+        // Distances that are not whole words, or too far, do not fit.
+        let unfit = [
+            (8, -4, None),
+            (12, -8, None),
+            (300_000, -150_000, None),
+            (8, -8, Some(-65_552)),
+            (8, i32::MIN, Some(i32::MAX)),
+            (i32::MAX - 7, i32::MAX - 7, None),
+        ];
+        for (cfa, ra, fp) in unfit {
+            let packed = Rule::Frame { from_fp: false, cfa, ra, fp }.pack();
+            assert_eq!(Rule::unpack(packed), Some(Rule::Unknown), "{cfa} {ra} {fp:?}");
+        }
         assert_eq!(Rule::unpack(0), None);
     }
 

@@ -293,6 +293,21 @@ fn stacks_of_code_without_frame_pointers_are_whole() {
     check_unwinding("gcc", "chain.c", PROGRAM, &[]);
 }
 
+/// A function can have variables of any size. gcc for aarch64 saves the return address
+/// below them, unless it protects the stack: far from where the caller's frame begins.
+#[test]
+fn stacks_through_functions_with_large_variables_are_whole() {
+    let mut source = String::from(PROGRAM);
+    for (function, bytes) in [("middle", 100_000), ("outer", 3_000_000)] {
+        let start = format!("void *{function}(int n) {{");
+        let room = format!("{start} volatile char room[{bytes}]; room[n] = 1; __asm__(\"\" : : \"r\"(room));");
+        assert!(source.contains(&start));
+        source = source.replace(&start, &room);
+    }
+    check_unwinding("gcc", "large.c", &source, &["-fno-stack-protector"]);
+    check_unwinding("gcc", "protected.c", &source, &["-fstack-protector-strong"]);
+}
+
 /// A program linked for huge pages has gaps between its segments. The dynamic
 /// loader then tells the agent of the segment with the code alone, and the call
 /// frame information lies in another.
