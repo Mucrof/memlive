@@ -86,7 +86,12 @@ mod tests {
         let user = Identity { uid: NOBODY, gid: NOBODY, groups: vec![NOBODY] };
         let mut stand_in = StandIn::start(&user, vec![file.as_raw_fd()]).unwrap();
         let pid = stand_in.pid();
-        assert!(keeps_files(pid), "the tests take it for the program");
+        // The start counts as done a moment before the kernel has the new arguments in place.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !keeps_files(pid) {
+            assert!(Instant::now() < deadline, "the tests take it for the program");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         assert_eq!(reads(pid).as_deref(), Some(&b"what is in it"[..]));
         let mut open: Vec<RawFd> = std::fs::read_dir(format!("/proc/{pid}/fd"))
             .unwrap()
