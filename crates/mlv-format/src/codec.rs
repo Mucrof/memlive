@@ -567,6 +567,7 @@ pub(crate) fn decode_model_redacted(
     model.check().map_err(anyhow::Error::msg).context("cannot decode a keyframe")?;
     // As with the runs of an event (see `unpack_runs`).
     model.keep_guards_apart();
+    model.leave_out_new();
     Ok(model)
 }
 
@@ -672,6 +673,17 @@ mod tests {
         let ev = Event::new(5, Source::PageScan, Body::PageRuns { start: 0x10000, end: 0x30000, runs });
         let raw = encode_events(std::slice::from_ref(&ev), 5).unwrap();
         assert_eq!(decode_events(&raw, stored::NEWEST, 5, u64::MAX).unwrap(), vec![ev]);
+    }
+
+    /// A stored model says only in a message that blocks from C++'s `new` are left out.
+    #[test]
+    fn a_stored_heap_still_lacks_what_the_tracer_left_out() {
+        let mut model = Model::default();
+        model.apply(Event::new(1, Source::Ebpf, Body::HeapTraced { from_start: true }));
+        model.apply(Event::warning(1, mlv_core::Collector::Ebpf, mlv_core::ledger::WITHOUT_NEW));
+        let read = decode_model(&encode_model(&model).unwrap(), stored::NEWEST, u64::MAX).unwrap();
+        assert_eq!(read.heap().omitted(), Some(mlv_core::heap::Omitted::FromNew));
+        assert!(!read.heap().checks_frees());
     }
 
     /// Recordings exist whose guard pages are swapped out as well, as the

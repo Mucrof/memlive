@@ -14,6 +14,7 @@ use mlv_core::python::ALL_OBJECTS;
 use mlv_core::{Message, Vma};
 use mlv_proc::computer::{ComputerReader, Whose};
 use mlv_proc::{Poller, ProcessMemory, ResidencyConfig, ResidencyWatcher, SharedMaps, launch, target};
+use mlv_trace::operators::ProbeNew;
 use mlv_tui::{App, TargetSummary};
 
 use crate::cli::{Alloc, AllocVia, DEFAULT_FRAMES, LaunchArgs, OnFull, PollArgs, SessionArgs, Unwind, Via};
@@ -382,6 +383,9 @@ fn start_tracer(
         }
         Via::Ebpf => {}
     }
+    // Uprobes that are asked for by name go on C++'s operators new too, also where that
+    // can harm the program.
+    let probe_new = if poll.alloc_via == AllocVia::Uprobes { ProbeNew::Always } else { ProbeNew::IfHarmless };
     let cfg = mlv_trace::TraceConfig {
         alloc: match poll.alloc {
             _ if agent => mlv_trace::AllocMode::Off,
@@ -394,6 +398,7 @@ fn start_tracer(
         program: launch.and_then(|l| l.program.clone()),
         from_start: launch.is_some(),
         agent_allocs: injected,
+        probe_new,
         exit: Some(exit.clone()),
         pin: pin.cloned(),
         ..Default::default()

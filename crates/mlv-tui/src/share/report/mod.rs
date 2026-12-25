@@ -252,6 +252,11 @@ fn missing(page: &mut Page, app: &App, about: &About) {
         Some(Omitted::AllBut(kept)) => {
             lines.push(format!("the recording only has some of the heap's blocks: {kept}"));
         }
+        Some(Omitted::FromNew) => lines.push(
+            "the recording has no heap blocks that the program allocated with `new`, because memlive did not trace \
+             them"
+                .into(),
+        ),
         Some(Omitted::SmallerThan(size)) => {
             lines.push(format!(
                 "the recording has no heap blocks smaller than {}, because of --min-alloc",

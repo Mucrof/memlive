@@ -33,6 +33,7 @@ pub mod lastwords;
 mod later;
 mod library;
 mod mapped_array;
+pub mod operators;
 pub mod python;
 mod readable;
 mod ring;
@@ -78,6 +79,7 @@ use crate::cut_short::reading;
 use crate::grace::Grace;
 use crate::inherit::InheritedProbes;
 use crate::mapped_array::MappedArray;
+use crate::operators::{Harm, ProbeNew};
 use crate::ring::{Bell, Ring, Waiter};
 use crate::symbols::Symbols;
 use crate::translate::{FileInfo, Headers, Translator};
@@ -250,7 +252,8 @@ const FREE_FUNCTIONS: &[(&str, &str)] =
 /// size if given) and whether its return is probed. The C++ library's own
 /// operators call malloc, which is probed already. An operator new whose
 /// return is probed can throw through the kernel's trampoline: its entry
-/// keeps where its return address is, for `exception_raised`.
+/// keeps where its return address is, for `exception_raised`. Where that does
+/// not work, these operators get no probes (see [`operators`]).
 const CXX_OPERATORS: &[Probe] = &[
     ("_Znwm", "operator_new_enter", true),
     ("_Znam", "operator_new_enter", true),
@@ -310,6 +313,8 @@ pub struct TraceConfig {
     /// (`ALLOC_STATE`, 16384 by default): set smaller only to test that the
     /// calls it loses are counted.
     pub alloc_state_entries: Option<u32>,
+    /// Whether C++'s operators new of malloc libraries are probed.
+    pub probe_new: ProbeNew,
     /// Whether probes are opened on every thread through tracefs (see
     /// [`inherit`]): off, they are opened through perf on one thread, as
     /// where tracefs cannot be used. Set off only to test that.
@@ -338,6 +343,7 @@ impl Default for TraceConfig {
             from_start: false,
             agent_allocs: false,
             alloc_state_entries: None,
+            probe_new: ProbeNew::default(),
             per_thread_probes: true,
             exit: None,
             pin: None,
@@ -524,6 +530,12 @@ fn mapped_files(pid: u32, wanted: impl Fn(&mapped::Mapping) -> bool) -> Vec<mapp
         }
     }
     files
+}
+
+/// Whether process `pid` maps one of `files`.
+fn maps_one_of(pid: u32, files: &[FileId]) -> bool {
+    let alike = mapped_files(pid, |m| files.iter().any(|f| f.inode == m.inode));
+    alike.iter().filter_map(|m| FileId::of(&probe_path(pid, m)?)).any(|id| files.contains(&id))
 }
 
 /// A path that leads uprobes, and the readers that take a path (aya,
@@ -865,24 +877,17 @@ fn probe_exceptions(ebpf: &mut Ebpf, pid: u32, done: &mut Vec<FileId>, probes: &
     if files.is_empty() {
         return None;
     }
-    if signs_return_addresses() {
+    let refused = || loaded(ebpf, "exception_raised").err().map(|_| Harm::of_a_refusal());
+    if let Some(harm) = Harm::of(ProbeNew::IfHarmless, signs_return_addresses(), refused) {
         done.extend(files.iter().map(|(_, id, _)| *id));
-        return files.iter().any(|(_, _, unwinds)| *unwinds).then(|| {
-            "this processor signs return addresses (pointer authentication): a C++ exception thrown inside a \
-             probed operator new would end the program, which memlive cannot prevent here"
-                .into()
-        });
+        return files.iter().any(|(_, _, unwinds)| *unwinds).then(|| harm.probed());
     }
     let mut sink = Sink::new(probes, pid);
     let mut warning = None;
     for (file, id, unwinds) in files {
         done.push(id);
         let (prog, symbol, otherwise) = if unwinds {
-            (
-                "exception_raised",
-                "_Unwind_RaiseException",
-                "a C++ exception thrown inside a probed operator new would end the program",
-            )
+            ("exception_raised", "_Unwind_RaiseException", operators::WOULD_END)
         } else {
             (
                 "exception_caught",
@@ -1154,13 +1159,16 @@ struct ProbeSet {
     /// functions whose files do not give their offsets. The kernel takes
     /// them out of the process once that thread ends (see [`inherit`]).
     tied: Vec<(u32, String)>,
+    probe_new: ProbeNew,
+    /// The files whose operators new were left alone, and why (see [`operators`]).
+    left_alone: Option<(Harm, Vec<FileId>)>,
 }
 
 impl ProbeSet {
     /// Probes on every thread through tracefs where `per_thread` allows it
     /// and tracefs can be used, passed on to the processes the threads
     /// create too when `children` are followed.
-    fn new(children: bool, per_thread: bool) -> ProbeSet {
+    fn new(children: bool, per_thread: bool, probe_new: ProbeNew) -> ProbeSet {
         let inherited = match per_thread {
             true => InheritedProbes::new(children).map_err(|e| format!("{e:#}")),
             false => Err("memlive was told not to open them through tracefs".to_string()),
@@ -1169,7 +1177,17 @@ impl ProbeSet {
             Ok(p) => (Some(p), None),
             Err(why) => (None, Some(why)),
         };
-        ProbeSet { inherited, why_not, tied: Vec::new() }
+        ProbeSet { inherited, why_not, tied: Vec::new(), probe_new, left_alone: None }
+    }
+
+    /// Why C++'s operators new are to be left alone, if they are. To be asked for a file
+    /// that has them: the kernel's log gets a line when it loads `exception_raised`.
+    fn harm(&self, ebpf: &mut Ebpf) -> Option<Harm> {
+        let refused = || loaded(ebpf, "exception_raised").err().map(|_| Harm::of_a_refusal());
+        match &self.left_alone {
+            Some((harm, _)) => Some(*harm),
+            None => Harm::of(self.probe_new, signs_return_addresses(), refused),
+        }
     }
 
     /// Whether the probes put through tracefs pass to child processes,
@@ -1204,6 +1222,19 @@ impl ProbeSet {
             ),
         })
     }
+}
+
+/// The uprobe program `prog`, once the kernel has it.
+fn loaded<'a>(ebpf: &'a mut Ebpf, prog: &str) -> Result<&'a mut UProbe, String> {
+    let p: &mut UProbe = ebpf
+        .program_mut(prog)
+        .ok_or_else(|| format!("{prog} missing from the object"))?
+        .try_into()
+        .map_err(|e| format!("{e}"))?;
+    if p.fd().is_err() {
+        p.load().map_err(|e| format!("the kernel rejected {prog}: {e}"))?;
+    }
+    Ok(p)
 }
 
 /// Where a batch of probes goes: tracefs events opened on each of the
@@ -1247,14 +1278,7 @@ impl<'a> Sink<'a> {
     /// unknown), on its return if `ret`. An annotation's probe has no
     /// symbol, only its offset.
     fn put(&mut self, ebpf: &mut Ebpf, file: &str, prog: &str, symbol: &str, at: u64, ret: bool) -> Result<(), String> {
-        let p: &mut UProbe = ebpf
-            .program_mut(prog)
-            .ok_or_else(|| format!("{prog} missing from the object"))?
-            .try_into()
-            .map_err(|e| format!("{e}"))?;
-        if p.fd().is_err() {
-            p.load().map_err(|e| format!("the kernel rejected {prog}: {e}"))?;
-        }
+        let p = loaded(ebpf, prog)?;
         if let Some(probes) = self.set.inherited.as_mut()
             && at != 0
         {
@@ -1293,8 +1317,9 @@ impl<'a> Sink<'a> {
 /// Puts the probes of the malloc family on `file`: each function of
 /// [`ALLOC_FUNCTIONS`] (with its return) and [`FREE_FUNCTIONS`] it has,
 /// and with `cxx` (another allocator than the C library) each of C++'s
-/// operators ([`CXX_OPERATORS`]). Fails, having put nothing, if it has no
-/// malloc, and if it has no free.
+/// operators ([`CXX_OPERATORS`]), unless they are left alone (see
+/// [`operators`]). Fails, having put nothing, if it has no malloc, and if it
+/// has no free.
 fn probe_family(ebpf: &mut Ebpf, sink: &mut Sink, file: &str, cxx: bool) -> Result<(), String> {
     let symbols: Vec<&str> = ALLOC_FUNCTIONS.iter().chain(FREE_FUNCTIONS).map(|&(s, _)| s).collect();
     let at = sink.locate(file, &symbols);
@@ -1331,7 +1356,22 @@ fn probe_family(ebpf: &mut Ebpf, sink: &mut Sink, file: &str, cxx: bool) -> Resu
     }
     if cxx {
         let symbols: Vec<&str> = CXX_OPERATORS.iter().map(|p| p.0).collect();
-        for (&(symbol, prog, ret), at) in CXX_OPERATORS.iter().zip(sink.locate(file, &symbols)) {
+        let at = sink.locate(file, &symbols);
+        // Whether each operator new of the file is known to be there.
+        let news: Vec<bool> =
+            CXX_OPERATORS.iter().zip(&at).filter(|(p, _)| p.2).filter_map(|(_, at)| Some((*at)? != 0)).collect();
+        if !news.is_empty()
+            && let Some(harm) = sink.set.harm(ebpf)
+        {
+            // The operators delete neither: they would tell of blocks that nobody knows.
+            if news.contains(&true)
+                && let Some(id) = FileId::of(file)
+            {
+                sink.set.left_alone.get_or_insert((harm, Vec::new())).1.push(id);
+            }
+            return Ok(());
+        }
+        for (&(symbol, prog, ret), at) in CXX_OPERATORS.iter().zip(at) {
             // Both the entry and the return, or neither: the entry alone
             // records nothing.
             if let Some(at) = at
@@ -1594,7 +1634,7 @@ impl Tracer {
         // `inherit`). Without tracefs, they are tied to one thread, and only
         // the target's allocations are traced.
         let follow = streams.is_some() && cfg.alloc == AllocMode::Events;
-        let mut probes = ProbeSet::new(follow, cfg.per_thread_probes);
+        let mut probes = ProbeSet::new(follow, cfg.per_thread_probes, cfg.probe_new);
         if follow && let Some(why) = &probes.why_not {
             missing.push(format!("allocations of child processes: {why}"));
         }
@@ -1696,10 +1736,13 @@ impl Tracer {
             .with_symbolizer(symbols.asker())
             .with_min_alloc(cfg.min_alloc, cfg.from_start);
         translator.headers = headers;
+        let without_new = probes.left_alone.as_ref().map(|(harm, _)| *harm);
         if allocator.is_ok() {
             // From here on every allocation is seen; older blocks are unknown.
-            let traced = heap_traced(mlv_core_clock(), cfg.from_start, cfg.min_alloc);
-            let _ = tx.send(Message::Events(traced.collect()));
+            let now = mlv_core_clock();
+            let mut said: Vec<Event> = heap_traced(now, cfg.from_start, cfg.min_alloc).collect();
+            said.extend(without_new.map(|harm| Event::warning(now, Collector::Ebpf, harm.left_alone())));
+            let _ = tx.send(Message::Events(said));
         }
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -1715,7 +1758,17 @@ impl Tracer {
         let launch_exec = cfg.from_start;
         let unwinder = cfi::Unwinder::pinned(pid, pin.clone(), Default::default());
         let (calls, batch) = (CallCounts::default(), Vec::new());
-        let target = Proc { tx: tx.clone(), pin, translator, unwinder, calls, batch, symbols: None };
+        let target = Proc {
+            tx: tx.clone(),
+            pin,
+            translator,
+            unwinder,
+            calls,
+            batch,
+            symbols: None,
+            without_new,
+            mapped_code: None,
+        };
         let exits = exits::Exits::new(cfg.exit.clone());
         let skips = skips::Skips::new(&ebpf);
         let reader = Reader {
@@ -1836,6 +1889,12 @@ struct Proc {
     /// differently in it after the fork. The target's belongs to the
     /// tracer.
     symbols: Option<Symbols>,
+    /// Why the memory that its program allocates with `new` is not traced, once that
+    /// was said of this program.
+    without_new: Option<Harm>,
+    /// When its program first mapped code since its mappings were last looked through
+    /// for a file whose operators new were left alone.
+    mapped_code: Option<u64>,
 }
 
 /// That a program's allocations are traced from `ts` on, `from_start` if that is from
@@ -1876,6 +1935,20 @@ impl Proc {
         self.unwinder = cfi::Unwinder::pinned(pid, self.pin.clone(), program.unwrap_or_default());
         let reading = self.unwinder.read();
         self.translator.program_started(r.ts_ns, program, reading);
+    }
+
+    /// Its program started at `ts`: whether the operators new that it uses were left
+    /// alone is not known yet.
+    fn look_for_new(&mut self, ts: u64) {
+        (self.without_new, self.mapped_code) = (None, Some(ts));
+    }
+
+    /// Says once of each program that memlive does not trace what it allocates with
+    /// `new`, for `harm`, from `ts` on.
+    fn say_without_new(&mut self, ts: u64, harm: Harm) {
+        if self.without_new.replace(harm).is_none() {
+            self.batch.push(Event::warning(ts, Collector::Ebpf, harm.left_alone()));
+        }
     }
 }
 
@@ -1952,6 +2025,7 @@ impl Followed {
                 let (traced, min_alloc) = (self.heap_traced, self.min_alloc);
                 if let Some(p) = self.procs.get_mut(&owner) {
                     p.started(owner, r);
+                    p.look_for_new(r.ts_ns);
                     if traced {
                         p.batch.extend(heap_traced(r.ts_ns, true, min_alloc));
                     }
@@ -2005,7 +2079,13 @@ impl Followed {
             batch.extend(heap_traced(ts, true, self.min_alloc));
         }
         let (calls, symbols) = (CallCounts::default(), Some(symbols));
-        self.procs.insert(child, Proc { tx, pin, translator, unwinder, calls, batch, symbols });
+        let mut p =
+            Proc { tx, pin, translator, unwinder, calls, batch, symbols, without_new: None, mapped_code: Some(ts) };
+        // The copy runs the same program, and its stream has none of the messages.
+        if let Some(harm) = self.procs.get(&parent).filter(|_| copy).and_then(|p| p.without_new) {
+            p.say_without_new(ts, harm);
+        }
+        self.procs.insert(child, p);
     }
 
     /// Stops following child `pid`: sends what it has, takes it out of the
@@ -2302,6 +2382,9 @@ impl Reader {
                         whole.then(|| unsafe { std::ptr::read_unaligned(item.as_ptr().cast()) });
                     let walked = p.unwinder.walk(map_stack(&m, w.as_ref()));
                     p.unwinder.changed(&m.r);
+                    if kind == kind::MMAP && translate::maps_code(&m.r) {
+                        p.mapped_code.get_or_insert(m.r.ts_ns);
+                    }
                     p.translator.translate_with_stack(&m.r, &walked, &mut p.batch);
                 } else if matches!(kind, kind::POOL_ALLOC | kind::POOL_FREE | kind::MARK)
                     && item.len() >= size_of::<NoteRecord>()
@@ -2355,8 +2438,11 @@ impl Reader {
                     || last_verify.elapsed() >= VERIFY_EVERY)
             {
                 last_verify = Instant::now();
+                // It may leave the operators of a file alone that is mapped already.
+                self.target().mapped_code.get_or_insert(mlv_core_clock());
                 self.verify_allocator(until);
             }
+            self.tell_without_new();
             // The kernel makes a process's trampoline page at its first
             // probe hit; until it is known, an exception thrown through a
             // probed operator is not protected, so it is looked for often.
@@ -2519,6 +2605,20 @@ impl Reader {
         }
     }
 
+    /// Tells of each program that maps a file whose operators new were left alone,
+    /// before it can have used them: at the time of its start, or as it mapped code.
+    fn tell_without_new(&mut self) {
+        for (&pid, p) in &mut self.followed.procs {
+            let mapped_code = p.mapped_code.take();
+            if let (Some(ts), None, Some((harm, files))) = (mapped_code, p.without_new, &self.probes.left_alone)
+                && p.pin.as_deref().is_some_and(|pin| !pin.ended())
+                && maps_one_of(pid, files)
+            {
+                p.say_without_new(ts, *harm);
+            }
+        }
+    }
+
     /// The target executed a new program. Its allocations are traced from its
     /// first one, so the heap starts over with nothing unknown, as for a
     /// launched program; and the C library it maps is compared with the one
@@ -2534,6 +2634,7 @@ impl Reader {
         }
         let traced = heap_traced(ts, true, self.cfg.min_alloc);
         self.target().batch.extend(traced);
+        self.target().look_for_new(ts);
         // Not once the program has ended: what it maps is read by its pid.
         self.verify_until = (!self.ended).then(|| Instant::now() + VERIFY_FOR);
         self.program_probed = false;

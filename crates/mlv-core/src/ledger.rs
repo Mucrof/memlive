@@ -584,6 +584,10 @@ impl NoteKind {
 /// [`Ledger::why_untraced`]).
 pub const UNTRACED: &str = "allocations are not traced";
 
+/// Begins the tracer's message that it leaves out what C++'s `new` allocates (see
+/// [`Omitted::FromNew`](crate::heap::Omitted::FromNew)).
+pub const WITHOUT_NEW: &str = "memlive does not trace the memory that the program allocates with `new`";
+
 /// The poller's message that a program had child processes which it never
 /// saw: they came and went between two of its looks at /proc.
 pub const UNSEEN_CHILDREN: &str = "the program started other processes, which ended before memlive saw them";

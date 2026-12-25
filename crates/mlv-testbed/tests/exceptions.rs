@@ -3,7 +3,8 @@
 //! putting its own trampoline in place of the return address, which C++'s
 //! unwinder cannot step through: a std::bad_alloc thrown by such an operator
 //! ended the program in std::terminate. The program that catches it must go on,
-//! and its allocations after the throws must still be traced.
+//! and its allocations after the throws must still be traced. Where memlive cannot
+//! save the program, it leaves these operators alone and says so.
 //!
 //! Needs root, and each allocator's development files (see allocators.rs);
 //! without them the test, or that allocator's part of it, says it skips.
@@ -16,8 +17,11 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use common::Pipeline;
-use mlv_core::Message;
+use mlv_core::heap::Omitted;
+use mlv_core::ledger::WITHOUT_NEW;
+use mlv_core::{Collector, Message};
 use mlv_testkit::{Need, built_part, skip, skip_part};
+use mlv_trace::operators::{self, ProbeNew};
 use mlv_trace::{TraceConfig, Tracer};
 
 /// The throwing program built against each malloc library found; each one
@@ -74,17 +78,26 @@ fn a_bad_alloc_thrown_with_the_table_of_calls_full_is_caught() {
     throws_and_catches("8", TraceConfig { alloc_state_entries: Some(4), ..TraceConfig::default() });
 }
 
+/// Without probes on the operators, as where the kernel refuses the program that puts a
+/// return address back, a std::bad_alloc passes them as if there was no memlive.
+#[test]
+fn a_bad_alloc_passes_operators_that_are_left_alone() {
+    throws_and_catches("0", TraceConfig { probe_new: ProbeNew::Never, ..TraceConfig::default() });
+}
+
 /// Runs the throwing program built against each malloc library, traced with
 /// `config`, with `arg`: the number of threads waiting inside operator new
-/// while it throws, or `room` (see cpp/throwing.cpp).
+/// while it throws, or `room` (see cpp/throwing.cpp). Where the operators are left
+/// alone, memlive says once that their blocks are not traced.
 fn throws_and_catches(arg: &str, config: TraceConfig) {
     if !common::is_root() {
         return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
     }
-    if mlv_trace::signs_return_addresses() {
-        // The tracer says so instead.
-        return skip(Need::Platform, "this processor signs return addresses, which the repair cannot write");
-    }
+    let left_alone = match config.probe_new {
+        ProbeNew::Always => false,
+        ProbeNew::Never => true,
+        ProbeNew::IfHarmless => mlv_trace::signs_return_addresses() || operators::is_locked_down(),
+    };
     for (name, program) in programs() {
         // Without memlive first: some allocators abort rather than throw
         // (mimalloc's operator new calls abort when memory runs out).
@@ -109,6 +122,7 @@ fn throws_and_catches(arg: &str, config: TraceConfig) {
         let probed = tracer.allocator.clone().unwrap_or_else(|e| panic!("{name}: {e}"));
         eprintln!("{name}: probed {probed}");
         let mut p = Pipeline::new();
+        p.expected = left_alone.then_some(WITHOUT_NEW);
         // The trampoline page exists once a probe was hit, and is read
         // within 10 ms; the program throws at once otherwise.
         settle(&mut p, &rx, Duration::from_millis(200));
@@ -134,8 +148,13 @@ fn throws_and_catches(arg: &str, config: TraceConfig) {
                 al.size == 64 && heap.stack(al.stack).and_then(|s| s.site()).is_some_and(|s| s.starts_with("keep_one"))
             })
             .count();
-        assert_eq!(kept, 100, "{name}: blocks of keep_one traced after the throws");
-        if arg == "room" {
+        if left_alone {
+            let said = p.model.ledger().warned(Collector::Ebpf, WITHOUT_NEW).map(|note| note.count);
+            assert_eq!((said, heap.omitted(), kept), (Some(1), Some(Omitted::FromNew), 0), "{name}");
+        } else {
+            assert_eq!(kept, 100, "{name}: blocks of keep_one traced after the throws");
+        }
+        if arg == "room" && !left_alone {
             let roomy = heap
                 .allocations()
                 .filter(|(_, al)| {

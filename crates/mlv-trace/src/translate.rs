@@ -290,6 +290,11 @@ pub(crate) fn comm_name(words: [u64; 2]) -> Arc<str> {
     name(words)
 }
 
+/// Whether an mmap (`kind::MMAP`) mapped code from a file.
+pub(crate) fn maps_code(r: &Record) -> bool {
+    r.args[2] & PROT_EXEC != 0 && r.args[3] & MAP_ANONYMOUS == 0
+}
+
 /// Who the program an exec record (`kind::EXEC`) started is, as its args 4
 /// and 5 say; None when the kernel side knew neither part.
 pub(crate) fn exec_identity(args: &[u64; 6]) -> Option<Identity> {

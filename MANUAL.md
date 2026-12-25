@@ -50,6 +50,13 @@ programs. Kernel lockdown must not be at its highest level, `confidentiality`. T
 kernel also needs uprobes, which memlive uses to trace malloc where its agent doesn't
 work. memlive is tested on Linux 6.6, 6.12 and 7.0.
 
+Many distributions turn lockdown on with Secure Boot, at its lower level, `integrity`.
+One thing is missing then: if memlive has to use uprobes on a program with jemalloc,
+tcmalloc or mimalloc, it doesn't trace the memory that the program allocates with C++'s
+`new`, because an exception from `new` would end the program. memlive tells you when it
+leaves this memory out. `--alloc-via uprobes` traces it all the same. The same holds on
+arm64 processors that sign return addresses (pointer authentication).
+
 Linux 6.11, 6.12 before 6.12.14 and 6.13 before 6.13.3 have an error: they end a
 program with a seccomp filter, as in a container, if memlive puts uprobes on it.
 memlive tests for this error, and then doesn't trace the allocations of such a
@@ -1487,7 +1494,7 @@ depends on the allocator of the program:
 | Rust with the default allocator | yes, with or without root | Rust's default allocator calls glibc's malloc. |
 | Rust with the `mimalloc` or `tikv-jemallocator` crate | only as root | The crate doesn't call malloc but its own C functions, so the agent doesn't see them. memlive puts uprobes on those functions. Without root, memlive says that the allocator is not traced. |
 | jemalloc or mimalloc as a shared library | yes, with or without root | The agent records each call and passes it on to the library. |
-| tcmalloc or another malloc, linked into the executable | only as root | With uprobes on the functions in the executable. The program uses its own malloc instead of any library, also instead of the agent. Without root, memlive says that it is not traced. |
+| tcmalloc or another malloc, linked into the executable | only as root | With uprobes on the functions in the executable. The program uses its own malloc instead of any library, also instead of the agent. Without root, memlive says that it is not traced. Under kernel lockdown, memory from `new` is left out (see [Requirements](#requirements-in-detail)). |
 | Statically linked programs | only as root | With uprobes, because a static program cannot load the agent. |
 | Programs that use musl, such as those of Alpine | only as root | With uprobes, because the agent only works with glibc. |
 | A stripped program with a Rust allocator crate | no | Without its symbol table, memlive cannot find the functions to trace. It only recognizes the allocator by its messages, and says that it is not traced. |

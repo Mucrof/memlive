@@ -28,6 +28,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::chunks::{ALIGNMENT, MIN_CHUNK, chunk_for, taken};
+use crate::ledger::WITHOUT_NEW;
 use crate::pages::{PAGE_SIZE, RangeSet, USER_END, user_end};
 use crate::pools::PoolBlocks;
 use crate::site::SiteRule;
@@ -1763,12 +1764,15 @@ pub struct HeapSummary {
 /// can hold much more.
 pub const CHUNK_SPARE: u64 = 15 + 32;
 
-/// The program's blocks that memlive was asked to leave out. Nobody knows where they
-/// are, so memory without a block may be in use.
+/// The program's blocks that memlive leaves out. Nobody knows where they are, so
+/// memory without a block may be in use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Omitted<'a> {
     /// All but those that a filtered recording keeps, which it says in words.
     AllBut(&'a str),
+    /// Those from C++'s `new`, where the tracer leaves its operators alone to not harm
+    /// the program.
+    FromNew,
     /// Those smaller than this many bytes (`--min-alloc`).
     SmallerThan(u64),
 }
@@ -1778,6 +1782,7 @@ impl fmt::Display for Omitted<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Omitted::AllBut(kept) => write!(f, "the recording only keeps {kept}"),
+            Omitted::FromNew => f.write_str(WITHOUT_NEW),
             Omitted::SmallerThan(size) => {
                 write!(f, "--min-alloc leaves out blocks smaller than {}", format_size(*size))
             }
@@ -2019,6 +2024,10 @@ pub struct Heap {
     /// stored: its header says it, to those who replay it.
     #[serde(skip)]
     kept: Option<Arc<str>>,
+    /// Whether the blocks from C++'s `new` are left out. Not stored: the message about
+    /// that is (see [`WITHOUT_NEW`]).
+    #[serde(skip)]
+    without_new: bool,
     /// Every free is checked: tracing started with the program and nothing was
     /// lost since.
     checking: bool,
@@ -2095,11 +2104,20 @@ impl Heap {
         self.kept = Some(kept);
     }
 
-    /// The blocks that memlive was asked to leave out, if it was. No memory is then
-    /// known to be free, or known whole.
+    /// The blocks from C++'s `new` are not told. Some malloc libraries free them with the
+    /// code of `free` itself, so a free of an unknown block is no wrong one.
+    pub fn leave_out_new(&mut self) {
+        self.without_new = true;
+        self.stop_checks();
+    }
+
+    /// The blocks that memlive leaves out, if there are such. No memory is then known to
+    /// be free, or known whole.
     pub fn omitted(&self) -> Option<Omitted<'_>> {
         let kept = self.kept.as_deref().map(Omitted::AllBut);
-        kept.or_else(|| Some(self.min_size).filter(|&size| size > 0).map(Omitted::SmallerThan))
+        let from_new = self.without_new.then_some(Omitted::FromNew);
+        let small = Some(self.min_size).filter(|&size| size > 0).map(Omitted::SmallerThan);
+        kept.or(from_new).or(small)
     }
 
     /// Whether a block that a heap walk finds is left out for its size: one that can

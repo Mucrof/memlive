@@ -25,10 +25,12 @@ use std::time::{Duration, Instant};
 
 use common::{Pipeline, memlive};
 use mlv_core::heap::Omitted;
+use mlv_core::ledger::WITHOUT_NEW;
 use mlv_core::ram::{Part, Ram};
-use mlv_core::{Event, Message, Model};
+use mlv_core::{Collector, Event, Message, Model};
 use mlv_testkit::{Need, built, built_part, skip};
 use mlv_trace::agent::{Agent, AgentConfig};
+use mlv_trace::operators::ProbeNew;
 use mlv_trace::{AllocMode, TraceConfig, Tracer};
 
 const SITES: [&str; 5] = ["make_node", "make_buffer", "make_vector", "make_string", "grow_block"];
@@ -105,7 +107,19 @@ impl Drop for Testbed {
 /// second, as memlive does without root; `from_start` checks that nothing
 /// was unknown or lost.
 fn phases(name: &str, t: &mut Testbed, rx: &Receiver<Message>, snapshots: bool, from_start: bool) {
-    let mut p = Pipeline::new();
+    phases_through(&mut Pipeline::new(), name, t, rx, snapshots, from_start);
+}
+
+/// As [`phases`], through `p`, whose heap may lack what C++'s `new` allocates: the sites that
+/// call malloc and realloc are exact all the same, and no free is called wrong.
+fn phases_through(
+    p: &mut Pipeline,
+    name: &str,
+    t: &mut Testbed,
+    rx: &Receiver<Message>,
+    snapshots: bool,
+    from_start: bool,
+) {
     let pid = t.child.id();
     p.feed(vec![common::snapshot(pid)], false);
     writeln!(t.stdin, "go").unwrap();
@@ -152,6 +166,12 @@ fn phases(name: &str, t: &mut Testbed, rx: &Receiver<Message>, snapshots: bool, 
         assert_eq!(p.model.lost_events(), 0, "{name}: calls were lost");
         // What glibc takes for a block does not hold for its blocks.
         assert!(!heap.in_glibc_chunks(), "{name}: its blocks are taken for glibc's");
+        if heap.omitted() == Some(Omitted::FromNew) {
+            truth_sites.retain(|site, _| matches!(*site, "make_buffer" | "grow_block"));
+            assert_eq!((sites, heap.error_count()), (truth_sites, 0), "{name}: without `new`, phase {phase}");
+            writeln!(t.stdin).unwrap();
+            continue;
+        }
         if from_start {
             assert_eq!(heap.frees_of_unknown, 0, "{name}: a free named a block whose allocation was not seen");
         }
@@ -224,6 +244,12 @@ fn the_agent_follows_malloc_libraries() {
     }
 }
 
+/// With C++'s operators new, also on a machine where memlive leaves them alone by
+/// default: no program here has an exception from one.
+fn in_full() -> TraceConfig {
+    TraceConfig { probe_new: ProbeNew::Always, ..TraceConfig::default() }
+}
+
 /// As root, attached to a running program: the probes go on its malloc
 /// library, or on the malloc it defines.
 #[test]
@@ -235,7 +261,7 @@ fn uprobes_trace_programs_on_other_allocators_when_attached() {
         let mut t = Testbed::new(command(program).spawn().expect("starting heap-workers"));
         assert!(t.line().starts_with("early "));
         let (tx, rx) = mpsc::sync_channel(1 << 16);
-        let tracer = Tracer::start(t.child.id(), TraceConfig::default(), tx, None).expect("starting eBPF tracing");
+        let tracer = Tracer::start(t.child.id(), in_full(), tx, None).expect("starting eBPF tracing");
         let probed = tracer.allocator.clone().unwrap_or_else(|e| panic!("{name}: {e}"));
         eprintln!("{name}: probed {probed}");
         phases(name, &mut t, &rx, false, false);
@@ -254,9 +280,50 @@ fn uprobes_trace_programs_on_other_allocators_from_the_start() {
         return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
     }
     for (name, program) in programs() {
-        let (mut t, tracer, rx) = launch_probed(name, program, TraceConfig::default());
+        let (mut t, tracer, rx) = launch_probed(name, program, in_full());
         assert!(t.line().starts_with("early "));
         phases(name, &mut t, &rx, false, true);
+        drop(t);
+        drop(tracer);
+    }
+}
+
+/// Where memlive leaves C++'s operators alone, as under kernel lockdown, it says so
+/// once, and knows everything else. Some libraries free a block from `new` with the
+/// code of `free`, whose probe then reports a block that memlive does not know.
+#[test]
+fn blocks_from_new_are_left_out_where_its_operators_have_no_probes() {
+    if !common::is_root() {
+        return skip(Need::Root, "eBPF needs root (run the test binary with sudo)");
+    }
+    let cfg = TraceConfig { probe_new: ProbeNew::Never, ..TraceConfig::default() };
+    let said = |p: &Pipeline| p.model.ledger().warned(Collector::Ebpf, WITHOUT_NEW).map(|note| note.count);
+    for (name, program) in programs() {
+        let (mut t, tracer, rx) = launch_probed(name, program, cfg.clone());
+        assert!(t.line().starts_with("early "));
+        let mut p = Pipeline::new();
+        p.expected = Some(WITHOUT_NEW);
+        phases_through(&mut p, name, &mut t, &rx, false, true);
+        assert_eq!((said(&p), p.model.heap().omitted()), (Some(1), Some(Omitted::FromNew)), "{name}");
+        drop(t);
+        drop(tracer);
+
+        // A program that another one executes maps the library, or has its own malloc, only then.
+        let shell = common::shell_to_execute(Path::new(program), &[]).spawn().expect("starting a shell");
+        let (tx, rx) = mpsc::sync_channel(1 << 16);
+        let tracer = Tracer::start(shell.id(), cfg.clone(), tx, None).expect("starting eBPF tracing");
+        let mut t = Testbed::new(shell);
+        writeln!(t.stdin, "go").unwrap();
+        assert!(t.line().starts_with("early "));
+        let mut p = Pipeline::new();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while said(&p).is_none() {
+            assert!(Instant::now() < deadline, "{name}: nothing was said of the program that was executed");
+            if let Ok(Message::Events(batch)) = rx.recv_timeout(Duration::from_millis(100)) {
+                p.feed(batch, true);
+            }
+        }
+        assert_eq!((said(&p), p.model.heap().omitted()), (Some(1), Some(Omitted::FromNew)), "{name}, executed");
         drop(t);
         drop(tracer);
     }
@@ -280,7 +347,7 @@ fn a_launched_program_is_compared_once_it_has_executed() {
         allocator_objects: libc.into_iter().collect(),
         program: Some(program.to_string()),
         from_start: true,
-        ..TraceConfig::default()
+        ..in_full()
     };
     let tracer = Tracer::start(held.pid(), cfg, tx, None).expect("starting eBPF tracing");
     // The tracer looks at the process every 10 ms.
@@ -331,7 +398,7 @@ fn a_minimum_size_follows_blocks_whole() {
     for (name, program) in programs {
         let Some(program) = program else { continue };
         for alloc in [AllocMode::Events, AllocMode::State] {
-            let cfg = TraceConfig { min_alloc: 4096, alloc, ..TraceConfig::default() };
+            let cfg = TraceConfig { min_alloc: 4096, alloc, ..in_full() };
             let (t, tracer, rx) = launch_probed(name, program, cfg);
             let line = t.line();
             let words: Vec<&str> = line.split_whitespace().skip(1).collect();

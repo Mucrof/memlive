@@ -318,10 +318,13 @@ impl HeapEnd {
         }
     }
 
-    /// The blocks that memlive was asked to leave out: no figure has them.
+    /// The blocks that memlive left out: no figure has them.
     fn left_out(&mut self, left_out: Option<Omitted>) {
         self.lines.extend(left_out.map(|left_out| match left_out {
             Omitted::AllBut(_) => format!("not counted: other blocks, because {left_out}"),
+            Omitted::FromNew => {
+                "not counted: blocks that the program allocated with `new`, which memlive did not trace".into()
+            }
             Omitted::SmallerThan(size) => {
                 format!("not counted: blocks smaller than {} (--min-alloc)", format_size(size))
             }
@@ -588,6 +591,7 @@ fn leaks<'a>(model: &Model, scan: Option<&'a ExitScan>) -> Result<&'a Leaks, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mlv_core::ledger::WITHOUT_NEW;
     use mlv_core::{Body, Event, ExitInfo, FrameName, Source};
 
     const S: u64 = 1_000_000_000;
@@ -816,7 +820,11 @@ peak: 76.2 KiB live at +3.700s; 13 allocations, 0 frees";
         let others = "not counted: other blocks, because the recording only keeps blocks of at least 1.0 MiB";
         let filtered = after(false, vec![], Some("blocks of at least 1.0 MiB"));
         assert_eq!(filtered, (vec![recorded, others.to_string()], false));
-        // Nor does memlive where it was told to leave out small blocks.
+        // Nor does memlive where it leaves C++'s operators new alone.
+        let left_alone = Body::Warning { from: Collector::Ebpf, text: WITHOUT_NEW.into() };
+        let from_new = "not counted: blocks that the program allocated with `new`, which memlive did not trace";
+        assert_eq!(after(true, vec![left_alone], None), (vec![TRACED.to_string(), from_new.to_string()], false));
+        // Nor where it was told to leave out small blocks.
         let small = "not counted: blocks smaller than 4 KiB (--min-alloc)".to_string();
         let min_alloc = || Body::SmallBlocksLeftOut { min_size: 4096 };
         assert_eq!(after(true, vec![min_alloc()], None), (vec![TRACED.to_string(), small.clone()], false));

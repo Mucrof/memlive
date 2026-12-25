@@ -62,6 +62,8 @@ pub struct Pipeline {
     /// Where what reaches the model is recorded too, if asked (see
     /// [`Pipeline::record`]).
     recording: Option<(PathBuf, mlv_format::Writer)>,
+    /// Begins the one message that the test expects.
+    pub expected: Option<&'static str>,
 }
 
 impl Pipeline {
@@ -82,6 +84,7 @@ impl Pipeline {
             snapshot_forks: false,
             forks: Vec::new(),
             recording: None,
+            expected: None,
         }
     }
 
@@ -201,7 +204,7 @@ impl Pipeline {
         while let Some(left) = end.checked_duration_since(std::time::Instant::now()) {
             match rx.recv_timeout(left) {
                 Ok(Message::Events(batch)) => {
-                    if let Some(w) = said(&batch) {
+                    if let Some(w) = said_besides(&batch, self.expected) {
                         panic!("tracer warning: {w}");
                     }
                     self.feed(batch, false)
@@ -220,12 +223,18 @@ impl Pipeline {
 /// kernel that the tests run on is left out, and so is one that memlive gives
 /// for every C++ program on a processor that signs return addresses.
 pub fn said(batch: &[Event]) -> Option<String> {
+    said_besides(batch, None)
+}
+
+/// As [`said`], besides the message that begins with `expected`.
+fn said_besides(batch: &[Event], expected: Option<&str>) -> Option<String> {
     let of_the_machine = |text: &str| {
         mlv_trace::sandbox::warning().as_deref() == Some(text)
-            || mlv_trace::signs_return_addresses() && text.starts_with("this processor signs return addresses")
+            || mlv_trace::signs_return_addresses() && text.starts_with(mlv_trace::operators::WOULD_END)
     };
+    let is_expected = |text: &str| expected.is_some_and(|expected| text.starts_with(expected));
     batch.iter().find_map(|e| match &e.body {
-        Body::Warning { text, .. } if of_the_machine(text) => None,
+        Body::Warning { text, .. } if of_the_machine(text) || is_expected(text) => None,
         Body::Warning { text, .. } | Body::Fault { text, .. } => Some(text.to_string()),
         _ => None,
     })

@@ -118,20 +118,18 @@ pub(super) fn ebpf_checks() -> (String, Vec<doctor::Check>) {
             "no, because nightly Rust or bpf-linker was missing in the build (see crates/mlv-ebpf/README.md)".into()
         },
     ));
-    let lockdown = std::fs::read_to_string("/sys/kernel/security/lockdown").unwrap_or_default();
-    if let Some(mode) = lockdown.split_whitespace().find_map(|w| w.strip_prefix('[')?.strip_suffix(']')) {
-        let (status, what) = match mode {
+    if let Some(level) = mlv_trace::operators::lockdown() {
+        let (status, what) = match level.as_str() {
             "none" => (Status::Yes, "the kernel does not limit tracing"),
-            // The programs that put a return address back may not write it then
-            // (`exception_raised`).
+            // See `mlv_trace::operators`.
             "integrity" => (
                 Status::Info,
-                "tracing works. But if memlive has uprobes on a C++ program that uses jemalloc, tcmalloc or \
-                 mimalloc, the program ends when its operator new throws an exception",
+                "tracing works. But if memlive uses uprobes on a program with jemalloc, tcmalloc or mimalloc, it \
+                 does not trace the memory that the program allocates with `new`",
             ),
             _ => (Status::No, "the kernel does not allow tracing, so memlive reads /proc instead"),
         };
-        checks.push(check("kernel lockdown", status, format!("{mode}: {what}")));
+        checks.push(check("kernel lockdown", status, format!("{level}: {what}")));
     }
     if !built {
         return ("eBPF tracing".into(), checks);

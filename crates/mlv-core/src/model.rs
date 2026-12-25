@@ -10,7 +10,7 @@ use crate::contents::Capture;
 use crate::event::{AccessRound, Body, Counters, Event, ExitInfo, Source, VmaUsage};
 use crate::heap::{Heap, StackId};
 use crate::leaks::ExitScan;
-use crate::ledger::{Collector, Gap, Layer, Ledger};
+use crate::ledger::{Collector, Gap, Layer, Ledger, WITHOUT_NEW};
 use crate::pages::{PageRun, Residency};
 use crate::site::SiteRule;
 use crate::stacks::{SourceRef, StackTable};
@@ -576,6 +576,7 @@ impl Model {
             }
             Body::Warning { from, text } => {
                 self.ledger.warning(ts, *from, text.clone());
+                self.leave_out_new();
                 true
             }
             Body::Fault { from, stops, text } => {
@@ -611,6 +612,7 @@ impl Model {
                 } else {
                     self.heap.start_late(ts);
                 }
+                self.leave_out_new();
                 true
             }
             Body::SmallBlocksLeftOut { min_size } => {
@@ -1333,6 +1335,15 @@ impl Model {
     /// Page residency of the whole address space.
     pub fn residency(&self) -> &Residency {
         &self.residency
+    }
+
+    /// The heap lacks what C++'s `new` allocates if the tracer said so of the program that
+    /// runs now (see [`WITHOUT_NEW`]). A model read from outside has only that message.
+    pub fn leave_out_new(&mut self) {
+        let said = self.ledger.warned(Collector::Ebpf, WITHOUT_NEW).map(|note| note.last_ns);
+        if said.zip(self.heap.since_ns).is_some_and(|(said, since)| said >= since) {
+            self.heap.leave_out_new();
+        }
     }
 
     /// [`Residency::keep_guards_apart`], for a model read from outside.
@@ -2144,6 +2155,31 @@ mod tests {
         m.apply(at(7, Body::Rss { file: 0, anon: 130, swap: 0, shmem: 0 }));
         m.apply(at(9, read(10, 12)));
         assert_eq!(m.counters().rss_peak, 12, "what was read before the exec is of another program");
+    }
+
+    /// Where the tracer says that it leaves out what C++'s `new` allocates, no memory is known
+    /// to be free, and a free of an unknown block is no wrong one. That holds for one program:
+    /// the next is traced whole, unless it is said of that one too, at its very start.
+    #[test]
+    fn blocks_from_new_are_left_out_if_the_tracer_says_so() {
+        let says = |ts| Event::warning(ts, Collector::Ebpf, format!("{WITHOUT_NEW}. The reason"));
+        let starts = |ts| at(ts, Body::HeapTraced { from_start: true });
+        let free = |ts| at(ts, Body::Free { addr: 0x1000, size: None, stack: crate::heap::NO_STACK });
+        let mut m = Model::default();
+        for e in [starts(1), says(1), free(2)] {
+            m.apply(e);
+        }
+        let heap = m.heap();
+        assert_eq!((heap.omitted(), heap.every_block_known()), (Some(crate::heap::Omitted::FromNew), false));
+        assert_eq!((heap.error_count(), heap.frees_of_unknown, heap.checks_frees()), (0, 1, false));
+        for e in [starts(5), free(6)] {
+            m.apply(e);
+        }
+        assert_eq!((m.heap().omitted(), m.heap().error_count()), (None, 1));
+        for e in [says(9), starts(9), free(10)] {
+            m.apply(e);
+        }
+        assert_eq!((m.heap().omitted(), m.heap().error_count()), (Some(crate::heap::Omitted::FromNew), 0));
     }
 
     /// An exec is an epoch; reported by eBPF and again by the next /proc

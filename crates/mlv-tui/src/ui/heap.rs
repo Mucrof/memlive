@@ -331,7 +331,7 @@ fn why_unsure(app: &App, arenas: &Arenas) -> Option<String> {
     (!whys.is_empty()).then(|| whys.join(" "))
 }
 
-/// Why they may be, besides the blocks that memlive was asked to leave out.
+/// Why they may be, besides the blocks that memlive leaves out.
 fn why_else_unsure(app: &App, arenas: &Arenas) -> Option<String> {
     let ledger = app.view().ledger();
     let can_walk = can_walk(app);
