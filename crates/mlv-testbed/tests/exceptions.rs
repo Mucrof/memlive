@@ -140,7 +140,10 @@ fn a_bad_alloc_is_caught_in_a_program_whose_library_is_probed_already() {
 }
 
 /// A process forked inside a probed operator new, by a new handler, throws first. It has
-/// the operator's call on its stack, and memlive does not follow it.
+/// the operator's call on its stack, and memlive does not follow it. The program keeps the
+/// operator's return address off the start of a page: memlive cannot put it back there
+/// after a fork, and the exception ends the program (see `too_much_in_mid_page` in
+/// cpp/throwing.cpp).
 #[test]
 fn a_child_that_throws_out_of_the_operator_it_was_forked_in_goes_on() {
     throws_and_catches("fork", &[Start::Attached], TraceConfig::default());
