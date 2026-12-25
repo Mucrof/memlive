@@ -319,8 +319,11 @@ fn a_long_count_is_not_repeated_for_each_frame() {
     now(&mut app, 0, Body::map(heap));
     now(&mut app, 1, block(1));
     assert_eq!(blocks(&app), 1);
+    // The times are set here: a slow computer takes long for few blocks too.
+    kept(&mut app).took = Duration::ZERO;
+    assert_eq!(app.arenas_counted_every(), None);
     now(&mut app, 2, block(2));
-    assert_eq!((blocks(&app), app.arenas_counted_every()), (2, None), "a quick count is made at once");
+    assert_eq!(blocks(&app), 2, "a quick count is made at once");
     kept(&mut app).took = long;
     now(&mut app, 3, block(3));
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
@@ -329,7 +332,8 @@ fn a_long_count_is_not_repeated_for_each_frame() {
     assert!(screen.contains(" arenas: 1 · counted every 2 s · ↑ ↓: choose one · Enter: "), "{screen}");
     assert_eq!(blocks(&app), 2, "a long one is not made again yet");
     kept(&mut app).at -= Duration::from_secs(2);
-    assert_eq!((blocks(&app), app.arenas_counted_every()), (3, None), "after ten times as long, it is");
+    assert_eq!(blocks(&app), 3, "after ten times as long, it is");
+    assert_ne!(kept(&mut app).took, long, "and its time is taken again");
     kept(&mut app).took = long;
     now(&mut app, 4, block(4));
     assert_eq!(blocks(&app), 3);

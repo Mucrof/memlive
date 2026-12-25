@@ -5,6 +5,7 @@ use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use mlv_core::packed::Use;
 use mlv_core::pages::{PageFlags, PageRun};
@@ -85,6 +86,18 @@ fn draw(app: &mut App, (w, h): (u16, u16)) -> Buffer {
     let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
     term.draw(|f| ui::draw(f, app)).unwrap();
     term.backend().buffer().clone()
+}
+
+/// Draws `app` until it shows what is expected. Only a slow computer needs more than one
+/// frame: finding out what is in RAM may take a part of the time alone, so what was known
+/// before is shown a moment longer.
+fn draw_until(app: &mut App, size: (u16, u16), shown: impl Fn(&App) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    draw(app, size);
+    while !shown(app) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        draw(app, size);
+    }
 }
 
 fn text(buf: &Buffer) -> String {
@@ -397,7 +410,7 @@ fn rows_hold_still_while_a_heap_grows() {
     now.set(2 * S);
     let in_ram = [(HEAP, HEAP + 2 * M), (HEAP + 6 * M, HEAP + 8 * M)];
     app.ingest(Message::Events(vec![scan(2 * S, HEAP, HEAP + 8 * M, &in_ram)]));
-    draw(&mut app, (80, 24));
+    draw_until(&mut app, (80, 24), |app| cells(app).len() > before.len());
     let after = cells(&app);
     assert_eq!(heap(&after)[..heap(&before).len()], heap(&before)[..], "the heap's");
     assert!(heap(&after).len() > heap(&before).len());
@@ -422,24 +435,28 @@ fn a_moment_changes_no_size() {
     let come = |at: u64| {
         vec![map(at, more, more + 64 * M, "rw-p", ""), scan(at, more, more + 64 * M, &[(more, more + 64 * M)])]
     };
-    let mut size_at = |tenths: u64, events: Vec<Event>| {
+    let mut is_shown = |tenths: u64, events: Vec<Event>, expected: &dyn Fn(u64, bool) -> bool| {
         now.set(tenths * S / 10);
         app.ingest(Message::Events(events));
-        draw(&mut app, (80, 24));
-        (app.grid.bytes_per_cell, app.layout().total_lines() <= app.grid.term_rows)
+        let fits = |app: &App| app.layout().total_lines() <= app.grid.term_rows;
+        draw_until(&mut app, (80, 24), |app| expected(app.grid.bytes_per_cell, fits(app)));
+        let (size, fits) = (app.grid.bytes_per_cell, fits(&app));
+        assert!(expected(size, fits), "at {tenths} tenths of a second: {size} per cell, all on the screen: {fits}");
+        size
     };
-    assert_eq!(size_at(30, Vec::new()), (bytes, true));
+    is_shown(30, Vec::new(), &|size, fits| size == bytes && fits);
     for second in 4..12 {
-        assert_eq!(size_at(10 * second, come(second * S)), (bytes, false), "there at {second} s");
-        let at = second * S + S / 2;
-        assert_eq!(size_at(10 * second + 5, vec![unmap(at, more, more + 64 * M)]), (bytes, true), "gone again");
+        is_shown(10 * second, come(second * S), &|size, fits| size == bytes && !fits);
+        let gone = vec![unmap(second * S + S / 2, more, more + 64 * M)];
+        is_shown(10 * second + 5, gone, &|size, fits| size == bytes && fits);
     }
-    assert_eq!(size_at(200, come(20 * S)), (bytes, false));
-    let (larger, fits) = size_at(210, Vec::new());
-    assert!(larger > bytes && fits, "it stays, and everything is on the screen again");
-    assert_eq!(size_at(220, vec![unmap(22 * S, more, more + 64 * M)]), (larger, true));
-    assert_eq!(size_at(310, Vec::new()), (larger, true), "smaller cells can wait");
-    assert_eq!(size_at(320, Vec::new()), (bytes, true));
+    is_shown(200, come(20 * S), &|size, fits| size == bytes && !fits);
+    // It stays: everything is on the screen again.
+    let larger = is_shown(210, Vec::new(), &|size, fits| size > bytes && fits);
+    is_shown(220, vec![unmap(22 * S, more, more + 64 * M)], &|size, fits| size == larger && fits);
+    // Smaller cells can wait.
+    is_shown(310, Vec::new(), &|size, fits| size == larger && fits);
+    is_shown(320, Vec::new(), &|size, fits| size == bytes && fits);
 }
 
 /// Before the first scan, nothing is known to be in RAM, and the view says that

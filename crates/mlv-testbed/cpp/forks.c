@@ -48,19 +48,26 @@
 static void *keep[INHERITED + CHILDREN];
 static int at_once, unseen, orphan;
 
+/* Time for the tracer to read what a process did: 200 ms, times MLV_STORM_SCALE on a
+ * slow computer. */
+static void a_while(void) {
+    const char *scale = getenv("MLV_STORM_SCALE");
+    usleep(200000 * (scale && atoi(scale) > 1 ? atoi(scale) : 1));
+}
+
 /* The end of a child that has done its work. */
 static void end(void) {
     if (unseen)
         syscall(SYS_exit_group, 0);
     if (!at_once)
-        usleep(200000);
+        a_while();
     _exit(0);
 }
 
 /* Waits for the end of the child `pid`. */
 static void reap(pid_t pid) {
     if (unseen)
-        usleep(200000);
+        a_while();
     waitpid(pid, 0, 0);
 }
 

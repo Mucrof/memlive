@@ -456,12 +456,17 @@ fn enter_does_what_the_line_says() {
                         continue;
                     }
                     pressed += 1;
+                    // Each screen is drawn right after its key: a message in the last row stays
+                    // for some seconds only, and `at` takes longer on a slow computer.
+                    let and_back = |s: &mut Session| {
+                        let shown = s.screen();
+                        s.press("⎋⎋");
+                        [shown, s.screen()]
+                    };
+                    let by_enter = and_back(&mut s);
                     let mut other = at(place);
                     other.app.handle_key(key);
-                    assert_eq!(s.screen(), other.screen(), "{view}: {line:?}");
-                    s.press("⎋⎋");
-                    other.press("⎋⎋");
-                    assert_eq!(s.screen(), other.screen(), "{view}, and back: {line:?}");
+                    assert_eq!(by_enter, and_back(&mut other), "{view}: {line:?}");
                 }
                 assert!(pressed > 15, "{view}: {pressed}");
             });

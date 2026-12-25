@@ -567,7 +567,11 @@ fn they_spread_among_what_is_in_ram_too() {
     assert!(!text(&draw(&mut app, 140, 22)).contains("outside"));
 
     app.ingest(Message::Events(vec![scan(ARENA, 33, &[1])]));
-    assert!(text(&draw(&mut app, 140, 22)).contains("outside 1 block not in RAM (U: map)"));
+    // On a slow computer, what was in RAM before is shown for a moment longer.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !text(&draw(&mut app, 140, 22)).contains("outside 1 block not in RAM (U: map)") {
+        assert!(Instant::now() < deadline, "{}", text(&draw(&mut app, 140, 22)));
+    }
     press(&mut app, "UZ");
     assert_eq!(said(&app), "everything that the ripples reach now fits on the screen");
     assert!(!text(&draw(&mut app, 140, 22)).contains("outside"));

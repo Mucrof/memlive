@@ -273,6 +273,12 @@ fn follow_with_ebpf(args: &[&str]) {
     cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped());
     let program = Program::run(cmd.spawn().expect("starting forks"));
     let pid = program.pid;
+    // Until its loader has mapped the C library, no malloc of it can be probed.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap().contains("/libc.so") {
+        assert!(Instant::now() < deadline, "forks did not load its C library");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     let streams = Arc::new(TestStreams::default());
     let (tx, rx) = mpsc::sync_channel(1 << 16);
     let tracer = Tracer::start(pid, TraceConfig::default(), tx, Some(streams.clone() as Arc<dyn Streams>))
