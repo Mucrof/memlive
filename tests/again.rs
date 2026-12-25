@@ -158,8 +158,18 @@ impl Session<'_> {
         self.terminal.write(CTRL_R);
         self.shows(QUESTION);
         self.press("y");
+        self.has_restarted(n)
+    }
+
+    /// As `has_run`, once memlive says that it has started the program again. It says so
+    /// for a few seconds only, and the program can take longer to begin.
+    fn has_restarted(&mut self, n: usize) -> u32 {
+        const SAYS: &str = "started prog again, as process ";
+        self.shows(SAYS);
+        let text = in_one_line(&self.terminal.screen.text());
+        let (_, said) = text.split_once(SAYS).unwrap();
         let pid = self.has_run(n);
-        self.shows(&format!("started prog again, as process {pid}"));
+        assert!(said.starts_with(&pid.to_string()), "process {pid}, not {said}");
         pid
     }
 
@@ -231,7 +241,10 @@ fn cursor(session: &mut Session) -> u64 {
 /// at the same place in the heap. Each run has a recording of its own.
 #[test]
 fn the_next_run_starts_after_the_last_and_the_view_stays() {
-    let dir = Dir::new("view", WAITS);
+    // It ends as su, which has root's rights. The agent cannot be in that, and memlive
+    // warns of it.
+    let program = WAITS.replace("exit 0", "exec su --help >/dev/null");
+    let dir = Dir::new("view", &program);
     let mut s = dir.run(&["--record", "s.mlvr", "--program-output", "out", "--log", "log"]);
     let mut pids = vec![s.has_run(1)];
     // The heap's fourth kibibyte, colored by permissions.
@@ -266,7 +279,7 @@ fn the_next_run_starts_after_the_last_and_the_view_stays() {
     let log = fs::read_to_string(dir.path("log")).unwrap();
     for (pid, name) in pids.iter().zip(["s.mlvr", "s-2.mlvr", "s-3.mlvr"]) {
         assert!(report.contains(&format!("to {name}")), "{name} is not in the report");
-        // Each run of an ordinary user has a warning there.
+        // For root, su is a program like any other.
         assert!(is_root() || log.contains(&pid.to_string()), "run {pid} is not in the log: {log}");
         let reader = Reader::open(&dir.path(name)).unwrap_or_else(|e| panic!("{name}: {e:#}"));
         assert_eq!(reader.header().target_pid, *pid);
@@ -339,8 +352,7 @@ fn a_start_that_fails_after_all_can_be_tried_again() {
     s.shows(why);
     dir.write(WAITS);
     s.terminal.write(CTRL_R);
-    let second = s.has_run(2);
-    s.shows(&format!("started prog again, as process {second}"));
+    let second = s.has_restarted(2);
     s.shows("by live bytes (s)");
     let report = s.quits();
     assert!(dir.has_only(&[first, second]), "{}", dir.said());
@@ -409,10 +421,9 @@ fn a_program_that_ignores_the_signal_is_killed_for_the_next_run() {
     let asked = Instant::now();
     s.press("y");
     s.shows("stopping prog to start it again. If it has not exited after a second, memlive kills it");
-    let second = s.has_run(2);
+    s.has_restarted(2);
     assert!(asked.elapsed() >= Duration::from_secs(1));
     assert!(!runs(first), "the first still runs");
-    s.shows(&format!("started prog again, as process {second}"));
     s.quits();
     assert!(!dir.said().contains("two at once"));
 }
@@ -442,15 +453,15 @@ fn children_that_outlive_their_run_are_named() {
     let mut s = dir.run(&["-f", "--record", "s.mlvr"]);
     s.has_run(1);
     wait_until("the first child", || !children.pids().is_empty());
-    let beside = dir.path(&format!("s-{}.mlvr", children.pids()[0]));
+    let first_child = children.pids()[0];
+    let beside = dir.path(&format!("s-{first_child}.mlvr"));
     s.terminal.until("the child's recording", |_| Reader::open(&beside).is_ok());
     s.terminal.write(CTRL_R);
     s.shows(QUESTION);
     s.press("y");
-    let second = s.has_run(2);
-    let first_child = children.pids()[0];
-    s.shows(&format!("started prog again, as process {second}. memlive ended prog, but 1 process"));
+    s.shows("memlive ended prog, but 1 process");
     s.shows(&format!("{first_child} (sleep)"));
+    s.has_restarted(2);
     wait_until("the second child", || children.pids().len() == 2);
     let second_child = children.pids()[1];
     let beside = dir.path(&format!("s-2-{second_child}.mlvr"));

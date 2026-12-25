@@ -214,6 +214,8 @@ fn watch_shows_the_map_in_color() {
     let process = dir.run(&unique("program"), &argument);
     let mut watch = Command::new("watch");
     watch.args(["--color", "--interval", "600", MEMLIVE, "show", "--color", "always", &argument]);
+    // In a language without a character set, it leaves out all that is not ASCII.
+    watch.env("LC_ALL", "C.UTF-8");
     let mut screen = Terminal::start(as_in_a_terminal(&mut watch), (100, 30), Duration::from_secs(60));
     screen.until_text(&format!(" · pid {} · ", process.pid()));
     // Each kind of memory has two of the twelve in the legend. `watch` moves to most rows

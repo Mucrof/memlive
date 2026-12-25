@@ -64,6 +64,17 @@ fn live_by_site(model: &Model) -> BTreeMap<&'static str, (u64, u64)> {
     out
 }
 
+/// How many live blocks each stack has made, by the names of its functions.
+fn stacks(model: &Model) -> BTreeMap<String, u64> {
+    let mut out = BTreeMap::new();
+    for (_, al) in model.heap().allocations() {
+        let stack = model.heap().stack(al.stack);
+        let names = stack.map(|s| s.names().map(|name| &**name).collect::<Vec<&str>>().join(" < "));
+        *out.entry(names.unwrap_or_else(|| "unknown".into())).or_insert(0) += 1;
+    }
+    out
+}
+
 /// Ends the program however the test ends.
 struct Reap(std::process::Child);
 
@@ -159,9 +170,17 @@ fn follow_and_check_with(
             }
         }
     }
-    // Let every record and every stack's names arrive.
-    let settle = Instant::now() + Duration::from_millis(1500);
-    while Instant::now() < settle {
+    // Let every record and every stack's names arrive: for a while at least, and for as long
+    // as a slow machine needs.
+    let done = Instant::now();
+    let named = |p: &Pipeline| {
+        let heap = p.model.heap();
+        heap.allocations().all(|(_, al)| heap.stack(al.stack).is_none_or(|s| s.is_named()))
+    };
+    while done.elapsed() < Duration::from_millis(1500)
+        || done.elapsed() < Duration::from_secs(60)
+            && !(named(&parent) && children.values().all(|(_, _, p)| p.as_ref().is_some_and(named)))
+    {
         pump(&mut parent, &mut children);
     }
     parent.feed(Vec::new(), true);
@@ -183,7 +202,7 @@ fn follow_and_check_with(
         let model = &p.model;
         let sites = live_by_site(model);
         eprintln!("{pid}: {sites:?}, {} frees of unknown blocks, {} events", model.heap().frees_of_unknown, p.events);
-        assert_eq!(sites, want, "process {pid}'s live blocks by site");
+        assert_eq!(sites, want, "process {pid}'s live blocks by site, with these stacks: {:#?}", stacks(model));
         assert_eq!(model.heap().frees_of_unknown, 0, "process {pid} freed blocks the model did not know");
         assert_eq!(model.lost_events(), 0, "process {pid}'s events were lost");
         // One thread, the process's own, named; none of its parent's. (eBPF

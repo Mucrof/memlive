@@ -15,8 +15,9 @@
 
 enum { KEPT = 100, COMES_AND_GOES = 100000, LARGE = 1 << 20 };
 
-/* What leads to the blocks that it keeps. */
-static void *kept[KEPT];
+/* What leads to the blocks that it keeps. Nothing reads it, and a compiler would leave out
+ * what is not volatile. */
+static void *volatile kept[KEPT];
 static char *large;
 
 static void *checked(void *block) {

@@ -130,7 +130,7 @@ stage() {
     rm -rf "$stage" && mkdir -p "$stage/$build"
     cd "$root"
     ln "$build/memlive" "$build/mlv-testbed" "$stage/$build/"
-    find "$build/build" -path "*/out/*" -type f \( -perm -u+x -o -name "*.dwo" \) ! -name "*.so" ! -name "*.d" \
+    find "$build/build" -path "*/out/*" -type f \( -perm -u+x -o -name "*.dwo" \) ! -name "libmlv_agent.so" ! -name "*.d" \
         ! -path "*-target/*" |
         while read -r f; do mkdir -p "$stage/$(dirname "$f")" && ln "$f" "$stage/$f"; done
     mkdir -p "$stage/crates/mlv-tui/tests" "$stage/crates/mlv-format/tests" "$stage/crates/mlv-testbed"
@@ -149,6 +149,12 @@ stage() {
         # in a machine just started, which has no ip command.
         echo "python3 -c 'import fcntl, socket, struct
 fcntl.ioctl(socket.socket(), 0x8914, struct.pack(\"16sH22x\", b\"lo\", 1))  # SIOCSIFFLAGS, IFF_UP'"
+        # The machine has no clock. Without this one, each file would be newer than
+        # every program that has it mapped, and memlive would tell no names from it.
+        echo "date -s @$(date +%s) >/dev/null"
+        # A link that udev makes elsewhere. bash reads through it what a
+        # command in `<(...)` says.
+        echo 'ln -sfn /proc/self/fd /dev/fd'
         # Snapshot tests find their files without cargo; limits made for a
         # real processor get the emulated one's time, and storms run six
         # times as long. The default reorder window does, despite the

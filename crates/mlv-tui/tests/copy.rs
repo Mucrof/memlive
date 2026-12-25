@@ -275,14 +275,17 @@ fn each_tab_has_its_own_to_copy() {
     app.biography = Some(BiographyView { start: NODE, end: NODE + 24, state, selected: usize::MAX });
     assert_eq!(copied(&mut app, 'a').0, "0x7f0000001010");
     assert_eq!(copied(&mut app, 's').0, "make_node (inlined) node.h:12 ← build demo.c:30 ← main demo.c:60");
-    // The blocks lie in a mapping of their own. An arena comes before them.
-    app.tab = Tab::Heap;
-    assert_eq!(copied(&mut app, 'a').0, "0x7f0000000000");
+    // The blocks lie in a mapping of their own.
+    let mut without_arenas = program();
+    without_arenas.tab = Tab::Heap;
+    assert_eq!(copied(&mut without_arenas, 'a').0, "0x7f0000000000");
+    // An arena comes before them.
     let perms = Perms::parse("rw-p").unwrap();
     let kind = classify(perms, 0, None);
     let (start, end) = (REGION, REGION + (64 << 20));
     let region = Vma { start, end, perms, offset: 0, dev: (0, 0), inode: 0, kind, name: None };
     app.ingest(Message::Events(vec![Event::new(5 * S, Source::ProcPoll, Body::map(region))]));
+    app.tab = Tab::Heap;
     assert_eq!(copied(&mut app, 'a').0, "0x7f1000000000");
     app.heap.selected = 1;
     assert_eq!(copied(&mut app, 'a').0, "0x7f0000000000");
