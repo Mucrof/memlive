@@ -193,6 +193,9 @@ pub fn walk_process(pid: u32, bound: WalkBound, clock: fn() -> u64) -> Result<(u
     walk_process_within(pid, &glibc, RETRIES, clock, bound.budget())
 }
 
+/// Why there is no walk of a program that ended after its threads were stopped.
+const ENDED: &str = "the program ended during the walk";
+
 /// [`walk_process`] for a program whose malloc is known already, within
 /// `budget`: how long the walk may keep the program's threads still in
 /// all, every try included, each from its first thread asked to stop to its
@@ -267,9 +270,7 @@ pub fn walk_process_within(
             };
             return Ok((ts, walk));
         }
-        let crate::target::MapsRead::Live(maps) = crate::target::read_maps(pid)? else {
-            bail!("the process has exited");
-        };
+        let crate::target::MapsRead::Live(maps) = crate::target::read_maps(pid)? else { bail!(ENDED) };
         let halfway = is_halfway(stopped.threads(), glibc);
         if halfway && tries.allow_a_cleaner(&stopped) {
             tries.let_go(stopped);
@@ -298,14 +299,19 @@ pub fn walk_process_within(
             measure_trim_of(pid, unfinished, deadline);
         }
         tries.let_go(stopped);
+        // What could not be read of a program that was killed meanwhile is no part of
+        // its heap left out, and says nothing about its heap: the walk failed.
+        let fell_short = match &result {
+            Ok(Ok(unfinished)) => !unfinished.walk.complete(),
+            Ok(Err(_)) => false,
+            Err(_) => true,
+        };
+        if fell_short && crate::target::is_ending(pid) {
+            bail!(ENDED)
+        }
         // The threads go on: what is left to do reads nothing of the program's memory.
         let mut walk = match (copy, result?) {
             (Some((copy, threads)), _) => copy.walk(&maps, &threads, glibc)?,
-            // What could not be read of a program that was killed meanwhile
-            // is no part of its heap left out: the walk failed.
-            (None, Ok(unfinished)) if !unfinished.walk.complete() && crate::target::is_ending(pid) => {
-                bail!("the program ended during the walk")
-            }
             (None, Ok(unfinished)) => unfinished.finish(),
             (None, Err(_)) => {
                 tries.wait();

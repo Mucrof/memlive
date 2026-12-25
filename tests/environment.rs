@@ -884,7 +884,21 @@ fn ctrl_s_saves_the_rewind_buffer_where_memlive_started() {
 /// could no longer read.
 #[test]
 fn a_program_killed_during_a_heap_walk_is_said_so() {
-    let dir = Dir::new("walk");
+    killed_during_a_heap_walk(Duration::from_millis(50), &["the program ended during the walk"]);
+}
+
+/// Killed as soon as its first thread stands still, the program is gone before the walk
+/// has found where the heap begins, or before the walk begins. The walk says that, and
+/// not that the program has no heap.
+#[test]
+fn a_program_killed_as_a_heap_walk_begins_is_said_so() {
+    killed_during_a_heap_walk(Duration::ZERO, &["the program ended during the walk", "the process has exited"]);
+}
+
+/// `W`, and the program killed so long `after` memlive stopped its first thread. The
+/// walk fails for one of the reasons `whys`.
+fn killed_during_a_heap_walk(after: Duration, whys: &[&str]) {
+    let dir = Dir::new(&format!("walk-{}", after.as_millis()));
     let Some(program) = dir.program("big-heap", BIG_HEAP) else { return };
     let (path, log, out) = (dir.join("r.mlvr"), dir.join("messages.log"), dir.join("out"));
     let mut session = Session::start(
@@ -907,17 +921,19 @@ fn a_program_killed_during_a_heap_walk_is_said_so() {
         interface_up,
     );
     ready(&out);
-    let killer = kill_when_stopped(session.program, Duration::from_millis(50));
+    let killer = kill_when_stopped(session.program, after);
     session.keys("W");
     assert!(killer.join().unwrap(), "the walk never stopped the program's threads");
     session.program_gone("SIGKILL");
-    const WHY: &str = "memlive could not walk the heap: the program ended during the walk";
-    logged(&log, &format!("warning: the heap walker: {WHY}"));
+    const FAILED: &str = "memlive could not walk the heap: ";
+    let said = logged(&log, &format!("warning: the heap walker: {FAILED}"));
+    let why = whys.iter().map(|why| format!("{FAILED}{why}")).find(|why| said.contains(why));
+    let why = why.unwrap_or_else(|| panic!("none of {whys:?} is in the log:\n{said}"));
     session.keys("q");
     let status = session.ended("q");
     assert!(status.success(), "memlive ended with {status}: {}", session.screen());
     let model = replayed(&path);
-    assert!(noted(&model, NoteKind::Warning(Collector::Walker), WHY), "{:?}", model.ledger().notes());
+    assert!(noted(&model, NoteKind::Warning(Collector::Walker), &why), "{:?}", model.ledger().notes());
     let walker = model.ledger().notes().iter().filter(|n| n.kind == NoteKind::Warning(Collector::Walker));
     assert_eq!(walker.count(), 1, "nothing else of the walker's: {:?}", model.ledger().notes());
     assert_eq!(model.exited().and_then(|e| e.signal), Some(libc::SIGKILL), "the program's end is recorded");
