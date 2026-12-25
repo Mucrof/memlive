@@ -172,9 +172,9 @@ impl Threads {
             out.used.extend(storage.into_iter().map(|(start, end)| (start, end, Keeper::Storage { tid: t.tid })));
         }
         out.used.extend(mains.into_iter().map(|(start, end)| (start, end, Keeper::Stack { tid: None })));
-        for (low, descriptor, end) in ended_threads(image) {
-            out.unused.push((low, descriptor));
-            out.used.push((descriptor, end, Keeper::Ended));
+        for Ended { stack, counts } in ended_threads(image) {
+            out.unused.extend([(stack.0, counts.0), (counts.1, stack.1)]);
+            out.used.push((counts.0, counts.1, Keeper::Ended));
         }
         out.unused.retain(|r| r.0 < r.1);
         out.used.retain(|r| r.0 < r.1);
@@ -241,34 +241,81 @@ fn stack_of(image: &MemoryImage, tp: u64) -> Option<(u64, u64)> {
     })
 }
 
-/// The memory of the threads that have ended: where the stack of each begins,
-/// where its descriptor does, and where that memory ends. glibc
-/// keeps the stacks, with what the threads left on them, and gives them to
-/// the threads started next. A descriptor is told by what glibc puts at its
-/// start on x86-64: its own address, twice, and two random values that are
-/// the same in every thread of the process, the ones that guard stacks and
-/// saved pointers. What the descriptor itself holds still counts: the result
-/// of a thread nobody has joined yet, say. On aarch64 nothing tells a
-/// descriptor, and such a stack counts whole.
-fn ended_threads(image: &MemoryImage) -> Vec<(u64, u64, u64)> {
-    let mut out = Vec::new();
-    if cfg!(not(target_arch = "x86_64")) {
-        return out;
+/// What a thread that has ended left behind: glibc keeps its stack, with all that the thread
+/// had written there, and gives it to one of the threads started next.
+struct Ended {
+    /// The memory of the stack, `[start, end)` without its guard pages.
+    stack: (u64, u64),
+    /// The part of it that still counts, the thread's descriptor: it has the thread's result
+    /// until another thread asks for that, for example.
+    counts: (u64, u64),
+}
+
+/// What tells the descriptor of a thread from any other memory. One word in it is that
+/// word's own address, and beside it lies what is the same in every thread of the process.
+#[derive(Clone, Copy, PartialEq)]
+enum Sign {
+    /// On x86-64 the descriptor begins with its own address, and has it again in its third
+    /// word. Then come two random values, the ones that guard stacks and saved pointers.
+    Guards(u64, u64),
+    /// On aarch64 its start tells nothing. But each descriptor has a list of the locks that
+    /// the thread holds and that must not stay locked if it dies ("robust" ones). As a rule
+    /// the list is empty ([`is_empty_list`]). The number says how far behind its start the
+    /// thread pointer is.
+    Locks(u64),
+}
+
+impl Sign {
+    /// That of the thread whose thread pointer is `tp`.
+    fn of(image: &MemoryImage, tp: u64) -> Option<Sign> {
+        if cfg!(target_arch = "x86_64") {
+            let guards = [0x28, 0x30].map(|at| image.word(tp.wrapping_add(at)));
+            return guards.iter().all(|&guard| guard != 0).then_some(Sign::Guards(guards[0], guards[1]));
+        }
+        let mut places = (tp.saturating_sub(DESCRIPTOR).next_multiple_of(8)..tp).step_by(8);
+        places.find(|&at| is_empty_list(image, at)).map(|at| Sign::Locks(tp - at))
     }
-    let guards = |at: u64| (image.word(at + 0x28), image.word(at + 0x30));
-    let Some(of_process) = image.threads.iter().map(|t| guards(t.tp)).find(|g| g.0 != 0 && g.1 != 0) else {
-        return out;
-    };
+
+    /// The thread pointer of the thread with this sign at `at`, a word that is its own
+    /// address, and what of the thread's memory counts once it has ended.
+    fn at(self, image: &MemoryImage, at: u64) -> Option<(u64, (u64, u64))> {
+        match self {
+            Sign::Guards(..) => {
+                let is_it = at.is_multiple_of(64) && image.word(at + 16) == at && Sign::of(image, at) == Some(self);
+                // The descriptor ends where the memory does.
+                is_it.then_some((at, (at, u64::MAX)))
+            }
+            Sign::Locks(behind) => {
+                let tp = at.checked_add(behind)?;
+                // Before the list are only links to other descriptors. The two words at the
+                // thread pointer are glibc's too: the first leads to the table of the
+                // thread's storage. Behind them lies the storage itself, which is gone.
+                is_empty_list(image, at).then_some((tp, (at - 8, tp.saturating_add(16))))
+            }
+        }
+    }
+}
+
+/// Whether an empty list of a thread's locks starts at `at`, as the C library and the kernel
+/// have it: the place of its last lock, then that of the first, and then how far a lock lies
+/// from the link to it. The places of an empty one are where the list starts.
+fn is_empty_list(image: &MemoryImage, at: u64) -> bool {
+    [at.wrapping_sub(8), at].iter().all(|&place| image.word(place) == at) && image.word(at + 8) as i64 == -32
+}
+
+/// The memory of the threads that have ended, as far as anything there still tells whose it
+/// was. Of any other such stack, every word counts.
+fn ended_threads(image: &MemoryImage) -> Vec<Ended> {
+    let mut out = Vec::new();
+    let Some(sign) = image.threads.iter().find_map(|t| Sign::of(image, t.tp)) else { return out };
     for a in image.areas.iter().filter(|a| a.kind == AreaKind::Anonymous) {
         image.for_each_word(a.start, a.end, |at, w| {
             if w == at
-                && at % 64 == 0
-                && image.word(at + 16) == at
-                && guards(at) == of_process
-                && !image.threads.iter().any(|t| t.tp == at)
-                && let Some((low, end)) = stack_of(image, at)
+                && let Some((tp, (from, to))) = sign.at(image, at)
+                && !image.threads.iter().any(|t| t.tp == tp)
+                && let Some(stack) = stack_of(image, tp)
             {
-                out.push((low, at, end));
+                out.push(Ended { stack, counts: (from.max(stack.0), to.min(stack.1)) });
             }
         });
     }
@@ -286,4 +333,88 @@ pub(super) fn joined(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::leaks::Elsewhere;
+    use crate::leaks::image::{Area, AreaKind, ImageThread};
+    use crate::leaks::keepers::Keeper;
+    use crate::leaks::tests::Program;
+    use crate::pages::PAGE_SIZE;
+    use crate::symbols::DataNames;
+
+    /// The size of a thread's descriptor, as in glibc 2.43.
+    const DESCRIPTOR: u64 = if cfg!(target_arch = "x86_64") { 0x940 } else { 0x720 };
+    const STACK: u64 = 0x21000;
+
+    /// Where a thread has what.
+    struct Thread {
+        stack: u64,
+        tp: u64,
+        descriptor: u64,
+        /// Its own variables.
+        storage: u64,
+        /// The block with the table that says where these are.
+        table: u64,
+    }
+
+    /// Lays a thread's memory out in `p` as glibc does it, from `stack` on.
+    fn thread(p: &mut Program, stack: u64) -> Thread {
+        p.areas.push(Area { start: stack, end: stack + STACK, kind: AreaKind::Anonymous });
+        let table = p.malloc(64, 1);
+        let is_x86 = cfg!(target_arch = "x86_64");
+        let descriptor = stack + STACK - DESCRIPTOR - if is_x86 { 0 } else { 0x1000 };
+        let tp = if is_x86 { descriptor } else { descriptor + DESCRIPTOR };
+        let storage = if is_x86 { tp - 0x40 } else { tp + 0x40 };
+        // One library has such variables. Its entry comes behind the number of entries.
+        p.write(table, 1);
+        p.write(table + 32, storage);
+        if is_x86 {
+            let words = [(0, tp), (8, table + 16), (0x10, tp), (0x28, 0xfeed_f00d_dead_be00), (0x30, 0x1234_5678_9abc)];
+            words.iter().for_each(|&(at, word)| p.write(tp + at, word));
+        } else {
+            p.write(tp, table + 16);
+        }
+        let locks = descriptor + if is_x86 { 0x2e0 } else { 0xe0 };
+        [(locks - 8, locks), (locks, locks), (locks + 8, -32i64 as u64)]
+            .iter()
+            .for_each(|&(at, word)| p.write(at, word));
+        // Where the memory is, how large it is, and how much of it is the guard.
+        for (i, word) in [stack, STACK, PAGE_SIZE].into_iter().enumerate() {
+            p.write(descriptor + 0x698 + 8 * i as u64, word);
+        }
+        Thread { stack, tp, descriptor, storage, table }
+    }
+
+    /// glibc keeps the stack of a thread that has ended, with all that the thread wrote there.
+    /// Of that, only the thread's descriptor still counts, which has its result.
+    #[test]
+    fn what_an_ended_thread_left_on_its_stack_keeps_nothing() {
+        let mut p = Program::new(true);
+        let threads = [0x7e00_0000_0000, 0x7e00_0100_0000].map(|stack| thread(&mut p, stack));
+        let blocks = threads.each_ref().map(|t| {
+            // Where a function had a variable, one of the thread's own, and its result.
+            let places = [t.stack + STACK - 0x3000, t.storage, t.descriptor + 0x630];
+            let [on_stack, stored, result] = places.map(|place| {
+                let block = p.malloc(100, 1);
+                p.write(place, block);
+                block
+            });
+            [on_stack, stored, result, t.table]
+        });
+        let running = &threads[0];
+        let stack_from = running.stack + 0x10000;
+        p.threads.push(ImageThread { tid: 2, tp: running.tp, stack_from, registers: Vec::new() });
+        let r = p.reach_with(Elsewhere::default(), DataNames::default());
+        let kept_by = |block| match r.keepers.of(block) {
+            Some(&[k]) => Some(r.keepers.kept[k as usize].keeper.clone()),
+            _ => None,
+        };
+        let [of_running, of_ended] = blocks.map(|blocks| blocks.map(kept_by));
+        let storage = || Some(Keeper::Storage { tid: 2 });
+        assert_eq!(of_running, [Some(Keeper::Stack { tid: Some(2) }), storage(), storage(), storage()]);
+        assert_eq!(of_ended, [None, None, Some(Keeper::Ended), Some(Keeper::Ended)]);
+        assert_eq!(r.keepers.leaked.blocks, 2);
+    }
 }
