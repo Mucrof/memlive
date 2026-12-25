@@ -51,19 +51,15 @@ fn serve_follows_a_forked_child_from_its_fork_for_the_viewer() {
     assert_eq!(served.parent, Some(parent));
     let inherited = wire::decode_model(&served.model).unwrap();
     assert!(inherited.heap().total().live_bytes >= 300_000, "the child starts with its parent's heap");
-    // The child's own allocations, in its own stream.
-    let mut bytes = 0;
-    while bytes < 100 * 5000 {
+    // The child's own allocations come in its own stream. Those it made before the
+    // viewer asked are in the model already.
+    let own = |size: u64| (5000..5100).contains(&size);
+    let mut blocks = inherited.heap().allocations().filter(|(_, block)| own(block.size)).count();
+    while blocks < 100 {
         if let ToViewer::Events { pid, events } = frame(&mut reader)
             && pid == child
         {
-            for e in &events {
-                if let Body::Alloc { size, .. } = e.body
-                    && size >= 5000
-                {
-                    bytes += size;
-                }
-            }
+            blocks += events.iter().filter(|e| matches!(e.body, Body::Alloc { size, .. } if own(size))).count();
         }
     }
     drop((stream, reader));

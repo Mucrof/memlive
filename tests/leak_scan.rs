@@ -190,6 +190,11 @@ fn shows_the_text_in_lost_blocks(args: &[&str]) -> String {
     // The program keeps no block, so there is one row.
     memlive.write(b"\r");
     memlive.until_text("nothing points to 4 of 4 blocks");
+    let functions = ["read_request", "add_customer", "log_payment", "make_table"];
+    // On a busy computer, their names come after the list.
+    for function in functions {
+        memlive.until_text(function);
+    }
     let screen = memlive.screen.text();
     let text = |function: &str| {
         let row =
@@ -197,7 +202,7 @@ fn shows_the_text_in_lost_blocks(args: &[&str]) -> String {
         // After the address, the size, the function and the age.
         row.trim_matches(['│', ' ']).split_whitespace().skip(4).collect::<Vec<_>>().join(" ")
     };
-    let texts = ["read_request", "add_customer", "log_payment", "make_table"].map(text);
+    let texts = functions.map(text);
     let expected = ["\"GET /orders/206 HTTP/1.1\"", "+0x8 \"Ana Kovač\"", "\"payment failed\"", ""];
     assert_eq!(texts, expected, "{screen}");
     memlive.write(b"q");
