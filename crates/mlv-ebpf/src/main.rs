@@ -1053,6 +1053,9 @@ struct AllocState {
     /// For a C++ operator new whose return is probed: the stack pointer at its
     /// entry, else 0 (see `exception_raised`).
     ret_slot: u64,
+    /// How many of the calls that `depth` counts the operator new jumped to (see
+    /// `jumped_from`): each returns with it.
+    jumps: u64,
 }
 
 /// The allocation calls in progress, by thread: an entry is made at the
@@ -1135,13 +1138,16 @@ fn alloc_enter_with(ctx: &ProbeContext, f: u32, nargs: usize, slot: bool) {
         Some(st) => {
             // SAFETY: this thread's own entry; nothing else writes it.
             unsafe {
-                // A call inside the pending one is nested. One at or above
-                // the pending operator's return address means that its frame
-                // is gone (an exception or a longjmp left it): this call is
-                // the outermost.
-                let gone = (*st).ret_slot != 0 && stack_pointer(ctx.as_ptr() as *const u8) >= (*st).ret_slot;
-                if (*st).depth > 0 && !gone {
+                // A call inside the pending one is nested, and so is one that
+                // the pending operator jumps to. Any other at or above the
+                // pending operator's return address means that its frame is
+                // gone (an exception or a longjmp left it): this call is the
+                // outermost.
+                let (regs, pending) = (ctx.as_ptr() as *const u8, (*st).ret_slot);
+                let inside = pending == 0 || stack_pointer(regs) < pending;
+                if (*st).depth > 0 && (inside || jumped_from(regs, pending)) {
                     (*st).depth += 1;
+                    (*st).jumps += !inside as u64;
                     return;
                 }
             }
@@ -1174,7 +1180,19 @@ fn alloc_enter_with(ctx: &ProbeContext, f: u32, nargs: usize, slot: bool) {
         (*st).args[1] = arg(1);
         (*st).args[2] = arg(2);
         (*st).ret_slot = ret_slot;
+        (*st).jumps = 0;
     }
+}
+
+/// Whether the operator new whose stack pointer was `slot` at its entry jumped to the
+/// function that is entered now, with the saved registers `regs`, as `new[]` does to
+/// `new` in jemalloc. That function returns to the operator's caller, and has the
+/// trampoline in place of the return address already. A new call at the same place in
+/// the stack has an address in the program. Not inlined, as `trampoline`.
+#[inline(never)]
+fn jumped_from(regs: *const u8, slot: u64) -> bool {
+    let now = stack_pointer(regs);
+    now == slot && link(regs, now) == trampoline()
 }
 
 /// The stack pointer in the saved registers `regs`, 0 if unknown.
@@ -1360,9 +1378,9 @@ fn give_up_calls(tid: u32) -> u64 {
     let Some(st) = ALLOC_STATE.get_ptr_mut(&tid) else { return 0 };
     // SAFETY: this thread's own entry; nothing else writes it.
     unsafe {
-        let depth = (*st).depth;
+        let alone = (*st).depth as u64 == 1 + (*st).jumps;
         (*st).depth = 0;
-        if depth == 1 && (*st).ret_slot != 0 { (*st).entry_ns } else { 0 }
+        if alone && (*st).ret_slot != 0 { (*st).entry_ns } else { 0 }
     }
 }
 
@@ -1411,7 +1429,7 @@ pub fn exception_caught(ctx: ProbeContext) -> u32 {
             && (*st).ret_slot > sp
             && holds_address((*st).ret_slot, trampoline()) != 0
         {
-            (*st).depth = 1;
+            (*st).depth = 1 + (*st).jumps as u32;
         }
     }
     let _ = PUT_BACK.remove(&tid);

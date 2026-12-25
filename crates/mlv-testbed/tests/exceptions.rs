@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use common::Pipeline;
 use mlv_core::heap::Omitted;
-use mlv_core::ledger::WITHOUT_NEW;
+use mlv_core::ledger::{Layer, Loss, WITHOUT_NEW};
 use mlv_core::{Collector, Message};
 use mlv_testkit::{Need, built_part, skip, skip_part};
 use mlv_trace::operators::{self, ProbeNew};
@@ -421,7 +421,7 @@ impl Traced {
     }
 
     /// The program throws and goes on, as `throws_and_catches` says.
-    fn goes_on(self, arg: &str) {
+    fn goes_on(self, arg: &str, config: &TraceConfig) {
         let Traced { mut throwing, tracer, rx, mut p, left_alone } = self;
         let name = throwing.name.clone();
         throwing.goes_on();
@@ -431,6 +431,11 @@ impl Traced {
         wait(&mut p, &rx, &|p| made_in(p, 64, "keep_one") == kept && without_new(p) == left_alone as u64);
         p.settle(&rx, Duration::from_millis(300));
         assert_eq!(made_in(&p, 64, "keep_one"), kept, "{name}: blocks of keep_one traced after the throws");
+        if config.alloc_state_entries.is_none() {
+            // Also where one operator new jumps to another, as in the jemalloc that is linked in.
+            let lost = p.model.ledger().count(Loss::EbpfState(Layer::Heap));
+            assert_eq!(lost, 0, "{name}: calls whose state was lost");
+        }
         let omitted = left_alone.then_some(Omitted::FromNew);
         assert_eq!((without_new(&p), p.model.heap().omitted()), (left_alone as u64, omitted), "{name}");
         if arg == "room" && !left_alone {
@@ -472,5 +477,5 @@ fn throws_and_catches(arg: &str, starts: &[Start], config: TraceConfig) {
     let traced = started.map(|((name, program), &start)| Traced::start(name, program, arg, start, config.clone()));
     let traced = traced.collect();
     wait_for_open_probes();
-    at_once(traced, |traced: Traced| traced.goes_on(arg));
+    at_once(traced, |traced: Traced| traced.goes_on(arg, &config));
 }
