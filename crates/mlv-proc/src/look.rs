@@ -163,6 +163,7 @@ fn look_at(pid: u32, name: &str) -> Result<Option<Look>, Refused> {
         Err(e) if e.downcast_ref().is_some_and(let_go) => return Ok(None),
         opened => opened,
     };
+    wait_until_loaded(pid);
     let started_ns = monotonic_ns();
     let text = match target::read_maps_text(pid) {
         Ok(text) => text,
@@ -192,6 +193,15 @@ fn look_at(pid: u32, name: &str) -> Result<Option<Look>, Refused> {
     events.extend(found.into_iter().map(event));
     events.push(Event::new(ts, Source::ProcPoll, Body::Counters(Box::new(status.counters))));
     Ok(Some(Look { info, runs_for, hugetlb: status.hugetlb, pages, events }))
+}
+
+/// Waits while the kernel loads the program that process `pid` executes just now, but
+/// not for ever: the process has only some of the program's mappings until then.
+fn wait_until_loaded(pid: u32) {
+    let until = Instant::now() + Duration::from_secs(2);
+    while target::at_start(pid).loading && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// A range that was looked at, and its pages.
@@ -338,7 +348,8 @@ mod tests {
 
     /// Each look at a program that executes itself over and over is one at the
     /// memory of one run: with pages in RAM, which the memory before has none of any
-    /// more, and the memory after none that the mappings of the one before cover.
+    /// more, and the memory after none that the mappings of the one before cover. And
+    /// with all mappings of the program: the kernel makes the vdso's last.
     #[test]
     fn a_look_is_at_the_memory_of_one_program() {
         let dir = std::env::temp_dir().join(format!("mlv-look-{}", std::process::id()));
@@ -351,7 +362,8 @@ mod tests {
             match look(again.pid()) {
                 Ok(looked) => {
                     let model = model(looked);
-                    let stack = model.vmas().find(|vma| vma.name.as_deref() == Some("[stack]")).expect("a stack");
+                    let named = |name| model.vmas().find(|vma| vma.name.as_deref() == Some(name)).expect(name);
+                    let (stack, _) = (named("[stack]"), named("[vdso]"));
                     assert!(model.residency().resident_bytes(stack.start, stack.end) > 0, "no page of the stack");
                     seen += 1;
                 }

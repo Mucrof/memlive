@@ -1198,7 +1198,7 @@ fn a_program_that_hides_is_told() {
 }
 
 /// A snapshot never mixes the mappings of a program with those of the one that it
-/// executes meanwhile, however often it does.
+/// executes meanwhile, however often it does. It has all those of one.
 #[test]
 fn a_snapshot_is_of_one_program() {
     let dir = std::env::temp_dir().join(format!("mlv-exec-{}", std::process::id()));
@@ -1225,10 +1225,11 @@ fn a_snapshot_is_of_one_program() {
                         snapshot.vmas.iter().any(|v| v.name.as_deref().is_some_and(|name| name.ends_with(&file)))
                     });
                     let shells: Vec<&str> = shells.collect();
-                    // Early in its start, a program can have no mapping of its own.
-                    if let (Some(program), [first, ..]) = (&program, &shells[..]) {
-                        assert_eq!(shells.len(), 1, "a snapshot of two programs");
-                        assert_eq!(*first, &**program, "after {execs} programs, a snapshot of another one");
+                    if let Some(program) = &program {
+                        assert_eq!(shells, [&**program], "a snapshot after {execs} programs");
+                        // The kernel makes this mapping last.
+                        let loaded = snapshot.vmas.iter().any(|v| v.name.as_deref() == Some("[vdso]"));
+                        assert!(loaded, "a snapshot of a program that is not loaded yet: {:?}", snapshot.vmas);
                         snapshots += 1;
                     }
                 }

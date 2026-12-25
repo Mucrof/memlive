@@ -34,7 +34,7 @@ use crate::launch::terminate;
 use crate::pause::Pause;
 use crate::residency::SharedMaps;
 use crate::rest::Signs;
-use crate::target::{self, FileId, MapsRead, Pin};
+use crate::target::{self, AtStart, FileId, MapsRead, Pin};
 
 /// Largest fraction of one CPU core the poller may keep busy. After a tick
 /// that took `t`, it sleeps at least `t × (1 / MAX_DUTY_CYCLE − 1)`.
@@ -276,7 +276,7 @@ struct State {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Image {
     exe: FileId,
-    vdso: Option<u64>,
+    start: AtStart,
 }
 
 /// A program executed, when a tick first saw it.
@@ -434,8 +434,9 @@ const READ_AGAIN: u32 = 5;
 
 /// Reads the mappings of process `pid`. Those read while it executes a program
 /// can mix the two: taken for what the program before did to its memory, they
-/// would have all its blocks freed. They are read again then. None if the process
-/// goes on executing programs.
+/// would have all its blocks freed. They are read again then, and also while the
+/// kernel is still loading a program. None if the process goes on executing
+/// programs.
 ///
 /// The process runs the same program before and after, also if that is the file it
 /// ran before: a shell can execute `env`, and `env` the shell again, in less time
@@ -448,7 +449,7 @@ fn read_program(pid: u32, cfg: &PollConfig, pending: Option<&dyn PendingCalls>) 
         let (maps, calls) = read_maps_and_calls(pid, pending);
         let name = target::read_name(pid);
         let image = if matches!(maps, Ok(MapsRead::Live(_))) { Image::of(pid) } else { None };
-        let whole = image.is_none() || before == image;
+        let whole = image.as_ref().is_none_or(|now| before.as_ref() == Some(now) && !now.start.loading);
         let image = image.map(|image| (image, name));
         whole.then(|| Reading { started, agent_starts, image, maps, calls })
     })
@@ -462,15 +463,14 @@ fn own_exe() -> Option<FileId> {
 
 impl Image {
     fn of(pid: u32) -> Option<Image> {
-        Some(Image { exe: target::exe_id(pid)?, vdso: target::vdso(pid) })
+        Some(Image { exe: target::exe_id(pid)?, start: target::at_start(pid) })
     }
 
     /// Whether `now` is another program than `self`. Only a change of
     /// executable tells where the vdso is at the same place in every program
-    /// (randomization off), or not known in both (a program that the kernel is
-    /// just starting).
+    /// (randomization off), or where there is none.
     fn replaced_by(&self, now: &Image) -> bool {
-        self.exe != now.exe || matches!((self.vdso, now.vdso), (Some(a), Some(b)) if a != b)
+        self.exe != now.exe || matches!((self.start.vdso, now.start.vdso), (Some(a), Some(b)) if a != b)
     }
 }
 

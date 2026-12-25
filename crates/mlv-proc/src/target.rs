@@ -383,35 +383,49 @@ pub fn read_name(pid: u32) -> Arc<str> {
     Arc::from(String::from_utf8_lossy(&buf[..n]).trim_end())
 }
 
-/// Where the kernel put the vdso of the program that process `pid` runs, as it told the
-/// program at its start (`/proc/<pid>/auxv`), also when the program moved it since.
-/// `None` if there is none, or if that cannot be read.
-pub fn vdso(pid: u32) -> Option<u64> {
-    let read = |path: PathBuf| {
-        let mut buf = [0u8; 1024];
-        let n = read_small(path, &mut buf).ok()?;
-        vdso_in(&buf[..n])
-    };
-    // The file of a main thread that has ended is empty.
-    read(proc_path(pid, "auxv")).or_else(|| {
-        let tid = memory_thread(pid);
-        (tid != pid).then(|| read(thread_path(pid, tid, "auxv"))).flatten()
-    })
+/// What the kernel told a program at its start, in the auxiliary vector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AtStart {
+    /// Where it put the vdso, also when the program moved that since. `None` if there is
+    /// none, or if the vector cannot be read.
+    pub vdso: Option<u64>,
+    /// Nothing yet: the kernel is still loading the program, and the process has only
+    /// some of the program's mappings.
+    pub loading: bool,
 }
 
-/// Where the vdso lies by the auxiliary vector `auxv`: pairs of a kind and a value, of 64
-/// bits each, or of 32 in a 32-bit program.
-fn vdso_in(auxv: &[u8]) -> Option<u64> {
-    let of_64 = auxv.as_chunks::<16>().0.iter().map(|pair| {
-        let (kind, value) = pair.split_at(8);
-        (u64::from_ne_bytes(kind.try_into().unwrap()), u64::from_ne_bytes(value.try_into().unwrap()))
-    });
-    let of_32 = auxv.as_chunks::<8>().0.iter().map(|pair| {
-        let (kind, value) = pair.split_at(4);
-        let word = |bytes: &[u8]| u64::from(u32::from_ne_bytes(bytes.try_into().unwrap()));
-        (word(kind), word(value))
-    });
-    of_64.chain(of_32).find(|&(kind, at)| kind == libc::AT_SYSINFO_EHDR && at != 0).map(|(_, at)| at)
+/// What the kernel told the program that process `pid` runs (`/proc/<pid>/auxv`).
+pub fn at_start(pid: u32) -> AtStart {
+    let mut buf = [0u8; 1024];
+    let mut read = |path: PathBuf| read_small(path, &mut buf).unwrap_or(0);
+    let mut len = read(proc_path(pid, "auxv"));
+    // The file of a main thread that has ended is empty.
+    if len == 0 {
+        let tid = memory_thread(pid);
+        if tid != pid {
+            len = read(thread_path(pid, tid, "auxv"));
+        }
+    }
+    AtStart::by(&buf[..len])
+}
+
+impl AtStart {
+    /// By the auxiliary vector `auxv`: pairs of a kind and a value, of 64 bits each, or
+    /// of 32 in a 32-bit program. There is only the empty pair that ends it until the
+    /// program is loaded.
+    fn by(auxv: &[u8]) -> AtStart {
+        let of_64 = auxv.as_chunks::<16>().0.iter().map(|pair| {
+            let (kind, value) = pair.split_at(8);
+            (u64::from_ne_bytes(kind.try_into().unwrap()), u64::from_ne_bytes(value.try_into().unwrap()))
+        });
+        let of_32 = auxv.as_chunks::<8>().0.iter().map(|pair| {
+            let (kind, value) = pair.split_at(4);
+            let word = |bytes: &[u8]| u64::from(u32::from_ne_bytes(bytes.try_into().unwrap()));
+            (word(kind), word(value))
+        });
+        let vdso = of_64.chain(of_32).find(|&(kind, at)| kind == libc::AT_SYSINFO_EHDR && at != 0);
+        AtStart { vdso: vdso.map(|(_, at)| at), loading: !auxv.is_empty() && auxv.iter().all(|&byte| byte == 0) }
+    }
 }
 
 /// The child processes of `pid` that are still there (zombies included),
@@ -970,15 +984,18 @@ pub(crate) mod tests {
 
     /// The words of a 32-bit program are shorter, and its kinds the same.
     #[test]
-    fn the_vdso_is_found_as_the_kernel_told_it() {
-        let long = |words: &[u64]| words.iter().flat_map(|w| w.to_ne_bytes()).collect::<Vec<u8>>();
-        let short = |words: &[u32]| words.iter().flat_map(|w| w.to_ne_bytes()).collect::<Vec<u8>>();
-        assert_eq!(vdso_in(&long(&[33, 0x7ffc_1234_5000, 16, 5, 0, 0])), Some(0x7ffc_1234_5000));
-        assert_eq!(vdso_in(&short(&[32, 0xf7f0_0550, 33, 0xf7f0_0000, 0, 0])), Some(0xf7f0_0000));
-        assert_eq!((vdso_in(&long(&[16, 33, 0, 0])), vdso_in(&[])), (None, None));
+    fn the_kernel_tells_a_program_where_the_vdso_is() {
+        let long = |words: &[u64]| AtStart::by(&words.iter().flat_map(|w| w.to_ne_bytes()).collect::<Vec<u8>>());
+        let short = |words: &[u32]| AtStart::by(&words.iter().flat_map(|w| w.to_ne_bytes()).collect::<Vec<u8>>());
+        let loaded = |vdso| AtStart { vdso, loading: false };
+        assert_eq!(long(&[33, 0x7ffc_1234_5000, 16, 5, 0, 0]), loaded(Some(0x7ffc_1234_5000)));
+        assert_eq!(short(&[32, 0xf7f0_0550, 33, 0xf7f0_0000, 0, 0]), loaded(Some(0xf7f0_0000)));
+        assert_eq!((long(&[16, 33, 0, 0]), long(&[])), (loaded(None), loaded(None)));
+        assert_eq!(long(&[0, 0]), AtStart { vdso: None, loading: true });
         let pid = std::process::id();
         let Ok(MapsRead::Live(vmas)) = read_maps(pid) else { panic!("this program has mappings") };
-        assert_eq!(vdso(pid), vmas.iter().find(|v| v.name.as_deref() == Some("[vdso]")).map(|v| v.start));
+        let vdso = vmas.iter().find(|v| v.name.as_deref() == Some("[vdso]")).map(|v| v.start);
+        assert_eq!(at_start(pid), loaded(vdso));
     }
 
     /// A list of mappings is read whole or not at all. The kernel ends it
